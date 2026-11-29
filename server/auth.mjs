@@ -75,6 +75,7 @@ export const ADMIN_ONLY_METHODS = new Set([
   "tokens.createDelegate",
   "tokens.list",
   "tokens.revoke",
+  "machine.attest",
   "links.add",
   "links.list",
   "links.update",
