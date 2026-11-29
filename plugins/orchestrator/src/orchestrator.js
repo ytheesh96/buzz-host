@@ -1,8 +1,40 @@
-// Orchestrator section in Settings (Solo-chat workers).
+// Orchestrator: per-agent switch, worker task list and stop controls, shown
+// as an agent-settings tab on self-hosted agents. Every call carries the
+// agent's pubkey, so the shared client routes it to the machine that hosts
+// that agent (pubkey → machine map), never to a remembered active machine.
+import { useServerInfo } from "../../../plugin/src/ui.js";
 
 export const ORCH_LIVE_STATUSES = new Set(["queued", "starting", "running"]);
 
-export function createOrchestrator({ React, client, uiKit }) {
+const MAX_TASK_ROWS = 10;
+
+/**
+ * The Orchestrator RPCs for one agent. Each call carries the agent's pubkey, so
+ * the shared client routes it to the machine hosting that agent.
+ */
+export function orchestratorCalls(client, pubkey) {
+  const tasks = (signal) => client.call("orchestrator.tasks", { pubkey }, { signal, timeoutMs: 30000 });
+  const set = (enabled) => client.call("orchestrator.set", { pubkey, enabled }, { timeoutMs: 90000 });
+  const cancel = (taskId) => client.call("orchestrator.cancel", { pubkey, taskId }, { timeoutMs: 20000 });
+  const stopAll = (list) =>
+    Promise.all((list ?? []).filter((t) => ORCH_LIVE_STATUSES.has(t.status)).map((t) => cancel(t.taskId)));
+  return { tasks, set, cancel, stopAll };
+}
+
+/** Why Orchestrator can't run for this agent, or "" when it can. */
+export function unavailableReason({ serverInfo, settings, name = "the agent" }) {
+  if (serverInfo?.role === "guest") return "Orchestrator is available only to this machine's admin.";
+  if (settings && (settings.runner || "host") !== "host")
+    return `Orchestrator runs only for agents on the host runner; ${name} runs in a sandbox.`;
+  return "";
+}
+
+/** One line describing a worker task: status, harness, model, error. */
+export function taskSubtitle(task) {
+  return [task.status, task.runtime, task.model, task.error].filter(Boolean).join(" · ");
+}
+
+export function createOrchestrator({ React, client, uiKit, agentUi }) {
   const { h, Note } = uiKit;
 
   function OrchestratorSettings({ ui, agent }) {
@@ -11,16 +43,17 @@ export function createOrchestrator({ React, client, uiKit }) {
     const [info, setInfo] = React.useState();
     const [busy, setBusy] = React.useState("");
     const [error, setError] = React.useState("");
+    const calls = React.useMemo(() => orchestratorCalls(client, pubkey), [pubkey]);
     const refresh = React.useCallback(
       async (signal) => {
         try {
-          setInfo(await client.call("orchestrator.tasks", { pubkey }, { signal, timeoutMs: 30000 }));
+          setInfo(await calls.tasks(signal));
           setError("");
         } catch (e) {
           if (!signal?.aborted) setError(String(e.message ?? e));
         }
       },
-      [pubkey],
+      [calls],
     );
     React.useEffect(() => {
       const controller = new AbortController();
@@ -40,14 +73,18 @@ export function createOrchestrator({ React, client, uiKit }) {
     };
     const toggle = () =>
       act("toggle", async () => {
-        const enabled = !info.enabled;
-        await client.call("orchestrator.set", { pubkey, enabled }, { timeoutMs: 90000 });
+        await calls.set(!info.enabled);
         await refresh();
       });
     const stopAll = () =>
       act("stop", async () => {
-        const live = (info?.tasks ?? []).filter((t) => ORCH_LIVE_STATUSES.has(t.status));
-        await Promise.all(live.map((t) => client.call("orchestrator.cancel", { pubkey, taskId: t.taskId }, { timeoutMs: 20000 })));
+        await calls.stopAll(info?.tasks);
+        await refresh();
+      });
+
+    const cancel = (taskId) =>
+      act(`cancel:${taskId}`, async () => {
+        await calls.cancel(taskId);
         await refresh();
       });
 
@@ -104,6 +141,15 @@ export function createOrchestrator({ React, client, uiKit }) {
         subtitle: `Cancels all ${liveCount} running or queued worker task${liveCount === 1 ? "" : "s"} for ${name}.`,
         action: { label: busy === "stop" ? "Stopping…" : "Stop all", onClick: () => void stopAll() },
       },
+      ...tasks.slice(0, MAX_TASK_ROWS).map((t) => ({
+        key: `task:${t.taskId}`,
+        title: t.label || t.taskId,
+        subtitle: taskSubtitle(t),
+        action: ORCH_LIVE_STATUSES.has(t.status) && {
+          label: busy === `cancel:${t.taskId}` ? "Cancelling…" : "Cancel",
+          onClick: () => void cancel(t.taskId),
+        },
+      })),
     ].filter(Boolean);
 
     if (ui)
@@ -140,5 +186,34 @@ export function createOrchestrator({ React, client, uiKit }) {
     );
   }
 
-  return { OrchestratorSettings };
+  function OrchestratorTab({ agent }) {
+    const ui = agentUi?.();
+    const pubkey = agent.pubkey;
+    const name = agent.name || "the agent";
+    const machineId = client.machineFor?.(pubkey)?.id ?? "";
+    const { info: serverInfo } = useServerInfo(React, client, machineId);
+    const [settings, setSettings] = React.useState();
+    const [error, setError] = React.useState("");
+    React.useEffect(() => {
+      const controller = new AbortController();
+      setError("");
+      client.call("settings.get", { pubkey }, { signal: controller.signal, timeoutMs: 30000 }).then(
+        (s) => !controller.signal.aborted && setSettings(s ?? {}),
+        (e) => !controller.signal.aborted && setError(String(e.message ?? e)),
+      );
+      return () => controller.abort();
+    }, [pubkey]);
+
+    const reason = unavailableReason({ serverInfo, settings, name });
+    const body = error
+      ? h(Note, { tone: "error" }, error)
+      : !settings
+        ? h(Note, null, "Reading from buzz-host…")
+        : reason
+          ? h(Note, null, reason)
+          : h(OrchestratorSettings, { ui, agent });
+    return h("div", { className: "grid gap-4 [container-type:inline-size]" }, body);
+  }
+
+  return { OrchestratorSettings, OrchestratorTab };
 }

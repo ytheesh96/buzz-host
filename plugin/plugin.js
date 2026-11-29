@@ -1658,138 +1658,8 @@ function createActivity({ React, ctx, uiKit, relay = ctx.reflect?.get?.("relay")
 }
 
 //#endregion
-//#region plugin/src/orchestrator.js
-const ORCH_LIVE_STATUSES = /* @__PURE__ */ new Set([
-	"queued",
-	"starting",
-	"running"
-]);
-function createOrchestrator({ React, client, uiKit }) {
-	const { h, Note } = uiKit;
-	function OrchestratorSettings({ ui, agent }) {
-		const pubkey = agent.pubkey;
-		const name = agent.name || "the agent";
-		const [info, setInfo] = React.useState();
-		const [busy, setBusy] = React.useState("");
-		const [error, setError] = React.useState("");
-		const refresh = React.useCallback(async (signal) => {
-			try {
-				setInfo(await client.call("orchestrator.tasks", { pubkey }, {
-					signal,
-					timeoutMs: 3e4
-				}));
-				setError("");
-			} catch (e) {
-				if (!signal?.aborted) setError(String(e.message ?? e));
-			}
-		}, [pubkey]);
-		React.useEffect(() => {
-			const controller = new AbortController();
-			refresh(controller.signal);
-			return () => controller.abort();
-		}, [refresh]);
-		const act = async (label, task) => {
-			setBusy(label);
-			setError("");
-			try {
-				await task();
-			} catch (e) {
-				setError(String(e.message ?? e));
-			} finally {
-				setBusy("");
-			}
-		};
-		const toggle = () => act("toggle", async () => {
-			const enabled = !info.enabled;
-			await client.call("orchestrator.set", {
-				pubkey,
-				enabled
-			}, { timeoutMs: 9e4 });
-			await refresh();
-		});
-		const stopAll = () => act("stop", async () => {
-			const live = (info?.tasks ?? []).filter((t) => ORCH_LIVE_STATUSES.has(t.status));
-			await Promise.all(live.map((t) => client.call("orchestrator.cancel", {
-				pubkey,
-				taskId: t.taskId
-			}, { timeoutMs: 2e4 })));
-			await refresh();
-		});
-		const on = info?.enabled === true;
-		const tasks = info?.tasks ?? [];
-		const liveCount = tasks.filter((t) => ORCH_LIVE_STATUSES.has(t.status)).length;
-		const working = Boolean(busy);
-		const state = !info ? "" : liveCount > 0 ? ` ${liveCount} worker${liveCount === 1 ? "" : "s"} active now.` : tasks.length > 0 ? ` ${tasks.length} recent task${tasks.length === 1 ? "" : "s"}.` : " No worker tasks yet.";
-		const rows = [{
-			key: "orchestrator",
-			title: "Orchestrator",
-			subtitle: error ? error : !info ? "Reading from buzz-host…" : busy === "toggle" ? `Restarting ${name}…` : on ? `${name} delegates tasks as real Solo chats (on itself or any remote agent) across Claude, Codex, Hermes, and Antigravity.${state} Turning it off restarts ${name}.` : `Off: ${name} has no orchestration tools. Turning it on restarts ${name} and adds 7 orch_* tools to its sessions.`,
-			trailing: info ? h("button", {
-				type: "button",
-				role: "switch",
-				"aria-checked": on,
-				"aria-label": `Orchestrator for ${name}`,
-				"data-buzz-ui": "",
-				className: "buzz-switch-control",
-				"data-checked": on ? "" : void 0,
-				"data-unchecked": on ? void 0 : "",
-				"data-disabled": working ? "" : void 0,
-				disabled: working,
-				onClick: () => void toggle()
-			}, h("span", {
-				className: "buzz-switch-thumb",
-				"data-checked": on ? "" : void 0
-			})) : error ? h(ui?.Button ?? "button", {
-				size: "sm",
-				type: "button",
-				onClick: () => refresh()
-			}, "Retry") : null
-		}, liveCount > 0 && {
-			key: "stop-workers",
-			title: "Stop active workers",
-			subtitle: `Cancels all ${liveCount} running or queued worker task${liveCount === 1 ? "" : "s"} for ${name}.`,
-			action: {
-				label: busy === "stop" ? "Stopping…" : "Stop all",
-				onClick: () => void stopAll()
-			}
-		}].filter(Boolean);
-		if (ui) return h(ui.SettingsGroup, null, ...rows.map((row) => h(ui.PreferenceRow, {
-			key: row.key,
-			title: row.title,
-			subtitle: row.subtitle,
-			trailing: row.trailing ?? (row.action && h(ui.Button, {
-				size: "sm",
-				disabled: working,
-				onClick: row.action.onClick
-			}, row.action.label))
-		})));
-		return h("div", { style: {
-			display: "grid",
-			gap: "var(--space-2)"
-		} }, ...rows.map((row) => h("div", {
-			key: row.key,
-			style: {
-				display: "flex",
-				gap: "var(--space-3)",
-				alignItems: "center",
-				justifyContent: "space-between"
-			}
-		}, h("div", { style: {
-			display: "grid",
-			gap: 2,
-			minWidth: 0
-		} }, h("strong", null, row.title), h(Note, { tone: row.key === "orchestrator" && error ? "error" : void 0 }, row.subtitle)), row.trailing ?? (row.action && h("button", {
-			type: "button",
-			disabled: working,
-			onClick: row.action.onClick
-		}, row.action.label)))));
-	}
-	return { OrchestratorSettings };
-}
-
-//#endregion
 //#region plugin/src/type.js
-function createType({ React, client, ctx, uiKit, invalidateCatalog, ActivityTab, OrchestratorSettings, hostedModels, hostedSessions }) {
+function createType({ React, client, ctx, uiKit, invalidateCatalog, ActivityTab, hostedModels, hostedSessions }) {
 	const { h, Row, Select, Area, Note, control } = uiKit;
 	const runtimeOptions = RUNTIMES.map((r) => ({
 		value: r.id,
@@ -2221,7 +2091,6 @@ function createType({ React, client, ctx, uiKit, invalidateCatalog, ActivityTab,
 		const pubkey = agent.pubkey;
 		const form = React.useId();
 		const { info: serverInfo } = useServerInfo(React, client);
-		const isGuest = serverInfo?.role === "guest";
 		const { loaded, setLoaded, error: loadError, retry } = useHosted(pubkey);
 		const [draft, setDraft] = React.useState();
 		const [busy, setBusy] = React.useState("");
@@ -2303,10 +2172,7 @@ function createType({ React, client, ctx, uiKit, invalidateCatalog, ActivityTab,
 					background: "var(--surface-inset)",
 					border: "1px solid var(--border-standard)"
 				}
-			}, logs || "(no log lines)"), !isGuest && (loaded.runner || "host") === "host" && h(OrchestratorSettings, {
-				ui,
-				agent
-			}), settingsContent);
+			}, logs || "(no log lines)"), settingsContent);
 		}
 		const draftAllowlist = parseAllowlistText(draft.allowlistText ?? draft.respondToAllowlist);
 		const loadedAllowlist = parseAllowlistText(loaded.respondToAllowlist);
@@ -2598,7 +2464,7 @@ function createType({ React, client, ctx, uiKit, invalidateCatalog, ActivityTab,
 			fontSize: "var(--text-caption)",
 			whiteSpace: "pre-wrap",
 			wordBreak: "break-word"
-		} }, logs || "(no log lines)"), !isGuest && (loaded.runner || "host") === "host" && h(OrchestratorSettings, { agent }), !settingsSection && settingsContent);
+		} }, logs || "(no log lines)"), !settingsSection && settingsContent);
 	}
 	const omarchyType = {
 		id: "omarchy",
@@ -2727,6 +2593,35 @@ function createType({ React, client, ctx, uiKit, invalidateCatalog, ActivityTab,
 }
 
 //#endregion
+//#region plugin/src/self-hosted-card.js
+const SELF_HOSTED_SETUP_TARGET = Object.freeze({
+	version: 1,
+	kind: "settings",
+	section: "agents",
+	provider: "local.buzz-host/omarchy"
+});
+function createSelfHostedCard({ React, uiKit, Btn, navigation }) {
+	const { h, Note } = uiKit;
+	const Button = ({ variant, ...props }) => Btn ? h(Btn, {
+		variant,
+		...props
+	}) : h("button", {
+		type: "button",
+		...props
+	});
+	return function SelfHostedCard() {
+		return h("div", { style: {
+			display: "grid",
+			gap: "var(--space-2)",
+			justifyItems: "start"
+		} }, h(Note, null, "Connect and manage the machines that run your self-hosted agents in Agent setup."), h(Button, {
+			variant: "primary",
+			onClick: () => void navigation?.open?.(SELF_HOSTED_SETUP_TARGET)
+		}, "Manage machines"));
+	};
+}
+
+//#endregion
 //#region plugin/src/invite.js
 const INVITE_FENCE = "buzz-host-invite";
 const INVITE_STATE_KEY = "local.buzz-host.invite-state.v1";
@@ -2797,33 +2692,6 @@ function normalizeWsUrl(raw) {
 		return "";
 	}
 }
-function formatInviteMessage({ url, token, label, ownerPubkey }) {
-	const cleanUrl = normalizeWsUrl(url);
-	if (!cleanUrl) throw new Error("Guest invite requires a valid wss:// server URL.");
-	const cleanToken = String(token ?? "").trim();
-	if (!TOKEN_RE.test(cleanToken)) throw new Error("Guest invite requires a valid access token.");
-	const host = extractHost(cleanUrl);
-	const payload = {
-		v: 1,
-		url: cleanUrl,
-		token: cleanToken,
-		host
-	};
-	const cleanLabel = String(label ?? "").trim().slice(0, 80);
-	if (cleanLabel) payload.label = cleanLabel;
-	const cleanPubkey = String(ownerPubkey ?? "").trim().toLowerCase();
-	if (cleanPubkey) {
-		if (!HEX64.test(cleanPubkey)) throw new Error("ownerPubkey must be a 64-character hex pubkey.");
-		payload.ownerPubkey = cleanPubkey;
-	}
-	return [
-		`Remote Agents invite — connect to hosted agents on \`${host}\``,
-		"",
-		`\`\`\`${INVITE_FENCE}`,
-		JSON.stringify(payload),
-		"```"
-	].join("\n");
-}
 function parseInviteMessage(content) {
 	if (typeof content !== "string" || !content.includes("buzz-host-invite")) return null;
 	const match = FENCE_RE.exec(content);
@@ -2867,19 +2735,6 @@ function isInviteForViewer(invite, viewer, authorId) {
 function isAlreadyConfigured(invite, currentUrl = storedUrl(), currentToken = storedToken()) {
 	if (!invite) return false;
 	return normalizeWsUrl(currentUrl) === normalizeWsUrl(invite.url) && String(currentToken ?? "").trim() === invite.token;
-}
-async function sendInviteDm(session, recipientPubkey, inviteMessage, signal) {
-	const cleanKey = String(recipientPubkey ?? "").trim().toLowerCase();
-	if (!HEX64.test(cleanKey)) throw new Error("Choose a valid community member.");
-	if (!session?.directMessages?.open || !session?.messages?.send) throw new Error("Direct messages are unavailable on this connection.");
-	const activeSignal = signal ?? new AbortController().signal;
-	const channelId = await session.directMessages.open([cleanKey], activeSignal);
-	const eventId = session.messages.send(channelId, inviteMessage);
-	if (eventId && typeof session.directMessages.delivered === "function") await session.directMessages.delivered(eventId, channelId, activeSignal);
-	return {
-		channelId,
-		eventId
-	};
 }
 async function acceptInvite(client, invite, messageId) {
 	if (!invite) throw new Error("Invalid invite.");
@@ -3136,7 +2991,7 @@ function createInviteFeature({ React, client, relay, uiKit, Btn }) {
 		return h("div", {
 			role: "dialog",
 			"aria-modal": "true",
-			"aria-label": "Remote Agents invite",
+			"aria-label": "Self-hosted Agents invite",
 			style: {
 				position: "fixed",
 				inset: 0,
@@ -3166,7 +3021,7 @@ function createInviteFeature({ React, client, relay, uiKit, Btn }) {
 			alignItems: "center",
 			justifyContent: "space-between",
 			gap: "var(--space-2)"
-		} }, h("strong", { style: { fontSize: "1.05rem" } }, connected ? "Connected to Remote Agents" : "Remote Agents invite"), h("button", {
+		} }, h("strong", { style: { fontSize: "1.05rem" } }, connected ? "Connected to Self-hosted Agents" : "Self-hosted Agents invite"), h("button", {
 			type: "button",
 			"aria-label": "Close",
 			disabled: busy,
@@ -3190,7 +3045,7 @@ function createInviteFeature({ React, client, relay, uiKit, Btn }) {
 		}, "Done"))) : h(React.Fragment, null, h("p", { style: {
 			margin: 0,
 			lineHeight: 1.5
-		} }, h("strong", null, senderName), " invited you to host agents on ", h("code", null, active.invite.host), "."), h(Note, null, "Clicking Accept & Connect configures Remote Agents automatically so you can create agents in Agents → New agent."), replacingExisting && h(Note, null, `Note: this will replace your current Remote Agents server (${extractHost(existingUrl) || existingUrl}).`), error && h(Note, { tone: "error" }, error), h("div", { style: {
+		} }, h("strong", null, senderName), " invited you to host agents on ", h("code", null, active.invite.host), "."), h(Note, null, "Clicking Accept & Connect configures Self-hosted Agents automatically so you can create agents in Agents → New agent."), replacingExisting && h(Note, null, `Note: this will replace your current Self-hosted Agents server (${extractHost(existingUrl) || existingUrl}).`), error && h(Note, { tone: "error" }, error), h("div", { style: {
 			display: "flex",
 			justifyContent: "flex-end",
 			gap: "var(--space-2)",
@@ -3262,10 +3117,10 @@ function createInviteFeature({ React, client, relay, uiKit, Btn }) {
 			alignItems: "center",
 			justifyContent: "space-between",
 			gap: "var(--space-2)"
-		} }, h("strong", null, isOwn ? "Remote Agents invite sent" : "Remote Agents invite"), statusBadge && h("span", {
+		} }, h("strong", null, isOwn ? "Self-hosted Agents invite sent" : "Self-hosted Agents invite"), statusBadge && h("span", {
 			className: "text-body-sm text-secondary",
 			style: { fontWeight: 600 }
-		}, statusBadge)), isOwn ? h(Note, null, `Server: ${invite.host}${invite.label ? ` · For ${invite.label}` : ""}. Their Buzz app will prompt them to accept & connect.`) : !channelKnown ? h(Note, null, `Server: ${invite.host} — loading conversation…`) : !isDm ? h(Note, { tone: "error" }, "For safety, Remote Agents invites can only be accepted in a 1:1 direct message.") : wrongRecipient ? h(Note, null, "This invite is bound to a different Buzz account.") : h(React.Fragment, null, h(Note, null, configuredNow ? `Connected to ${invite.host}.` : `${senderName} invited you to host agents on ${invite.host}.`), okNote && h(Note, null, okNote), error && h(Note, { tone: "error" }, error), h("div", { style: {
+		}, statusBadge)), isOwn ? h(Note, null, `Server: ${invite.host}${invite.label ? ` · For ${invite.label}` : ""}. Their Buzz app will prompt them to accept & connect.`) : !channelKnown ? h(Note, null, `Server: ${invite.host} — loading conversation…`) : !isDm ? h(Note, { tone: "error" }, "For safety, Self-hosted Agents invites can only be accepted in a 1:1 direct message.") : wrongRecipient ? h(Note, null, "This invite is bound to a different Buzz account.") : h(React.Fragment, null, h(Note, null, configuredNow ? `Connected to ${invite.host}.` : `${senderName} invited you to host agents on ${invite.host}.`), okNote && h(Note, null, okNote), error && h(Note, { tone: "error" }, error), h("div", { style: {
 			display: "flex",
 			gap: "var(--space-2)",
 			flexWrap: "wrap"
@@ -3294,532 +3149,59 @@ function createInviteFeature({ React, client, relay, uiKit, Btn }) {
 }
 
 //#endregion
-//#region plugin/src/server-card.js
-/** A short description of an invite's state for the Shared access list. */
-function inviteState(t) {
-	if ((t.agentCount ?? 0) > 0) return "In use";
-	return t.ownerPubkey ? "Invited via Buzz DM" : "Not used yet";
+//#region plugin/src/service.js
+const CLIENT_SERVICE = "buzzHostClient";
+/** Methods consumers may call. `close` is deliberately absent. */
+const CLIENT_FACADE_METHODS = Object.freeze([
+	"call",
+	"snapshot",
+	"sessionFor",
+	"machineFor",
+	"urlForAgent",
+	"resolveUrlsForAgent",
+	"listMachines",
+	"subscribe",
+	"reconnect"
+]);
+function disabledError() {
+	return /* @__PURE__ */ new Error("Self-hosted Agents is disabled.");
 }
-function inviteAccessLabel(t) {
-	if (t.allowHostDesktop) return "Trusted host access";
-	return t.allowSandboxDesktop === false ? "Sandboxed · no desktop" : "Sandboxed";
-}
-const RELAY_DISCONNECTED = { status: "disconnected" };
-function createServerCard({ React, client, uiKit, Btn, relay, navigation }) {
-	const { h, Row, Text, Note } = uiKit;
-	const rowBox = {
-		display: "flex",
-		justifyContent: "space-between",
-		alignItems: "center",
-		gap: "var(--space-2)",
-		padding: "var(--space-2) var(--space-3)",
-		borderRadius: "var(--radius-control)",
-		border: "1px solid var(--border-standard)"
-	};
-	const panelBox = {
-		display: "grid",
-		gap: "var(--space-3)",
-		padding: "var(--space-3)",
-		borderRadius: "var(--radius-control)",
-		background: "var(--surface-inset)",
-		border: "1px solid var(--border-standard)"
-	};
-	const Button = ({ variant, ...props }) => Btn ? h(Btn, {
-		variant,
-		...props
-	}) : h("button", {
-		type: "button",
-		...props
-	});
-	const openMachines = () => navigation?.open?.({
-		version: 1,
-		kind: "settings",
-		section: "agents",
-		provider: "local.buzz-host/omarchy"
-	});
-	function Check({ checked, disabled, onChange, title, hint }) {
-		return h("label", { style: {
-			display: "flex",
-			gap: "var(--space-2)",
-			alignItems: "flex-start",
-			cursor: disabled ? "default" : "pointer"
-		} }, h("input", {
-			type: "checkbox",
-			checked,
-			disabled,
-			onChange: (e) => onChange(e.target.checked),
-			style: { marginTop: "3px" }
-		}), h("div", { style: {
-			display: "grid",
-			gap: "2px"
-		} }, h("span", { style: { fontWeight: 500 } }, title), hint && h(Note, null, hint)));
-	}
-	function SharedAccess({ publicGuestUrl }) {
-		const relaySnap = React.useSyncExternalStore((onStoreChange) => relay?.subscribe ? relay.subscribe(onStoreChange) : () => {}, () => relay?.snapshot?.() ?? RELAY_DISCONNECTED);
-		const session = relaySnap?.status === "ready" ? relaySnap.session : void 0;
-		const dmAvailable = Boolean(session?.directMessages?.available && session?.messages?.send);
-		const [tokens, setTokens] = React.useState([]);
-		const [loading, setLoading] = React.useState(true);
-		const [composing, setComposing] = React.useState(false);
-		const [linkMode, setLinkMode] = React.useState(false);
-		const [showRevoked, setShowRevoked] = React.useState(false);
-		const [memberQuery, setMemberQuery] = React.useState("");
-		const [members, setMembers] = React.useState([]);
-		const [searchingMembers, setSearchingMembers] = React.useState(false);
-		const [selectedMember, setSelectedMember] = React.useState(null);
-		const [label, setLabel] = React.useState("");
-		const [ownerPubkey, setOwnerPubkey] = React.useState("");
-		const [maxAgents, setMaxAgents] = React.useState("2");
-		const [maxConcurrency, setMaxConcurrency] = React.useState("2");
-		const [allowHostDesktop, setAllowHostDesktop] = React.useState(false);
-		const [allowSandboxDesktop, setAllowSandboxDesktop] = React.useState(true);
-		const [busy, setBusy] = React.useState(false);
-		const [error, setError] = React.useState("");
-		const [created, setCreated] = React.useState(null);
-		const [dmSentTo, setDmSentTo] = React.useState("");
-		const [copied, setCopied] = React.useState(false);
-		const refresh = async () => {
-			setLoading(true);
-			try {
-				const res = await client.call("tokens.list");
-				setTokens(Array.isArray(res?.tokens) ? res.tokens : []);
-			} catch (e) {
-				setError(String(e.message ?? e));
-			} finally {
-				setLoading(false);
-			}
-		};
-		React.useEffect(() => {
-			refresh();
-		}, []);
-		const pickingMember = composing && !linkMode && dmAvailable;
-		React.useEffect(() => {
-			if (!pickingMember || !session?.directMessages?.people) {
-				setMembers([]);
-				return;
-			}
-			const controller = new AbortController();
-			const timer = setTimeout(() => {
-				setSearchingMembers(true);
-				session.directMessages.people(memberQuery.trim(), 1, controller.signal).then((res) => {
-					if (controller.signal.aborted) return;
-					const humans = (Array.isArray(res?.people) ? res.people : []).filter((p) => p?.pubkey && !p.isAgent);
-					setMembers(humans);
-				}).catch(() => {
-					if (!controller.signal.aborted) setMembers([]);
-				}).finally(() => {
-					if (!controller.signal.aborted) setSearchingMembers(false);
-				});
-			}, memberQuery.trim() ? 180 : 0);
-			return () => {
-				clearTimeout(timer);
-				controller.abort();
-			};
-		}, [
-			pickingMember,
-			session,
-			memberQuery
-		]);
-		const memberName = (p) => p.name || p.username || p.pubkey.slice(0, 8);
-		const selectMember = (person) => {
-			setSelectedMember(person);
-			setLabel(memberName(person));
-			setOwnerPubkey(person.pubkey);
-			setError("");
-		};
-		const clearMember = () => {
-			setSelectedMember(null);
-			setLabel("");
-			setOwnerPubkey("");
-		};
-		const closeComposer = () => {
-			setComposing(false);
-			setLinkMode(false);
-			setSelectedMember(null);
-			setMemberQuery("");
-			setLabel("");
-			setOwnerPubkey("");
-			setAllowHostDesktop(false);
-			setError("");
-		};
-		const createInvite = async ({ sendDm = false } = {}) => {
-			const cleanLabel = label.trim();
-			if (!cleanLabel) {
-				setError(sendDm ? "Pick a Buzz member first." : "Enter your friend's name first.");
-				return;
-			}
-			if (sendDm && !selectedMember?.pubkey) {
-				setError("Pick a Buzz member first.");
-				return;
-			}
-			if (sendDm && !publicGuestUrl) {
-				setError("Guest endpoint (publicGuestUrl) is not configured on this buzz-host server.");
-				return;
-			}
-			setBusy(true);
-			setError("");
-			setCreated(null);
-			setDmSentTo("");
-			setCopied(false);
-			try {
-				const cleanPubkey = (sendDm ? selectedMember.pubkey : ownerPubkey).trim();
-				const res = await client.call("tokens.create", {
-					label: cleanLabel,
-					...cleanPubkey ? { ownerPubkey: cleanPubkey } : {},
-					maxAgents: Number(maxAgents) || 2,
-					maxConcurrency: Number(maxConcurrency) || 2,
-					allowHostDesktop,
-					allowSandboxDesktop
-				});
-				setCreated(res);
-				let dmError = "";
-				if (sendDm && session) {
-					const inviteMsg = formatInviteMessage({
-						url: publicGuestUrl,
-						token: res.token,
-						label: res.record?.label || cleanLabel,
-						ownerPubkey: selectedMember.pubkey
-					});
-					const controller = new AbortController();
-					const timeout = setTimeout(() => controller.abort(), 2e4);
-					try {
-						await sendInviteDm(session, selectedMember.pubkey, inviteMsg, controller.signal);
-						setDmSentTo(memberName(selectedMember));
-					} catch (dmErr) {
-						dmError = `The invite was created, but sending it failed (${String(dmErr?.message ?? dmErr)}). Copy the link below to share it yourself.`;
-					} finally {
-						clearTimeout(timeout);
-					}
-				}
-				closeComposer();
-				if (dmError) setError(dmError);
-				await refresh();
-			} catch (e) {
-				setError(String(e.message ?? e));
-			} finally {
-				setBusy(false);
-			}
-		};
-		const revoke = async (id) => {
-			setBusy(true);
-			setError("");
-			try {
-				await client.call("tokens.revoke", { id });
-				await refresh();
-			} catch (e) {
-				setError(String(e.message ?? e));
-			} finally {
-				setBusy(false);
-			}
-		};
-		const copyText = async (text) => {
-			try {
-				await navigator.clipboard.writeText(text);
-				setCopied(true);
-				setTimeout(() => setCopied(false), 2500);
-			} catch {
-				setError("Could not copy automatically — select and copy the link above.");
-			}
-		};
-		const guestTokens = tokens.filter((t) => t.role !== "admin");
-		const activeTokens = guestTokens.filter((t) => !t.revokedAt);
-		const revokedTokens = guestTokens.filter((t) => t.revokedAt);
-		const limits = h("details", null, h("summary", { style: { cursor: "pointer" } }, "Limits & permissions"), h("div", { style: {
-			display: "grid",
-			gap: "var(--space-3)",
-			paddingTop: "var(--space-3)"
-		} }, h("div", { style: {
-			display: "grid",
-			gap: "var(--space-2)",
-			gridTemplateColumns: "minmax(0, 1fr) minmax(0, 1fr)"
-		} }, h(Row, { label: "Max agents" }, h(Text, {
-			type: "number",
-			min: 1,
-			max: 20,
-			value: maxAgents,
-			disabled: busy,
-			onChange: (e) => setMaxAgents(e.target.value)
-		})), h(Row, { label: "Max parallel chats" }, h(Text, {
-			type: "number",
-			min: 1,
-			max: 8,
-			value: maxConcurrency,
-			disabled: busy,
-			onChange: (e) => setMaxConcurrency(e.target.value)
-		}))), h(Check, {
-			checked: allowSandboxDesktop,
-			disabled: busy,
-			onChange: setAllowSandboxDesktop,
-			title: "Allow a sandboxed desktop",
-			hint: "Their agents can have their own desktop in a separate container with internet only. Uses about 2 GB of RAM per running desktop."
-		}), h(Check, {
-			checked: allowHostDesktop,
-			disabled: busy,
-			onChange: setAllowHostDesktop,
-			title: "Allow host access & remote desktop (trusted)",
-			hint: "Only for people you trust on this machine. Lets them run agents on the host as you."
-		}), linkMode && h(Row, {
-			label: "Nostr public key (optional)",
-			hint: "Lock the link to one Buzz account. Leave blank to lock it to whoever connects first."
-		}, h(Text, {
-			value: ownerPubkey,
-			disabled: busy,
-			placeholder: "Only if you know it",
-			onChange: (e) => setOwnerPubkey(e.target.value)
-		}))));
-		const memberPicker = selectedMember ? h("div", { style: rowBox }, h("div", { style: {
-			display: "grid",
-			gap: "2px",
-			minWidth: 0
-		} }, h("strong", null, memberName(selectedMember)), selectedMember.username && h(Note, null, `@${selectedMember.username}`)), h(Button, {
-			disabled: busy,
-			onClick: clearMember
-		}, "Change")) : h("div", { style: {
-			display: "grid",
-			gap: "var(--space-2)"
-		} }, h(Text, {
-			value: memberQuery,
-			disabled: busy,
-			"aria-label": "Search Buzz members",
-			placeholder: "Search Buzz members…",
-			onChange: (e) => setMemberQuery(e.target.value)
-		}), searchingMembers ? h(Note, null, "Searching…") : members.length === 0 ? h(Note, null, memberQuery.trim() ? "No matching members found." : "No other members loaded yet.") : h("div", { style: {
-			display: "flex",
-			flexWrap: "wrap",
-			gap: "var(--space-1, 6px)",
-			maxHeight: "120px",
-			overflowY: "auto"
-		} }, ...members.slice(0, 12).map((person) => h("button", {
-			key: person.pubkey,
-			type: "button",
-			disabled: busy,
-			onClick: () => selectMember(person),
-			style: {
-				display: "inline-flex",
-				alignItems: "center",
-				gap: "6px",
-				padding: "4px 10px",
-				borderRadius: "999px",
-				border: "1px solid var(--border-standard)",
-				background: "var(--surface-panel, transparent)",
-				color: "var(--text-standard)",
-				cursor: busy ? "default" : "pointer",
-				font: "inherit",
-				fontSize: "0.85rem"
-			}
-		}, memberName(person), person.username && person.name && person.username !== person.name ? h("span", { className: "text-secondary" }, `@${person.username}`) : null))));
-		const composer = composing && h("div", {
-			role: "group",
-			"aria-label": "Invite a friend",
-			style: panelBox
-		}, linkMode || !dmAvailable ? h(Row, {
-			label: "Friend's name",
-			hint: "Shown in your invite list."
-		}, h(Text, {
-			value: label,
-			disabled: busy,
-			placeholder: "Alex",
-			onChange: (e) => setLabel(e.target.value)
-		})) : h(Row, {
-			label: "Who are you inviting?",
-			hint: "They get an Accept & Connect prompt in Buzz. Their agents run in a Docker sandbox."
-		}, memberPicker), limits, error && h(Note, { tone: "error" }, error), h("div", { style: {
-			display: "flex",
-			gap: "var(--space-2)",
-			flexWrap: "wrap",
-			alignItems: "center"
-		} }, linkMode || !dmAvailable ? h(Button, {
-			variant: "primary",
-			disabled: busy || !label.trim(),
-			onClick: () => void createInvite({ sendDm: false })
-		}, busy ? "Creating…" : "Create link") : h(Button, {
-			variant: "primary",
-			disabled: busy || !selectedMember,
-			onClick: () => void createInvite({ sendDm: true })
-		}, busy ? "Sending…" : "Send Invite"), h(Button, {
-			disabled: busy,
-			onClick: closeComposer
-		}, "Cancel"), dmAvailable && h("button", {
-			type: "button",
-			disabled: busy,
-			onClick: () => {
-				setLinkMode((v) => !v);
-				setError("");
+/**
+* Wrap a client so consumers can use it but never close it. Returns the frozen
+* `service` facade and a private `close()` for the owning plugin only. After
+* close, calls and reconnects reject instead of reopening sockets.
+*/
+function createClientService(client) {
+	let closed = false;
+	return {
+		service: Object.freeze({
+			call(method, params, options) {
+				if (closed) return Promise.reject(disabledError());
+				return client.call(method, params, options);
 			},
-			style: {
-				background: "none",
-				border: "none",
-				padding: 0,
-				color: "var(--text-secondary)",
-				textDecoration: "underline",
-				cursor: "pointer",
-				font: "inherit"
+			snapshot: () => client.snapshot(),
+			sessionFor: (machineId) => client.sessionFor(machineId),
+			machineFor: (pubkeyOrId) => client.machineFor(pubkeyOrId),
+			urlForAgent: (pubkey) => client.urlForAgent(pubkey),
+			resolveUrlsForAgent(pubkey, wsPath) {
+				if (closed) return Promise.reject(disabledError());
+				return client.resolveUrlsForAgent(pubkey, wsPath);
+			},
+			listMachines: () => client.listMachines(),
+			subscribe: (listener) => client.subscribe(listener),
+			reconnect(machineId) {
+				if (closed) return Promise.reject(disabledError());
+				return client.reconnect(machineId);
 			}
-		}, linkMode ? "Send in Buzz instead" : "Create a shareable link instead")));
-		return h("div", { style: {
-			display: "grid",
-			gap: "var(--space-3)",
-			paddingTop: "var(--space-3)",
-			borderTop: "1px solid var(--border-standard)"
-		} }, h("div", { style: {
-			display: "flex",
-			justifyContent: "space-between",
-			alignItems: "center",
-			gap: "var(--space-2)"
-		} }, h("div", { style: {
-			display: "grid",
-			gap: "2px"
-		} }, h("strong", null, "Shared access"), h(Note, null, "Let friends run their own agents on this server.")), !composing && h(Button, {
-			variant: "primary",
-			onClick: () => setComposing(true)
-		}, "+ Invite")), composer, error && !composing && h(Note, { tone: "error" }, error), created && h("div", { style: panelBox }, h(Note, null, dmSentTo ? `Invite sent to ${dmSentTo} in Buzz. They'll get an Accept & Connect prompt. The link below is a fallback:` : `Invite created for ${created.record.label}. Copy and send it now — the secret is shown only once.`), h(Text, {
-			readOnly: true,
-			"aria-label": "Invite link",
-			value: created.inviteUrl || created.token,
-			onFocus: (e) => e.target.select()
-		}), h("div", { style: {
-			display: "flex",
-			gap: "var(--space-2)",
-			alignItems: "center"
-		} }, h(Button, { onClick: () => void copyText(created.inviteUrl || created.token) }, copied ? "Copied!" : "Copy invite link"))), loading ? h(Note, null, "Loading shared access…") : activeTokens.length === 0 ? h(Note, null, "No one has been invited yet.") : h("div", {
-			role: "list",
-			style: {
-				display: "grid",
-				gap: "var(--space-2)"
-			}
-		}, ...activeTokens.map((t) => h("div", {
-			key: t.id,
-			role: "listitem",
-			style: rowBox
-		}, h("div", { style: {
-			display: "grid",
-			gap: "2px",
-			minWidth: 0
-		} }, h("strong", null, t.label), h(Note, null, `${t.agentCount ?? 0}/${t.maxAgents} agents · ${inviteAccessLabel(t)} · ${inviteState(t)}`)), h(Button, {
-			disabled: busy,
-			onClick: () => void revoke(t.id),
-			"aria-label": `Revoke ${t.label}`
-		}, "Revoke")))), revokedTokens.length > 0 && h("div", { style: {
-			display: "grid",
-			gap: "var(--space-2)"
-		} }, h("button", {
-			type: "button",
-			"aria-expanded": showRevoked,
-			onClick: () => setShowRevoked((v) => !v),
-			style: {
-				justifySelf: "start",
-				background: "none",
-				border: "none",
-				padding: 0,
-				color: "var(--text-secondary)",
-				cursor: "pointer",
-				font: "inherit"
-			}
-		}, `${showRevoked ? "Hide" : "Show"} revoked invites (${revokedTokens.length})`), showRevoked && h("div", {
-			role: "list",
-			style: {
-				display: "grid",
-				gap: "var(--space-1)"
-			}
-		}, ...revokedTokens.map((t) => h("div", {
-			key: t.id,
-			role: "listitem"
-		}, h(Note, null, `${t.label} · ${t.agentCount ?? 0}/${t.maxAgents} agents · revoked`))))));
-	}
-	function StatusPill({ tone, children }) {
-		const color = tone === "ok" ? "var(--text-success, #2f9e44)" : tone === "bad" ? "var(--text-danger, #e03131)" : "var(--text-secondary)";
-		return h("span", { style: {
-			display: "inline-flex",
-			alignItems: "center",
-			gap: "6px",
-			padding: "2px 10px",
-			borderRadius: "999px",
-			border: "1px solid var(--border-standard)",
-			fontSize: "0.8rem",
-			color
-		} }, h("span", {
-			"aria-hidden": "true",
-			style: {
-				width: "7px",
-				height: "7px",
-				borderRadius: "50%",
-				background: color
-			}
-		}), children);
-	}
-	return function ServerCard() {
-		const state = React.useSyncExternalStore(client.subscribe, client.snapshot);
-		const [info, setInfo] = React.useState();
-		const [error, setError] = React.useState("");
-		const [checking, setChecking] = React.useState(false);
-		const configured = Boolean(storedMachines().length || storedUrl());
-		const check = async () => {
-			if (!configured) return;
-			setError("");
-			setChecking(true);
-			try {
-				await client.reconnect();
-				const [hello, list] = await Promise.all([client.call("hello"), client.call("list")]);
-				setInfo({
-					hello,
-					list
-				});
-			} catch (e) {
-				setInfo(void 0);
-				setError(String(e.message ?? e));
-			} finally {
-				setChecking(false);
-			}
-		};
-		React.useEffect(() => {
-			check();
-		}, []);
-		const machine = activeMachine();
-		const hello = info?.hello;
-		const agents = info?.list?.agents ?? [];
-		const isGuest = hello?.role === "guest";
-		const isAdmin = hello?.role === "admin";
-		const online = Boolean(hello);
-		const runtimes = (hello?.runtimes ?? []).filter((r) => r.available !== false).map((r) => r.title);
-		const hostName = hello?.host || machine?.name || "Remote machine";
-		if (!configured) return h("div", { style: {
-			...panelBox,
-			justifyItems: "start"
-		} }, h("strong", null, "No machine connected"), h(Note, null, "Connect a machine running buzz-host, or paste an invite link a friend sent you, to run agents on it."), h(Button, {
-			variant: "primary",
-			onClick: openMachines
-		}, "Connect a machine"));
-		const subtitle = !online ? error || (checking ? "Checking the connection…" : `Connection: ${state.status}`) : isGuest ? `Guest account${hello.label ? `: ${hello.label}` : ""} · ${agents.length}/${hello.limits?.maxAgents ?? 2} agents · max ${hello.limits?.maxConcurrency ?? 2} parallel chats${hello.limits?.allowHostDesktop ? " · remote desktop enabled" : hello.limits?.allowSandboxDesktop ? " · sandboxed desktop enabled" : ""}` : `${agents.length} agent${agents.length === 1 ? "" : "s"}${runtimes.length ? ` · ${runtimes.join(", ")}` : ""}`;
-		return h("div", { style: {
-			display: "grid",
-			gap: "var(--space-3)"
-		} }, h("div", {
-			role: "status",
-			style: {
-				...panelBox,
-				gap: "var(--space-2)"
-			}
-		}, h("div", { style: {
-			display: "flex",
-			justifyContent: "space-between",
-			alignItems: "center",
-			gap: "var(--space-2)"
-		} }, h("div", { style: {
-			display: "flex",
-			alignItems: "center",
-			gap: "var(--space-2)",
-			minWidth: 0
-		} }, h("strong", null, hostName), h(StatusPill, { tone: online ? "ok" : checking ? void 0 : "bad" }, online ? "Online" : checking ? "Checking" : "Offline")), h("div", { style: {
-			display: "flex",
-			gap: "var(--space-2)"
-		} }, !online && !checking && h(Button, { onClick: () => void check() }, "Retry"), h(Button, { onClick: openMachines }, "Manage machines"))), h(Note, { tone: !online && error ? "error" : void 0 }, subtitle)), online && h("details", null, h("summary", { style: { cursor: "pointer" } }, "Connection details"), h("div", { style: {
-			display: "grid",
-			gap: "var(--space-1)",
-			paddingTop: "var(--space-2)"
-		} }, h(Note, null, `Host ${hello.host}${hello.role ? ` (${hello.role})` : ""} · ${state.routeType || "wss"} · ${state.status}`), state.url && h(Note, null, state.url.split("#")[0]), h(Note, null, `Runtimes: ${(hello.runtimes ?? []).map((r) => `${r.title}${r.available ? "" : " (missing)"}`).join(", ") || "none"}`), Array.isArray(hello.runners) && h(Note, null, `Runners: ${hello.runners.map((r) => `${r.title}${r.available ? "" : " (unavailable)"}`).join(", ")}`), agents.length > 0 && h(Note, null, agents.map((a) => {
-			const extra = [a.runner && a.runner !== "host" ? a.runner : "", a.respondTo && a.respondTo !== "owner-only" ? a.respondTo : ""].filter(Boolean).join(" · ");
-			return `• ${a.name} — ${a.runtime}${a.model ? `/${a.model}` : ""}${extra ? ` [${extra}]` : ""} — ${a.status}`;
-		}).join("\n")))), isAdmin && h(SharedAccess, { publicGuestUrl: hello.publicGuestUrl }));
+		}),
+		get closed() {
+			return closed;
+		},
+		close() {
+			if (closed) return;
+			closed = true;
+			client.close();
+		}
 	};
 }
 
@@ -3835,8 +3217,10 @@ function apply(ctx) {
 	const React = ctx.react;
 	const uiKit = ui(React);
 	const { Btn } = createBuzzPrimitives(React);
-	const client = createClient();
-	ctx.effect(() => () => client.close());
+	const owner = createClientService(createClient());
+	const client = owner.service;
+	ctx.effect(() => () => owner.close());
+	ctx.provide(CLIENT_SERVICE, client);
 	const relay = ctx.reflect?.get?.("relay");
 	const { invalidateCatalog, hostedModels, hostedSessions } = createComposer({
 		client,
@@ -3847,11 +3231,6 @@ function apply(ctx) {
 		ctx,
 		uiKit,
 		relay
-	});
-	const { OrchestratorSettings } = createOrchestrator({
-		React,
-		client,
-		uiKit
 	});
 	const { InviteOverlay, InviteMessageCard, matchesInviteMessage } = createInviteFeature({
 		React,
@@ -3867,27 +3246,24 @@ function apply(ctx) {
 		uiKit,
 		invalidateCatalog,
 		ActivityTab,
-		OrchestratorSettings,
 		hostedModels,
 		hostedSessions
 	});
 	ctx.settingsCards.register({
 		id: "server",
-		title: "Remote Agents",
+		title: "Self-hosted Agents",
 		group: "Plugins",
-		component: createServerCard({
+		component: createSelfHostedCard({
 			React,
-			client,
 			uiKit,
 			Btn,
-			relay,
 			navigation: ctx.navigation
 		})
 	});
 	ctx.inject?.(["conversation"], (scope) => {
 		scope.conversation?.registerMessage?.({
 			id: "guest-invite",
-			title: "Remote Agents invite",
+			title: "Self-hosted Agents invite",
 			matches: matchesInviteMessage,
 			component: InviteMessageCard
 		});

@@ -1,4 +1,4 @@
-# Remote Agents
+# Self-hosted Agents
 
 Run AI agents on your own Linux or macOS machines (`buzz-host`), so they keep
 answering while this computer is off.
@@ -10,10 +10,8 @@ answering while this computer is off.
    Iroh (with `wss://` fallback).
 2. Open **Settings → Agent setup → Harness defaults → Self-hosted** to manage
    connected machines or paste an invite/pairing link (`wss://...#token=...`).
-3. **Settings → Plugins → Remote Agents** shows your machine's status and, on
-   machines you administer, **Shared access**: use **+ Invite** to let a friend
-   run sandboxed agents on your machine.
-4. In **Agents**, choose **New agent**, pick your machine under **Run on**,
+   **Settings → Plugins → Self-hosted Agents** links there.
+3. In **Agents**, choose **New agent**, pick your machine under **Run on**,
    and select its **Harness** (Claude Code, Codex, Hermes, or Antigravity).
 
 ## What it adds
@@ -23,9 +21,20 @@ answering while this computer is off.
 - **Composer:** pick the runtime (Claude Code, Codex, Hermes, Antigravity),
   model, effort, and Hermes profile for each chat, and switch them mid-chat.
 - **Activity** tab: live and recent work on the server.
-- **Settings** tab: default runtime and model, parallel conversations,
-  instructions, and Orchestrator.
-- **Orchestrator:** an agent can hand self-contained tasks to Solo-chat
-  workers on any of your self-hosted agents.
+- **Settings** tab: default runtime and model, parallel conversations, and
+  instructions.
+- **Invites you receive:** when someone shares their machine with you in a
+  1:1 DM, accept it with **Accept & Connect**. This works without Host
+  Sharing.
 
-Pair it with **Viewport** (agent desktops) and **Hive Watch** (Attention).
+## Companion plugins
+
+These use this plugin's connection to your machines and add nothing while it
+is off:
+
+- **Host Sharing:** invite friends to run sandboxed agents on a machine you
+  administer.
+- **Orchestrator:** an **Orchestrator** tab on each self-hosted agent, so it
+  can hand tasks to Solo-chat workers.
+- **Viewport:** agent desktops inside Buzz.
+- **Hive Watch:** Attention (Interests, watches, timers).
