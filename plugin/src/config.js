@@ -1,4 +1,4 @@
-// Shared constants and local server URL / access token storage for the Remote Agents plugin.
+// Shared constants and local server URL / access token storage for the Self-hosted Agents plugin.
 
 export const URL_KEY = "local.buzz-host.url";
 export const TOKEN_KEY = "local.buzz-host.token";
@@ -44,7 +44,7 @@ export const PROFILE_HINT = "Which Hermes home runs this agent: its config, memo
 export const AGENT_TYPE_ID = "omarchy";
 export const CORE_PLUGIN_ID = "local.buzz-host";
 
-/** Matches self-hosted agents created via Remote Agents (omarchy / local.buzz-host/omarchy). */
+/** Matches self-hosted agents created via Self-hosted Agents (omarchy / local.buzz-host/omarchy). */
 export function isSelfHostedAgent(agent) {
   const type = agent?.type;
   return (

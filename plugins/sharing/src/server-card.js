@@ -1,6 +1,9 @@
-// Settings → Plugins → Remote Agents: compact host status card and admin Shared access.
-import { activeMachine, storedMachines, storedUrl } from "./config.js";
-import { formatInviteMessage, sendInviteDm } from "./invite.js";
+// Settings → Plugins → Host Sharing: the admin-only Shared access card.
+// Guest tokens (create/list/revoke), quotas, sandbox/desktop permissions, the
+// Buzz member picker and DM invite send with a copy-link fallback. Machine
+// status and management stay in Settings → Agent setup → Self-hosted.
+import { storedMachines, storedUrl } from "../../../plugin/src/config.js";
+import { formatInviteMessage, sendInviteDm } from "../../../plugin/src/invite-send.js";
 
 /** A short description of an invite's state for the Shared access list. */
 export function inviteState(t) {
@@ -15,7 +18,64 @@ export function inviteAccessLabel(t) {
 
 const RELAY_DISCONNECTED = { status: "disconnected" };
 
-export function createServerCard({ React, client, uiKit, Btn, relay, navigation }) {
+/**
+ * What the Shared access card may show: "unconfigured" (no machine),
+ * "unknown" (role not known yet), "guest", or "admin". Only "admin" gets
+ * token controls.
+ */
+export function sharingAccess({ configured, hello }) {
+  if (!configured) return "unconfigured";
+  if (!hello) return "unknown";
+  return hello.role === "admin" ? "admin" : "guest";
+}
+
+/**
+ * Create a guest token and, when `recipient` is given, send it as a Buzz DM.
+ * A failed DM never hides the created token: the result keeps `created` and
+ * carries `dmError` so the card shows the copy-link fallback.
+ */
+export async function createGuestInvite({
+  client,
+  session,
+  label,
+  ownerPubkey = "",
+  recipient,
+  publicGuestUrl,
+  limits = {},
+  timeoutMs = 20000,
+}) {
+  const cleanPubkey = String(recipient?.pubkey ?? ownerPubkey ?? "").trim();
+  const created = await client.call("tokens.create", {
+    label,
+    ...(cleanPubkey ? { ownerPubkey: cleanPubkey } : {}),
+    maxAgents: Number(limits.maxAgents) || 2,
+    maxConcurrency: Number(limits.maxConcurrency) || 2,
+    allowHostDesktop: limits.allowHostDesktop === true,
+    allowSandboxDesktop: limits.allowSandboxDesktop !== false,
+  });
+  if (!recipient) return { created };
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const inviteMsg = formatInviteMessage({
+      url: publicGuestUrl,
+      token: created.token,
+      label: created.record?.label || label,
+      ownerPubkey: recipient.pubkey,
+    });
+    await sendInviteDm(session, recipient.pubkey, inviteMsg, controller.signal);
+    return { created, dmSentTo: recipient.name };
+  } catch (dmErr) {
+    return {
+      created,
+      dmError: `The invite was created, but sending it failed (${String(dmErr?.message ?? dmErr)}). Copy the link below to share it yourself.`,
+    };
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+export function createSharingCard({ React, client, uiKit, Btn, relay, navigation }) {
   const { h, Row, Text, Note } = uiKit;
 
   const rowBox = {
@@ -196,35 +256,18 @@ export function createServerCard({ React, client, uiKit, Btn, relay, navigation 
       setDmSentTo("");
       setCopied(false);
       try {
-        const cleanPubkey = (sendDm ? selectedMember.pubkey : ownerPubkey).trim();
-        const res = await client.call("tokens.create", {
+        const result = await createGuestInvite({
+          client,
+          session,
           label: cleanLabel,
-          ...(cleanPubkey ? { ownerPubkey: cleanPubkey } : {}),
-          maxAgents: Number(maxAgents) || 2,
-          maxConcurrency: Number(maxConcurrency) || 2,
-          allowHostDesktop,
-          allowSandboxDesktop,
+          ownerPubkey,
+          recipient: sendDm ? { pubkey: selectedMember.pubkey, name: memberName(selectedMember) } : undefined,
+          publicGuestUrl,
+          limits: { maxAgents, maxConcurrency, allowHostDesktop, allowSandboxDesktop },
         });
-        setCreated(res);
-        let dmError = "";
-        if (sendDm && session) {
-          const inviteMsg = formatInviteMessage({
-            url: publicGuestUrl,
-            token: res.token,
-            label: res.record?.label || cleanLabel,
-            ownerPubkey: selectedMember.pubkey,
-          });
-          const controller = new AbortController();
-          const timeout = setTimeout(() => controller.abort(), 20000);
-          try {
-            await sendInviteDm(session, selectedMember.pubkey, inviteMsg, controller.signal);
-            setDmSentTo(memberName(selectedMember));
-          } catch (dmErr) {
-            dmError = `The invite was created, but sending it failed (${String(dmErr?.message ?? dmErr)}). Copy the link below to share it yourself.`;
-          } finally {
-            clearTimeout(timeout);
-          }
-        }
+        setCreated(result.created);
+        if (result.dmSentTo) setDmSentTo(result.dmSentTo);
+        const dmError = result.dmError ?? "";
         closeComposer();
         if (dmError) setError(dmError);
         await refresh();
@@ -473,14 +516,7 @@ export function createServerCard({ React, client, uiKit, Btn, relay, navigation 
 
     return h(
       "div",
-      {
-        style: {
-          display: "grid",
-          gap: "var(--space-3)",
-          paddingTop: "var(--space-3)",
-          borderTop: "1px solid var(--border-standard)",
-        },
-      },
+      { style: { display: "grid", gap: "var(--space-3)" } },
       h(
         "div",
         { style: { display: "flex", justifyContent: "space-between", alignItems: "center", gap: "var(--space-2)" } },
@@ -589,175 +625,74 @@ export function createServerCard({ React, client, uiKit, Btn, relay, navigation 
     );
   }
 
-  function StatusPill({ tone, children }) {
-    const color =
-      tone === "ok"
-        ? "var(--text-success, #2f9e44)"
-        : tone === "bad"
-          ? "var(--text-danger, #e03131)"
-          : "var(--text-secondary)";
-    return h(
-      "span",
-      {
-        style: {
-          display: "inline-flex",
-          alignItems: "center",
-          gap: "6px",
-          padding: "2px 10px",
-          borderRadius: "999px",
-          border: "1px solid var(--border-standard)",
-          fontSize: "0.8rem",
-          color,
-        },
-      },
-      h("span", {
-        "aria-hidden": "true",
-        style: { width: "7px", height: "7px", borderRadius: "50%", background: color },
-      }),
-      children,
-    );
-  }
-
-  return function ServerCard() {
+  return function SharingCard() {
     const state = React.useSyncExternalStore(client.subscribe, client.snapshot);
-    const [info, setInfo] = React.useState();
+    const [hello, setHello] = React.useState();
     const [error, setError] = React.useState("");
     const [checking, setChecking] = React.useState(false);
 
     const configured = Boolean(storedMachines().length || storedUrl());
+    const access = sharingAccess({ configured, hello });
 
-    const check = async () => {
+    const check = async (signal) => {
       if (!configured) return;
       setError("");
       setChecking(true);
       try {
-        await client.reconnect();
-        const [hello, list] = await Promise.all([client.call("hello"), client.call("list")]);
-        setInfo({ hello, list });
+        const info = await client.call("hello", {}, { signal, timeoutMs: 20000 });
+        if (!signal?.aborted) setHello(info);
       } catch (e) {
-        setInfo(undefined);
+        if (signal?.aborted) return;
+        setHello(undefined);
         setError(String(e.message ?? e));
       } finally {
-        setChecking(false);
+        if (!signal?.aborted) setChecking(false);
       }
     };
 
     React.useEffect(() => {
-      void check();
-      // biome-ignore lint: check once on open
-    }, []);
+      const controller = new AbortController();
+      void check(controller.signal);
+      return () => controller.abort();
+      // biome-ignore lint: re-check when the active machine changes
+    }, [state.machineId, state.epoch]);
 
-    const machine = activeMachine();
-    const hello = info?.hello;
-    const agents = info?.list?.agents ?? [];
-    const isGuest = hello?.role === "guest";
-    const isAdmin = hello?.role === "admin";
-    const online = Boolean(hello);
-    const runtimes = (hello?.runtimes ?? []).filter((r) => r.available !== false).map((r) => r.title);
-    const hostName = hello?.host || machine?.name || "Remote machine";
-
-    if (!configured) {
+    if (access === "unconfigured") {
       return h(
         "div",
         { style: { ...panelBox, justifyItems: "start" } },
         h("strong", null, "No machine connected"),
-        h(
-          Note,
-          null,
-          "Connect a machine running buzz-host, or paste an invite link a friend sent you, to run agents on it.",
-        ),
-        h(Button, { variant: "primary", onClick: openMachines }, "Connect a machine"),
+        h(Note, null, "Connect a machine running buzz-host in Self-hosted Agents before sharing access to it."),
+        h(Button, { variant: "primary", onClick: openMachines }, "Open Self-hosted setup"),
       );
     }
 
-    const subtitle = !online
-      ? error || (checking ? "Checking the connection…" : `Connection: ${state.status}`)
-      : isGuest
-        ? `Guest account${hello.label ? `: ${hello.label}` : ""} · ${agents.length}/${hello.limits?.maxAgents ?? 2} agents · max ${hello.limits?.maxConcurrency ?? 2} parallel chats${
-            hello.limits?.allowHostDesktop
-              ? " · remote desktop enabled"
-              : hello.limits?.allowSandboxDesktop
-                ? " · sandboxed desktop enabled"
-                : ""
-          }`
-        : `${agents.length} agent${agents.length === 1 ? "" : "s"}${runtimes.length ? ` · ${runtimes.join(", ")}` : ""}`;
-
-    return h(
-      "div",
-      { style: { display: "grid", gap: "var(--space-3)" } },
-      h(
+    if (access === "unknown") {
+      return h(
         "div",
-        { role: "status", style: { ...panelBox, gap: "var(--space-2)" } },
+        { style: { ...panelBox, justifyItems: "start" } },
         h(
-          "div",
-          { style: { display: "flex", justifyContent: "space-between", alignItems: "center", gap: "var(--space-2)" } },
-          h(
-            "div",
-            { style: { display: "flex", alignItems: "center", gap: "var(--space-2)", minWidth: 0 } },
-            h("strong", null, hostName),
-            h(
-              StatusPill,
-              { tone: online ? "ok" : checking ? undefined : "bad" },
-              online ? "Online" : checking ? "Checking" : "Offline",
-            ),
-          ),
-          h(
-            "div",
-            { style: { display: "flex", gap: "var(--space-2)" } },
-            !online && !checking && h(Button, { onClick: () => void check() }, "Retry"),
-            h(Button, { onClick: openMachines }, "Manage machines"),
-          ),
+          Note,
+          { tone: error ? "error" : undefined },
+          error || (checking ? "Checking your role on this machine…" : "Not connected yet."),
         ),
-        h(Note, { tone: !online && error ? "error" : undefined }, subtitle),
-      ),
-      online &&
+        !checking && h(Button, { onClick: () => void check() }, "Retry"),
+      );
+    }
+
+    if (access !== "admin") {
+      return h(
+        "div",
+        { style: { ...panelBox, justifyItems: "start" } },
+        h("strong", null, "Shared access"),
         h(
-          "details",
+          Note,
           null,
-          h("summary", { style: { cursor: "pointer" } }, "Connection details"),
-          h(
-            "div",
-            { style: { display: "grid", gap: "var(--space-1)", paddingTop: "var(--space-2)" } },
-            h(
-              Note,
-              null,
-              `Host ${hello.host}${hello.role ? ` (${hello.role})` : ""} · ${state.routeType || "wss"} · ${state.status}`,
-            ),
-            state.url && h(Note, null, state.url.split("#")[0]),
-            h(
-              Note,
-              null,
-              `Runtimes: ${(hello.runtimes ?? [])
-                .map((r) => `${r.title}${r.available ? "" : " (missing)"}`)
-                .join(", ") || "none"}`,
-            ),
-            Array.isArray(hello.runners) &&
-              h(
-                Note,
-                null,
-                `Runners: ${hello.runners
-                  .map((r) => `${r.title}${r.available ? "" : " (unavailable)"}`)
-                  .join(", ")}`,
-              ),
-            agents.length > 0 &&
-              h(
-                Note,
-                null,
-                agents
-                  .map((a) => {
-                    const extra = [
-                      a.runner && a.runner !== "host" ? a.runner : "",
-                      a.respondTo && a.respondTo !== "owner-only" ? a.respondTo : "",
-                    ]
-                      .filter(Boolean)
-                      .join(" · ");
-                    return `• ${a.name} — ${a.runtime}${a.model ? `/${a.model}` : ""}${extra ? ` [${extra}]` : ""} — ${a.status}`;
-                  })
-                  .join("\n"),
-              ),
-          ),
+          `You're connected to ${hello.host || "this machine"} as a guest${hello.label ? ` (${hello.label})` : ""}. Only the machine's admin can invite people.`,
         ),
-      isAdmin && h(SharedAccess, { publicGuestUrl: hello.publicGuestUrl }),
-    );
+      );
+    }
+
+    return h(SharedAccess, { publicGuestUrl: hello.publicGuestUrl });
   };
 }

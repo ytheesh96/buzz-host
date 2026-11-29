@@ -710,7 +710,7 @@ export function createDesktop({ React, client, ctx, uiKit, Btn, Icon, navigation
                 { style: { padding: "var(--space-3)", display: "grid", gap: "var(--space-2)" } },
                 h(Note, null, "No self-hosted agents yet."),
                 navigation?.open &&
-                  h(Btn, { size: "sm", onClick: openSettings }, "Configure Remote Agents"),
+                  h(Btn, { size: "sm", onClick: openSettings }, "Configure Self-hosted Agents"),
               ),
             ...enabledAgents.map(renderAgentRow),
             disabledAgents.length > 0 &&
