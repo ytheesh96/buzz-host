@@ -1,6 +1,10 @@
 // Viewport: in-app remote desktop page, live preview, and takeover controls for self-hosted agents.
+//
+// Uses the `buzzHostClient` service provided by Self-hosted Agents; never
+// constructs or closes a client. While Self-hosted Agents is disabled this
+// plugin stays loaded but contributes nothing.
 
-import { createClient } from "../../../plugin/src/client.js";
+import { withBuzzHostClient } from "../../../plugin/src/service.js";
 import { createBuzzPrimitives, ui } from "../../../plugin/src/ui.js";
 import {
   VIEWPORT_PAGE_ICON,
@@ -30,22 +34,6 @@ export function apply(ctx) {
   const React = ctx.react;
   const uiKit = ui(React);
   const { Btn, Icon } = createBuzzPrimitives(React);
-  const client = createClient();
-  ctx.effect(() => () => client.close());
-
-  const pluginId = ctx.pluginOwner?.id ?? "local.buzz-host.viewport";
-  const { ViewportPage, DesktopSettings, DesktopPreview } = createDesktop({
-    React,
-    client,
-    ctx,
-    uiKit,
-    Btn,
-    Icon,
-    navigation: ctx.navigation,
-    panels: ctx.panels,
-    pluginId,
-  });
-
   const agentUi = () => {
     try {
       const value = ctx.reflect?.get?.("agentUi");
@@ -55,44 +43,61 @@ export function apply(ctx) {
     }
   };
 
-  function DesktopTab({ agent }) {
-    const ui = agentUi();
-    return React.createElement(
-      "div",
-      { className: "grid gap-4 [container-type:inline-size]" },
-      React.createElement(DesktopSettings, { ui, agent }),
-    );
-  }
+  const pluginId = ctx.pluginOwner?.id ?? "local.buzz-host.viewport";
 
-  // Register top-level Viewport page in Buzz's dock (alongside Agents and Shared notes)
-  ctx.pages.register({
-    id: VIEWPORT_PAGE_ID,
-    title: "Viewport",
-    layout: "workspace",
-    primary: true,
-    placement: "dock",
-    icon: VIEWPORT_PAGE_ICON,
-    route: {
-      version: 1,
-      validate: validateViewportRoute,
-    },
-    component: ViewportPage,
-  });
+  withBuzzHostClient(ctx, (scope, client) => {
+    const { ViewportPage, DesktopSettings, DesktopPreview } = createDesktop({
+      React,
+      client,
+      // Viewer cleanup effects belong to this scope, so they run when the service goes away.
+      ctx: scope,
+      uiKit,
+      Btn,
+      Icon,
+      navigation: scope.navigation,
+      panels: scope.panels,
+      pluginId,
+    });
 
-  // Register dedicated Desktop tab on self-hosted agents
-  ctx.agents.registerTab({
-    id: "desktop",
-    title: "Desktop",
-    when: (agent) => isSelfHostedAgent(agent),
-    component: DesktopTab,
-  });
+    function DesktopTab({ agent }) {
+      const ui = agentUi();
+      return React.createElement(
+        "div",
+        { className: "grid gap-4 [container-type:inline-size]" },
+        React.createElement(DesktopSettings, { ui, agent }),
+      );
+    }
 
-  // In-chat desktop preview accessory
-  ctx.conversation.registerAccessory({
-    id: "desktop-preview",
-    title: "Agent desktop preview",
-    placement: "response",
-    order: 10,
-    component: DesktopPreview,
+    // Register top-level Viewport page in Buzz's dock (alongside Agents and Shared notes)
+    scope.pages.register({
+      id: VIEWPORT_PAGE_ID,
+      title: "Viewport",
+      layout: "workspace",
+      primary: true,
+      placement: "dock",
+      icon: VIEWPORT_PAGE_ICON,
+      route: {
+        version: 1,
+        validate: validateViewportRoute,
+      },
+      component: ViewportPage,
+    });
+
+    // Register dedicated Desktop tab on self-hosted agents
+    scope.agents.registerTab({
+      id: "desktop",
+      title: "Desktop",
+      when: (agent) => isSelfHostedAgent(agent),
+      component: DesktopTab,
+    });
+
+    // In-chat desktop preview accessory
+    scope.conversation.registerAccessory({
+      id: "desktop-preview",
+      title: "Agent desktop preview",
+      placement: "response",
+      order: 10,
+      component: DesktopPreview,
+    });
   });
 }

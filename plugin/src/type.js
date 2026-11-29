@@ -32,7 +32,6 @@ export function createType({
   uiKit,
   invalidateCatalog,
   ActivityTab,
-  OrchestratorSettings,
   hostedModels,
   hostedSessions,
 }) {
@@ -491,7 +490,6 @@ export function createType({
     const pubkey = agent.pubkey;
     const form = React.useId();
     const { info: serverInfo } = useServerInfo(React, client);
-    const isGuest = serverInfo?.role === "guest";
     const { loaded, setLoaded, error: loadError, retry } = useHosted(pubkey);
     const [draft, setDraft] = React.useState();
     const [busy, setBusy] = React.useState("");
@@ -602,7 +600,6 @@ export function createType({
             },
             logs || "(no log lines)",
           ),
-        !isGuest && (loaded.runner || "host") === "host" && h(OrchestratorSettings, { ui, agent }),
         settingsContent,
       );
     }
@@ -944,7 +941,6 @@ export function createType({
           },
           logs || "(no log lines)",
         ),
-      !isGuest && (loaded.runner || "host") === "host" && h(OrchestratorSettings, { agent }),
       !settingsSection && settingsContent,
     );
   }

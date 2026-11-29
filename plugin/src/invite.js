@@ -1,5 +1,8 @@
-// Seamless 1:1 DM guest invites: structured invite formatting/parsing,
-// recipient-side automatic Accept & Connect overlay modal, and inline DM card.
+// Passive 1:1 DM guest invites (recipient side): invite parsing/validation,
+// saved accept/decline decisions, the automatic Accept & Connect overlay and
+// the inline DM card. Lives in Self-hosted Agents so an invitee can accept an
+// invite while Host Sharing is off. Creating and sending invites belongs to
+// Host Sharing (see invite-send.js).
 
 import {
   setStoredToken,
@@ -12,8 +15,8 @@ export const INVITE_FENCE = "buzz-host-invite";
 export const INVITE_STATE_KEY = "local.buzz-host.invite-state.v1";
 export const INVITE_MAX_AGE_SECS = 7 * 24 * 60 * 60;
 
-const HEX64 = /^[0-9a-f]{64}$/i;
-const TOKEN_RE = /^bhg_[0-9a-fA-F]{16,}$/;
+export const HEX64 = /^[0-9a-f]{64}$/i;
+export const TOKEN_RE = /^bhg_[0-9a-fA-F]{16,}$/;
 const FENCE_RE = /```buzz-host-invite[ \t]*\r?\n([\s\S]*?)\r?\n```/;
 const MAX_STORED_DECISIONS = 100;
 
@@ -77,7 +80,7 @@ export function extractHost(url) {
   }
 }
 
-function normalizeWsUrl(raw) {
+export function normalizeWsUrl(raw) {
   const clean = String(raw ?? "").trim().replace(/#.*$/, "");
   if (!clean) return "";
   try {
@@ -87,29 +90,6 @@ function normalizeWsUrl(raw) {
   } catch {
     return "";
   }
-}
-
-export function formatInviteMessage({ url, token, label, ownerPubkey }) {
-  const cleanUrl = normalizeWsUrl(url);
-  if (!cleanUrl) throw new Error("Guest invite requires a valid wss:// server URL.");
-  const cleanToken = String(token ?? "").trim();
-  if (!TOKEN_RE.test(cleanToken)) throw new Error("Guest invite requires a valid access token.");
-  const host = extractHost(cleanUrl);
-  const payload = { v: 1, url: cleanUrl, token: cleanToken, host };
-  const cleanLabel = String(label ?? "").trim().slice(0, 80);
-  if (cleanLabel) payload.label = cleanLabel;
-  const cleanPubkey = String(ownerPubkey ?? "").trim().toLowerCase();
-  if (cleanPubkey) {
-    if (!HEX64.test(cleanPubkey)) throw new Error("ownerPubkey must be a 64-character hex pubkey.");
-    payload.ownerPubkey = cleanPubkey;
-  }
-  return [
-    `Remote Agents invite — connect to hosted agents on \`${host}\``,
-    "",
-    `\`\`\`${INVITE_FENCE}`,
-    JSON.stringify(payload),
-    "```",
-  ].join("\n");
 }
 
 export function parseInviteMessage(content) {
@@ -165,21 +145,6 @@ export function isInviteForViewer(invite, viewer, authorId) {
 export function isAlreadyConfigured(invite, currentUrl = storedUrl(), currentToken = storedToken()) {
   if (!invite) return false;
   return normalizeWsUrl(currentUrl) === normalizeWsUrl(invite.url) && String(currentToken ?? "").trim() === invite.token;
-}
-
-export async function sendInviteDm(session, recipientPubkey, inviteMessage, signal) {
-  const cleanKey = String(recipientPubkey ?? "").trim().toLowerCase();
-  if (!HEX64.test(cleanKey)) throw new Error("Choose a valid community member.");
-  if (!session?.directMessages?.open || !session?.messages?.send) {
-    throw new Error("Direct messages are unavailable on this connection.");
-  }
-  const activeSignal = signal ?? new AbortController().signal;
-  const channelId = await session.directMessages.open([cleanKey], activeSignal);
-  const eventId = session.messages.send(channelId, inviteMessage);
-  if (eventId && typeof session.directMessages.delivered === "function") {
-    await session.directMessages.delivered(eventId, channelId, activeSignal);
-  }
-  return { channelId, eventId };
 }
 
 export async function acceptInvite(client, invite, messageId) {
@@ -458,7 +423,7 @@ export function createInviteFeature({ React, client, relay, uiKit, Btn }) {
       {
         role: "dialog",
         "aria-modal": "true",
-        "aria-label": "Remote Agents invite",
+        "aria-label": "Self-hosted Agents invite",
         style: {
           position: "fixed",
           inset: 0,
@@ -492,7 +457,7 @@ export function createInviteFeature({ React, client, relay, uiKit, Btn }) {
         h(
           "div",
           { style: { display: "flex", alignItems: "center", justifyContent: "space-between", gap: "var(--space-2)" } },
-          h("strong", { style: { fontSize: "1.05rem" } }, connected ? "Connected to Remote Agents" : "Remote Agents invite"),
+          h("strong", { style: { fontSize: "1.05rem" } }, connected ? "Connected to Self-hosted Agents" : "Self-hosted Agents invite"),
           h(
             "button",
             {
@@ -542,13 +507,13 @@ export function createInviteFeature({ React, client, relay, uiKit, Btn }) {
               h(
                 Note,
                 null,
-                "Clicking Accept & Connect configures Remote Agents automatically so you can create agents in Agents → New agent.",
+                "Clicking Accept & Connect configures Self-hosted Agents automatically so you can create agents in Agents → New agent.",
               ),
               replacingExisting &&
                 h(
                   Note,
                   null,
-                  `Note: this will replace your current Remote Agents server (${extractHost(existingUrl) || existingUrl}).`,
+                  `Note: this will replace your current Self-hosted Agents server (${extractHost(existingUrl) || existingUrl}).`,
                 ),
               error && h(Note, { tone: "error" }, error),
               h(
@@ -643,7 +608,7 @@ export function createInviteFeature({ React, client, relay, uiKit, Btn }) {
       h(
         "div",
         { style: { display: "flex", alignItems: "center", justifyContent: "space-between", gap: "var(--space-2)" } },
-        h("strong", null, isOwn ? "Remote Agents invite sent" : "Remote Agents invite"),
+        h("strong", null, isOwn ? "Self-hosted Agents invite sent" : "Self-hosted Agents invite"),
         statusBadge &&
           h(
             "span",
@@ -666,7 +631,7 @@ export function createInviteFeature({ React, client, relay, uiKit, Btn }) {
             ? h(
                 Note,
                 { tone: "error" },
-                "For safety, Remote Agents invites can only be accepted in a 1:1 direct message.",
+                "For safety, Self-hosted Agents invites can only be accepted in a 1:1 direct message.",
               )
           : wrongRecipient
             ? h(Note, null, "This invite is bound to a different Buzz account.")

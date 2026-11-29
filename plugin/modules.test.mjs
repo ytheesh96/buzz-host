@@ -39,19 +39,21 @@ import {
   INVITE_STATE_KEY,
   acceptInvite,
   extractHost,
-  formatInviteMessage,
   getInviteDecision,
   isAlreadyConfigured,
   isInviteForViewer,
   isOneToOneDm,
   parseInviteMessage,
-  sendInviteDm,
   setInviteDecision,
   subscribeInviteDecisions,
 } from "./src/invite.js";
-import { inviteAccessLabel, inviteState } from "./src/server-card.js";
+import { formatInviteMessage, sendInviteDm } from "./src/invite-send.js";
 import * as remoteAgentsSrc from "./src/index.js";
 import * as remoteAgentsBuilt from "./plugin.js";
+import * as sharingSrc from "../plugins/sharing/src/index.js";
+import * as sharingBuilt from "../plugins/sharing/plugin.js";
+import * as orchestratorSrc from "../plugins/orchestrator/src/index.js";
+import * as orchestratorBuilt from "../plugins/orchestrator/plugin.js";
 import * as viewportSrc from "../plugins/viewport/src/index.js";
 import * as viewportBuilt from "../plugins/viewport/plugin.js";
 import * as hiveWatchSrc from "../plugins/hive-watch/src/index.js";
@@ -60,6 +62,22 @@ import * as hiveWatchBuilt from "../plugins/hive-watch/plugin.js";
 const here = path.dirname(fileURLToPath(import.meta.url));
 const app = process.env.BUZZ_APP ?? path.join(os.homedir(), "Work/buzz-app");
 const hasRolldown = fs.existsSync(path.join(app, "node_modules/.pnpm"));
+
+/** Apply a consumer plugin with Self-hosted Agents' `buzzHostClient` service available. */
+function applyWithSharedClient(mod, ctx) {
+  const buzzHostClient = Object.freeze({
+    call: async () => ({}),
+    snapshot: () => ({ status: "idle", url: "", machineId: "default", epoch: 0, session: null }),
+    sessionFor: () => null,
+    machineFor: () => undefined,
+    urlForAgent: () => "",
+    resolveUrlsForAgent: async () => [],
+    listMachines: () => [],
+    subscribe: () => () => {},
+    reconnect: async () => {},
+  });
+  mod.apply({ ...ctx, inject: (deps, cb) => cb({ ...ctx, buzzHostClient }) });
+}
 
 test("config helpers normalize drafts, recognize self-hosted agents, and fall back to default URL", () => {
   assert.deepEqual(asConfig(undefined), EMPTY);
@@ -292,7 +310,7 @@ test("attention formatting helpers format ids, headings, and schedules", () => {
   assert.equal(schedule({ interval: 45 }), "Every 45s");
 });
 
-test("Remote Agents: src and bundled plugin.js expose the same API surface", () => {
+test("Self-hosted Agents: src and bundled plugin.js expose the same API surface", () => {
   assert.deepEqual(remoteAgentsBuilt.inject, remoteAgentsSrc.inject);
   assert.deepEqual(remoteAgentsBuilt.inject, ["react", "agents", "settingsCards", "navigation"]);
   assert.equal(typeof remoteAgentsBuilt.apply, "function");
@@ -300,21 +318,27 @@ test("Remote Agents: src and bundled plugin.js expose the same API surface", () 
   assert.equal(typeof remoteAgentsBuilt.catalogParams, "function");
   assert.equal(typeof remoteAgentsBuilt.composerModels, "function");
 
-  assert.equal(inviteState({ agentCount: 1, ownerPubkey: "a".repeat(64) }), "In use");
-  assert.equal(inviteState({ agentCount: 0, ownerPubkey: "a".repeat(64) }), "Invited via Buzz DM");
-  assert.equal(inviteState({ agentCount: 0 }), "Not used yet");
-  assert.equal(inviteAccessLabel({ allowHostDesktop: true }), "Trusted host access");
-  assert.equal(inviteAccessLabel({ allowSandboxDesktop: false }), "Sandboxed · no desktop");
-  assert.equal(inviteAccessLabel({ allowSandboxDesktop: true }), "Sandboxed");
-  assert.equal(inviteAccessLabel({}), "Sandboxed");
+  for (const mod of [sharingSrc, sharingBuilt]) {
+    const { inviteAccessLabel, inviteState } = mod;
+    assert.equal(inviteState({ agentCount: 1, ownerPubkey: "a".repeat(64) }), "In use");
+    assert.equal(inviteState({ agentCount: 0, ownerPubkey: "a".repeat(64) }), "Invited via Buzz DM");
+    assert.equal(inviteState({ agentCount: 0 }), "Not used yet");
+    assert.equal(inviteAccessLabel({ allowHostDesktop: true }), "Trusted host access");
+    assert.equal(inviteAccessLabel({ allowSandboxDesktop: false }), "Sandboxed · no desktop");
+    assert.equal(inviteAccessLabel({ allowSandboxDesktop: true }), "Sandboxed");
+    assert.equal(inviteAccessLabel({}), "Sandboxed");
+  }
+  assert.deepEqual(Object.keys(orchestratorBuilt).sort(), Object.keys(orchestratorSrc).sort());
+  assert.deepEqual(Object.keys(sharingBuilt).sort(), Object.keys(sharingSrc).sort());
 
   for (const mod of [remoteAgentsSrc, remoteAgentsBuilt]) {
     const cleanups = [];
-    const registered = { types: [], tabs: [], cards: [], messages: [], overlays: [] };
+    const registered = { types: [], tabs: [], cards: [], messages: [], overlays: [], provided: [] };
     try {
       mod.apply({
         react: { createElement: () => null },
         effect: (fn) => cleanups.push(fn()),
+        provide: (name, value) => registered.provided.push({ name, value }),
         agents: {
           register: (t) => registered.types.push(t),
           registerTab: (t) => registered.tabs.push(t),
@@ -335,7 +359,8 @@ test("Remote Agents: src and bundled plugin.js expose the same API surface", () 
       assert.deepEqual(registered.types[0].tabs.map((t) => t.id), ["activity", "settings"]);
       assert.deepEqual(registered.tabs.map((t) => t.id), ["catalog-sync"]);
       assert.deepEqual(registered.cards.map((c) => c.id), ["server"]);
-      assert.equal(registered.cards[0].title, "Remote Agents");
+      assert.equal(registered.cards[0].title, "Self-hosted Agents");
+      assert.deepEqual(registered.provided.map((p) => p.name), ["buzzHostClient"]);
       assert.deepEqual(registered.messages.map((m) => m.id), ["guest-invite"]);
       assert.deepEqual(registered.overlays.map((o) => o.id), ["guest-invite"]);
     } finally {
@@ -541,7 +566,7 @@ test("Viewport: src and bundled plugin.js expose the same API surface", () => {
     const cleanups = [];
     const registered = { tabs: [], accessories: [], pages: [] };
     try {
-      mod.apply({
+      applyWithSharedClient(mod, {
         react: { createElement: () => null },
         pluginOwner: { id: "local.buzz-host.viewport" },
         effect: (fn) => cleanups.push(fn()),
@@ -601,7 +626,7 @@ test("Hive Watch: src and bundled plugin.js expose the same API surface", () => 
     const cleanups = [];
     const registered = { tabs: [] };
     try {
-      mod.apply({
+      applyWithSharedClient(mod, {
         react: { createElement: () => null },
         effect: (fn) => cleanups.push(fn()),
         agents: {
@@ -623,16 +648,61 @@ test("all plugin bundles match their sources via plugin/build.mjs --check", { sk
   execFileSync(process.execPath, [path.join(here, "build.mjs"), "--check", app], { stdio: "pipe" });
 });
 
-test("public build mode scrubs private tailnet hostname from Remote Agents and Viewport bundles", { skip: !hasRolldown && "no buzz-app rolldown" }, (t) => {
+test("public build emits Self-hosted Agents, Host Sharing, Orchestrator and Viewport only, private-free and self-contained", { skip: !hasRolldown && "no buzz-app rolldown" }, (t) => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "buzz-public-plugins-"));
   t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
   execFileSync(process.execPath, [path.join(here, "build.mjs"), "--public", "--out-public", tmp, app], { stdio: "pipe" });
-  for (const dir of ["remote-agents", "viewport"]) {
+  assert.deepEqual(fs.readdirSync(tmp).sort(), ["orchestrator", "remote-agents", "sharing", "viewport"], "Hive Watch is never public");
+  const local = {
+    "remote-agents": path.join(here, "plugin.js"),
+    sharing: path.join(here, "..", "plugins", "sharing", "plugin.js"),
+    orchestrator: path.join(here, "..", "plugins", "orchestrator", "plugin.js"),
+    viewport: path.join(here, "..", "plugins", "viewport", "plugin.js"),
+  };
+  for (const dir of Object.keys(local)) {
     const bundle = fs.readFileSync(path.join(tmp, dir, "plugin.js"), "utf8");
     assert.ok(bundle.length > 1000, `${dir} bundle should be non-empty`);
     assert.ok(!/\.ts\.net/i.test(bundle), `${dir} public bundle must not contain private tailnet hostname`);
-    assert.ok(bundle.includes('const DEFAULT_URL = ""'), `${dir} public bundle should scrub DEFAULT_URL to empty string`);
+    assert.doesNotMatch(bundle, /\bfrom\s*["']\.?\.\//, `${dir} public bundle must not keep relative imports`);
+    if (bundle.includes("DEFAULT_URL")) {
+      assert.ok(bundle.includes('const DEFAULT_URL = ""'), `${dir} public bundle should scrub DEFAULT_URL to empty string`);
+    }
+    // Parity: the public bundle is the local bundle under a different banner.
+    const body = (code) => code.replace(/^(\/\/[^\n]*\n)+/, "");
+    assert.equal(body(bundle), body(fs.readFileSync(local[dir], "utf8")), `${dir} public bundle matches the local bundle`);
   }
+});
+
+test("manifests: stable IDs, display names, categories and tags for every split plugin", () => {
+  const read = (p) => JSON.parse(fs.readFileSync(path.join(here, "..", p), "utf8"));
+  const expected = [
+    ["plugin/manifest.json", "local.buzz-host", "Self-hosted Agents", "agents", ["self-hosted", "remote"]],
+    ["plugins/sharing/manifest.json", "local.buzz-host.sharing", "Host Sharing", "agent-tools", ["sharing", "guests", "self-hosted"]],
+    ["plugins/orchestrator/manifest.json", "local.buzz-host.orchestrator", "Orchestrator", "agent-tools", ["orchestration", "workers", "self-hosted"]],
+    ["plugins/viewport/manifest.json", "local.buzz-host.viewport", "Viewport", "agent-tools", ["desktop", "vnc", "self-hosted"]],
+    ["plugins/hive-watch/manifest.json", "local.buzz-host.hive-watch", "Hive Watch", "agent-tools", ["attention", "watches", "self-hosted"]],
+  ];
+  for (const [file, id, name, category, tags] of expected) {
+    const m = read(file);
+    assert.equal(m.id, id, file);
+    assert.equal(m.name, name, file);
+    assert.equal(m.apiVersion, 1, file);
+    assert.equal(m.updates?.defaultEnabled, true, file);
+    assert.equal(m.discovery?.category, category, file);
+    assert.deepEqual(m.discovery?.tags, tags, file);
+    const dir = path.dirname(path.join(here, "..", file));
+    assert.ok(fs.statSync(path.join(dir, "icon.png")).size > 1000, `${file} has an icon`);
+    const readme = fs.readFileSync(path.join(dir, "README.md"), "utf8");
+    assert.ok(readme.startsWith(`# ${name}\n`), `${file} README heading`);
+    assert.doesNotMatch(readme, /Remote Agents/, `${file} README uses the new name`);
+  }
+  const build = fs.readFileSync(path.join(here, "build.mjs"), "utf8");
+  assert.match(build, /name: "Hive Watch",\s*publicDir: null,/);
+  const sync = fs.readFileSync(path.join(here, "..", "tools", "sync-public-plugin.sh"), "utf8");
+  for (const folder of ["remote-agents|plugin|", "sharing|plugins/sharing|", "orchestrator|plugins/orchestrator|", "viewport|plugins/viewport|"]) {
+    assert.ok(sync.includes(`"${folder}`), `sync covers ${folder}`);
+  }
+  assert.equal(sync.includes("hive-watch"), false, "sync never copies Hive Watch");
 });
 
 test("multi-machine client routes RPCs by machineId and agent pubkey, and fans out allMachines list", async () => {

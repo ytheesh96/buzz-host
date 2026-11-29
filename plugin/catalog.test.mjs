@@ -39,6 +39,7 @@ test("stock Buzz: the type registers again without models", () => {
     apply({
       react: { createElement: () => null },
       effect: (fn) => cleanups.push(fn()),
+      provide: () => {},
       agents: {
         register: (type) => {
           calls.push(type);
@@ -66,6 +67,7 @@ test("stock Buzz: the type registers again without models", () => {
       apply({
         react: { createElement: () => null },
         effect: (fn) => c.push(fn()),
+        provide: () => {},
         agents: {
           register: () => {
             throw new Error("duplicate type id");
@@ -180,6 +182,7 @@ test("hostedModels caches per conversation and invalidates when session.state re
     apply({
       react: { createElement: () => null },
       effect: (fn) => cleanups.push(fn()),
+      provide: () => {},
       agents: {
         register: (type) => {
           registered = type;

@@ -1,7 +1,8 @@
 # Viewport
 
 See and control the desktop of a self-hosted agent directly inside Buzz. Needs
-**Remote Agents**.
+**Self-hosted Agents**, and uses its connection to your machines. While
+Self-hosted Agents is off, Viewport adds nothing.
 
 ## Getting started
 

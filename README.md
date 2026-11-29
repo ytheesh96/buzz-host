@@ -5,7 +5,7 @@ uses, so agents run on your own server and keep answering while your laptop is
 closed. You create and edit them from Buzz on any device.
 
 ```
-Buzz (laptop) ── plugins (Remote Agents, Viewport, Hive Watch) ── wss://omarchy.<tailnet>:8447 (tailscale serve)
+Buzz (laptop) ── plugins (Self-hosted Agents + companions) ── wss://omarchy.<tailnet>:8447 (tailscale serve)
                                                    │
                                      buzz-host.mjs (127.0.0.1:8457, systemd --user)
                                                    │ per agent
@@ -29,9 +29,11 @@ Buzz (laptop) ── plugins (Remote Agents, Viewport, Hive Watch) ── wss://
 | `server/service-manager.mjs` | `~/.local/lib/buzz-host/` | Runs each agent: `systemd --user` units on Linux, launchd LaunchAgents (`~/Library/LaunchAgents/com.buzz-host.agent.<pubkey>.plist`, logs in `~/Library/Logs/buzz-host/`) on macOS |
 | `server/com.buzz-host.server.plist` | `~/Library/LaunchAgents/` (macOS) | buzz-host itself on macOS, filled in by `deploy.sh --local` |
 | `server/desktop/` | `~/.local/lib/buzz-host/desktop/` | Agent desktops (see below): `desktop.mjs` (Xvnc + Xfce + cua-driver per agent), `lease.mjs` (take over / hand back), `computer.mjs` (the agent's computer tools), `rfb-bridge.mjs` + `rfb-filter.mjs` (the `/desktop` live view), `launcher.sh` (Hermes Bot Desktop's) |
-| `plugin/` | installed in Buzz | **Remote Agents** plugin (ID `local.buzz-host`): source modules under `plugin/src/` bundled into `plugin/plugin.js` by `node plugin/build.mjs`. Registers the **Self-hosted** agent type (ID `omarchy`, tabs: Activity, Settings), composer runtime/model/effort picker & session controls, Orchestrator settings, and Settings → Plugins → Remote Agents |
+| `plugin/` | installed in Buzz | **Self-hosted Agents** plugin (ID `local.buzz-host`): source modules under `plugin/src/` bundled into `plugin/plugin.js` by `node plugin/build.mjs`. Registers the **Self-hosted** agent type (ID `omarchy`, tabs: Activity, Settings), composer runtime/model/effort picker & session controls, accepting DM invites, and a Settings → Plugins card linking to Agent setup. Owns the one buzz-host client and provides it to the companion plugins below as the `buzzHostClient` service; they add nothing while it is off |
+| `plugins/sharing/` | installed in Buzz | **Host Sharing** plugin (ID `local.buzz-host.sharing`): admin-only Shared access card (guest invites, quotas, permissions, invites sent as Buzz DMs) |
+| `plugins/orchestrator/` | installed in Buzz | **Orchestrator** plugin (ID `local.buzz-host.orchestrator`): **Orchestrator** tab on self-hosted agents (per-agent switch, worker tasks, stop) |
 | `plugins/viewport/` | installed in Buzz | **Viewport** plugin (ID `local.buzz-host.viewport`): adds dedicated **Desktop** tab on self-hosted agents, in-chat desktop preview accessory, and full-screen noVNC viewer |
-| `plugins/hive-watch/` | installed in Buzz | **Hive Watch** plugin (ID `local.buzz-host.hive-watch`): adds dedicated **Attention** tab on self-hosted agents, backed by buzz-host's native Attention adapter |
+| `plugins/hive-watch/` | installed in Buzz | **Hive Watch** plugin (ID `local.buzz-host.hive-watch`): adds dedicated **Attention** tab on self-hosted agents, backed by buzz-host's native Attention adapter. Built here only; not in the public mirror (`tools/sync-public-plugin.sh`) |
 | `hermes-plugin/` | `~/.hermes/plugins/` | Per-session agent identity for Hermes agents (see below) |
 
 Server-only state: `~/.config/buzz-host/config.json` (allowed Tailscale logins,

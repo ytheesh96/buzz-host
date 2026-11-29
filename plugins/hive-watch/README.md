@@ -1,7 +1,12 @@
 # Hive Watch
 
 Attention for self-hosted agents: what they keep an eye on, and when they
-wake up on their own. Needs **Remote Agents**.
+wake up on their own. Needs **Self-hosted Agents**, and uses its connection to
+your machines. While Self-hosted Agents is off, Hive Watch adds nothing.
+
+Hive Watch is built from this repository only. It is not part of the public
+plugin mirror (`tools/sync-public-plugin.sh`) and is not bundled in the Buzz
+app.
 
 ## Getting started
 

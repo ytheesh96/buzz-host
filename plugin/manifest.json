@@ -1,16 +1,16 @@
 {
   "id": "local.buzz-host",
-  "name": "Remote Agents",
+  "name": "Self-hosted Agents",
   "apiVersion": 1,
-  "description": "Remote agents hosted on your own server (buzz-host over Tailscale). They keep answering while this computer is off.",
+  "description": "AI agents hosted on your own machines with buzz-host. They keep answering while this computer is off.",
   "updates": {
     "defaultEnabled": true
   },
   "discovery": {
     "category": "agents",
     "tags": [
-      "remote agents",
-      "self-hosted"
+      "self-hosted",
+      "remote"
     ]
   }
 }
