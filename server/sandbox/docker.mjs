@@ -224,6 +224,7 @@ export async function writeSandboxEnv({
     USER: "agent",
     PATH: "/opt/buzz-host/sandbox/container-bin:/opt/buzz-host/bin:/usr/local/bin:/usr/bin:/bin",
     BUZZ_HOST_SANDBOX: "1",
+    ...(meta.harness === "native" ? { BUZZ_HOST_HARNESS: "native", BUZZ_HOST_RUNTIME: meta.runtime || "" } : {}),
     BUZZ_HOST_AGENT: pubkey,
     BUZZHOST_AGENT: pubkey,
     BUZZ_MANAGED_AGENT: pubkey,

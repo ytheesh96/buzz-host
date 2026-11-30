@@ -1,0 +1,285 @@
+import { randomUUID } from "node:crypto";
+import { signEvent } from "../../attention-relay.mjs";
+
+const RECONNECT_MIN_MS = 1_000;
+const RECONNECT_MAX_MS = 60_000;
+const AUTH_WAIT_MS = 5_000;
+const PRESENCE_INTERVAL_MS = 60_000;
+const GENERATION_SIZE = 2_000;
+const CHAT_KINDS = [1, 7, 9];
+
+function messageText(data) {
+  if (typeof data === "string") return data;
+  if (data instanceof ArrayBuffer) return new TextDecoder().decode(data);
+  if (ArrayBuffer.isView(data)) return new TextDecoder().decode(data);
+  return String(data);
+}
+
+function parseAuthTag(authTag) {
+  if (Array.isArray(authTag)) return authTag;
+  if (typeof authTag === "string" && authTag.trim()) return JSON.parse(authTag);
+  return null;
+}
+
+export class RelayClient {
+  constructor({ url, privateKey, pubkey, authTag, WebSocketImpl = globalThis.WebSocket, onEvent = () => {}, log = console, replayFloor = 0, noPresence = false, noTyping = false }) {
+    this.url = url;
+    this.privateKey = privateKey;
+    this.pubkey = pubkey;
+    this.authTag = parseAuthTag(authTag);
+    this.WebSocketImpl = WebSocketImpl;
+    this.onEvent = onEvent;
+    this.log = log;
+    this.replayFloor = replayFloor;
+    this.noPresence = noPresence;
+    this.noTyping = noTyping;
+    this.ws = null;
+    this.ready = false;
+    this.closed = false;
+    this.subscriptions = new Map();
+    this.queries = new Map();
+    this.pendingPublishes = new Map();
+    this.backoff = RECONNECT_MIN_MS;
+    this.retryTimer = null;
+    this.presenceTimer = null;
+    this.generations = [new Set(), new Set()];
+    this.currentGeneration = 0;
+    this.seenCount = 0;
+    this.connectPromise = null;
+  }
+
+  connect() {
+    if (this.closed) return Promise.reject(new Error("relay client is closed"));
+    if (this.ready) return Promise.resolve(this);
+    if (this.connectPromise) return this.connectPromise;
+    if (!this.WebSocketImpl) return Promise.reject(new Error("WebSocket is unavailable in this Node runtime"));
+    this.connectPromise = new Promise((resolve, reject) => {
+      const ws = new this.WebSocketImpl(this.url);
+      this.ws = ws;
+      let settled = false;
+      let authTimer;
+      const done = (error) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(authTimer);
+        if (error) reject(error); else resolve(this);
+      };
+      ws.addEventListener("open", () => {
+        authTimer = setTimeout(() => { this.ready = true; this.backoff = RECONNECT_MIN_MS; this.replaySubscriptions(); done(); }, AUTH_WAIT_MS);
+        authTimer.unref?.();
+      });
+      ws.addEventListener("message", (message) => {
+        let frame;
+        try { frame = JSON.parse(messageText(message.data)); } catch { return; }
+        const [type, id, payload, extra] = frame;
+        if (type === "AUTH" && typeof id === "string") {
+          const tags = [["relay", this.url], ["challenge", id]];
+          if (Array.isArray(this.authTag)) tags.push(this.authTag);
+          const authEvent = signEvent(this.privateKey, { kind: 22242, tags, content: "" });
+          this.authEventId = authEvent.id;
+          ws.send(JSON.stringify(["AUTH", authEvent]));
+          return;
+        }
+        if (type === "OK" && id === this.authEventId) {
+          clearTimeout(authTimer);
+          const accepted = payload === true;
+          const reason = typeof extra === "string" && extra ? extra : "unknown reason";
+          if (accepted) {
+            this.ready = true;
+            this.backoff = RECONNECT_MIN_MS;
+            this.replaySubscriptions();
+            done();
+          } else {
+            const error = new Error(`relay auth refused: ${reason}`);
+            this.log.warn?.(error.message);
+            done(error);
+            ws.close();
+          }
+          return;
+        }
+        if ((type === "EVENT" || type === "EOSE" || type === "CLOSED") && this.queries.has(id)) {
+          const query = this.queries.get(id);
+          if (type === "EVENT") query.events.push(payload);
+          if (type === "EOSE") query.finish();
+          if (type === "CLOSED") query.finish(new Error(`relay refused query: ${payload}`));
+          return;
+        }
+        if (type === "OK" && this.pendingPublishes.has(id)) {
+          const finish = this.pendingPublishes.get(id);
+          this.pendingPublishes.delete(id);
+          const accepted = payload === true;
+          const reason = typeof extra === "string" && extra ? extra : "relay rejected event";
+          finish(accepted ? null : new Error(reason));
+          return;
+        }
+        if (type === "EVENT") {
+          const sub = this.subscriptions.get(id);
+          if (sub && this.isNewEvent(payload?.id)) Promise.resolve(this.onEvent(payload, sub)).catch((error) => this.log.warn?.(`relay event handler: ${error.message}`));
+        }
+      });
+      ws.addEventListener("error", (error) => { if (!settled) done(error instanceof Error ? error : new Error("relay websocket error")); });
+      ws.addEventListener("close", () => {
+        clearTimeout(authTimer);
+        this.ready = false;
+        for (const query of [...this.queries.values()]) query.finish(new Error("relay connection closed"));
+        for (const [id, finish] of [...this.pendingPublishes.entries()]) {
+          this.pendingPublishes.delete(id);
+          finish(new Error("relay connection closed"));
+        }
+        if (!this.closed && this.ws === ws) this.scheduleReconnect();
+      });
+    }).finally(() => { this.connectPromise = null; });
+    return this.connectPromise;
+  }
+
+  scheduleReconnect() {
+    if (this.retryTimer || this.closed) return;
+    const delay = Math.min(this.backoff, RECONNECT_MAX_MS);
+    this.backoff = Math.min(this.backoff * 2, RECONNECT_MAX_MS);
+    this.retryTimer = setTimeout(() => {
+      this.retryTimer = null;
+      this.connect().catch((error) => this.log.warn?.(`relay reconnect failed: ${error.message}`));
+    }, delay / 2 + Math.random() * delay / 2);
+    this.retryTimer.unref?.();
+  }
+
+  isNewEvent(id) {
+    if (!id) return false;
+    if (this.generations.some((set) => set.has(id))) return false;
+    const current = this.generations[this.currentGeneration];
+    current.add(id);
+    this.seenCount++;
+    if (current.size >= GENERATION_SIZE) {
+      this.currentGeneration = 1 - this.currentGeneration;
+      this.generations[this.currentGeneration].clear();
+    }
+    return true;
+  }
+
+  send(frame) {
+    if (!this.ws || !this.ready) throw new Error("relay is not connected");
+    this.ws.send(JSON.stringify(frame));
+  }
+
+  subscribeChannel(channelId, since = undefined) {
+    const id = `ch-${channelId.slice(0, 8)}-${randomUUID().slice(0, 8)}`;
+    const start = since ?? Math.max(this.replayFloor || 0, Math.floor(Date.now() / 1000) - 5);
+    const filter = { kinds: CHAT_KINDS, "#h": [channelId], since: start };
+    this.subscriptions.set(id, { channelId, filter });
+    if (this.ready) this.send(["REQ", id, filter]);
+    return id;
+  }
+
+  subscribeDirectMessages(since = undefined) {
+    const id = `dm-${randomUUID().slice(0, 8)}`;
+    const filter = { kinds: CHAT_KINDS, "#p": [this.pubkey], since: since ?? Math.max(this.replayFloor || 0, Math.floor(Date.now() / 1000) - 5) };
+    this.subscriptions.set(id, { channelId: "", type: "dm", filter });
+    if (this.ready) this.send(["REQ", id, filter]);
+    return id;
+  }
+
+  subscribeChannelMetadata(channelIds = []) {
+    const id = `meta-${randomUUID().slice(0, 8)}`;
+    const filter = channelIds.length ? { kinds: [39000], "#d": [...channelIds] } : { kinds: [39000] };
+    this.subscriptions.set(id, { channelId: "", type: "meta", filter });
+    if (this.ready) this.send(["REQ", id, filter]);
+    return id;
+  }
+
+  subscribeMemberships(since = undefined) {
+    const id = `mem-${randomUUID().slice(0, 8)}`;
+    const filter = { kinds: [39002], "#p": [this.pubkey], ...(since ? { since } : {}) };
+    this.subscriptions.set(id, { channelId: "", type: "membership", filter });
+    if (this.ready) this.send(["REQ", id, filter]);
+    return id;
+  }
+
+  replaySubscriptions() {
+    if (!this.ready) return;
+    for (const [id, sub] of this.subscriptions) this.send(["REQ", id, sub.filter]);
+  }
+
+  closeSubscription(id) {
+    this.subscriptions.delete(id);
+    if (this.ready) this.send(["CLOSE", id]);
+  }
+
+  async publishPresence() {
+    if (this.noPresence || !this.privateKey) return null;
+    const event = signEvent(this.privateKey, { kind: 20001, tags: [], content: "" });
+    return this.publish(event);
+  }
+
+  startPresence(intervalMs = PRESENCE_INTERVAL_MS) {
+    if (this.noPresence || this.presenceTimer || this.closed) return;
+    void this.publishPresence().catch((error) => this.log.warn?.(`presence: ${error.message}`));
+    this.presenceTimer = setInterval(() => {
+      void this.publishPresence().catch((error) => this.log.warn?.(`presence: ${error.message}`));
+    }, intervalMs);
+    this.presenceTimer.unref?.();
+  }
+
+  async publishTyping(channelId) {
+    if (this.noTyping || !channelId || !this.privateKey) return null;
+    const event = signEvent(this.privateKey, { kind: 20002, tags: [["h", channelId]], content: "" });
+    return this.publish(event);
+  }
+
+  async query(filter, timeoutMs = 20_000) {
+    await this.connect();
+    const id = `q-${randomUUID().slice(0, 8)}`;
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      const entry = { events: [], finish: () => {} };
+      const timer = setTimeout(() => finish(new Error("relay read timed out")), timeoutMs);
+      const finish = (error) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        this.queries.delete(id);
+        if (this.ready) {
+          try { this.send(["CLOSE", id]); } catch {}
+        }
+        if (error) reject(error); else resolve(entry.events);
+      };
+      entry.finish = finish;
+      this.queries.set(id, entry);
+      this.send(["REQ", id, filter]);
+    });
+  }
+
+  async publish(event, timeoutMs = 20_000) {
+    await this.connect();
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      const finish = (error) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        this.pendingPublishes.delete(event.id);
+        if (error) reject(error); else resolve({ accepted: true, id: event.id });
+      };
+      const timer = setTimeout(() => finish(new Error("relay publish timed out")), timeoutMs);
+      this.pendingPublishes.set(event.id, finish);
+      this.send(["EVENT", event]);
+    });
+  }
+
+  async close() {
+    this.closed = true;
+    clearTimeout(this.retryTimer);
+    clearInterval(this.presenceTimer);
+    this.presenceTimer = null;
+    this.ready = false;
+    for (const query of [...this.queries.values()]) query.finish(new Error("relay client closed"));
+    for (const [id, finish] of [...this.pendingPublishes.entries()]) {
+      this.pendingPublishes.delete(id);
+      finish(new Error("relay client closed"));
+    }
+    this.ws?.close();
+    this.ws = null;
+  }
+}
+
+export function createRelayClient(options) { return new RelayClient(options); }
+export { CHAT_KINDS };

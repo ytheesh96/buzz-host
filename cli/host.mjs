@@ -129,6 +129,7 @@ export function createHost(deps = {}) {
             name: typeof meta.name === "string" && meta.name ? meta.name : pubkey.slice(0, 8),
             runtime: typeof meta.runtime === "string" ? meta.runtime : "",
             runner: typeof meta.runner === "string" ? meta.runner : "host",
+            harness: meta.harness === "native" ? "native" : "acp",
             activated: meta.activated === true,
           });
         } catch {}

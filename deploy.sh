@@ -164,6 +164,30 @@ deploy_local() {
     mv "$sandbox_tmp" "$lib_dir/sandbox"
   fi
 
+  # Native runner core (flag-gated via meta.json harness="native"; exclude tests).
+  if [ -d "$SERVER_DIR/runner" ]; then
+    local runner_tmp
+    runner_tmp="$(mktemp -d "$lib_dir/.runner.tmp.XXXXXX")"
+    cp -r "$SERVER_DIR/runner/." "$runner_tmp/"
+    find "$runner_tmp" -name '*.test.mjs' -delete
+    chmod 0755 "$runner_tmp/git-sign-nostr.mjs" 2>/dev/null || true
+    rm -rf "$lib_dir/runner"
+    mv "$runner_tmp" "$lib_dir/runner"
+    if [ -f "$lib_dir/runner/git-sign-nostr.mjs" ]; then
+      local gsn_tmp
+      gsn_tmp="$(mktemp "$lib_dir/bin/.git-sign-nostr.tmp.XXXXXX")"
+      cat > "$gsn_tmp" <<'EOF'
+#!/bin/sh
+DIR="$(cd "$(dirname "$0")" && pwd)"
+NODE_BIN="$DIR/node"
+[ -x "$NODE_BIN" ] || NODE_BIN="node"
+exec "$NODE_BIN" "$DIR/../runner/git-sign-nostr.mjs" "$@"
+EOF
+      chmod 0755 "$gsn_tmp"
+      mv -f "$gsn_tmp" "$lib_dir/bin/git-sign-nostr"
+    fi
+  fi
+
   atomic_copy "$SERVER_DIR/acp-proxy" "$lib_dir/bin/acp-proxy" 0755
   if [ -f "$SERVER_DIR/buzz-host-tokens" ]; then
     atomic_copy "$SERVER_DIR/buzz-host-tokens" "$lib_dir/bin/buzz-host-tokens" 0755
@@ -282,6 +306,20 @@ deploy_ssh() {
     ssh "$host" 'rm -rf ~/.local/lib/buzz-host/sandbox && mkdir -p ~/.local/lib/buzz-host/sandbox'
     scp -q -r sandbox/* "$host":.local/lib/buzz-host/sandbox/
     ssh "$host" 'find ~/.local/lib/buzz-host/sandbox -name "*.test.mjs" -delete'
+  fi
+  if [ -d runner ]; then
+    ssh "$host" 'rm -rf ~/.local/lib/buzz-host/runner && mkdir -p ~/.local/lib/buzz-host/runner'
+    scp -q -r runner/* "$host":.local/lib/buzz-host/runner/
+    ssh "$host" 'find ~/.local/lib/buzz-host/runner -name "*.test.mjs" -delete
+      chmod 0755 ~/.local/lib/buzz-host/runner/git-sign-nostr.mjs 2>/dev/null || true
+      cat > ~/.local/lib/buzz-host/bin/git-sign-nostr <<"EOF"
+#!/bin/sh
+DIR="$(cd "$(dirname "$0")" && pwd)"
+NODE_BIN="$DIR/node"
+[ -x "$NODE_BIN" ] || NODE_BIN="node"
+exec "$NODE_BIN" "$DIR/../runner/git-sign-nostr.mjs" "$@"
+EOF
+      chmod 0755 ~/.local/lib/buzz-host/bin/git-sign-nostr'
   fi
   scp -q acp-proxy "$host":.local/lib/buzz-host/bin/
   if [ -f buzz-host-tokens ]; then

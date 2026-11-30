@@ -1,0 +1,60 @@
+const TRUE = new Set(["1", "true", "yes", "on"]);
+const FALSE = new Set(["0", "false", "no", "off"]);
+
+function bool(value, fallback) {
+  if (value == null || value === "") return fallback;
+  const normalized = String(value).toLowerCase();
+  if (TRUE.has(normalized)) return true;
+  if (FALSE.has(normalized)) return false;
+  return fallback;
+}
+
+function integer(value, fallback, min, max) {
+  const parsed = Number.parseInt(String(value ?? ""), 10);
+  return Number.isInteger(parsed) && parsed >= min && parsed <= max ? parsed : fallback;
+}
+
+export function loadConfig(env = process.env) {
+  const harness = env.BUZZ_HOST_HARNESS === "native" ? "native" : "acp";
+  const concurrency = integer(env.BUZZ_RUNNER_CONCURRENCY ?? env.BUZZ_ACP_AGENTS, 4, 1, 16);
+  const agentDir = env.BUZZ_HOST_AGENT_DIR || "";
+  const wakeDir = env.BUZZ_ACP_WAKE_DIR || (agentDir ? `${agentDir}/wake` : "");
+  const freshDir = env.BUZZ_ACP_FRESH_SESSION_DIR || (agentDir ? `${agentDir}/fresh` : "");
+  return Object.freeze({
+    harness,
+    agentPubkey: env.BUZZ_HOST_AGENT || env.BUZZHOST_AGENT || env.BUZZ_MANAGED_AGENT || "",
+    ownerPubkey: env.BUZZ_ACP_AGENT_OWNER || "",
+    relayUrl: env.BUZZ_RELAY_URL || "",
+    privateKey: env.BUZZ_PRIVATE_KEY || "",
+    authTag: env.BUZZ_AUTH_TAG || "",
+    agentDir,
+    dataDir: agentDir,
+    workspaceDir: env.BUZZ_HOST_WORKSPACE || "",
+    controlDir: env.BUZZ_HOST_CONTROL_DIR || "",
+    controlSock: env.BUZZ_HOST_CONTROL_SOCK || "",
+    wakeDir,
+    freshDir,
+    sessionPolicy: env.BUZZ_ACP_SESSION_POLICY === "channel" ? "channel" : "thread",
+    respondTo: env.BUZZ_ACP_ALLOWED_RESPOND_TO || env.BUZZ_ACP_RESPOND_TO || "owner-only",
+    respondToAllowlist: String(env.BUZZ_ACP_RESPOND_TO_ALLOWLIST || "").split(",").map((x) => x.trim()).filter(Boolean),
+    concurrency,
+    lazyPool: bool(env.BUZZ_ACP_LAZY_POOL, true),
+    idlePoolSleepMs: integer(env.BUZZ_ACP_IDLE_POOL_SLEEP, 300, 0, 86_400) * 1000,
+    batchWindowMs: integer(env.BUZZ_ACP_BATCH_WINDOW_MS, 250, 0, 10_000),
+    turnIdleTimeoutMs: integer(env.BUZZ_ACP_IDLE_TIMEOUT, 300, 1, 86_400) * 1000,
+    turnHardTimeoutMs: integer(env.BUZZ_ACP_TURN_TIMEOUT, 1800, 1, 86_400) * 1000,
+    heartbeatMs: integer(env.BUZZ_ACP_HEARTBEAT_INTERVAL, 0, 0, 86_400) * 1000,
+    replayFloor: integer(env.BUZZ_ACP_REPLAY_FLOOR, 0, 0, 4_102_444_800),
+    contextMessageLimit: integer(env.BUZZ_ACP_CONTEXT_MESSAGE_LIMIT, 20, 1, 500),
+    noMentionFilter: bool(env.BUZZ_ACP_NO_MENTION_FILTER, false),
+    noPresence: bool(env.BUZZ_ACP_NO_PRESENCE, false),
+    observerEnabled: bool(env.BUZZ_ACP_RELAY_OBSERVER, true),
+    systemPromptFile: env.BUZZ_ACP_SYSTEM_PROMPT_FILE || "",
+    mcpCommand: env.BUZZ_ACP_MCP_COMMAND || "",
+    profile: env.BUZZ_HOST_HERMES_PROFILE || "",
+    runtime: env.BUZZ_HOST_RUNTIME || "",
+    noOrchestrate: env.BUZZHOST_NO_ORCHESTRATE === "1",
+  });
+}
+
+export { bool as parseBoolean, integer as parseInteger };
