@@ -55,19 +55,27 @@ export async function applyModelEffortToSession({ driver, session, sessionId, pi
   let modelApplied = false;
   let effortApplied = false;
   const existingRestore = agentDir && sessionId ? ((await readModelRestore(agentDir))[sessionId] ?? {}) : {};
+  // Cold resumes discover the persisted SID only when the driver opens. Fill
+  // any unpicked values from that SID's restore point here, before prompting;
+  // a fresh SID has no entry, so /new never resurrects the old session's picks.
+  const wanted = {
+    ...picks,
+    model: picks.model || existingRestore.model || "",
+    effort: picks.effort || existingRestore.effort || "",
+  };
   const restorePatch = {};
-  if (picks.model && typeof driver?.setModel === "function") {
+  if (wanted.model && typeof driver?.setModel === "function") {
     // The runner may not know the session's model until the driver reports it
     // (no BUZZ_ACP_MODEL): ask the session/driver so a one-message pick can
     // still be restored afterwards.
     const before = currentModel || await sessionModel(driver, session);
-    modelApplied = Boolean(await driver.setModel(session, picks.model));
-    if (modelApplied && agentDir && sessionId && before && before !== picks.model && !existingRestore.model) restorePatch.model = before;
+    modelApplied = Boolean(await driver.setModel(session, wanted.model));
+    if (modelApplied && agentDir && sessionId && before && before !== wanted.model && !existingRestore.model) restorePatch.model = before;
   }
-  if (picks.effort && typeof driver?.setEffort === "function") {
-    const before = currentEffort || String(session?.currentEffort ?? session?.effort ?? "");
-    effortApplied = Boolean(await driver.setEffort(session, picks.effort));
-    if (effortApplied && agentDir && sessionId && before && before !== picks.effort && !existingRestore.effort) restorePatch.effort = before;
+  if (wanted.effort && typeof driver?.setEffort === "function") {
+    const before = currentEffort || await sessionEffort(driver, session);
+    effortApplied = Boolean(await driver.setEffort(session, wanted.effort));
+    if (effortApplied && agentDir && sessionId && before && before !== wanted.effort && !existingRestore.effort) restorePatch.effort = before;
   }
   if (agentDir && sessionId && Object.keys(restorePatch).length) {
     await setModelRestore(agentDir, sessionId, restorePatch).catch(() => {});
@@ -79,4 +87,10 @@ async function sessionModel(driver, session) {
   const known = session?.currentModelId ?? session?.currentModel ?? session?.model ?? session?.options?.model;
   if (known) return String(known);
   try { return String((await driver?.currentModel?.(session)) ?? ""); } catch { return ""; }
+}
+
+async function sessionEffort(driver, session) {
+  const known = session?.currentEffort ?? session?.effort ?? session?.options?.effort;
+  if (known) return String(known);
+  try { return String((await driver?.currentEffort?.(session)) ?? ""); } catch { return ""; }
 }

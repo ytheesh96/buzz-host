@@ -41,8 +41,9 @@ export function loadConfig(env = process.env) {
     lazyPool: bool(env.BUZZ_ACP_LAZY_POOL, true),
     idlePoolSleepMs: integer(env.BUZZ_ACP_IDLE_POOL_SLEEP, 300, 0, 86_400) * 1000,
     batchWindowMs: integer(env.BUZZ_ACP_BATCH_WINDOW_MS, 250, 0, 10_000),
-    turnIdleTimeoutMs: integer(env.BUZZ_ACP_IDLE_TIMEOUT, 300, 1, 86_400) * 1000,
-    turnHardTimeoutMs: integer(env.BUZZ_ACP_TURN_TIMEOUT, 1800, 1, 86_400) * 1000,
+    // buzz-acp defaults (config.rs): idle 1500s (above the 1200s max shell timeout), max turn 7200s.
+    turnIdleTimeoutMs: integer(env.BUZZ_ACP_IDLE_TIMEOUT, 1500, 1, 86_400) * 1000,
+    turnHardTimeoutMs: integer(env.BUZZ_ACP_MAX_TURN_DURATION ?? env.BUZZ_ACP_TURN_TIMEOUT, 7200, 1, 604_800) * 1000,
     heartbeatMs: integer(env.BUZZ_ACP_HEARTBEAT_INTERVAL, 0, 0, 86_400) * 1000,
     replayFloor: integer(env.BUZZ_ACP_REPLAY_FLOOR, 0, 0, 4_102_444_800),
     contextMessageLimit: integer(env.BUZZ_ACP_CONTEXT_MESSAGE_LIMIT, 20, 1, 500),

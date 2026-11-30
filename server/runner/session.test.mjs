@@ -209,6 +209,49 @@ test("picks, model-restore.json, chat-settings inheritance, and lock concurrency
   for (let i = 0; i < 12; i++) assert.equal(merged[`ch-${i}`]?.model, `m-${i}`);
 });
 
+test("picks: a one-turn effort pick records and restores the driver's own effort", async (t) => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "runner-effort-restore-"));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const driver = { ...createMockDriver(), currentEffort: async () => "medium" };
+  const session = await driver.open({});
+  await applyModelEffortToSession({ driver, session, sessionId: "effort-sid", picks: { accepted: true, model: "", effort: "xhigh" }, agentDir: dir });
+  assert.deepEqual((await readModelRestore(dir))["effort-sid"], { effort: "medium" });
+
+  await applyModelEffortToSession({ driver, session, sessionId: "effort-sid", picks: { accepted: true, model: "", effort: "" }, agentDir: dir });
+  assert.deepEqual(driver.calls.filter((call) => call.method === "setEffort").map((call) => call.effort), ["xhigh", "medium"]);
+});
+
+test("picks: a cold session applies its persisted restore point before the prompt", async (t) => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "runner-cold-restore-"));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  await setModelRestore(dir, "cold-sid", { model: "sonnet", effort: "medium" });
+  const driver = createMockDriver();
+  const session = await driver.open({});
+  await applyModelEffortToSession({ driver, session, sessionId: "cold-sid", picks: { accepted: true, model: "", effort: "" }, agentDir: dir });
+  assert.deepEqual(driver.calls.filter((call) => ["setModel", "setEffort"].includes(call.method)).map((call) => [call.method, call.model ?? call.effort]), [["setModel", "sonnet"], ["setEffort", "medium"]]);
+});
+
+test("wakes: /new stays pending through a chat wake and applies to the next conversational turn", async (t) => {
+  const driver = createMockDriver();
+  const pool = new SessionPool({
+    driverFactory: async () => driver,
+    sessionOptions: async (_scope, _state, { fresh }) => ({ resumeSessionId: fresh ? "" : "saved-old" }),
+  });
+  t.after(() => pool.close());
+  const scope = { kind: "channel", channelId: CHANNEL, key: CHANNEL };
+  assert.deepEqual(await pool.newSession(CHANNEL), { ok: true });
+  await pool.runTurn(scope, { prompt: "wake" }, { wake: true });
+  assert.equal(driver.calls.filter((call) => call.method === "open").length, 1);
+  assert.equal(driver.calls.find((call) => call.method === "open").options.resumeSessionId, "saved-old", "the wake resumes, not fresh");
+  assert.equal(pool.scopes.get(CHANNEL).forceFresh, true, "the conversational fresh request survives the wake");
+
+  await pool.runTurn(scope, { prompt: "ordinary" });
+  const opens = driver.calls.filter((call) => call.method === "open");
+  assert.equal(opens.length, 2, "the next ordinary message starts a new session");
+  assert.equal(opens[1].options.resumeSessionId, "");
+  assert.equal(pool.scopes.get(CHANNEL).forceFresh, false);
+});
+
 test("persistence: turn-authors.json (0600, cap 200) and session-chats.json (0600, cap 500, expiresAt GC)", async (t) => {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), "runner-persist-"));
   t.after(() => fs.rm(dir, { recursive: true, force: true }));
