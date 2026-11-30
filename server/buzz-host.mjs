@@ -83,6 +83,7 @@ import {
 } from "./auth.mjs";
 import { createServiceManager, ensurePrivateDir, runDir, runtimeBase } from "./service-manager.mjs";
 import { createIrohSupervisor } from "./iroh-supervisor.mjs";
+import { assertHarnessRunnable as checkHarnessRunnable, nativeDriverMode } from "./runner/drivers/registry.mjs";
 import {
   clientIpFromForwardedFor,
   createFragmentBuffer,
@@ -353,6 +354,18 @@ function checkConcurrency(value, fallback = DEFAULT_CONCURRENCY) {
   return n;
 }
 
+const VALID_HARNESSES = new Set(["acp", "native"]);
+function normalizeHarness(value, fallback = "acp") {
+  if (value === undefined || value === null || value === "") return fallback;
+  const clean = String(value).trim().toLowerCase();
+  if (!VALID_HARNESSES.has(clean)) throw new Error('Unknown harness (expected "acp" or "native")');
+  return clean;
+}
+
+/** Refuse turning on (or changing the runtime under) the native harness without a driver for it. */
+const assertHarnessRunnable = (next, previous = {}) =>
+  checkHarnessRunnable({ ...next, harness: normalizeHarness(next.harness, "acp") }, { ...previous, harness: normalizeHarness(previous.harness, "acp") }, process.env);
+
 function settingsFrom(input, previous = {}) {
   const runtime = input?.runtime ?? previous.runtime ?? "claude";
   if (!Object.hasOwn(RUNTIMES, runtime)) throw new Error("Unknown runtime");
@@ -364,6 +377,7 @@ function settingsFrom(input, previous = {}) {
       ? normalizeAllowlist(input?.respondToAllowlist, previous.respondToAllowlist ?? [])
       : [];
   const runner = normalizeRunner(input?.runner, respondTo, previous.runner ?? "host");
+  const harness = normalizeHarness(input?.harness, previous.harness ?? "acp");
   // Only host-native Hermes agents use host Hermes profiles; sandboxed Hermes uses its own container home.
   const kept = runtime === previous.runtime ? previous.profile : "";
   let profile =
@@ -371,7 +385,7 @@ function settingsFrom(input, previous = {}) {
   if (profile === "default") profile = "";
   if (profile && !PROFILE.test(profile)) throw new Error("Invalid Hermes profile name");
   const concurrency = checkConcurrency(input?.concurrency, previous.concurrency ?? DEFAULT_CONCURRENCY);
-  return { runtime, model, profile, concurrency, runner, respondTo, respondToAllowlist };
+  return { runtime, model, profile, concurrency, runner, harness, respondTo, respondToAllowlist };
 }
 function checkInstructions(text) {
   if (typeof text !== "string") throw new Error("Instructions must be text");
@@ -408,8 +422,12 @@ async function writeRuntimeEnv(pubkey, m) {
   const profile = m.runtime === "hermes" && !sandboxed ? m.profile || "" : "";
   if (m.runtime === "hermes" && !sandboxed) await ensureSessionEnv(profile);
   const concurrency = checkConcurrency(m.concurrency, DEFAULT_CONCURRENCY);
+  const harness = normalizeHarness(m.harness, "acp");
   const lines = {
     BUZZ_HOST_RUNNER: runner,
+    BUZZ_HOST_HARNESS: harness === "native" ? "native" : undefined,
+    BUZZ_HOST_RUNTIME: harness === "native" ? m.runtime : undefined,
+    BUZZ_RUNNER_DRIVER: harness === "native" && nativeDriverMode(process.env) === "mock" ? "mock" : undefined,
     // docker-run mounts this at /workspace (and re-validates it).
     BUZZ_SANDBOX_WORKSPACE_DIR: sandboxed ? workspaceDirOf(pubkey, { ...m, runner, respondTo }) : undefined,
     BUZZ_RELAY_URL: m.community,
@@ -1095,6 +1113,7 @@ const methods = {
       profile: m.profile || "",
       concurrency: checkConcurrency(m.concurrency, DEFAULT_CONCURRENCY),
       runner: m.runner || "host",
+      harness: normalizeHarness(m.harness, "acp"),
       respondTo: normalizeRespondTo(m.respondTo, "owner-only"),
       respondToAllowlist: Array.isArray(m.respondToAllowlist) ? m.respondToAllowlist : [],
       status: await active(pubkey),
@@ -1103,15 +1122,19 @@ const methods = {
 
   async "settings.set"(
     config,
-    { pubkey, runtime, model, profile, concurrency, runner, respondTo, respondToAllowlist },
+    { pubkey, runtime, model, profile, concurrency, runner, harness, respondTo, respondToAllowlist },
     session,
   ) {
     const m = await ownedMeta(pubkey, session);
+    if (session?.role === "guest" && harness !== undefined && normalizeHarness(harness, "acp") !== normalizeHarness(m.harness, "acp")) {
+      throw new Error("Guest accounts cannot change the agent harness");
+    }
     const updated = enforceGuestSettings(
       session,
-      settingsFrom({ runtime, model, profile, concurrency, runner, respondTo, respondToAllowlist }, m),
+      settingsFrom({ runtime, model, profile, concurrency, runner, harness, respondTo, respondToAllowlist }, m),
     );
     const next = { ...m, ...updated };
+    assertHarnessRunnable(next, m);
     assertSandboxRestrictions(next);
     await checkProfile(next.profile);
     await saveMeta(pubkey, next);
@@ -1187,9 +1210,34 @@ const methods = {
     return { text: await services.logs(pubkey, lines) };
   },
 
+  // Switch an agent's execution harness between "acp" (legacy buzz-acp) and
+  // "native" (Node runner). Admin-only; restarts activated agents on change.
+  async "harness.set"(config, { pubkey, harness }, session) {
+    if (session?.role === "guest") throw new Error('Method "harness.set" is not permitted for guest accounts');
+    checkPubkey(pubkey);
+    if (harness === undefined || harness === null || harness === "") {
+      throw new Error('harness is required ("acp" or "native")');
+    }
+    const nextHarness = normalizeHarness(harness);
+    const m = await meta(pubkey);
+    const prevHarness = normalizeHarness(m.harness, "acp");
+    const next = { ...m, harness: nextHarness };
+    assertHarnessRunnable(next, m);
+    await saveMeta(pubkey, next);
+    if (m.activated && nextHarness !== prevHarness) {
+      await writeRuntimeEnv(pubkey, next);
+      await services.restart(pubkey);
+    }
+    return {
+      pubkey,
+      harness: nextHarness,
+      status: m.activated ? await active(pubkey) : "provisioned",
+    };
+  },
+
   // Model ids the runtime offers, from the cached ACP catalog probe.
   // For Hermes, the profile's: each profile has its own providers and sign-ins.
-  async models(config, { runtime, profile }, session) {
+  async models(config, { runtime, profile, pubkey }, session) {
     if (!Object.hasOwn(RUNTIMES, runtime)) throw new Error("Unknown runtime");
     if (session?.role === "guest") {
       if (!session.limits?.allowedRuntimes?.includes(runtime)) {
@@ -1200,7 +1248,12 @@ const methods = {
     const { profile: home } = settingsFrom({ runtime, profile });
     await checkProfile(home);
     const probed = await probeRuntime(runtime, home, { wait: true });
-    return toModelList(probed);
+    let harness = "acp";
+    if (pubkey) {
+      const m = await ownedMeta(pubkey, session).catch(() => null);
+      if (m) harness = normalizeHarness(m.harness, "acp");
+    }
+    return { ...toModelList(probed), harness };
   },
 
   // The Hermes profiles an agent can run on, for the plugin's picker.
@@ -1222,6 +1275,7 @@ const methods = {
         profile: m.profile || "",
         concurrency: checkConcurrency(m.concurrency, DEFAULT_CONCURRENCY),
         runner: m.runner || "host",
+        harness: normalizeHarness(m.harness, "acp"),
         respondTo: normalizeRespondTo(m.respondTo, "owner-only"),
         activated: m.activated,
         desktop: m.desktop === true,

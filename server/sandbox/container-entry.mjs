@@ -12,6 +12,8 @@ import { spawn } from "node:child_process";
 const proxySock = process.env.BUZZ_SANDBOX_PROXY_SOCK || "/run/buzz-sandbox/proxy.sock";
 const proxyPort = Number(process.env.BUZZ_SANDBOX_PROXY_PORT || 18461);
 const buzzAcp = process.env.BUZZ_SANDBOX_ACP_BIN || "/opt/buzz-host/bin/buzz-acp";
+const nativeRunner = process.env.BUZZ_SANDBOX_RUNNER_ENTRY || "/opt/buzz-host/runner/main.mjs";
+const useNative = process.env.BUZZ_HOST_HARNESS === "native";
 
 const bridge = createServer((client) => {
   const upstream = createConnection(proxySock);
@@ -30,11 +32,17 @@ await new Promise((resolve, reject) => {
   bridge.listen(proxyPort, "127.0.0.1", resolve);
 });
 
-const child = spawn(buzzAcp, [], {
-  cwd: "/workspace",
-  env: process.env,
-  stdio: "inherit",
-});
+const child = useNative
+  ? spawn(process.execPath, [nativeRunner, ...(process.env.BUZZ_HOST_AGENT ? [process.env.BUZZ_HOST_AGENT] : [])], {
+      cwd: "/workspace",
+      env: { ...process.env, BUZZ_HOST_WORKSPACE: "/workspace" },
+      stdio: "inherit",
+    })
+  : spawn(buzzAcp, [], {
+      cwd: "/workspace",
+      env: process.env,
+      stdio: "inherit",
+    });
 
 let shuttingDown = false;
 function shutdown(signal) {

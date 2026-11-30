@@ -13,7 +13,7 @@ import { signEvent } from "./attention-relay.mjs";
 import { isTokenExpired, tokenRole } from "./auth.mjs";
 import { proxyControl } from "./control.mjs";
 import { machineName as resolveMachineName, readRoutes, validAuthTag } from "./discovery.mjs";
-import { updateJsonLocked } from "./file-lock.mjs";
+import { pruneExpiredChatSettingsInPlace, updateChatSettings } from "./runner/session/chat-settings.mjs";
 import { bytesToHex, hexToBytes, schnorr, sha256 } from "./noble.mjs";
 import { isSandboxed } from "./sandbox/index.mjs";
 
@@ -578,7 +578,7 @@ export function createDelegateExecutor({
     const m = await readJson(agentMetaFile(workerPubkey), null);
     if (!m) return;
     const file = chatSettingsFile(workerPubkey, m);
-    await updateJsonLocked(file, (data) => {
+    await updateChatSettings(file, (data) => {
       const entry = data?.[channelId];
       if (entry && entry.delegatedBy === tokenId) {
         delete data[channelId];
@@ -835,12 +835,8 @@ export function createDelegateExecutor({
     // Write chat-settings.json (noOrchestrate: true, delegatedBy: token.id).
     const acceptedAt = now();
     const expiresAt = soloTtlSecs > 0 ? acceptedAt + soloTtlSecs * 1000 : 0;
-    await updateJsonLocked(chatSettingsFile(workerPubkey, m), (data) => {
-      for (const [k, v] of Object.entries(data)) {
-        if (v && typeof v === "object" && typeof v.expiresAt === "number" && v.expiresAt > 0 && v.expiresAt < acceptedAt) {
-          delete data[k];
-        }
-      }
+    await updateChatSettings(chatSettingsFile(workerPubkey, m), (data) => {
+      pruneExpiredChatSettingsInPlace(data, acceptedAt);
       const entry = {
         runtime,
         workspace: [resolvedWs],

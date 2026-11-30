@@ -1,0 +1,508 @@
+// Regression tests for the PR #17 review (native runner core).
+import test from "node:test";
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import fs from "node:fs/promises";
+import net from "node:net";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+import { encrypt, getConversationKey } from "../nip44.mjs";
+import { bytesToHex, hexToBytes, schnorr } from "../noble.mjs";
+import { signEvent } from "../attention-relay.mjs";
+import { createRunner, wakeOutcome, EXIT_CONFIG, EXIT_TRANSIENT } from "./main.mjs";
+import { createMockDriver } from "./drivers/mock/driver.mjs";
+import { assertHarnessRunnable, hasNativeDriver } from "./drivers/registry.mjs";
+import { RelayClient, CHAT_KINDS } from "./relay/client.mjs";
+import { ChannelDirectory } from "./relay/channels.mjs";
+import { EventQueue, MAX_DELIVERED_IDS } from "./intake/queue.mjs";
+import { SessionPool } from "./session/pool.mjs";
+import { applyModelEffortToSession, picksOf } from "./session/picks.mjs";
+import { readModelRestore } from "./session/chat-settings.mjs";
+import { serveControl, MAX_CONTROL_LINE_BYTES } from "./session/control.mjs";
+import { createActivityPublisher, OBSERVER_KIND } from "./activity/frames.mjs";
+
+const MAIN = path.join(path.dirname(fileURLToPath(import.meta.url)), "main.mjs");
+const AGENT_SK = "11".repeat(32);
+const AGENT_PK = bytesToHex(schnorr.getPublicKey(hexToBytes(AGENT_SK)));
+const OWNER_SK = "22".repeat(32);
+const OWNER_PK = bytesToHex(schnorr.getPublicKey(hexToBytes(OWNER_SK)));
+const STRANGER_SK = "33".repeat(32);
+const CHANNEL = "33333333-3333-4333-8333-333333333333";
+const SOLO = "44444444-4444-4444-8444-444444444444";
+
+const tick = (ms = 0) => new Promise((resolve) => setTimeout(resolve, ms));
+async function until(predicate, { timeoutMs = 3_000, stepMs = 10 } = {}) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (await predicate()) return true;
+    await tick(stepMs);
+  }
+  return false;
+}
+const exists = (file) => fs.stat(file).then(() => true, () => false);
+
+/** In-memory stand-in for RelayClient used by createRunner. */
+function stubRelay({ query = () => [] } = {}) {
+  return {
+    published: [],
+    queries: [],
+    observerFilters: [],
+    async connect() {},
+    async query(filter) { this.queries.push(filter); return query(filter); },
+    subscribeChannel(id) { return `ch-${id}`; },
+    subscribeDirectMessages() { return "dm"; },
+    subscribeChannelMetadata() { return "meta"; },
+    subscribeMemberships() { return "mem"; },
+    subscribeObserverControl(filter) { this.observerFilters.push(filter); return "obs"; },
+    closeSubscription() {},
+    async publish(event) { this.published.push(event); return { accepted: true }; },
+    async publishTyping() {},
+    startPresence() {},
+    async close() {},
+  };
+}
+
+function runnerEnv(dir, extra = {}) {
+  return {
+    HOME: dir,
+    BUZZ_HOST_HARNESS: "native",
+    BUZZ_HOST_AGENT: AGENT_PK,
+    BUZZ_ACP_AGENT_OWNER: OWNER_PK,
+    BUZZ_PRIVATE_KEY: AGENT_SK,
+    BUZZ_RELAY_URL: "wss://relay.local",
+    BUZZ_HOST_AGENT_DIR: dir,
+    BUZZ_ACP_FRESH_SESSION_DIR: path.join(dir, "fresh"),
+    BUZZ_ACP_NO_PRESENCE: "true",
+    ...extra,
+  };
+}
+
+async function makeRunner(t, { script = [], relay = stubRelay(), env = {}, options = {} } = {}) {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "runner-review-"));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const driver = createMockDriver({ script });
+  const done = [];
+  const runner = await createRunner({
+    env: runnerEnv(dir, env),
+    relayClient: relay,
+    driverFactory: async () => driver,
+    notifyHost: async (name, args) => { if (name === "_acp_turn_done") done.push(args); },
+    control: false,
+    batchWindowMs: 5,
+    log: { warn() {}, error() {}, log() {} },
+    ...options,
+  });
+  t.after(() => runner.stop());
+  return { dir, driver, done, runner, relay };
+}
+
+function chat(sk, { channel = SOLO, content = "hi", tags, kind = 9, created_at } = {}) {
+  return signEvent(sk, { kind, tags: tags ?? [["h", channel], ["p", AGENT_PK]], content, ...(created_at ? { created_at } : {}) });
+}
+
+const SOLO_INFO = { id: SOLO, name: "Solo", labels: ["buzz.solo"] };
+
+// --- Blocker 1: best-effort telemetry/usage -------------------------------
+
+test("telemetry: a relay whose publish rejects never fails the turn (real activity + usage publishers)", async (t) => {
+  const relay = stubRelay();
+  relay.publish = async () => { throw new Error("relay down"); };
+  const unhandled = [];
+  const onUnhandled = (error) => unhandled.push(error);
+  process.on("unhandledRejection", onUnhandled);
+  t.after(() => process.off("unhandledRejection", onUnhandled));
+  const { runner, done } = await makeRunner(t, {
+    relay,
+    script: [{ text: "done anyway", usage: { input_tokens: 5, output_tokens: 1 }, onStart: (o) => o.onEvent?.({ type: "tool_start", id: "t1", title: "x" }) }],
+  });
+  await runner.handleEvent(chat(OWNER_SK), { channelId: SOLO, channelInfo: SOLO_INFO });
+  assert.ok(await until(() => done.length === 1));
+  await tick(20);
+  assert.equal(done[0].stopReason, "end_turn");
+  assert.equal(done[0].finalText, "done anyway");
+  assert.deepEqual(unhandled, []);
+});
+
+// --- Blocker 2: fresh/<key> markers ----------------------------------------
+
+test("fresh marker: an ignored message leaves fresh/<key> in place; the next real turn consumes it", async (t) => {
+  const { dir, runner, driver, done } = await makeRunner(t, { script: [{ text: "one" }, { text: "two" }] });
+  const marker = path.join(dir, "fresh", SOLO);
+  await runner.handleEvent(chat(OWNER_SK, { content: "first" }), { channelId: SOLO, channelInfo: SOLO_INFO });
+  assert.ok(await until(() => done.length === 1));
+
+  await fs.mkdir(path.dirname(marker), { recursive: true });
+  await fs.writeFile(marker, "");
+  const ignored = await runner.handleEvent(chat(STRANGER_SK, { content: "not yours" }), { channelId: SOLO, channelInfo: SOLO_INFO });
+  assert.equal(ignored.type, "ignore");
+  await tick(30);
+  assert.equal(await exists(marker), true, "an ignored message must not consume the marker");
+
+  await runner.handleEvent(chat(OWNER_SK, { content: "second" }), { channelId: SOLO, channelInfo: SOLO_INFO });
+  assert.ok(await until(() => done.length === 2));
+  const opens = driver.calls.filter((call) => call.method === "open");
+  assert.equal(opens.length, 2, "the marker forces a new session for the turn that starts");
+  assert.equal(await exists(marker), false);
+});
+
+test("queue: a fresh request survives batching, steer absorption, and an intervening wake", async () => {
+  const queue = new EventQueue({ batchWindowMs: 5, maxConcurrent: 1 });
+  const batches = [];
+  const handler = async (batch) => { batches.push(batch); };
+  await queue.enqueue("k", { id: "1".repeat(64) }, { handler, scope: { fresh: true } });
+  await queue.enqueue("k", { id: "2".repeat(64) }, { handler });
+  await until(() => batches.length === 1);
+  assert.equal(batches[0].fresh, true);
+  assert.equal(batches[0].events.length, 2);
+
+  await queue.enqueue("k", { id: "3".repeat(64) }, { handler });
+  await until(() => batches.length === 2);
+  assert.equal(batches[1].fresh, undefined, "fresh is not sticky after it was delivered");
+
+  // A wake that runs ahead of a queued fresh message neither takes nor drops the flag.
+  let release;
+  const blocker = async (batch) => { batches.push(batch); await new Promise((r) => { release = r; }); };
+  await queue.enqueue("k", { id: "4".repeat(64) }, { handler: blocker });
+  await until(() => batches.length === 3);
+  await queue.enqueue("k", { id: "5".repeat(64) }, { handler, steer: false, fresh: true });
+  const wake = queue.beginWake("k", "wake", async (batch) => { batches.push(batch); return "ok"; });
+  release();
+  await wake;
+  await until(() => batches.length === 5);
+  assert.equal(batches[3].wake, true);
+  assert.equal(batches[3].fresh, undefined);
+  assert.equal(batches[4].fresh, true);
+});
+
+// --- Blocker 3: subscribed/admitted kinds ----------------------------------
+
+test("kinds: subscriptions match buzz-acp mention kinds; kind:7 is ignored and kind:40007 admitted end-to-end", async (t) => {
+  assert.deepEqual(CHAT_KINDS, [9, 40003, 40007, 46010]);
+  const client = new RelayClient({ url: "wss://x", privateKey: AGENT_SK, pubkey: AGENT_PK, WebSocketImpl: null });
+  client.subscribeChannel(CHANNEL, 100);
+  client.subscribeDirectMessages(100);
+  for (const sub of client.subscriptions.values()) {
+    assert.ok(!sub.filter.kinds.includes(7), "never subscribe to reactions");
+    assert.ok(sub.filter.kinds.includes(40007) && sub.filter.kinds.includes(40003));
+  }
+
+  const { runner, done } = await makeRunner(t, { script: [{ text: "reminded" }, { text: "edited" }] });
+  const reaction = await runner.handleEvent(chat(OWNER_SK, { kind: 7, content: "+" }), { channelId: SOLO, channelInfo: SOLO_INFO });
+  assert.equal(reaction.type, "ignore");
+  assert.equal(reaction.reason, "kind");
+  const reminder = await runner.handleEvent(chat(OWNER_SK, { kind: 40007, content: "reminder: ship" }), { channelId: SOLO, channelInfo: SOLO_INFO });
+  assert.equal(reminder.type, "answer");
+  assert.ok(await until(() => done.length === 1));
+  const original = "f".repeat(64);
+  const edit = await runner.handleEvent(chat(OWNER_SK, { kind: 40003, content: "fixed text", tags: [["h", SOLO], ["e", original], ["p", AGENT_PK]] }), { channelId: SOLO, channelInfo: SOLO_INFO });
+  assert.equal(edit.type, "answer", "a p-tagged edit is not dropped");
+  assert.ok(await until(() => done.length === 2));
+});
+
+// --- Blocker 4: channel metadata after startup + DM classification ---------
+
+test("channels: a channel joined after startup fetches kind:39000 (Solo label) before its first message is classified", async () => {
+  const metaSubs = [];
+  const queries = [];
+  const relay = {
+    async connect() {},
+    async query(filter) {
+      queries.push(filter);
+      await tick(10);
+      return [{ kind: 39000, tags: [["d", SOLO], ["name", "Worker"], ["t", "buzz.solo"]] }];
+    },
+    subscribeChannel(id) { return `ch-${id}`; },
+    subscribeDirectMessages() { return "dm"; },
+    subscribeChannelMetadata(ids) { metaSubs.push(ids); return `meta-${metaSubs.length}`; },
+    subscribeMemberships() { return "mem"; },
+    closeSubscription() {},
+  };
+  const seen = [];
+  const dir = new ChannelDirectory({ relay, agentPubkey: AGENT_PK, onMessage: async (event, ctx) => seen.push(ctx) });
+  await dir.start({ channelIds: [CHANNEL] });
+  assert.deepEqual(metaSubs, [[CHANNEL]]);
+
+  await dir.handleEvent({ kind: 39002, created_at: 1_700_000_000, tags: [["d", SOLO], ["p", AGENT_PK]] }, { type: "membership" });
+  assert.deepEqual(metaSubs.at(-1), [SOLO], "a live metadata subscription is opened for the new channel");
+
+  await dir.handleEvent({ id: "1".repeat(64), kind: 9, pubkey: OWNER_PK, tags: [["h", SOLO]], content: "hello" }, { channelId: SOLO });
+  assert.equal(seen.length, 1);
+  assert.equal(seen[0].channelInfo.solo, true);
+  assert.deepEqual(seen[0].channelInfo.labels, ["buzz.solo"]);
+  assert.equal(queries.length, 1);
+
+  // Cached: a second message does not refetch.
+  await dir.handleEvent({ id: "2".repeat(64), kind: 9, pubkey: OWNER_PK, tags: [["h", SOLO]], content: "again" }, { channelId: SOLO });
+  assert.equal(queries.length, 1);
+});
+
+test("channels: an h-tagged event on the p-tag subscription is never classified as a DM", async () => {
+  const relay = {
+    async connect() {},
+    async query() { return [{ kind: 39000, tags: [["d", CHANNEL], ["name", "Engineering"]] }]; },
+    subscribeChannel() { return "ch"; }, subscribeDirectMessages() { return "dm"; },
+    subscribeChannelMetadata() { return "meta"; }, subscribeMemberships() { return "mem"; }, closeSubscription() {},
+  };
+  const seen = [];
+  const dir = new ChannelDirectory({ relay, agentPubkey: AGENT_PK, onMessage: async (event, ctx) => seen.push(ctx) });
+  await dir.start({ channelIds: [] });
+  await dir.handleEvent({ id: "1".repeat(64), kind: 9, pubkey: OWNER_PK, tags: [["h", CHANNEL], ["p", AGENT_PK]] }, { type: "dm", channelId: "" });
+  assert.equal(seen.length, 1);
+  assert.equal(seen[0].channelId, CHANNEL);
+  assert.notEqual(seen[0].type, "dm");
+  assert.notEqual(seen[0].channelInfo?.type, "dm");
+  assert.equal(seen[0].channelInfo.name, "Engineering");
+});
+
+// --- Blocker 5: startup failures and exit codes ----------------------------
+
+function runMain(env, args = [AGENT_PK], timeoutMs = 15_000) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [MAIN, ...args], { env, stdio: ["ignore", "pipe", "pipe"] });
+    let stderr = "";
+    child.stderr.on("data", (chunk) => { stderr += chunk; });
+    const timer = setTimeout(() => { child.kill("SIGKILL"); reject(new Error(`runner hung after a failed start: ${stderr}`)); }, timeoutMs);
+    child.on("exit", (code, signal) => { clearTimeout(timer); resolve({ code, signal, stderr }); });
+  });
+}
+
+async function closedPort() {
+  const server = net.createServer();
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address();
+  await new Promise((resolve) => server.close(resolve));
+  return port;
+}
+
+test("startup: an unreachable relay exits promptly with a non-78 code and removes its control socket", async (t) => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "rr-main-"));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const sock = path.join(dir, "ctl.sock");
+  const env = {
+    PATH: process.env.PATH,
+    HOME: dir,
+    BUZZ_HOST_AGENT: AGENT_PK,
+    BUZZ_ACP_AGENT_OWNER: OWNER_PK,
+    BUZZ_PRIVATE_KEY: AGENT_SK,
+    BUZZ_RELAY_URL: `ws://127.0.0.1:${await closedPort()}`,
+    BUZZ_HOST_CONTROL_SOCK: sock,
+  };
+  const result = await runMain(env);
+  assert.equal(result.signal, null);
+  assert.equal(result.code, EXIT_TRANSIENT, result.stderr);
+  assert.notEqual(result.code, EXIT_CONFIG);
+  assert.equal(await exists(sock), false, "the control socket is closed and unlinked");
+});
+
+test("startup: unusable identity/config exits 78 so systemd stops restarting", async (t) => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "rr-main-"));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const result = await runMain({ PATH: process.env.PATH, HOME: dir, BUZZ_HOST_AGENT: AGENT_PK, BUZZ_ACP_AGENT_OWNER: OWNER_PK, BUZZ_PRIVATE_KEY: "nope" });
+  assert.equal(result.code, EXIT_CONFIG, result.stderr);
+  assert.match(result.stderr, /BUZZ_PRIVATE_KEY/);
+});
+
+// --- Blocker 6: since watermark on reconnect -------------------------------
+
+test("relay reconnect resumes each subscription from max(original since, newest seen - 5)", async () => {
+  const sockets = [];
+  class FakeWS {
+    constructor() {
+      this.sent = [];
+      this.listeners = new Map();
+      sockets.push(this);
+      queueMicrotask(() => this.emit("open", {}));
+    }
+    addEventListener(type, fn) { (this.listeners.get(type) ?? this.listeners.set(type, []).get(type)).push(fn); }
+    emit(type, ev) { for (const fn of this.listeners.get(type) ?? []) fn(ev); }
+    send(raw) {
+      const frame = JSON.parse(raw);
+      this.sent.push(frame);
+      if (frame[0] === "AUTH") this.emit("message", { data: JSON.stringify(["OK", frame[1].id, true, ""]) });
+    }
+    close() { this.emit("close", {}); }
+  }
+  const seen = [];
+  const client = new RelayClient({ url: "wss://x", privateKey: AGENT_SK, pubkey: AGENT_PK, WebSocketImpl: FakeWS, onEvent: (event) => seen.push(event.id), log: { warn() {} } });
+  const quiet = client.subscribeChannel(SOLO, 900);
+  const busy = client.subscribeChannel(CHANNEL, 1_000);
+  const connected = client.connect();
+  sockets[0].emit("message", { data: JSON.stringify(["AUTH", "challenge"]) });
+  await connected;
+  sockets[0].emit("message", { data: JSON.stringify(["EVENT", busy, { id: "1".repeat(64), created_at: 2_000 }]) });
+  sockets[0].emit("message", { data: JSON.stringify(["EVENT", busy, { id: "2".repeat(64), created_at: 1_500 }]) });
+  assert.equal(seen.length, 2);
+
+  sockets[0].close();
+  clearTimeout(client.retryTimer);
+  client.retryTimer = null;
+  const reconnected = client.connect();
+  sockets[1].emit("message", { data: JSON.stringify(["AUTH", "challenge-2"]) });
+  await reconnected;
+  const reqs = new Map(sockets[1].sent.filter((frame) => frame[0] === "REQ").map((frame) => [frame[1], frame[2]]));
+  assert.equal(reqs.get(busy).since, 1_995, "advanced to newest seen - 5");
+  assert.equal(reqs.get(quiet).since, 900, "a subscription that saw nothing keeps its original since");
+  await client.close();
+});
+
+// --- Should-fix 7: native harness guard ------------------------------------
+
+test("native harness guard: refused without a registered driver unless the mock driver is opted into", () => {
+  assert.equal(hasNativeDriver("claude", {}), false);
+  assert.equal(hasNativeDriver("claude", { BUZZ_RUNNER_DRIVER: "mock" }), true);
+  assert.throws(() => assertHarnessRunnable({ harness: "native", runtime: "claude" }, { harness: "acp", runtime: "claude" }, {}), /No native driver is available for runtime "claude"/);
+  assert.doesNotThrow(() => assertHarnessRunnable({ harness: "native", runtime: "claude" }, { harness: "acp" }, { BUZZ_RUNNER_DRIVER: "mock" }));
+  assert.doesNotThrow(() => assertHarnessRunnable({ harness: "acp", runtime: "claude" }, { harness: "native", runtime: "claude" }, {}), "switching back to acp is always allowed");
+  assert.doesNotThrow(() => assertHarnessRunnable({ harness: "native", runtime: "claude", model: "x" }, { harness: "native", runtime: "claude" }, {}), "unrelated settings on an already-native agent");
+  assert.throws(() => assertHarnessRunnable({ harness: "native", runtime: "codex" }, { harness: "native", runtime: "claude" }, {}), /runtime "codex"/);
+});
+
+test("native runner: BUZZ_RUNNER_DRIVER=mock selects the mock driver when no factory is injected", async (t) => {
+  const { runner } = await makeRunner(t, { env: { BUZZ_RUNNER_DRIVER: "mock" }, options: { driverFactory: undefined } });
+  const result = await runner.pool.runTurn({ kind: "channel", channelId: SOLO, key: SOLO }, { prompt: "hello" });
+  assert.equal(result.stopReason, "end_turn");
+  assert.equal(result.text, "mock reply");
+});
+
+// --- Should-fix 8: observer control frames ---------------------------------
+
+function controlFrame(sk, payload, { created_at = Math.floor(Date.now() / 1000), frame = "control", to = AGENT_PK } = {}) {
+  const key = getConversationKey(hexToBytes(sk), AGENT_PK);
+  return signEvent(sk, { kind: OBSERVER_KIND, tags: [["p", to], ["frame", frame]], content: encrypt(JSON.stringify(payload), key), created_at });
+}
+
+test("observer control: owner replay requests re-serve the buffer; stale, foreign, forged frames are dropped", async () => {
+  const published = [];
+  const activity = createActivityPublisher({ privateKey: AGENT_SK, agentPubkey: AGENT_PK, ownerPubkey: OWNER_PK, relay: { publish: async (event) => { published.push(event); } }, log: { warn() {} } });
+  await activity.turnStarted({ turnId: "t1", channelId: SOLO });
+  await activity.finish({ turnId: "t1", channelId: SOLO });
+  assert.equal(published.length, 2);
+
+  const replayed = await activity.handleControl(controlFrame(OWNER_SK, { type: "replay" }));
+  assert.deepEqual(replayed, { handled: true, type: "replay", sent: 2 });
+  assert.equal(published.length, 4);
+  assert.ok(published.slice(2).every((event) => event.tags.some((tag) => tag[0] === "frame" && tag[1] === "telemetry")));
+  assert.equal((await activity.handleControl(controlFrame(OWNER_SK, { type: "replay", afterSeq: 1 }))).sent, 1);
+
+  assert.equal((await activity.handleControl(controlFrame(STRANGER_SK, { type: "replay" }))).reason, "non-owner");
+  assert.equal((await activity.handleControl(controlFrame(OWNER_SK, { type: "replay" }, { created_at: 1_000 }))).reason, "stale");
+  assert.equal((await activity.handleControl(controlFrame(OWNER_SK, { type: "replay" }, { frame: "telemetry" }))).reason, "not-control");
+  const forged = { ...controlFrame(OWNER_SK, { type: "replay" }), content: controlFrame(OWNER_SK, { type: "cancel_turn", channelId: SOLO }).content };
+  assert.equal((await activity.handleControl(forged)).reason, "bad-signature");
+
+  const cancels = [];
+  const cancelled = await activity.handleControl(controlFrame(OWNER_SK, { type: "cancel_turn", channelId: SOLO }), { cancel: async (key) => { cancels.push(key); return { cancelled: true }; } });
+  assert.equal(cancelled.handled, true);
+  assert.deepEqual(cancels, [SOLO]);
+});
+
+test("observer control: the runner subscribes to owner frames and routes them to the publisher", async (t) => {
+  const { runner, relay } = await makeRunner(t);
+  await runner.start();
+  assert.deepEqual(relay.observerFilters.map((f) => ({ kinds: f.kinds, authors: f.authors, p: f["#p"] })), [{ kinds: [24200], authors: [OWNER_PK], p: [AGENT_PK] }]);
+});
+
+// --- Should-fix 9: prompt parity wired through the runner ------------------
+
+test("runner prompt: @mention tag, steered messages framed, conversation context on a fresh thread session", async (t) => {
+  const root = signEvent(OWNER_SK, { kind: 9, tags: [["h", CHANNEL]], content: "root message", created_at: 1_700_000_000 });
+  const relay = stubRelay({ query: (filter) => (filter.ids?.includes(root.id) ? [root] : []) });
+  let releaseTurn;
+  const { runner, driver, done } = await makeRunner(t, {
+    relay,
+    script: [{ text: "ok", onStart: () => {} }, { text: "second" }],
+  });
+  const originalPrompt = driver.prompt.bind(driver);
+  let hold = true;
+  driver.prompt = async (...args) => {
+    if (hold) { hold = false; await new Promise((r) => { releaseTurn = r; }); }
+    return originalPrompt(...args);
+  };
+  const channelInfo = { id: CHANNEL, name: "Engineering" };
+  const reply = signEvent(OWNER_SK, { kind: 9, tags: [["h", CHANNEL], ["e", root.id, "", "root"], ["p", AGENT_PK]], content: "please look" });
+  await runner.handleEvent(reply, { channelId: CHANNEL, channelInfo });
+  assert.ok(await until(() => typeof releaseTurn === "function"));
+
+  const steer = signEvent(OWNER_SK, { kind: 9, tags: [["h", CHANNEL], ["e", root.id, "", "root"], ["p", AGENT_PK]], content: "also this" });
+  const steered = await runner.handleEvent(steer, { channelId: CHANNEL, channelInfo });
+  assert.equal(steered.queue, "steered");
+  releaseTurn();
+  assert.ok(await until(() => done.length === 1));
+
+  const prompt = driver.calls.find((call) => call.method === "prompt").blocks[0];
+  assert.ok(prompt.includes('<buzz-event type="@mention">'));
+  assert.match(prompt, /<thread-context included="1" total="1" truncated="false">\n\[2023-11-14T22:13:20\+00:00\] .* root message\n<\/thread-context>/);
+  const steerCall = driver.calls.find((call) => call.method === "steer");
+  assert.ok(steerCall.text.startsWith('<buzz-event type="@mention">'));
+  assert.ok(steerCall.text.includes(`Event ID: ${steer.id}`));
+  assert.ok(steerCall.text.includes("Content: also this"));
+});
+
+// --- Should-fix 10: picks and heartbeat sessions ---------------------------
+
+test("picks: restore point recorded when the runner never knew the model; nothing applied when setModel declines", async (t) => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "rr-picks-"));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const driver = createMockDriver();
+  const session = await driver.open({ model: "session-default" });
+  const picks = { accepted: true, model: "one-off", effort: "" };
+  const applied = await applyModelEffortToSession({ driver, session, sessionId: "s1", picks, currentModel: "", agentDir: dir });
+  assert.equal(applied.modelApplied, true);
+  assert.deepEqual((await readModelRestore(dir)).s1, { model: "session-default" });
+
+  const declining = { ...createMockDriver(), setModel: async () => false };
+  const s2 = await declining.open({ model: "base" });
+  const declined = await applyModelEffortToSession({ driver: declining, session: s2, sessionId: "s2", picks, agentDir: dir });
+  assert.equal(declined.modelApplied, false);
+  assert.equal((await readModelRestore(dir)).s2, undefined, "no restore point for a pick that never applied");
+
+  const pool = new SessionPool({ driverFactory: async () => declining, sessionOptions: async () => ({ model: "base" }) });
+  t.after(() => pool.close());
+  await pool.runTurn({ kind: "channel", channelId: SOLO, key: SOLO }, { prompt: "x" }, { picks });
+  assert.equal(pool.scopes.get(SOLO).model, "base", "a declined pick is not recorded as the session model");
+
+  assert.deepEqual(picksOf([{ pubkey: OWNER_PK, tags: [["model", AGENT_PK, "evil"]] }], AGENT_PK, ""), {}, "fail closed without an owner");
+});
+
+test("wakes: heartbeat sessions are released after completion and stop reasons map to honest outcomes", async (t) => {
+  const { dir, runner, driver } = await makeRunner(t, { env: {}, options: {} });
+  const wakeDir = path.join(dir, "wake");
+  await fs.mkdir(wakeDir, { recursive: true });
+  await fs.writeFile(path.join(wakeDir, `${Date.now()}-hb-1.json`), JSON.stringify({ id: "hb-1", prompt: "heartbeat" }));
+  await runner.wakes.scanOnce();
+  assert.ok(await until(() => exists(path.join(wakeDir, "results", "hb-1.json"))));
+  assert.equal(JSON.parse(await fs.readFile(path.join(wakeDir, "results", "hb-1.json"), "utf8")).outcome, "ok");
+  assert.ok(await until(() => ![...runner.pool.scopes.keys()].some((key) => key.startsWith("wake-"))));
+  assert.ok(driver.calls.some((call) => call.method === "close"));
+
+  assert.equal(wakeOutcome({ stopReason: "end_turn" }).outcome, "ok");
+  assert.equal(wakeOutcome({ stopReason: "cancelled" }).outcome, "cancelled");
+  assert.deepEqual(wakeOutcome({ stopReason: "max_tokens" }), { outcome: "error", detail: "turn stopped: max_tokens" });
+  assert.deepEqual(wakeOutcome({ stopReason: "refusal" }), { outcome: "error", detail: "turn stopped: refusal" });
+  assert.equal(wakeOutcome({ stopReason: "error", error: "turn timed out" }).outcome, "timeout");
+});
+
+// --- Should-fix 11: bounds ---------------------------------------------------
+
+test("bounds: steer-delivered ids and control socket lines are capped", async (t) => {
+  const queue = new EventQueue({ batchWindowMs: 5 });
+  for (let i = 0; i < MAX_DELIVERED_IDS + 50; i++) queue.markSteerDelivered("k", `id-${i}`);
+  assert.equal(queue.state("k").delivered.size, MAX_DELIVERED_IDS);
+
+  const dir = await fs.mkdtemp(path.join("/tmp", "rr-ctl-"));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const control = await serveControl({ pool: null, sockPath: path.join(dir, "c.sock") });
+  t.after(() => control.close());
+  const reply = await new Promise((resolve, reject) => {
+    const socket = net.createConnection(control.paths[0]);
+    let buffer = "";
+    socket.setEncoding("utf8");
+    socket.on("data", (chunk) => { buffer += chunk; });
+    socket.on("close", () => resolve(buffer));
+    socket.on("error", (error) => (error.code === "EPIPE" || error.code === "ECONNRESET" ? resolve(buffer) : reject(error)));
+    socket.on("connect", () => socket.write("x".repeat(MAX_CONTROL_LINE_BYTES + 10)));
+  });
+  assert.match(reply, /request too large/);
+});
