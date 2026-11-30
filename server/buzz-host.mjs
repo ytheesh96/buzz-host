@@ -83,6 +83,7 @@ import {
 } from "./auth.mjs";
 import { createServiceManager, ensurePrivateDir, runDir, runtimeBase } from "./service-manager.mjs";
 import { createIrohSupervisor } from "./iroh-supervisor.mjs";
+import { assertHarnessRunnable as checkHarnessRunnable, nativeDriverMode } from "./runner/drivers/registry.mjs";
 import {
   clientIpFromForwardedFor,
   createFragmentBuffer,
@@ -361,6 +362,10 @@ function normalizeHarness(value, fallback = "acp") {
   return clean;
 }
 
+/** Refuse turning on (or changing the runtime under) the native harness without a driver for it. */
+const assertHarnessRunnable = (next, previous = {}) =>
+  checkHarnessRunnable({ ...next, harness: normalizeHarness(next.harness, "acp") }, { ...previous, harness: normalizeHarness(previous.harness, "acp") }, process.env);
+
 function settingsFrom(input, previous = {}) {
   const runtime = input?.runtime ?? previous.runtime ?? "claude";
   if (!Object.hasOwn(RUNTIMES, runtime)) throw new Error("Unknown runtime");
@@ -422,6 +427,7 @@ async function writeRuntimeEnv(pubkey, m) {
     BUZZ_HOST_RUNNER: runner,
     BUZZ_HOST_HARNESS: harness === "native" ? "native" : undefined,
     BUZZ_HOST_RUNTIME: harness === "native" ? m.runtime : undefined,
+    BUZZ_RUNNER_DRIVER: harness === "native" && nativeDriverMode(process.env) === "mock" ? "mock" : undefined,
     // docker-run mounts this at /workspace (and re-validates it).
     BUZZ_SANDBOX_WORKSPACE_DIR: sandboxed ? workspaceDirOf(pubkey, { ...m, runner, respondTo }) : undefined,
     BUZZ_RELAY_URL: m.community,
@@ -1128,6 +1134,7 @@ const methods = {
       settingsFrom({ runtime, model, profile, concurrency, runner, harness, respondTo, respondToAllowlist }, m),
     );
     const next = { ...m, ...updated };
+    assertHarnessRunnable(next, m);
     assertSandboxRestrictions(next);
     await checkProfile(next.profile);
     await saveMeta(pubkey, next);
@@ -1215,6 +1222,7 @@ const methods = {
     const m = await meta(pubkey);
     const prevHarness = normalizeHarness(m.harness, "acp");
     const next = { ...m, harness: nextHarness };
+    assertHarnessRunnable(next, m);
     await saveMeta(pubkey, next);
     if (m.activated && nextHarness !== prevHarness) {
       await writeRuntimeEnv(pubkey, next);

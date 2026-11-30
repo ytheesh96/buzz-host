@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 
 import { classify } from "./intake/admission.mjs";
-import { scopeFor, threadRoot, isValidConversation } from "./intake/scope.mjs";
+import { consumeFreshMarker, scopeFor, threadRoot, isValidConversation } from "./intake/scope.mjs";
 import { EventQueue } from "./intake/queue.mjs";
 import { ChannelDirectory } from "./relay/channels.mjs";
 import { bech32Npub } from "./prompt/format.mjs";
@@ -36,7 +36,15 @@ test("admission matrix: owner-only, allowlist, anyone, self, edits, mentions, DM
   assert.equal(classify(ev({ pubkey: STRANGER }), base).reason, "owner-only");
   assert.equal(classify({ id: "bad", pubkey: OWNER, kind: 9 }, base).reason, "invalid-event");
   assert.equal(classify(ev({ kind: 5 }), base).reason, "deletion");
-  assert.equal(classify(ev({ kind: 40003 }), base).type, "edit");
+  // Upstream buzz-acp mention kinds: 9, 40003 (edit), 40007 (reminder), 46010 (workflow approval).
+  assert.equal(classify(ev({ kind: 40003 }), base).type, "answer", "a p-tagged edit is admitted, not dropped");
+  assert.equal(classify(ev({ kind: 40007 }), base).type, "answer", "reminders are admitted");
+  assert.equal(classify(ev({ kind: 46010 }), base).type, "answer", "workflow approvals are admitted");
+  assert.equal(classify(ev({ kind: 7, content: "+" }), base).reason, "kind", "a p-tagged reaction is not a mention");
+  assert.equal(classify(ev({ kind: 1 }), base).reason, "kind");
+  // Fail closed without a configured owner, whatever the policy.
+  assert.equal(classify(ev(), { ...base, ownerPubkey: "" }).reason, "no-owner");
+  assert.equal(classify(ev({ pubkey: STRANGER }), { ...base, ownerPubkey: "", respondTo: "anyone" }).reason, "no-owner");
   assert.equal(classify(ev({ kind: 30023 }), base).reason, "kind");
 
   // Allowlist & anyone
@@ -77,12 +85,12 @@ test("scope: thread vs channel, mention-marked e-tag ignored, Solo/DM conversati
   assert.equal(solo.key, CHANNEL);
   assert.equal(solo.replyTo, ROOT);
 
-  // Fresh marker consumed once atomically
+  // Scope resolution never touches the marker; turn start consumes it once atomically.
   await fs.writeFile(path.join(freshDir, CHANNEL), "");
   const s1 = await scopeFor(ev(), { sessionPolicy: "channel", freshDir });
-  const s2 = await scopeFor(ev(), { sessionPolicy: "channel", freshDir });
-  assert.equal(s1.fresh, true);
-  assert.equal(s2.fresh, undefined);
+  assert.equal(s1.fresh, undefined);
+  assert.equal(await consumeFreshMarker(s1, freshDir), true);
+  assert.equal(await consumeFreshMarker(s1, freshDir), false);
 });
 
 test("queue: batching window, steer-delivery dedup, cancelled carry-over, wake non-steer, and slot pumping", async () => {
@@ -110,10 +118,11 @@ test("queue: batching window, steer-delivery dedup, cancelled carry-over, wake n
   };
 
   // Batch 2 events together before window fires
-  await queue.enqueue("scope-a", { id: "1".repeat(64), content: "first" }, { handler: handlerA, route: "r1" });
-  await queue.enqueue("scope-a", { id: "2".repeat(64), content: "second" }, { handler: handlerA, route: "r1" });
+  await queue.enqueue("scope-a", { id: "1".repeat(64), content: "first" }, { handler: handlerA, route: "r1", scope: { key: "scope-a", fresh: true } });
+  await queue.enqueue("scope-a", { id: "2".repeat(64), content: "second" }, { handler: handlerA, route: "r1", scope: { key: "scope-a" } });
   await firstStarted;
   assert.equal(batches[0].events.length, 2);
+  assert.equal(batches[0].fresh, true, "a fresh flag on any batched message must survive");
 
   // Steer while active on same route -> delivered & never replayed on next flush
   const steerStatus = await queue.enqueue("scope-a", { id: "3".repeat(64), content: "mid-turn steer" }, { handler: handlerA, route: "r1", steer: true });

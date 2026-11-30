@@ -55,9 +55,9 @@ test("scope distinguishes threads but Solo and DMs stay conversation scoped", as
     const dm = await scopeFor(event({ tags: [["p", AGENT]] }), { sessionPolicy: "thread", channelId: CHANNEL, channelInfo: { type: "dm" } });
     assert.equal(dm.kind, "channel");
     await fs.writeFile(path.join(freshDir, `${CHANNEL}_${ROOT}`), "");
-    const fresh = await scopeFor(event({ tags: [["h", CHANNEL], ["e", ROOT, "", "root"], ["p", AGENT]] }), { sessionPolicy: "thread", freshDir });
-    assert.equal(fresh.fresh, true);
-    assert.equal(await fs.stat(path.join(freshDir, `${CHANNEL}_${ROOT}`)).then(() => true, () => false), false);
+    const pending = await scopeFor(event({ tags: [["h", CHANNEL], ["e", ROOT, "", "root"], ["p", AGENT]] }), { sessionPolicy: "thread", freshDir });
+    assert.equal(pending.fresh, undefined, "scope resolution must not consume a marker before admission");
+    assert.equal(await fs.stat(path.join(freshDir, `${CHANNEL}_${ROOT}`)).then(() => true, () => false), true);
   } finally {
     await fs.rm(freshDir, { recursive: true, force: true });
   }

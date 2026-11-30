@@ -151,6 +151,67 @@ test("plugin/src/activity.js buildTurns golden compatibility with SessionPool + 
   assert.equal(errTurn.ended, true);
 });
 
+test("best-effort telemetry: relay publish rejections warn without failing the turn or leaking rejections", async (t) => {
+  const warnings = [];
+  const unhandled = [];
+  const onUnhandled = (error) => unhandled.push(error);
+  process.on("unhandledRejection", onUnhandled);
+  t.after(() => process.off("unhandledRejection", onUnhandled));
+
+  const rejection = (label) => async () => { throw new Error(`${label} rejected`); };
+  const driver = createMockDriver({
+    script: [{
+      text: "still completed",
+      usage: { input_tokens: 10, output_tokens: 2 },
+      onStart: (opts) => opts.onEvent?.({ type: "tool_start", id: "tool-rejected", title: "Tool" }),
+    }],
+  });
+  const pool = new SessionPool({
+    driverFactory: async () => driver,
+    activity: {
+      turnStarted: rejection("turnStarted"),
+      promptWrite: rejection("promptWrite"),
+      update: rejection("update"),
+      result: rejection("result"),
+      finish: rejection("finish"),
+    },
+    usagePublisher: rejection("usage"),
+    log: { warn: (message) => warnings.push(message) },
+  });
+  t.after(() => pool.close());
+
+  const result = await pool.runTurn(
+    { kind: "channel", channelId: CHANNEL, key: CHANNEL },
+    { prompt: "continue despite telemetry failures" },
+  );
+  await new Promise((resolve) => setImmediate(resolve));
+  await new Promise((resolve) => setImmediate(resolve));
+
+  assert.equal(result.stopReason, "end_turn");
+  assert.equal(result.text, "still completed");
+  assert.equal(unhandled.length, 0);
+  assert.ok(warnings.some((message) => String(message).includes("turnStarted rejected")));
+  assert.ok(warnings.some((message) => String(message).includes("usage rejected")));
+});
+
+test("fresh markers are consumed only when a pooled turn starts", async (t) => {
+  const freshDir = await fs.mkdtemp(path.join(os.tmpdir(), "runner-fresh-turn-"));
+  t.after(() => fs.rm(freshDir, { recursive: true, force: true }));
+  const scope = { kind: "channel", channelId: CHANNEL, key: CHANNEL };
+  const driver = createMockDriver({ script: [{ text: "first" }, { text: "fresh" }] });
+  const pool = new SessionPool({ driverFactory: async () => driver, freshDir });
+  t.after(() => pool.close());
+
+  await pool.runTurn(scope, { prompt: "first" });
+  await fs.writeFile(path.join(freshDir, CHANNEL), "");
+  await pool.runTurn(scope, { prompt: "after marker" });
+
+  const opens = driver.calls.filter((call) => call.method === "open");
+  assert.equal(opens.length, 2, "the marker must force a new session");
+  assert.notEqual(opens[0].sessionId, opens[1].sessionId);
+  assert.equal(await fs.stat(path.join(freshDir, CHANNEL)).then(() => true, () => false), false);
+});
+
 test("kind:44200 usage deltas: cumulative tracker (baseline, delta, decrease, sticky poison) + per-turn + NIP-44 publish", async () => {
   const tracker = new UsageTracker();
   // First cumulative turn: no baseline -> turn null, deltaReliable false

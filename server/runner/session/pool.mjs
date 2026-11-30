@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { recordTurnAuthor, writeSessionChat } from "./chat-settings.mjs";
 import { applyModelEffortToSession } from "./picks.mjs";
 import { UsageTracker, usageOfTurn } from "../activity/usage.mjs";
+import { consumeFreshMarker } from "../intake/scope.mjs";
 
 function normalizeStopReason(result) {
   if (result?.error || result?.stopReason === "error") return "error";
@@ -11,7 +12,7 @@ function normalizeStopReason(result) {
 }
 
 export class SessionPool {
-  constructor({ maxConcurrent = 4, idlePoolSleepMs = 0, agentDir = "", agentPubkey = "", ownerPubkey = "", driverFactory, promptBuilder, activity, usagePublisher, relay, notifyHost = async () => {}, replyFallback = async () => false, settingsProvider = async () => ({}), sessionOptions = async () => ({}), workspace = async () => ({}), clock = Date.now, log = console } = {}) {
+  constructor({ maxConcurrent = 4, idlePoolSleepMs = 0, agentDir = "", agentPubkey = "", ownerPubkey = "", driverFactory, promptBuilder, activity, usagePublisher, relay, freshDir = "", notifyHost = async () => {}, replyFallback = async () => false, settingsProvider = async () => ({}), sessionOptions = async () => ({}), workspace = async () => ({}), clock = Date.now, log = console } = {}) {
     this.maxConcurrent = Math.max(1, Math.min(16, Number(maxConcurrent) || 4));
     this.idlePoolSleepMs = Math.max(0, Number(idlePoolSleepMs) || 0);
     this.agentDir = agentDir;
@@ -23,6 +24,7 @@ export class SessionPool {
     this.usagePublisher = usagePublisher;
     this.usageTracker = new UsageTracker();
     this.relay = relay;
+    this.freshDir = freshDir;
     this.notifyHost = notifyHost;
     this.replyFallback = replyFallback;
     this.settingsProvider = settingsProvider;
@@ -70,6 +72,15 @@ export class SessionPool {
   releaseSlot() {
     this.running = Math.max(0, this.running - 1);
     this.slotWaiters.shift()?.();
+  }
+
+  async bestEffort(label, operation) {
+    try {
+      return await operation();
+    } catch (error) {
+      try { this.log.warn?.(`${label}: ${error?.message ?? String(error)}`); } catch {}
+      return null;
+    }
   }
 
   runTurn(scope, batch, options = {}) {
@@ -123,6 +134,7 @@ export class SessionPool {
 
   async executeTurn(state, scope, batch, options = {}) {
     await this.acquireSlot();
+    const key = state.key;
     const turnId = options.turnId ?? randomUUID();
     const startedAtMs = this.clock();
     const startedAt = new Date(startedAtMs).toISOString();
@@ -131,10 +143,16 @@ export class SessionPool {
     let error = null;
     let session;
     try {
-      session = await this.ensureSession(state, scope, { fresh: scope?.fresh === true || options.fresh === true });
+      // A `fresh/<key>` marker is consumed only here, when a turn really starts:
+      // ignored or still-queued messages must leave it in place.
+      let markerFresh = false;
+      try { markerFresh = await consumeFreshMarker({ key }, this.freshDir); }
+      catch (markerError) { this.log.warn?.(`fresh marker: ${markerError.message}`); }
+      const fresh = markerFresh || scope?.fresh === true || batch?.fresh === true || options.fresh === true;
+      session = await this.ensureSession(state, scope, { fresh });
       context.sessionId = state.sessionId;
       if (options.picks) {
-        await applyModelEffortToSession({
+        const applied = await applyModelEffortToSession({
           driver: state.driver,
           session,
           sessionId: state.sessionId,
@@ -143,31 +161,34 @@ export class SessionPool {
           currentEffort: state.effort,
           agentDir: this.agentDir,
         });
-        if (options.picks.model) state.model = options.picks.model;
-        if (options.picks.effort) state.effort = options.picks.effort;
+        if (applied.modelApplied) state.model = options.picks.model;
+        if (applied.effortApplied) state.effort = options.picks.effort;
       }
       const active = { turnId, driver: state.driver, session, wake: options.wake === true, compacting: false, route: options.route ?? "", startedAt: startedAtMs };
       state.active = active;
-      void this.relay?.publishTyping?.(scope?.channelId)?.catch?.(() => {});
-      await this.notifyHost("_acp_turn_start", { channel: scope?.channelId, root: scope?.root, runtime: state.runtime, model: state.model, effort: state.effort, turnId, startedAt });
-      await this.activity?.turnStarted?.(context);
+      void this.bestEffort("typing", () => this.relay?.publishTyping?.(scope?.channelId));
+      await this.bestEffort("host turn start", () => this.notifyHost("_acp_turn_start", { channel: scope?.channelId, root: scope?.root, runtime: state.runtime, model: state.model, effort: state.effort, turnId, startedAt }));
+      await this.bestEffort("activity turnStarted", () => this.activity?.turnStarted?.(context));
       const text = typeof this.promptBuilder === "function"
         ? await this.promptBuilder(batch, { scope, session, sessionId: state.sessionId, firstTurn: state.firstTurn, options })
         : Array.isArray(batch?.blocks) ? batch.blocks.join("\n") : String(batch?.prompt ?? batch?.content ?? "");
-      await this.activity?.promptWrite?.(text, context, turnId);
+      await this.bestEffort("activity promptWrite", () => this.activity?.promptWrite?.(text, context, turnId));
       let emittedMessage = false;
+      const publishUpdate = (update) => {
+        void this.bestEffort("activity update", () => this.activity?.update?.(update, context));
+      };
       const emit = (event) => {
         if (event?.type === "message" && typeof event.text === "string") {
           emittedMessage = true;
-          void this.activity?.update?.({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: event.text } }, context);
+          publishUpdate({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: event.text } });
         } else if (event?.type === "thought" && typeof event.text === "string") {
-          void this.activity?.update?.({ sessionUpdate: "agent_thought_chunk", content: { type: "text", text: event.text } }, context);
+          publishUpdate({ sessionUpdate: "agent_thought_chunk", content: { type: "text", text: event.text } });
         } else if (event?.type === "tool_start") {
-          void this.activity?.update?.({ sessionUpdate: "tool_call", toolCallId: event.id ?? randomUUID(), title: event.title ?? event.name ?? "tool", status: event.status ?? "in_progress", kind: event.kind ?? "execute" }, context);
+          publishUpdate({ sessionUpdate: "tool_call", toolCallId: event.id ?? randomUUID(), title: event.title ?? event.name ?? "tool", status: event.status ?? "in_progress", kind: event.kind ?? "execute" });
         } else if (event?.type === "tool_update") {
-          void this.activity?.update?.({ sessionUpdate: "tool_call_update", toolCallId: event.id, title: event.title, status: event.status, kind: event.kind }, context);
+          publishUpdate({ sessionUpdate: "tool_call_update", toolCallId: event.id, title: event.title, status: event.status, kind: event.kind });
         } else if (event?.type === "tool_result") {
-          void this.activity?.update?.({ sessionUpdate: "tool_call_update", toolCallId: event.id ?? event.tool_use_id, status: event.is_error ? "failed" : "completed" }, context);
+          publishUpdate({ sessionUpdate: "tool_call_update", toolCallId: event.id ?? event.tool_use_id, status: event.is_error ? "failed" : "completed" });
         }
         state.driver?.onEvent?.(session, event);
       };
@@ -185,8 +206,8 @@ export class SessionPool {
         tracker: this.usageTracker,
         stop: stopReason,
       });
-      if (usage) await this.usagePublisher?.(usage);
-      await this.activity?.result?.(stopReason === "error" ? { error: result.error ?? "turn error" } : { result: { stopReason } }, context);
+      if (usage) await this.bestEffort("usage publish", () => this.usagePublisher?.(usage));
+      await this.bestEffort("activity result", () => this.activity?.result?.(stopReason === "error" ? { error: result.error ?? "turn error" } : { result: { stopReason } }, context));
       const fallbackPosted = stopReason === "end_turn" && result.text
         ? await this.replyFallback({ scope, batch, session, result, startedAtMs }).catch((fallbackError) => { this.log.warn?.(`reply fallback: ${fallbackError.message}`); return false; })
         : false;
@@ -195,18 +216,18 @@ export class SessionPool {
       }
       state.firstTurn = false;
       state.lastUsed = this.clock();
-      await this.notifyHost("_acp_turn_done", { channel: scope?.channelId, root: scope?.root, runtime: state.runtime, model: state.model, effort: state.effort, turnId, stopReason, error: result.error, finalText: result.text, fallbackPosted: Boolean(fallbackPosted) });
+      await this.bestEffort("host turn done", () => this.notifyHost("_acp_turn_done", { channel: scope?.channelId, root: scope?.root, runtime: state.runtime, model: state.model, effort: state.effort, turnId, stopReason, error: result.error, finalText: result.text, fallbackPosted: Boolean(fallbackPosted) }));
       return { ...result, turnId, fallbackPosted: Boolean(fallbackPosted) };
     } catch (cause) {
       error = cause;
-      await this.activity?.result?.({ error: cause.message }, context).catch?.(() => {});
-      await this.notifyHost("_acp_turn_done", { channel: scope?.channelId, root: scope?.root, runtime: state.runtime, turnId, stopReason: "error", error: cause.message });
+      await this.bestEffort("activity result", () => this.activity?.result?.({ error: cause.message }, context));
+      await this.bestEffort("host turn done", () => this.notifyHost("_acp_turn_done", { channel: scope?.channelId, root: scope?.root, runtime: state.runtime, turnId, stopReason: "error", error: cause.message }));
       return { stopReason: "error", error: cause.message, turnId };
     } finally {
       if (state.active?.turnId === turnId) state.active = null;
       state.lastUsed = this.clock();
       const finishError = error ? error.message : (result.stopReason === "error" ? (result.error ?? "turn error") : undefined);
-      await this.activity?.finish?.({ turnId, channelId: scope?.channelId, sessionId: state.sessionId, startedAt, ...(finishError ? { error: finishError } : {}) }).catch?.(() => {});
+      await this.bestEffort("activity finish", () => this.activity?.finish?.({ turnId, channelId: scope?.channelId, sessionId: state.sessionId, startedAt, ...(finishError ? { error: finishError } : {}) }));
       this.releaseSlot();
     }
   }
@@ -240,6 +261,16 @@ export class SessionPool {
     state.hasSession = false;
     state.firstTurn = true;
     return { ok: true };
+  }
+
+  /** Close and forget an idle scope (one-off heartbeat sessions). */
+  async release(key) {
+    const state = this.scopes.get(key);
+    if (!state || state.active || state.pendingTurns > 0) return false;
+    clearTimeout(state.idleTimer);
+    this.scopes.delete(key);
+    await state.driver?.close?.(state.session)?.catch?.((error) => this.log.warn?.(`release: ${error.message}`));
+    return true;
   }
 
   compact(key) {

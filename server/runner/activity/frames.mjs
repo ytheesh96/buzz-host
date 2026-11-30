@@ -1,12 +1,15 @@
 import { randomUUID } from "node:crypto";
-import { encrypt, getConversationKey } from "../../nip44.mjs";
-import { hexToBytes } from "../../noble.mjs";
+import { decrypt, encrypt, getConversationKey } from "../../nip44.mjs";
+import { bytesToHex, hexToBytes, schnorr, sha256 } from "../../noble.mjs";
 import { signEvent } from "../../attention-relay.mjs";
 
 export const OBSERVER_KIND = 24200;
 export const OBSERVER_BYTE_BUDGET = 65_535;
 export const REPLAY_MAX_EVENTS = 1_000;
 export const REPLAY_MAX_BYTES = 4 * 1024 * 1024;
+/** Owner control frames older/newer than this are dropped (replay protection). */
+export const CONTROL_FRESHNESS_SECS = 120;
+export const CONTROL_REPLAY_TYPES = new Set(["replay", "replay_request", "request_replay"]);
 const encoder = new TextEncoder();
 
 // Structural keys in ACP payloads that must never be elided while trimming oversized bodies.
@@ -135,23 +138,38 @@ export function createObserverEvent({ seq, kind, agentIndex, channelId, sessionI
   });
 }
 
-export function createActivityPublisher({ privateKey, agentPubkey, ownerPubkey, relay, enabled = true, agentIndex = 0 }) {
+/** Relay filter for the owner's observer control frames addressed to this agent. */
+export function observerControlFilter({ agentPubkey, ownerPubkey, now = Date.now() }) {
+  return { kinds: [OBSERVER_KIND], authors: [ownerPubkey], "#p": [agentPubkey], since: Math.floor(now / 1000) - CONTROL_FRESHNESS_SECS };
+}
+
+function validSignature(event) {
+  try {
+    const id = bytesToHex(sha256(new TextEncoder().encode(JSON.stringify([0, event.pubkey, event.created_at, event.kind, event.tags, event.content]))));
+    return id === event.id && schnorr.verify(hexToBytes(event.sig), hexToBytes(event.id), hexToBytes(event.pubkey));
+  } catch {
+    return false;
+  }
+}
+
+export function createActivityPublisher({ privateKey, agentPubkey, ownerPubkey, relay, enabled = true, agentIndex = 0, log = console }) {
   let seq = 1;
   const replay = [];
   let replayBytes = 0;
   const turnRequests = new Map();
-  const conversationKey = getConversationKey(hexToBytes(privateKey), ownerPubkey);
-  async function publish(kind, payload, context = {}) {
-    if (!enabled) return null;
-    const frame = createObserverEvent({ seq: seq++, kind, agentIndex, payload, ...context });
-    const serialized = JSON.stringify(frame);
-    const frameBytes = Buffer.byteLength(serialized, "utf8");
-    const content = encrypt(serialized, conversationKey);
-    const event = signEvent(privateKey, {
+  const conversationKey = ownerPubkey ? getConversationKey(hexToBytes(privateKey), ownerPubkey) : null;
+  function envelope(frame) {
+    return signEvent(privateKey, {
       kind: OBSERVER_KIND,
       tags: [["p", ownerPubkey], ["agent", agentPubkey], ["frame", "telemetry"]],
-      content,
+      content: encrypt(JSON.stringify(frame), conversationKey),
     });
+  }
+  async function publish(kind, payload, context = {}) {
+    if (!enabled || !conversationKey) return null;
+    const frame = createObserverEvent({ seq: seq++, kind, agentIndex, payload, ...context });
+    const frameBytes = jsonBytes(frame);
+    const event = envelope(frame);
     replay.push(frame);
     replayBytes += frameBytes;
     while (replay.length > REPLAY_MAX_EVENTS || (replay.length > 1 && replayBytes > REPLAY_MAX_BYTES)) {
@@ -161,9 +179,53 @@ export function createActivityPublisher({ privateKey, agentPubkey, ownerPubkey, 
     await relay?.publish?.(event);
     return { event, frame };
   }
+  /** Re-send buffered frames (same seq numbers) newer than `afterSeq`; best-effort per frame. */
+  async function serveReplay({ afterSeq = 0 } = {}) {
+    if (!enabled || !conversationKey) return 0;
+    let sent = 0;
+    for (const frame of replay.filter((item) => item.seq > afterSeq)) {
+      try {
+        await relay?.publish?.(envelope(frame));
+        sent++;
+      } catch (error) {
+        log.warn?.(`observer replay: ${error.message}`);
+        break;
+      }
+    }
+    return sent;
+  }
+  /**
+   * Handle one kind:24200 control frame. Only signed, fresh, owner-authored
+   * `frame=control` events addressed to this agent are honored.
+   */
+  async function handleControl(event, { cancel, nowSecs = Math.floor(Date.now() / 1000) } = {}) {
+    if (!event || event.kind !== OBSERVER_KIND || !conversationKey) return { handled: false, reason: "disabled" };
+    if (String(event.pubkey ?? "").toLowerCase() !== String(ownerPubkey).toLowerCase()) return { handled: false, reason: "non-owner" };
+    const tags = event.tags ?? [];
+    if (!tags.some((tag) => tag?.[0] === "frame" && tag[1] === "control")) return { handled: false, reason: "not-control" };
+    if (!tags.some((tag) => tag?.[0] === "p" && tag[1] === agentPubkey)) return { handled: false, reason: "not-addressed" };
+    if (Math.abs(nowSecs - Number(event.created_at ?? 0)) > CONTROL_FRESHNESS_SECS) return { handled: false, reason: "stale" };
+    if (!validSignature(event)) return { handled: false, reason: "bad-signature" };
+    let frame;
+    try { frame = JSON.parse(decrypt(event.content, conversationKey)); }
+    catch { return { handled: false, reason: "undecryptable" }; }
+    const type = String(frame?.type ?? frame?.kind ?? "");
+    if (CONTROL_REPLAY_TYPES.has(type)) {
+      const afterSeq = Number.isSafeInteger(frame.afterSeq ?? frame.sinceSeq) ? Number(frame.afterSeq ?? frame.sinceSeq) : 0;
+      return { handled: true, type: "replay", sent: await serveReplay({ afterSeq }) };
+    }
+    if (type === "cancel_turn") {
+      if (typeof frame.channelId !== "string" || !frame.channelId) return { handled: false, reason: "missing-channel" };
+      const key = frame.root ? `${frame.channelId}_${frame.root}` : frame.channelId;
+      return { handled: true, type, ...(await cancel?.(key, frame) ?? {}) };
+    }
+    return { handled: false, reason: "unknown-type", type };
+  }
   return {
     replay,
     publish,
+    serveReplay,
+    handleControl,
     async turnStarted(context = {}) {
       return publish("turn_started", {}, context);
     },

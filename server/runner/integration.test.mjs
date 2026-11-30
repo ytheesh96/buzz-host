@@ -352,6 +352,13 @@ test("host plumbing: buzz-host harness CLI lists, gets, sets, updates runtime.en
   assert.equal(await runHarness(["get", "Canary", "--json"], host, io), 0);
   assert.equal(JSON.parse(io.lines.join("\n")).harness, "acp");
 
+  // No native driver exists for "claude" in 3a: switching a live agent is refused...
+  await assert.rejects(runHarness(["set", "Canary", "native", "--json"], host, io), /No native driver is available for runtime "claude"/);
+  assert.equal(JSON.parse(await fs.readFile(path.join(agentDir, "meta.json"), "utf8")).harness, undefined);
+  assert.equal(calls.length, 0);
+
+  // ...unless the mock driver is explicitly opted into.
+  host.env = { ...host.env, BUZZ_RUNNER_DRIVER: "mock" };
   io.lines.length = 0;
   assert.equal(await runHarness(["set", "Canary", "native", "--json"], host, io), 0);
   const setOut = JSON.parse(io.lines.join("\n"));
@@ -360,12 +367,14 @@ test("host plumbing: buzz-host harness CLI lists, gets, sets, updates runtime.en
   assert.ok(calls.some((c) => c[0] === "systemctl" && c.includes("restart")));
   assert.equal(JSON.parse(await fs.readFile(path.join(agentDir, "meta.json"), "utf8")).harness, "native");
   assert.match(await fs.readFile(path.join(agentDir, "runtime.env"), "utf8"), /BUZZ_HOST_HARNESS='native'/);
+  assert.match(await fs.readFile(path.join(agentDir, "runtime.env"), "utf8"), /BUZZ_RUNNER_DRIVER='mock'/);
 
   io.lines.length = 0;
   assert.equal(await runHarness(["set", "Canary", "acp", "--no-restart", "--json"], host, io), 0);
   assert.equal(JSON.parse(io.lines.join("\n")).restarted, false);
   assert.equal(JSON.parse(await fs.readFile(path.join(agentDir, "meta.json"), "utf8")).harness, "acp");
   assert.ok(!(await fs.readFile(path.join(agentDir, "runtime.env"), "utf8")).includes("BUZZ_HOST_HARNESS="));
+  assert.ok(!(await fs.readFile(path.join(agentDir, "runtime.env"), "utf8")).includes("BUZZ_RUNNER_DRIVER="));
 });
 
 test("host plumbing: deploy.sh --local copies runner/ (excluding tests) and installs working bin/git-sign-nostr", async (t) => {

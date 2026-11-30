@@ -1,16 +1,10 @@
 #!/bin/bash
 # Runs one buzz-host agent: buzz-agent@<pubkey>.service ExecStart.
 set -euo pipefail
-_exit_no_retry() {
-  if [[ "$(uname -s)" == Darwin ]]; then
-    exit 0
-  fi
-  exit 78
-}
 pubkey="$1"
-[[ "$pubkey" =~ ^[0-9a-f]{64}$ ]] || { echo "bad pubkey" >&2; _exit_no_retry; }
+[[ "$pubkey" =~ ^[0-9a-f]{64}$ ]] || { echo "bad pubkey" >&2; exit 78; }
 d="$HOME/.local/share/buzz-host/agents/$pubkey"
-[[ -f "$d/auth.json" && -f "$d/runtime.env" ]] || { echo "agent not activated" >&2; _exit_no_retry; }
+[[ -f "$d/auth.json" && -f "$d/runtime.env" ]] || { echo "agent not activated" >&2; exit 78; }
 BUZZ_PRIVATE_KEY="$(tr -d '[:space:]' < "$d/key")"
 BUZZ_AUTH_TAG="$(cat "$d/auth.json")"
 export BUZZ_PRIVATE_KEY BUZZ_AUTH_TAG
@@ -122,7 +116,7 @@ cd "$HOME/buzz-agents/$pubkey"
 if [[ "$_harness" == "native" ]]; then
   export BUZZ_HOST_HARNESS="native"
   export BUZZ_HOST_WORKSPACE="$HOME/buzz-agents/$pubkey"
-  [[ -n "$_node_bin" ]] || { echo "agent-run: node not found for native harness" >&2; _exit_no_retry; }
+  [[ -n "$_node_bin" ]] || { echo "agent-run: node not found for native harness" >&2; exit 78; }
   exec "$_node_bin" "$BUZZ_HOST_LIB/runner/main.mjs" "$pubkey"
 fi
 unset _harness _node_bin

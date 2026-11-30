@@ -6,8 +6,10 @@ export function splitRuntimeModel(value) {
 }
 
 export function picksOf(events, agentPubkey, ownerPubkey = "") {
+  // Fail closed: without a known owner nobody's tags may steer model/effort/runtime.
+  if (!ownerPubkey) return {};
   const latestOwner = [...(events ?? [])].reverse().find((event) =>
-    (!ownerPubkey || String(event?.pubkey ?? "").toLowerCase() === ownerPubkey.toLowerCase()) &&
+    String(event?.pubkey ?? "").toLowerCase() === ownerPubkey.toLowerCase() &&
     String(event?.pubkey ?? "").toLowerCase() !== String(agentPubkey ?? "").toLowerCase());
   if (!latestOwner) return {};
   const picks = {};
@@ -55,15 +57,26 @@ export async function applyModelEffortToSession({ driver, session, sessionId, pi
   const existingRestore = agentDir && sessionId ? ((await readModelRestore(agentDir))[sessionId] ?? {}) : {};
   const restorePatch = {};
   if (picks.model && typeof driver?.setModel === "function") {
-    if (agentDir && sessionId && currentModel && !existingRestore.model) restorePatch.model = currentModel;
+    // The runner may not know the session's model until the driver reports it
+    // (no BUZZ_ACP_MODEL): ask the session/driver so a one-message pick can
+    // still be restored afterwards.
+    const before = currentModel || await sessionModel(driver, session);
     modelApplied = Boolean(await driver.setModel(session, picks.model));
+    if (modelApplied && agentDir && sessionId && before && before !== picks.model && !existingRestore.model) restorePatch.model = before;
   }
   if (picks.effort && typeof driver?.setEffort === "function") {
-    if (agentDir && sessionId && currentEffort && !existingRestore.effort) restorePatch.effort = currentEffort;
+    const before = currentEffort || String(session?.currentEffort ?? session?.effort ?? "");
     effortApplied = Boolean(await driver.setEffort(session, picks.effort));
+    if (effortApplied && agentDir && sessionId && before && before !== picks.effort && !existingRestore.effort) restorePatch.effort = before;
   }
   if (agentDir && sessionId && Object.keys(restorePatch).length) {
     await setModelRestore(agentDir, sessionId, restorePatch).catch(() => {});
   }
   return { modelApplied, effortApplied };
+}
+
+async function sessionModel(driver, session) {
+  const known = session?.currentModelId ?? session?.currentModel ?? session?.model ?? session?.options?.model;
+  if (known) return String(known);
+  try { return String((await driver?.currentModel?.(session)) ?? ""); } catch { return ""; }
 }

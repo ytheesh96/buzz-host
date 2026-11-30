@@ -1,3 +1,7 @@
+// Bound on remembered steer-delivered ids per scope (each entry is dropped when
+// its queued copy flushes; the cap only stops pathological growth).
+export const MAX_DELIVERED_IDS = 1_000;
+
 export class EventQueue {
   constructor({ batchWindowMs = 250, maxConcurrent = 4, onError = console.error } = {}) {
     this.batchWindowMs = batchWindowMs;
@@ -11,16 +15,16 @@ export class EventQueue {
   state(key) {
     let state = this.scopes.get(key);
     if (!state) {
-      state = { pending: [], active: null, cancelled: [], cancelReason: "", delivered: new Set(), timer: null, wakePending: [], lastUsed: 0 };
+      state = { pending: [], active: null, cancelled: [], cancelReason: "", delivered: new Set(), pendingFresh: false, timer: null, wakePending: [], lastUsed: 0 };
       this.scopes.set(key, state);
     }
     return state;
   }
 
-  async enqueue(key, event, { handler, route = "", steer = true, wake = false } = {}) {
+  async enqueue(key, event, { handler, route = "", steer = true, wake = false, scope = null, fresh = false } = {}) {
     const state = this.state(key);
     if (handler) this.handlers.set(key, handler);
-    const item = { event, route, wake };
+    const item = { event, route, wake, fresh: fresh === true || scope?.fresh === true };
     if (state.active) {
       if (!state.active.wake && !wake && steer && state.active.steerable && state.active.route === route) {
         const steerFn = typeof state.active.steer === "function"
@@ -32,7 +36,8 @@ export class EventQueue {
           try {
             const delivered = await steerFn(event, { turnId: state.active.turnId });
             if (delivered) {
-              state.delivered.add(event.id);
+              this.rememberDelivered(state, event.id);
+              if (item.fresh) state.pendingFresh = true;
               return "steered";
             }
           } catch (error) {
@@ -80,8 +85,12 @@ export class EventQueue {
     state.timer = null;
     const first = state.pending[0];
     const all = state.pending.splice(0);
+    // Any batched (or steer-absorbed) message that asked for a fresh session
+    // keeps that request for the batch that actually runs.
+    const fresh = state.pendingFresh || all.some((item) => item.fresh === true);
     const events = all.map((item) => item.event).filter((event) => !state.delivered.delete(event.id));
     if (!events.length) {
+      state.pendingFresh = fresh;
       state.lastUsed = Date.now();
       if (state.pending.length) this.schedule(key);
       return null;
@@ -89,7 +98,8 @@ export class EventQueue {
     const cancelledEvents = state.cancelled.splice(0);
     const cancelReason = cancelledEvents.length ? (state.cancelReason || "steer") : "";
     state.cancelReason = "";
-    const batch = { events, cancelledEvents, ...(cancelReason ? { cancelReason } : {}), scopeKey: key, wake: first.wake };
+    state.pendingFresh = false;
+    const batch = { events, cancelledEvents, ...(cancelReason ? { cancelReason } : {}), ...(fresh ? { fresh: true } : {}), scopeKey: key, wake: first.wake };
     const active = {
       route: first.route,
       wake: first.wake,
@@ -105,6 +115,7 @@ export class EventQueue {
     try {
       return await handler(batch, active);
     } catch (error) {
+      if (fresh) state.pendingFresh = true;
       state.cancelled.push(...batch.events);
       state.cancelReason = "interrupt";
       throw error;
@@ -126,6 +137,9 @@ export class EventQueue {
     const state = this.state(key);
     const wakeEvent = { id: `wake-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`, content: prompt, kind: "wake" };
     const savedPending = state.pending.splice(0);
+    // A wake never inherits (or consumes) a message's fresh-session request.
+    const savedFresh = state.pendingFresh;
+    state.pendingFresh = false;
     state.pending.push({ event: wakeEvent, route: "wake", wake: true });
     const wrapped = async (batch, active) => {
       try {
@@ -137,6 +151,7 @@ export class EventQueue {
         throw error;
       } finally {
         if (savedPending.length) state.pending.unshift(...savedPending);
+        state.pendingFresh = state.pendingFresh || savedFresh;
       }
     };
     wrapped.capabilities = { steer: false };
@@ -155,8 +170,15 @@ export class EventQueue {
     });
   }
 
+  rememberDelivered(state, eventId) {
+    state.delivered.add(eventId);
+    while (state.delivered.size > MAX_DELIVERED_IDS) {
+      state.delivered.delete(state.delivered.values().next().value);
+    }
+  }
+
   markSteerDelivered(key, eventId) {
-    this.state(key).delivered.add(eventId);
+    this.rememberDelivered(this.state(key), eventId);
   }
 
   requeueCancelled(key, events, reason = "steer") {

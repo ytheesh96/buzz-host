@@ -11,7 +11,7 @@ import {
   semanticSection,
   semanticSectionWithAttributes,
 } from "./prompt/framing.mjs";
-import { bech32Npub, formatEventBlock, formatPrompt } from "./prompt/format.mjs";
+import { bech32Npub, formatEventBlock, formatPrompt, formatSteerMessage, formatTimestamp } from "./prompt/format.mjs";
 import {
   NO_SCHEDULER_OFF,
   NO_SCHEDULER_ON,
@@ -74,10 +74,10 @@ test("golden prompt: top-level channel mention preserves exact Appendix A field 
     `Channel: Engineering (#${CHANNEL})`,
     `Kind: 9`,
     `From: Vaitheesh (npub: ${npubOwner}, hex: ${OWNER})`,
-    `Time: 2023-11-14T22:13:20Z`,
+    `Time: 2023-11-14T22:13:20+00:00`,
     `Content: Ship PR 3a`,
     `Tags: [["h","${CHANNEL}"],["p","${AGENT}"]]`,
-    `Parsed: mentions=[@${npubAgent}]`,
+    `Parsed: mentions=[${npubAgent} (${AGENT})]`,
   ].join("\n");
 
   assert.equal(formatEventBlock(makeEvent(), { id: CHANNEL, name: "Engineering" }), expectedEventBlock);
@@ -86,6 +86,26 @@ test("golden prompt: top-level channel mention preserves exact Appendix A field 
   assert.match(prompt, /--reply-to 1{64}/);
   assert.ok(prompt.includes("<base>\nBase instructions\n</base>"));
   assert.ok(prompt.includes("<agent-instructions>\nAgent instructions\n</agent-instructions>"));
+});
+
+test("golden prompt: buzz-acp parity for timestamps, named mentions, @mention tag, and steer framing", () => {
+  assert.equal(formatTimestamp(1_700_000_000), "2023-11-14T22:13:20+00:00");
+  const mention = makeEvent({ promptTag: "@mention", mentionNames: { [AGENT]: "Giraffe" } });
+  const prompt = formatPrompt({
+    events: [mention],
+    scope: { kind: "thread", channelId: CHANNEL, root: EV1, key: `${CHANNEL}_${EV1}` },
+    channel: { id: CHANNEL, name: "Engineering" },
+  });
+  assert.ok(prompt.includes('<buzz-event type="@mention">\nEvent ID: '));
+  assert.ok(prompt.includes(`Parsed: mentions=[Giraffe (${AGENT})]`));
+  assert.ok(!prompt.includes("Z\nContent:"), "no Z-suffixed timestamps");
+
+  const steer = formatSteerMessage(makeEvent({ id: EV3, content: "also check CI", promptTag: "@mention" }), { id: CHANNEL, name: "Engineering" });
+  assert.ok(steer.startsWith('<buzz-event type="@mention">\n'));
+  assert.ok(steer.includes(`Event ID: ${EV3}`));
+  assert.ok(steer.includes(`From: Vaitheesh (npub: ${bech32Npub(OWNER)}, hex: ${OWNER})`));
+  assert.ok(steer.includes("Content: also check CI"));
+  assert.ok(steer.endsWith("</buzz-event>"));
 });
 
 test("golden prompt: thread reply, thread context, and firstTurn=false omits base/system", () => {

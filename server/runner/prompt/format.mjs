@@ -40,12 +40,17 @@ function bech32Npub(hex) {
   return `${hrp}1${[...words, ...checksum].map((v) => BECH32[v]).join("")}`;
 }
 
+/** buzz-acp renders RFC 3339 with an explicit `+00:00` offset, not `Z`. */
+export function formatTimestamp(createdAt) {
+  return new Date(Number(createdAt ?? 0) * 1000).toISOString().replace(/\.\d{3}Z$/, "+00:00");
+}
+
 function eventBlock(event, channel, promptTag = "message") {
   const pubkey = String(event.pubkey ?? "");
   const npub = bech32Npub(pubkey);
   const channelId = channel?.id ?? event.tags?.find((tag) => tag?.[0] === "h")?.[1] ?? "unknown";
   const channelDisplay = channel?.name ? `${channel.name} (#${channelId})` : channelId;
-  const timestamp = new Date(Number(event.created_at ?? 0) * 1000).toISOString().replace(".000Z", "Z");
+  const timestamp = formatTimestamp(event.created_at);
   const tags = JSON.stringify(event.tags ?? []);
   const lines = [
     `Event ID: ${event.id ?? ""}`,
@@ -69,8 +74,9 @@ function eventBlock(event, channel, promptTag = "message") {
   const mentions = (event.tags ?? [])
     .filter((tag) => tag?.[0] === "p" && HEX64.test(tag?.[1] ?? ""))
     .map((tag) => {
-      const label = event.mentionNames?.[tag[1].toLowerCase()];
-      return label ? `@${label}` : `@${bech32Npub(tag[1])}`;
+      const hex = tag[1].toLowerCase();
+      const label = event.mentionNames?.[hex];
+      return `${label || bech32Npub(hex)} (${hex})`;
     });
   const parsed = [];
   if (parent && parent.toLowerCase() !== root) parsed.push(`parent=${parent}`);
@@ -169,6 +175,12 @@ export function formatPrompt(batch = {}, ctx = {}) {
 
 export function formatEventBlock(event, channel, promptTag) {
   return eventBlock(event, channel, promptTag).text;
+}
+
+/** A message steered into a running turn gets the same sender/event framing as a turn's event. */
+export function formatSteerMessage(event, channel) {
+  const formatted = eventBlock(event, channel, event?.promptTag ?? "message");
+  return semanticSectionWithAttributes("buzz-event", { type: formatted.promptTag }, formatted.text);
 }
 
 export { bech32Npub };

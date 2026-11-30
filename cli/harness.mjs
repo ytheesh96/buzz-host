@@ -5,6 +5,7 @@
 import { randomBytes } from "node:crypto";
 import path from "node:path";
 import { parseArgs, printJson, UsageError } from "./host.mjs";
+import { assertNativeDriver, nativeDriverMode } from "../server/runner/drivers/registry.mjs";
 
 const VALID_HARNESSES = new Set(["acp", "native"]);
 
@@ -36,7 +37,7 @@ async function writePrivateAtomic(fs, filePath, content) {
   await fs.rename(tmp, filePath);
 }
 
-async function syncRuntimeEnvHarness(fs, agentDir, harness, runtime) {
+async function syncRuntimeEnvHarness(fs, agentDir, harness, runtime, driverMode = "") {
   const envFile = path.join(agentDir, "runtime.env");
   let existing;
   try {
@@ -47,10 +48,11 @@ async function syncRuntimeEnvHarness(fs, agentDir, harness, runtime) {
   }
   const lines = existing
     .split("\n")
-    .filter((line) => line && !line.startsWith("export BUZZ_HOST_HARNESS=") && !line.startsWith("export BUZZ_HOST_RUNTIME="));
+    .filter((line) => line && !line.startsWith("export BUZZ_HOST_HARNESS=") && !line.startsWith("export BUZZ_HOST_RUNTIME=") && !line.startsWith("export BUZZ_RUNNER_DRIVER="));
   if (harness === "native") {
     lines.push("export BUZZ_HOST_HARNESS='native'");
     if (runtime) lines.push(`export BUZZ_HOST_RUNTIME='${String(runtime).replaceAll("'", `'\\''`)}'`);
+    if (driverMode === "mock") lines.push("export BUZZ_RUNNER_DRIVER='mock'");
   }
   await writePrivateAtomic(fs, envFile, `${lines.join("\n")}\n`);
 }
@@ -105,9 +107,11 @@ export async function runHarness(argv, host, io) {
     const metaPath = path.join(agentDir, "meta.json");
     const meta = JSON.parse(await host.fs.readFile(metaPath, "utf8"));
     const previous = meta.harness === "native" ? "native" : "acp";
+    const env = host.env ?? process.env;
+    if (harness === "native" && previous !== "native") assertNativeDriver(meta.runtime, env, UsageError);
     const next = { ...meta, harness };
     await writePrivateAtomic(host.fs, metaPath, `${JSON.stringify(next, null, 2)}\n`);
-    await syncRuntimeEnvHarness(host.fs, agentDir, harness, meta.runtime);
+    await syncRuntimeEnvHarness(host.fs, agentDir, harness, meta.runtime, nativeDriverMode(env));
     let restarted = false;
     if (meta.activated === true && !opts["no-restart"] && harness !== previous) {
       await host.services.restart(agent.pubkey);

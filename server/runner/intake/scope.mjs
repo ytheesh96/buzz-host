@@ -23,12 +23,11 @@ export function scopeKey(scope) {
   return scope?.kind === "thread" ? `${scope.channelId}_${scope.root}` : scope?.channelId ?? "";
 }
 
-/** Resolve per-chat session scope and atomically consume a fresh-session marker. */
+/** Resolve per-chat session scope without consuming turn-start state. */
 export async function scopeFor(event, {
   sessionPolicy = "thread",
   channelInfo = {},
   channelId,
-  freshDir = "",
 } = {}) {
   channelId = channelId ?? eventChannelId(event) ?? channelInfo.id ?? "";
   if (!UUID.test(channelId)) throw new Error("invalid conversation");
@@ -44,16 +43,19 @@ export async function scopeFor(event, {
     key: kind === "thread" ? `${channelId}_${root}` : channelId,
     replyTo: threadRoot(event) || (kind === "thread" ? root : ""),
   };
-  if (freshDir) {
-    const marker = path.join(freshDir, scope.key);
-    try {
-      await fs.unlink(marker);
-      scope.fresh = true;
-    } catch (error) {
-      if (error?.code !== "ENOENT") throw error;
-    }
-  }
   return scope;
+}
+
+/** Atomically consume a fresh-session marker when a turn is ready to start. */
+export async function consumeFreshMarker(scope, freshDir = "") {
+  if (!freshDir || !scope?.key) return false;
+  try {
+    await fs.unlink(path.join(freshDir, scope.key));
+    return true;
+  } catch (error) {
+    if (error?.code === "ENOENT") return false;
+    throw error;
+  }
 }
 
 export function recordChannelLabels(channelId, tags) {

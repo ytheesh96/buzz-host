@@ -7,13 +7,15 @@ import { loadConfig } from "./config.mjs";
 import { loadIdentity } from "./identity.mjs";
 import { RelayClient } from "./relay/client.mjs";
 import { ChannelDirectory } from "./relay/channels.mjs";
-import { classify } from "./intake/admission.mjs";
+import { classify, KIND_EDIT } from "./intake/admission.mjs";
 import { scopeFor, threadRoot } from "./intake/scope.mjs";
 import { EventQueue } from "./intake/queue.mjs";
-import { formatPrompt } from "./prompt/format.mjs";
+import { formatPrompt, formatSteerMessage, formatTimestamp, bech32Npub } from "./prompt/format.mjs";
+import { createMockDriver } from "./drivers/mock/driver.mjs";
+import { nativeDriverMode } from "./drivers/registry.mjs";
 import { createTurnNotes } from "./prompt/notes.mjs";
 import { SessionPool } from "./session/pool.mjs";
-import { createActivityPublisher } from "./activity/frames.mjs";
+import { createActivityPublisher, observerControlFilter } from "./activity/frames.mjs";
 import { createUsagePublisher } from "./activity/usage.mjs";
 import { serveControl } from "./session/control.mjs";
 import { WakeScanner } from "./session/wake.mjs";
@@ -23,6 +25,22 @@ import { readChatSettings, takeHandoff } from "./session/chat-settings.mjs";
 
 const runFile = promisify(execFile);
 const MCP_SECRET_ENV = new Set(["BUZZ_PRIVATE_KEY"]);
+/** sysexits EX_CONFIG: buzz-agent@.service's RestartPreventExitStatus. Fatal config/identity errors only. */
+export const EXIT_CONFIG = 78;
+/** Any other startup failure (relay outage, auth hiccup): systemd restarts it. */
+export const EXIT_TRANSIENT = 1;
+const CONTEXT_QUERY_TIMEOUT_MS = 5_000;
+
+/** Map a pool turn result to a wake result outcome (ok | cancelled | timeout | error). */
+export function wakeOutcome(result = {}) {
+  const stop = result.stopReason;
+  if (stop === "end_turn") return { outcome: "ok", detail: result.error };
+  if (stop === "cancelled") return { outcome: "cancelled", detail: result.error };
+  if (stop === "timeout" || /timed? ?out/i.test(String(result.error ?? ""))) return { outcome: "timeout", detail: result.error };
+  // max_tokens / refusal / unknown finished without a usable answer: report the real stop reason.
+  const detail = result.error ?? (stop && stop !== "error" ? `turn stopped: ${stop}` : "turn error");
+  return { outcome: "error", detail };
+}
 
 function attentionSocketPath(env = process.env) {
   const base = env.XDG_RUNTIME_DIR || `/run/user/${process.getuid?.() ?? 0}`;
@@ -72,10 +90,52 @@ export function scrubMcpEnv(envList = []) {
   return (envList ?? []).filter((entry) => !MCP_SECRET_ENV.has(String(entry?.name ?? "")));
 }
 
-function defaultDriverFactory(config) {
+function defaultDriverFactory(config, env) {
+  if (nativeDriverMode(env) === "mock") {
+    const driver = createMockDriver({ id: "mock" });
+    return async () => driver;
+  }
   return async () => {
     const runtime = config.runtime || "unknown";
     throw new Error(`The native ${runtime} driver is not included in PR 3a; use a mock driver in tests or wait for the runtime driver PR.`);
+  };
+}
+
+function displayName(event) {
+  return event?.name || bech32Npub(String(event?.pubkey ?? ""));
+}
+
+/** Best-effort recent history for a brand-new session (thread replies and DM/Solo conversations). */
+async function fetchConversationContext({ relay, scope, events, limit }) {
+  if (typeof relay?.query !== "function" || !scope?.channelId) return null;
+  const last = events?.at(-1);
+  const root = last ? threadRoot(last) : "";
+  const batchIds = new Set((events ?? []).map((event) => event.id));
+  let records;
+  let type;
+  if (root) {
+    type = "thread";
+    const [rootEvents, replies] = await Promise.all([
+      relay.query({ ids: [root], limit: 1 }, CONTEXT_QUERY_TIMEOUT_MS),
+      relay.query({ kinds: [9, KIND_EDIT], "#h": [scope.channelId], "#e": [root], limit: limit + 1 }, CONTEXT_QUERY_TIMEOUT_MS),
+    ]);
+    records = [...rootEvents, ...replies];
+  } else if (scope.kind === "channel" && last) {
+    type = "conversation";
+    records = await relay.query({ kinds: [9], "#h": [scope.channelId], until: Number(last.created_at ?? 0), limit: limit + 1 }, CONTEXT_QUERY_TIMEOUT_MS);
+  } else {
+    return null;
+  }
+  const unique = [...new Map(records.filter((event) => event?.id && !batchIds.has(event.id) && event.kind !== KIND_EDIT).map((event) => [event.id, event])).values()]
+    .sort((a, b) => Number(a.created_at ?? 0) - Number(b.created_at ?? 0));
+  if (!unique.length) return null;
+  const included = unique.slice(-limit);
+  return {
+    type,
+    included: included.length,
+    total: unique.length,
+    truncated: unique.length > included.length,
+    text: included.map((event) => `[${formatTimestamp(event.created_at)}] ${displayName(event)} (hex: ${event.pubkey}, event: ${event.id}): ${String(event.content ?? "")}`).join("\n"),
   };
 }
 
@@ -93,7 +153,7 @@ export async function createRunner(options = {}) {
     replayFloor: config.replayFloor,
     noPresence: config.noPresence,
     log: options.log ?? console,
-    onEvent: async (event, subscription) => channelDirectory?.handleEvent(event, subscription),
+    onEvent: async (event, subscription) => routeRelayEvent(event, subscription),
   });
   const handlers = new EventQueue({
     batchWindowMs: options.batchWindowMs ?? config.batchWindowMs,
@@ -107,6 +167,7 @@ export async function createRunner(options = {}) {
     ownerPubkey: identity.ownerPubkey,
     relay,
     enabled: config.observerEnabled,
+    log: options.log ?? console,
   });
   const usagePublisher = options.usagePublisher ?? createUsagePublisher({
     privateKey: identity.privateKey,
@@ -129,7 +190,8 @@ export async function createRunner(options = {}) {
     agentDir: config.agentDir,
     agentPubkey: identity.agentPubkey,
     ownerPubkey: identity.ownerPubkey,
-    driverFactory: options.driverFactory ?? defaultDriverFactory(config),
+    driverFactory: options.driverFactory ?? defaultDriverFactory(config, env),
+    freshDir: config.freshDir,
     activity,
     usagePublisher,
     relay,
@@ -149,7 +211,15 @@ export async function createRunner(options = {}) {
     }),
     promptBuilder: async (batch, { scope, sessionId, firstTurn, options: turnOptions }) => {
       const injected = await notes({ scope, sessionId, key: scope.key });
-      return formatPrompt({ ...batch, scope, channel: batch.channelInfo ?? batch.channel, wake: batch.wake }, {
+      let conversationContext = batch.conversationContext;
+      if (!conversationContext && firstTurn && batch.events?.length) {
+        try {
+          conversationContext = await (options.conversationContext ?? fetchConversationContext)({ relay, scope, events: batch.events, limit: config.contextMessageLimit, batch });
+        } catch (error) {
+          (options.log ?? console).warn?.(`conversation context: ${error.message}`);
+        }
+      }
+      return formatPrompt({ ...batch, ...(conversationContext ? { conversationContext } : {}), scope, channel: batch.channelInfo ?? batch.channel, wake: batch.wake }, {
         channel: batch.channelInfo ?? batch.channel,
         notes: injected,
         firstTurn,
@@ -169,7 +239,15 @@ export async function createRunner(options = {}) {
     log: options.log ?? console,
     onMessage: async (event, eventContext) => handleEvent(event, eventContext),
   });
-  if (relay && !options.relayClient) relay.onEvent = async (event, subscription) => channelDirectory.handleEvent(event, subscription);
+  async function routeRelayEvent(event, subscription = {}) {
+    if (subscription.type === "observer-control") {
+      const outcome = await activity.handleControl?.(event, { cancel: async (key) => pool.cancel(key) });
+      if (outcome && !outcome.handled && outcome.reason !== "not-control") (options.log ?? console).warn?.(`observer control ignored: ${outcome.reason}`);
+      return outcome;
+    }
+    return channelDirectory.handleEvent(event, subscription);
+  }
+  if (relay && !options.relayClient) relay.onEvent = routeRelayEvent;
 
   const wakeScanner = options.wakes === false || !config.wakeDir ? null : new WakeScanner({
     wakeDir: config.wakeDir,
@@ -179,16 +257,17 @@ export async function createRunner(options = {}) {
         ? { kind: request.root ? "thread" : "channel", channelId: request.channel, root: request.root, key: metadata.scope }
         : { kind: "heartbeat", key: `wake-${metadata.id}` };
       const execute = async () => {
-        const result = await pool.runTurn(
-          scope,
-          { events: [], wake: request, wakePrompt: request.prompt, scope, channelInfo: request.channel ? channelDirectory.channelInfo(request.channel) : {} },
-          { wake: true, turnId: metadata.id, fresh: !request.channel },
-        );
-        return {
-          turnId: result.turnId,
-          outcome: result.stopReason === "end_turn" ? "ok" : result.stopReason === "cancelled" ? "cancelled" : result.stopReason === "error" ? "error" : "timeout",
-          detail: result.error,
-        };
+        try {
+          const result = await pool.runTurn(
+            scope,
+            { events: [], wake: request, wakePrompt: request.prompt, scope, channelInfo: request.channel ? channelDirectory.channelInfo(request.channel) : {} },
+            { wake: true, turnId: metadata.id, fresh: !request.channel },
+          );
+          return { turnId: result.turnId, ...wakeOutcome(result) };
+        } finally {
+          // Heartbeat wakes get a one-off `wake-<id>` session: drop it once done.
+          if (!request.channel) await pool.release?.(scope.key).catch?.(() => {});
+        }
       };
       if (request.channel) {
         return handlers.beginWake(scope.key, request.prompt, () => execute());
@@ -201,7 +280,7 @@ export async function createRunner(options = {}) {
     const channelId = eventContext.channelId || event.tags?.find((tag) => tag?.[0] === "h")?.[1] || eventContext.channelInfo?.id;
     if (!channelId) return { type: "ignore", reason: "missing-channel" };
     const channelInfo = eventContext.channelInfo ?? channelDirectory.channelInfo(channelId) ?? {};
-    const scope = await scopeFor(event, { sessionPolicy: config.sessionPolicy, channelInfo, channelId, freshDir: config.freshDir });
+    const scope = await scopeFor(event, { sessionPolicy: config.sessionPolicy, channelInfo, channelId });
     const qState = handlers.scopes.get(scope.key);
     const wakeInFlight = Boolean(qState?.active?.wake || wakeScanner?.isWakeScope(scope.key));
     const decision = classify(event, {
@@ -218,6 +297,12 @@ export async function createRunner(options = {}) {
       steerable: qState?.active?.steerable ?? true,
     });
     if (!["answer", "steer", "wait"].includes(decision.type)) return decision;
+    const editOf = event.kind === KIND_EDIT ? event.tags?.find((tag) => tag?.[0] === "e" && /^[0-9a-f]{64}$/i.test(tag?.[1] ?? ""))?.[1] : undefined;
+    const promptEvent = {
+      ...event,
+      promptTag: decision.directMention ? "@mention" : "message",
+      ...(editOf ? { editOf } : {}),
+    };
     const topLevel = !threadRoot(event);
     const settingsKey = topLevel ? channelId : scope.key;
     const command = commandOf(event, { ownerPubkey: identity.ownerPubkey, agentPubkey: identity.agentPubkey, agentName: options.agentName });
@@ -263,11 +348,11 @@ export async function createRunner(options = {}) {
     batchHandler.steer = async (ev, ctx) => {
       const st = pool.scopes.get(scope.key);
       if (!st?.driver?.steer || !st?.session) return false;
-      return st.driver.steer(st.session, ev.content ?? "", ctx);
+      return st.driver.steer(st.session, formatSteerMessage(ev, channelInfo), ctx);
     };
     const isDm = channelInfo.type === "dm" || channelInfo.channel_type === "dm";
     const route = isDm ? (threadRoot(event) || "conversation") : (threadRoot(event) || event.id);
-    const queued = await handlers.enqueue(scope.key, event, { handler: batchHandler, route, steer: decision.type === "steer" });
+    const queued = await handlers.enqueue(scope.key, promptEvent, { handler: batchHandler, route, steer: decision.type === "steer", scope });
     return { ...decision, queue: queued, scope };
   }
 
@@ -275,6 +360,7 @@ export async function createRunner(options = {}) {
     ? null
     : await serveControl({ pool, controlDir: config.controlDir, sockPath: config.controlSock, freshDir: config.freshDir, drivers: options.driverInfo ?? {}, build: options.build ?? "native" });
 
+  const observerSubIds = [];
   return {
     config,
     identity,
@@ -295,12 +381,17 @@ export async function createRunner(options = {}) {
         } catch (error) { (options.log ?? console).warn?.(`channel memberships unavailable: ${error.message}`); }
       }
       await channelDirectory.start({ channelIds: [...new Set(channels)], replayFloor: config.replayFloor });
+      if (config.observerEnabled && identity.ownerPubkey && typeof activity.handleControl === "function") {
+        const id = relay.subscribeObserverControl?.(observerControlFilter({ agentPubkey: identity.agentPubkey, ownerPubkey: identity.ownerPubkey }));
+        if (id) observerSubIds.push(id);
+      }
       relay.startPresence?.();
       wakeScanner?.start();
       return this;
     },
     async stop() {
       await wakeScanner?.stop();
+      for (const id of observerSubIds.splice(0)) relay.closeSubscription?.(id);
       await channelDirectory.stop();
       await control?.close();
       await pool.close();
@@ -309,22 +400,49 @@ export async function createRunner(options = {}) {
   };
 }
 
-export async function main(argv = process.argv.slice(2)) {
-  const config = loadConfig(process.env);
-  const identity = loadIdentity(config);
-  if (argv[0] && argv[0] !== identity.agentPubkey) throw new Error("runner pubkey argument does not match BUZZ_HOST_AGENT");
-  const runner = await createRunner({ config, identity });
-  const stop = async () => { await runner.stop(); process.exitCode = 0; };
-  process.once("SIGTERM", stop);
-  process.once("SIGINT", stop);
-  await runner.start();
-  console.log(`native runner core started for ${identity.agentPubkey.slice(0, 8)} (PR 3a core; driver not bundled)`);
+function withExitCode(error, exitCode) {
+  const wrapped = error instanceof Error ? error : new Error(String(error));
+  wrapped.exitCode = exitCode;
+  return wrapped;
+}
+
+/**
+ * Start the runner. Rejections carry `exitCode`: EXIT_CONFIG (78, systemd
+ * stops restarting) only for unusable config/identity; anything else (relay
+ * down, auth hiccup, socket error) is EXIT_TRANSIENT after every opened
+ * resource is closed, so the process exits instead of hanging and systemd
+ * restarts it.
+ */
+export async function main(argv = process.argv.slice(2), { env = process.env, runnerOptions = {}, log = console, signals = true } = {}) {
+  let config;
+  let identity;
+  try {
+    config = loadConfig(env);
+    identity = loadIdentity(config);
+    if (argv[0] && argv[0] !== identity.agentPubkey) throw new Error("runner pubkey argument does not match BUZZ_HOST_AGENT");
+  } catch (error) {
+    throw withExitCode(error, EXIT_CONFIG);
+  }
+  let runner;
+  try {
+    runner = await createRunner({ env, config, identity, log, ...runnerOptions });
+    await runner.start();
+  } catch (error) {
+    await runner?.stop().catch((stopError) => log.warn?.(`native runner: cleanup after failed start: ${stopError.message}`));
+    throw withExitCode(error, EXIT_TRANSIENT);
+  }
+  if (signals) {
+    const stop = async () => { await runner.stop().catch(() => {}); process.exitCode = 0; };
+    process.once("SIGTERM", stop);
+    process.once("SIGINT", stop);
+  }
+  log.log?.(`native runner core started for ${identity.agentPubkey.slice(0, 8)} (PR 3a core; driver not bundled)`);
   return runner;
 }
 
 if (import.meta.url === `file://${process.argv[1]}`) {
   main().catch((error) => {
     console.error(`native runner: ${error.message}`);
-    process.exitCode = 78;
+    process.exitCode = Number.isInteger(error?.exitCode) ? error.exitCode : EXIT_TRANSIENT;
   });
 }

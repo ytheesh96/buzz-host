@@ -1,12 +1,16 @@
 import { randomUUID } from "node:crypto";
 import { signEvent } from "../../attention-relay.mjs";
+import { MENTION_KINDS } from "../intake/admission.mjs";
 
 const RECONNECT_MIN_MS = 1_000;
 const RECONNECT_MAX_MS = 60_000;
 const AUTH_WAIT_MS = 5_000;
 const PRESENCE_INTERVAL_MS = 60_000;
 const GENERATION_SIZE = 2_000;
-const CHAT_KINDS = [1, 7, 9];
+// Same kinds buzz-acp subscribes to by default; never reactions (kind:7).
+const CHAT_KINDS = [...MENTION_KINDS];
+/** Clock-skew slack when resuming a subscription from its newest seen event. */
+const RESUME_SLACK_SECS = 5;
 
 function messageText(data) {
   if (typeof data === "string") return data;
@@ -114,6 +118,7 @@ export class RelayClient {
         }
         if (type === "EVENT") {
           const sub = this.subscriptions.get(id);
+          if (sub) this.noteSeen(sub, payload);
           if (sub && this.isNewEvent(payload?.id)) Promise.resolve(this.onEvent(payload, sub)).catch((error) => this.log.warn?.(`relay event handler: ${error.message}`));
         }
       });
@@ -156,6 +161,27 @@ export class RelayClient {
     return true;
   }
 
+  /** Track the newest created_at per subscription so a reconnect resumes there, not at the original since. */
+  noteSeen(sub, event) {
+    const createdAt = Number(event?.created_at);
+    if (Number.isSafeInteger(createdAt) && createdAt > (sub.maxSeen ?? 0)) sub.maxSeen = createdAt;
+  }
+
+  /** Filter to send for `sub` on (re)connect: since advanced to max(orig, newest seen - slack). */
+  resumeFilter(sub) {
+    if (sub.filter.since === undefined || !sub.maxSeen) return sub.filter;
+    const since = Math.max(sub.origSince ?? sub.filter.since, sub.maxSeen - RESUME_SLACK_SECS);
+    sub.filter = { ...sub.filter, since };
+    return sub.filter;
+  }
+
+  addSubscription(id, entry) {
+    const sub = { ...entry, origSince: entry.filter.since, maxSeen: 0 };
+    this.subscriptions.set(id, sub);
+    if (this.ready) this.send(["REQ", id, sub.filter]);
+    return id;
+  }
+
   send(frame) {
     if (!this.ws || !this.ready) throw new Error("relay is not connected");
     this.ws.send(JSON.stringify(frame));
@@ -165,38 +191,35 @@ export class RelayClient {
     const id = `ch-${channelId.slice(0, 8)}-${randomUUID().slice(0, 8)}`;
     const start = since ?? Math.max(this.replayFloor || 0, Math.floor(Date.now() / 1000) - 5);
     const filter = { kinds: CHAT_KINDS, "#h": [channelId], since: start };
-    this.subscriptions.set(id, { channelId, filter });
-    if (this.ready) this.send(["REQ", id, filter]);
-    return id;
+    return this.addSubscription(id, { channelId, filter });
   }
 
   subscribeDirectMessages(since = undefined) {
     const id = `dm-${randomUUID().slice(0, 8)}`;
     const filter = { kinds: CHAT_KINDS, "#p": [this.pubkey], since: since ?? Math.max(this.replayFloor || 0, Math.floor(Date.now() / 1000) - 5) };
-    this.subscriptions.set(id, { channelId: "", type: "dm", filter });
-    if (this.ready) this.send(["REQ", id, filter]);
-    return id;
+    return this.addSubscription(id, { channelId: "", type: "dm", filter });
   }
 
   subscribeChannelMetadata(channelIds = []) {
     const id = `meta-${randomUUID().slice(0, 8)}`;
     const filter = channelIds.length ? { kinds: [39000], "#d": [...channelIds] } : { kinds: [39000] };
-    this.subscriptions.set(id, { channelId: "", type: "meta", filter });
-    if (this.ready) this.send(["REQ", id, filter]);
-    return id;
+    return this.addSubscription(id, { channelId: "", type: "meta", filter });
   }
 
   subscribeMemberships(since = undefined) {
     const id = `mem-${randomUUID().slice(0, 8)}`;
     const filter = { kinds: [39002], "#p": [this.pubkey], ...(since ? { since } : {}) };
-    this.subscriptions.set(id, { channelId: "", type: "membership", filter });
-    if (this.ready) this.send(["REQ", id, filter]);
-    return id;
+    return this.addSubscription(id, { channelId: "", type: "membership", filter });
+  }
+
+  /** Owner -> agent kind:24200 observer control frames. */
+  subscribeObserverControl(filter) {
+    return this.addSubscription(`obs-${randomUUID().slice(0, 8)}`, { channelId: "", type: "observer-control", filter });
   }
 
   replaySubscriptions() {
     if (!this.ready) return;
-    for (const [id, sub] of this.subscriptions) this.send(["REQ", id, sub.filter]);
+    for (const [id, sub] of this.subscriptions) this.send(["REQ", id, this.resumeFilter(sub)]);
   }
 
   closeSubscription(id) {

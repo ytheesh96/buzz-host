@@ -6,6 +6,8 @@ import { isValidConversation } from "../intake/scope.mjs";
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const ROOT_RE = /^[0-9a-f]{64}$/i;
 const COMPACT_TIMEOUT_MS = 900_000;
+/** A control request line may not exceed this; the connection is dropped instead of buffering forever. */
+export const MAX_CONTROL_LINE_BYTES = 1024 * 1024;
 
 function replyLine(socket, value) {
   try { socket.write(`${JSON.stringify(value)}\n`); } catch {}
@@ -74,6 +76,13 @@ export async function serveControl({ pool, controlDir = process.env.BUZZ_HOST_CO
       let buffer = "";
       socket.on("data", (chunk) => {
         buffer += chunk;
+        if (!buffer.includes("\n") && Buffer.byteLength(buffer, "utf8") > MAX_CONTROL_LINE_BYTES) {
+          buffer = "";
+          replyLine(socket, { error: "request too large" });
+          socket.end();
+          socket.destroySoon?.();
+          return;
+        }
         while (buffer.includes("\n")) {
           const lineEnd = buffer.indexOf("\n");
           const line = buffer.slice(0, lineEnd);
@@ -101,4 +110,4 @@ export async function serveControl({ pool, controlDir = process.env.BUZZ_HOST_CO
   };
 }
 
-export const CONTROL_LIMITS = Object.freeze({ compactTimeoutMs: COMPACT_TIMEOUT_MS });
+export const CONTROL_LIMITS = Object.freeze({ compactTimeoutMs: COMPACT_TIMEOUT_MS, maxLineBytes: MAX_CONTROL_LINE_BYTES });
