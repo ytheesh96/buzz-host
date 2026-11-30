@@ -21,7 +21,11 @@ import { fileURLToPath } from "node:url";
 import { signEvent } from "./attention-relay.mjs";
 import { proxyControl } from "./control.mjs";
 import { buildDelegateAuthEvent } from "./delegate-executor.mjs";
-import { updateJsonLocked } from "./file-lock.mjs";
+import {
+  pruneExpiredChatSettingsInPlace,
+  readChatSettings,
+  updateChatSettings,
+} from "./runner/session/chat-settings.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 
@@ -1019,7 +1023,7 @@ export function createOrchestrator({
     if (soloByChannel.has(channelId) || soloByChannel.has(key)) {
       throw new Error("Workers inside a delegated Solo chat cannot delegate further (MAX_DEPTH = 1).");
     }
-    const chatSettings = await readJson(chatSettingsFile(pubkey), {});
+    const chatSettings = await readChatSettings(chatSettingsFile(pubkey));
     if (chatSettings?.[channelId]?.noOrchestrate === true || chatSettings?.[key]?.noOrchestrate === true) {
       throw new Error("Workers inside a delegated Solo chat cannot delegate further (MAX_DEPTH = 1).");
     }
@@ -1166,12 +1170,8 @@ export function createOrchestrator({
     //    chat-settings.json does not grow unbounded over time.
     const nowMs = Date.now();
     const expiresAt = soloTtlSecs > 0 ? nowMs + soloTtlSecs * 1000 : 0;
-    await updateJsonLocked(chatSettingsFile(worker.pubkey), (data) => {
-      for (const [k, v] of Object.entries(data)) {
-        if (v && typeof v === "object" && typeof v.expiresAt === "number" && v.expiresAt > 0 && v.expiresAt < nowMs) {
-          delete data[k];
-        }
-      }
+    await updateChatSettings(chatSettingsFile(worker.pubkey), (data) => {
+      pruneExpiredChatSettingsInPlace(data, nowMs);
       const entry = {
         runtime: task.runtime,
         workspace: [task.workspace],

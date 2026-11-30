@@ -70,6 +70,7 @@ export const ADMIN_ONLY_METHODS = new Set([
   "orchestrator.set",
   "orchestrator.tasks",
   "orchestrator.cancel",
+  "harness.set",
   "hermes.profiles",
   "tokens.create",
   "tokens.createDelegate",

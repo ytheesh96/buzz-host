@@ -5,6 +5,7 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { runDoctor } from "./doctor.mjs";
+import { runHarness } from "./harness.mjs";
 import { createHost, stdio, UsageError } from "./host.mjs";
 import { runDown, runRestart, runStatus } from "./lifecycle.mjs";
 import { runLinksCommand } from "./links.mjs";
@@ -45,6 +46,7 @@ export const COMMANDS = {
   pair: managed("Print the URL, token and pairing URL for connecting a device (--qr for a QR code)", runPair),
   tokens: managed("Manage access tokens: create | create-admin | create-delegate | list | revoke", runTokensCommand),
   links: managed("Manage peer host links for cross-machine delegation: add | list | test | update | remove", runLinksCommand),
+  harness: managed("Inspect or switch an agent's execution harness (acp | native)", runHarness),
   logs: managed("Show buzz-host's log, or one agent's", runLogs),
   doctor: managed("Check runtimes, sign-ins, ports, linger and install state", runDoctor),
   version: {

@@ -1,0 +1,305 @@
+import { randomUUID } from "node:crypto";
+import { recordTurnAuthor, writeSessionChat } from "./chat-settings.mjs";
+import { applyModelEffortToSession } from "./picks.mjs";
+import { UsageTracker, usageOfTurn } from "../activity/usage.mjs";
+import { consumeFreshMarker } from "../intake/scope.mjs";
+
+function normalizeStopReason(result) {
+  if (result?.error || result?.stopReason === "error") return "error";
+  if (["cancelled", "canceled", "interrupted"].includes(result?.stopReason)) return "cancelled";
+  if (["end_turn", "max_tokens", "refusal", "unknown"].includes(result?.stopReason)) return result.stopReason;
+  return "error";
+}
+
+export class SessionPool {
+  constructor({ maxConcurrent = 4, idlePoolSleepMs = 0, agentDir = "", agentPubkey = "", ownerPubkey = "", driverFactory, promptBuilder, activity, usagePublisher, relay, freshDir = "", notifyHost = async () => {}, replyFallback = async () => false, settingsProvider = async () => ({}), sessionOptions = async () => ({}), workspace = async () => ({}), clock = Date.now, log = console } = {}) {
+    this.maxConcurrent = Math.max(1, Math.min(16, Number(maxConcurrent) || 4));
+    this.idlePoolSleepMs = Math.max(0, Number(idlePoolSleepMs) || 0);
+    this.agentDir = agentDir;
+    this.agentPubkey = agentPubkey;
+    this.ownerPubkey = ownerPubkey;
+    this.driverFactory = driverFactory;
+    this.promptBuilder = promptBuilder;
+    this.activity = activity;
+    this.usagePublisher = usagePublisher;
+    this.usageTracker = new UsageTracker();
+    this.relay = relay;
+    this.freshDir = freshDir;
+    this.notifyHost = notifyHost;
+    this.replyFallback = replyFallback;
+    this.settingsProvider = settingsProvider;
+    this.sessionOptions = sessionOptions;
+    this.workspace = workspace;
+    this.clock = clock;
+    this.log = log;
+    this.scopes = new Map();
+    this.running = 0;
+    this.slotWaiters = [];
+  }
+
+  state(key) {
+    let state = this.scopes.get(key);
+    if (!state) {
+      state = { key, driver: null, session: null, sessionId: "", runtime: "", model: "", effort: "", active: null, tail: Promise.resolve(), pendingTurns: 0, lastUsed: 0, firstTurn: true, idleTimer: null };
+      this.scopes.set(key, state);
+    }
+    return state;
+  }
+
+  scheduleIdleRelease(state) {
+    clearTimeout(state.idleTimer);
+    state.idleTimer = null;
+    if (!this.idlePoolSleepMs || !state.session || state.active || state.pendingTurns > 0) return;
+    state.idleTimer = setTimeout(() => {
+      state.idleTimer = null;
+      if (state.active || state.pendingTurns > 0 || !state.session) return;
+      const driver = state.driver;
+      const session = state.session;
+      state.driver = null;
+      state.session = null;
+      state.hasSession = false;
+      void driver?.close?.(session)?.catch?.(() => {});
+    }, this.idlePoolSleepMs);
+    state.idleTimer.unref?.();
+  }
+
+  async acquireSlot() {
+    if (this.running < this.maxConcurrent) { this.running++; return; }
+    await new Promise((resolve) => this.slotWaiters.push(resolve));
+    this.running++;
+  }
+
+  releaseSlot() {
+    this.running = Math.max(0, this.running - 1);
+    this.slotWaiters.shift()?.();
+  }
+
+  async bestEffort(label, operation) {
+    try {
+      return await operation();
+    } catch (error) {
+      try { this.log.warn?.(`${label}: ${error?.message ?? String(error)}`); } catch {}
+      return null;
+    }
+  }
+
+  runTurn(scope, batch, options = {}) {
+    const key = typeof scope === "string" ? scope : scope.key;
+    if (!key) return Promise.reject(new Error("scope key is required"));
+    const state = this.state(key);
+    clearTimeout(state.idleTimer);
+    state.idleTimer = null;
+    state.pendingTurns++;
+    const task = state.tail.catch(() => {}).then(() => this.executeTurn(state, scope, batch, options));
+    state.tail = task.catch(() => {});
+    return task.finally(() => {
+      state.pendingTurns = Math.max(0, state.pendingTurns - 1);
+      this.scheduleIdleRelease(state);
+    });
+  }
+
+  async ensureSession(state, scope, { fresh = false } = {}) {
+    if (fresh && state.session) {
+      await state.driver?.close?.(state.session).catch?.(() => {});
+      state.driver = null;
+      state.session = null;
+      state.sessionId = "";
+      state.hasSession = false;
+      state.firstTurn = true;
+    }
+    if (state.driver && state.session) return state.session;
+    if (typeof this.driverFactory !== "function") throw new Error("runner has no configured driver factory");
+    const selected = await this.driverFactory(scope, state);
+    const driver = selected?.driver ?? selected;
+    const options = { ...(await this.sessionOptions(scope, state)), ...(selected?.options ?? {}), scopeKey: state.key };
+    const session = await driver.open(options);
+    state.driver = driver;
+    state.session = session;
+    state.sessionId = session.sessionId ?? session.id ?? randomUUID();
+    state.runtime = driver.id ?? options.runtime ?? "unknown";
+    state.model = options.model ?? "";
+    state.effort = options.effort ?? "";
+    state.hasSession = true;
+    state.firstTurn = true;
+    if (this.agentDir) {
+      await writeSessionChat(this.agentDir, state.sessionId, {
+        key: state.key,
+        runtime: state.runtime,
+        chatSettings: await this.settingsProvider(scope),
+        at: this.clock(),
+      });
+    }
+    return session;
+  }
+
+  async executeTurn(state, scope, batch, options = {}) {
+    await this.acquireSlot();
+    const key = state.key;
+    const turnId = options.turnId ?? randomUUID();
+    const startedAtMs = this.clock();
+    const startedAt = new Date(startedAtMs).toISOString();
+    const context = { channelId: scope?.channelId, sessionId: state.sessionId, turnId, startedAt };
+    let result = { stopReason: "error" };
+    let error = null;
+    let session;
+    try {
+      // A `fresh/<key>` marker is consumed only here, when a turn really starts:
+      // ignored or still-queued messages must leave it in place.
+      let markerFresh = false;
+      try { markerFresh = await consumeFreshMarker({ key }, this.freshDir); }
+      catch (markerError) { this.log.warn?.(`fresh marker: ${markerError.message}`); }
+      const fresh = markerFresh || scope?.fresh === true || batch?.fresh === true || options.fresh === true;
+      session = await this.ensureSession(state, scope, { fresh });
+      context.sessionId = state.sessionId;
+      if (options.picks) {
+        const applied = await applyModelEffortToSession({
+          driver: state.driver,
+          session,
+          sessionId: state.sessionId,
+          picks: options.picks,
+          currentModel: state.model,
+          currentEffort: state.effort,
+          agentDir: this.agentDir,
+        });
+        if (applied.modelApplied) state.model = options.picks.model;
+        if (applied.effortApplied) state.effort = options.picks.effort;
+      }
+      const active = { turnId, driver: state.driver, session, wake: options.wake === true, compacting: false, route: options.route ?? "", startedAt: startedAtMs };
+      state.active = active;
+      void this.bestEffort("typing", () => this.relay?.publishTyping?.(scope?.channelId));
+      await this.bestEffort("host turn start", () => this.notifyHost("_acp_turn_start", { channel: scope?.channelId, root: scope?.root, runtime: state.runtime, model: state.model, effort: state.effort, turnId, startedAt }));
+      await this.bestEffort("activity turnStarted", () => this.activity?.turnStarted?.(context));
+      const text = typeof this.promptBuilder === "function"
+        ? await this.promptBuilder(batch, { scope, session, sessionId: state.sessionId, firstTurn: state.firstTurn, options })
+        : Array.isArray(batch?.blocks) ? batch.blocks.join("\n") : String(batch?.prompt ?? batch?.content ?? "");
+      await this.bestEffort("activity promptWrite", () => this.activity?.promptWrite?.(text, context, turnId));
+      let emittedMessage = false;
+      const publishUpdate = (update) => {
+        void this.bestEffort("activity update", () => this.activity?.update?.(update, context));
+      };
+      const emit = (event) => {
+        if (event?.type === "message" && typeof event.text === "string") {
+          emittedMessage = true;
+          publishUpdate({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: event.text } });
+        } else if (event?.type === "thought" && typeof event.text === "string") {
+          publishUpdate({ sessionUpdate: "agent_thought_chunk", content: { type: "text", text: event.text } });
+        } else if (event?.type === "tool_start") {
+          publishUpdate({ sessionUpdate: "tool_call", toolCallId: event.id ?? randomUUID(), title: event.title ?? event.name ?? "tool", status: event.status ?? "in_progress", kind: event.kind ?? "execute" });
+        } else if (event?.type === "tool_update") {
+          publishUpdate({ sessionUpdate: "tool_call_update", toolCallId: event.id, title: event.title, status: event.status, kind: event.kind });
+        } else if (event?.type === "tool_result") {
+          publishUpdate({ sessionUpdate: "tool_call_update", toolCallId: event.id ?? event.tool_use_id, status: event.is_error ? "failed" : "completed" });
+        }
+        state.driver?.onEvent?.(session, event);
+      };
+      result = await state.driver.prompt(session, [text], { turnId, steerOf: options.steerOf, signal: options.signal, onEvent: emit });
+      const stopReason = normalizeStopReason(result);
+      result = { ...result, stopReason };
+      if (result.text && !emittedMessage) emit({ type: "message", text: result.text });
+      const usage = usageOfTurn({
+        sessionId: state.sessionId,
+        turnId,
+        channelId: scope?.channelId,
+        harness: "buzz-host-native",
+        model: result.model ?? options.picks?.model ?? state.model ?? options.model,
+        usage: result.usage,
+        tracker: this.usageTracker,
+        stop: stopReason,
+      });
+      if (usage) await this.bestEffort("usage publish", () => this.usagePublisher?.(usage));
+      await this.bestEffort("activity result", () => this.activity?.result?.(stopReason === "error" ? { error: result.error ?? "turn error" } : { result: { stopReason } }, context));
+      const fallbackPosted = stopReason === "end_turn" && result.text
+        ? await this.replyFallback({ scope, batch, session, result, startedAtMs }).catch((fallbackError) => { this.log.warn?.(`reply fallback: ${fallbackError.message}`); return false; })
+        : false;
+      if (this.agentDir && Array.isArray(batch?.events) && batch.events.length) {
+        await recordTurnAuthor(this.agentDir, state.key, batch.events, this.agentPubkey, this.clock());
+      }
+      state.firstTurn = false;
+      state.lastUsed = this.clock();
+      await this.bestEffort("host turn done", () => this.notifyHost("_acp_turn_done", { channel: scope?.channelId, root: scope?.root, runtime: state.runtime, model: state.model, effort: state.effort, turnId, stopReason, error: result.error, finalText: result.text, fallbackPosted: Boolean(fallbackPosted) }));
+      return { ...result, turnId, fallbackPosted: Boolean(fallbackPosted) };
+    } catch (cause) {
+      error = cause;
+      await this.bestEffort("activity result", () => this.activity?.result?.({ error: cause.message }, context));
+      await this.bestEffort("host turn done", () => this.notifyHost("_acp_turn_done", { channel: scope?.channelId, root: scope?.root, runtime: state.runtime, turnId, stopReason: "error", error: cause.message }));
+      return { stopReason: "error", error: cause.message, turnId };
+    } finally {
+      if (state.active?.turnId === turnId) state.active = null;
+      state.lastUsed = this.clock();
+      const finishError = error ? error.message : (result.stopReason === "error" ? (result.error ?? "turn error") : undefined);
+      await this.bestEffort("activity finish", () => this.activity?.finish?.({ turnId, channelId: scope?.channelId, sessionId: state.sessionId, startedAt, ...(finishError ? { error: finishError } : {}) }));
+      this.releaseSlot();
+    }
+  }
+
+  getState(key) {
+    const state = this.scopes.get(key);
+    if (!state) return { state: "idle", hasSession: false, lastUsed: 0 };
+    return { state: state.active?.compacting ? "compacting" : state.active ? "active" : "idle", hasSession: Boolean(state.session), lastUsed: state.lastUsed ?? 0 };
+  }
+
+  cancel(key, { all = false } = {}) {
+    const targets = all ? [...this.scopes.values()] : [this.scopes.get(key)].filter(Boolean);
+    let cancelled = false;
+    for (const state of targets) {
+      if (!state.active) continue;
+      cancelled = true;
+      void state.driver?.interrupt?.(state.session).catch?.((error) => this.log.warn?.(`cancel: ${error.message}`));
+    }
+    return { cancelled };
+  }
+
+  async newSession(key) {
+    const state = this.state(key);
+    if (state.active || state.pendingTurns > 0) return { error: "Wait for the turn to finish before starting a new session." };
+    clearTimeout(state.idleTimer);
+    state.idleTimer = null;
+    await state.driver?.close?.(state.session);
+    state.driver = null;
+    state.session = null;
+    state.sessionId = "";
+    state.hasSession = false;
+    state.firstTurn = true;
+    return { ok: true };
+  }
+
+  /** Close and forget an idle scope (one-off heartbeat sessions). */
+  async release(key) {
+    const state = this.scopes.get(key);
+    if (!state || state.active || state.pendingTurns > 0) return false;
+    clearTimeout(state.idleTimer);
+    this.scopes.delete(key);
+    await state.driver?.close?.(state.session)?.catch?.((error) => this.log.warn?.(`release: ${error.message}`));
+    return true;
+  }
+
+  compact(key) {
+    const state = this.state(key);
+    clearTimeout(state.idleTimer);
+    state.idleTimer = null;
+    const compactTask = state.tail.catch(() => {}).then(async () => {
+      if (!state.session || !state.driver) return { compacted: false, error: "No session here yet" };
+      state.active = { compacting: true, startedAt: this.clock() };
+      try {
+        const result = await state.driver.compact?.(state.session);
+        return { compacted: result?.compacted !== false, stopReason: result?.stopReason ?? "end_turn", ...(result?.error ? { error: result.error } : {}) };
+      } catch (error) {
+        return { compacted: false, stopReason: "error", error: error.message };
+      } finally {
+        state.active = null;
+        state.lastUsed = this.clock();
+        this.scheduleIdleRelease(state);
+      }
+    });
+    state.tail = compactTask.catch(() => {});
+    return compactTask;
+  }
+
+  async close() {
+    for (const state of this.scopes.values()) clearTimeout(state.idleTimer);
+    await Promise.allSettled([...this.scopes.values()].map((state) => state.tail));
+    await Promise.allSettled([...this.scopes.values()].map((state) => state.driver?.close?.(state.session)));
+  }
+}
+
+export function createSessionPool(options) { return new SessionPool(options); }

@@ -1,0 +1,145 @@
+import fs from "node:fs/promises";
+import path from "node:path";
+import { updateJsonLocked } from "../../file-lock.mjs";
+
+const MAX_TURN_AUTHORS = 200;
+const MAX_SESSION_CHATS = 500;
+
+export async function readJsonObject(filePath) {
+  try {
+    const value = JSON.parse(await fs.readFile(filePath, "utf8"));
+    return value && typeof value === "object" && !Array.isArray(value) ? value : {};
+  } catch (error) {
+    if (error?.code === "ENOENT" || error instanceof SyntaxError) return {};
+    throw error;
+  }
+}
+
+export function readChatSettings(agentDirOrFile) {
+  const file = agentDirOrFile.endsWith(".json") ? agentDirOrFile : path.join(agentDirOrFile, "chat-settings.json");
+  return readJsonObject(file);
+}
+
+export function updateChatSettings(agentDirOrFile, mutator) {
+  const file = agentDirOrFile.endsWith(".json") ? agentDirOrFile : path.join(agentDirOrFile, "chat-settings.json");
+  return updateJsonLocked(file, mutator);
+}
+
+/** Prune expired ephemeral chat-settings entries (e.g. orchestrated Solo chats with expiresAt) in place. */
+export function pruneExpiredChatSettingsInPlace(settings, now = Date.now()) {
+  if (!settings || typeof settings !== "object") return settings;
+  for (const [k, v] of Object.entries(settings)) {
+    if (v && typeof v === "object" && typeof v.expiresAt === "number" && v.expiresAt > 0 && v.expiresAt < now) {
+      delete settings[k];
+    }
+  }
+  return settings;
+}
+
+/** Resolve a channel or thread's explicit settings with native runner inheritance rules. */
+export function wantedFor(settings, key, channelKey = key.split("_")[0]) {
+  const all = settings && typeof settings === "object" ? settings : {};
+  const base = all[channelKey] && typeof all[channelKey] === "object" ? all[channelKey] : {};
+  const own = key === channelKey || !all[key] || typeof all[key] !== "object" ? {} : all[key];
+  const changedTarget = ["runtime", "profile"].some((field) =>
+    Object.hasOwn(own, field) && String(own[field] ?? "") !== String(base[field] ?? ""));
+  const result = { ...base, ...own };
+  if (changedTarget) {
+    if (!Object.hasOwn(own, "model")) delete result.model;
+    if (!Object.hasOwn(own, "effort")) delete result.effort;
+  }
+  return result;
+}
+
+export async function setChatSetting(agentDirOrFile, key, patch, { clear = [] } = {}) {
+  if (!key || typeof key !== "string") throw new Error("chat settings key is required");
+  return updateChatSettings(agentDirOrFile, (settings) => {
+    const nextEntry = { ...(settings[key] ?? {}), ...(patch ?? {}) };
+    for (const name of clear) delete nextEntry[name];
+    if (Object.keys(nextEntry).length) settings[key] = nextEntry;
+    else delete settings[key];
+    return settings;
+  });
+}
+
+export async function clearChatSetting(agentDirOrFile, key) {
+  return updateChatSettings(agentDirOrFile, (settings) => {
+    delete settings[key];
+    return settings;
+  });
+}
+
+export async function takeHandoff(agentDirOrFile, key) {
+  let handoff;
+  await updateChatSettings(agentDirOrFile, (settings) => {
+    handoff = settings[key]?.handoff;
+    if (settings[key]) {
+      delete settings[key].handoff;
+      if (!Object.keys(settings[key]).length) delete settings[key];
+    }
+    return settings;
+  });
+  return handoff ?? null;
+}
+
+export async function requestFresh(agentDirOrDirPath, key, freshDir = "") {
+  const directory = freshDir || (agentDirOrDirPath.endsWith(".json") ? path.join(path.dirname(agentDirOrDirPath), "fresh") : path.join(agentDirOrDirPath, "fresh"));
+  await fs.mkdir(directory, { recursive: true, mode: 0o700 });
+  const marker = path.join(directory, key);
+  const handle = await fs.open(marker, "a", 0o600);
+  await handle.close();
+  await fs.chmod(marker, 0o600);
+  return marker;
+}
+
+export async function readModelRestore(agentDirOrFile) {
+  const file = agentDirOrFile.endsWith(".json") ? agentDirOrFile : path.join(agentDirOrFile, "model-restore.json");
+  return readJsonObject(file);
+}
+
+export async function setModelRestore(agentDirOrFile, sessionId, value) {
+  const file = agentDirOrFile.endsWith(".json") ? agentDirOrFile : path.join(agentDirOrFile, "model-restore.json");
+  return updateJsonLocked(file, (restore) => {
+    restore[sessionId] = { ...(restore[sessionId] ?? {}), ...value };
+    return restore;
+  });
+}
+
+export async function readSessionChats(agentDirOrFile) {
+  const file = agentDirOrFile.endsWith(".json") ? agentDirOrFile : path.join(agentDirOrFile, "session-chats.json");
+  return readJsonObject(file);
+}
+
+export async function writeSessionChat(agentDirOrFile, sessionId, { chatSettings = {}, ...entry }, now = Date.now()) {
+  const file = agentDirOrFile.endsWith(".json") ? agentDirOrFile : path.join(agentDirOrFile, "session-chats.json");
+  return updateJsonLocked(file, (sessions) => {
+    gcSessionChatsInPlace(sessions, chatSettings, now);
+    sessions[sessionId] = { ...entry, at: entry.at ?? now };
+    const keys = Object.keys(sessions).sort((a, b) => Number(sessions[b]?.at ?? 0) - Number(sessions[a]?.at ?? 0));
+    for (const stale of keys.slice(MAX_SESSION_CHATS)) delete sessions[stale];
+    return sessions;
+  });
+}
+
+export function gcSessionChatsInPlace(sessions, chatSettings = {}, now = Date.now()) {
+  for (const [sid, entry] of Object.entries(sessions)) {
+    const expiry = Number(chatSettings?.[entry?.key]?.expiresAt ?? 0);
+    if (expiry && expiry <= now) delete sessions[sid];
+  }
+  return sessions;
+}
+
+export async function recordTurnAuthor(agentDirOrFile, key, events, agentPubkey, now = Date.now()) {
+  const file = agentDirOrFile.endsWith(".json") ? agentDirOrFile : path.join(agentDirOrFile, "turn-authors.json");
+  const last = [...(events ?? [])].reverse().find((event) =>
+    typeof event?.pubkey === "string" && event.pubkey.toLowerCase() !== String(agentPubkey).toLowerCase());
+  if (!last) return readJsonObject(file);
+  return updateJsonLocked(file, (records) => {
+    records[key] = { author: last.pubkey, eventId: last.id, at: now };
+    const keys = Object.keys(records).sort((a, b) => Number(records[b]?.at ?? 0) - Number(records[a]?.at ?? 0));
+    for (const stale of keys.slice(MAX_TURN_AUTHORS)) delete records[stale];
+    return records;
+  });
+}
+
+export { MAX_SESSION_CHATS, MAX_TURN_AUTHORS };
