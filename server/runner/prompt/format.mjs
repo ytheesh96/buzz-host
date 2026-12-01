@@ -122,6 +122,7 @@ function contextBlock(batch, ctx) {
     }
   }
   if (ctx.heartbeat || batch.heartbeat) lines.push("This is a heartbeat turn, not a reply to a new message.");
+  if (batch.recoveryPrompt) lines.push("This turn was started by quota recovery after a usage limit, not by a new message.");
   if (ctx.runtimeSwitch) lines.push("The conversation has switched runtime. Use the conversation history note to continue smoothly.");
   return semanticSection("context", lines.join("\n"));
 }
@@ -161,6 +162,8 @@ export function formatPrompt(batch = {}, ctx = {}) {
     sections.push(semanticSectionWithAttributes("buzz-events", { count: events.length }, formatted.join("\n\n")));
   } else if (batch.wake || ctx.wakePrompt) {
     sections.push(semanticSection("wake", String(ctx.wakePrompt ?? batch.wake?.prompt ?? "")));
+  } else if (batch.recoveryPrompt) {
+    sections.push(semanticSection("quota-recovery", String(batch.recoveryPrompt)));
   }
   if (batch.cancelledEvents?.length) {
     sections.push(batch.cancelReason === "interrupt"

@@ -55,7 +55,24 @@ export function loadConfig(env = process.env) {
     profile: env.BUZZ_HOST_HERMES_PROFILE || "",
     runtime: env.BUZZ_HOST_RUNTIME || "",
     noOrchestrate: env.BUZZHOST_NO_ORCHESTRATE === "1",
+    // Quota recovery: both features off unless buzz-host writes them (meta.json quotaRecovery).
+    quotaRecovery: Object.freeze(quotaRecoveryFrom(env, env.BUZZ_HOST_RUNTIME || "")),
   });
+}
+
+const BACKUP_RUNTIMES = new Set(["claude", "hermes", "antigravity", "codex"]);
+
+/** BUZZ_HOST_QUOTA_*: { autoResume, backupRuntime, backupModel, backupProfile, graceSecs }. A backup equal to the primary is dropped. */
+export function quotaRecoveryFrom(env = process.env, runtime = "") {
+  const raw = String(env.BUZZ_HOST_QUOTA_BACKUP_RUNTIME ?? "").trim().toLowerCase();
+  const backupRuntime = BACKUP_RUNTIMES.has(raw) && raw !== runtime ? raw : "";
+  return {
+    autoResume: bool(env.BUZZ_HOST_QUOTA_AUTO_RESUME, false),
+    backupRuntime,
+    backupModel: backupRuntime ? String(env.BUZZ_HOST_QUOTA_BACKUP_MODEL ?? "").trim() : "",
+    backupProfile: backupRuntime === "hermes" ? String(env.BUZZ_HOST_QUOTA_BACKUP_PROFILE ?? "").trim() : "",
+    graceSecs: integer(env.BUZZ_HOST_QUOTA_GRACE_SECS, 30, 5, 600),
+  };
 }
 
 export { bool as parseBoolean, integer as parseInteger };

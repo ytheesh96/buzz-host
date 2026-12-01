@@ -170,6 +170,40 @@ export class EventQueue {
     });
   }
 
+  /**
+   * Run a quota-recovery resume for `key` now, serialized like any turn.
+   * Resolves "busy" (nothing run) while the conversation has a turn running
+   * or waiting, or every slot is taken: the coordinator tries again later,
+   * and a waiting message from the owner has already cancelled the resume.
+   */
+  async beginRecovery(key, handler) {
+    const state = this.state(key);
+    if (state.active || state.pending.length || state.wakePending.length || state.timer || this.running >= this.maxConcurrent) return "busy";
+    const active = {
+      route: "recovery",
+      wake: false,
+      steerable: false,
+      turnId: `turn-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+      startedAt: Date.now(),
+    };
+    state.active = active;
+    this.running++;
+    try {
+      return await handler(active);
+    } finally {
+      this.running--;
+      state.active = null;
+      state.lastUsed = Date.now();
+      if (state.wakePending.length) {
+        const nextWake = state.wakePending.shift();
+        void this.dispatchWake(key, nextWake).catch(this.onError);
+      } else if (state.pending.length) {
+        this.schedule(key);
+      }
+      this.pumpWaitingScopes(key);
+    }
+  }
+
   rememberDelivered(state, eventId) {
     state.delivered.add(eventId);
     while (state.delivered.size > MAX_DELIVERED_IDS) {
