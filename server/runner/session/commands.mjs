@@ -1,5 +1,8 @@
+import os from "node:os";
 import path from "node:path";
 import { readChatSettings, setChatSetting, requestFresh } from "./chat-settings.mjs";
+import { chatTarget, switchChatRuntime } from "./runtimes.mjs";
+import { hermesProfiles, isDeferred, KNOWN_RUNTIMES, parseTarget, resolveTarget, runtimeTitle } from "../drivers/acp/targets.mjs";
 
 const COMMANDS = new Set(["model", "effort", "runtime", "profile", "new", "stop", "status", "help", "workspace"]);
 const GENERIC_MENTION_RE = /^(?:\s*(?:@\S+|nostr:n(?:pub|profile)1[0-9a-z]+)[,:]?)+\s*/i;
@@ -68,7 +71,92 @@ function workspaceFolders(entry) {
 }
 
 /** Apply a structured owner command. `reply` and `control` are injected for testing. */
-export async function runCommand({ events, ownerPubkey, agentPubkey, agentName, key, agentDir, freshDir = "", control = {}, reply = async () => {}, catalog = async () => ({}), workspace = {} }) {
+function where(key) {
+  return key.includes("_") ? "this thread" : "this chat";
+}
+
+async function targetStatus(target, { runtimes, catalog }) {
+  // An injected catalog answer that names availability wins (tests, host overrides).
+  const injected = await catalog?.(target);
+  if (typeof injected?.available === "boolean") return injected;
+  return (typeof runtimes.status === "function" ? await runtimes.status(target) : resolveTarget(target)) ?? { available: true };
+}
+
+function profileList(runtimes) {
+  const names = typeof runtimes.profiles === "function" ? runtimes.profiles() : hermesProfiles();
+  return ["default", ...names];
+}
+
+async function runtimeOptionsText(runtimes, catalog) {
+  const items = [];
+  for (const runtime of KNOWN_RUNTIMES) {
+    const status = await targetStatus(runtime, { runtimes, catalog });
+    items.push(`\`${runtime}\`${status.available ? "" : ` (${status.reason ?? "not available"})`}`);
+    if (runtime === "hermes" && status.available) for (const name of profileList(runtimes).slice(1)) items.push(`\`hermes:${name}\``);
+  }
+  return items.join(", ");
+}
+
+/** `/runtime [<name> [<model>]|default]`: the runtime (or Hermes profile) a chat runs on. */
+async function runtimeCommand({ args, key, agentDir, freshDir, noOrchestrate, runtimes = {}, catalog, settings }) {
+  const defaultTarget = runtimes.defaultTarget || "";
+  const current = chatTarget(settings, key, defaultTarget);
+  const place = where(key);
+  if (!args.length) {
+    const deferredNote = isDeferred(current) ? ` It is deferred on this runner, so turns run on ${runtimeTitle(defaultTarget)}.` : "";
+    return `Runtime for ${place}: ${runtimeTitle(current) || "agent default"}${current ? ` (\`${current}\`)` : ""}.${deferredNote} Options: ${await runtimeOptionsText(runtimes, catalog)}. Set with \`/runtime <name> [<model>]\` or \`/runtime default\`.`;
+  }
+  if (noOrchestrate) return `Worker chats cannot switch runtimes: the orchestrator runs ${place} on ${runtimeTitle(current)}.`;
+  const raw = String(args[0]).trim();
+  const inherited = key.includes("_") ? chatTarget(settings, key.split("_")[0], defaultTarget) : defaultTarget;
+  let target;
+  if (raw.toLowerCase() === "default") target = inherited;
+  else {
+    const parsed = parseTarget(raw);
+    if (!parsed) return `\`${raw}\` isn't a runtime. Options: ${await runtimeOptionsText(runtimes, catalog)}.`;
+    target = parsed.target;
+  }
+  const status = await targetStatus(target, { runtimes, catalog });
+  if (!status.available) return `${runtimeTitle(target)} is not available on this runner${status.reason ? ` (${status.reason})` : ""}. Nothing changed.`;
+  const model = args[1] && args[1].toLowerCase() !== "default" ? args[1] : "";
+  if (target === current && !(raw.toLowerCase() === "default" && settings?.[key]?.runtime)) {
+    if (!model) return `${place[0].toUpperCase()}${place.slice(1)} already runs on ${runtimeTitle(current)}.`;
+    await setChatSetting(path.join(agentDir, "chat-settings.json"), key, { model });
+    return `Model set to ${model}.`;
+  }
+  const dropped = await switchChatRuntime(agentDir, key, target, { model, from: current, defaultTarget, freshDir });
+  const title = runtimeTitle(target);
+  let text = `Runtime for ${place}: ${title}.`;
+  if (model) text += ` Model: \`${model}\`.`;
+  else if (Object.keys(dropped).length) text += ` Model and effort: ${title}'s default (${Object.values(dropped).map((value) => `\`${value}\``).join(", ")} stayed with ${runtimeTitle(current)}).`;
+  return `${text} The next message starts a fresh ${title} session, given this chat's recent messages.`;
+}
+
+/** `/profile [<name>|default]`: move a chat to a Hermes profile. */
+async function profileCommand({ args, key, agentDir, freshDir, noOrchestrate, runtimes = {}, catalog, settings }) {
+  const listing = profileList(runtimes).map((name) => `\`${name}\``).join(", ");
+  const current = chatTarget(settings, key, runtimes.defaultTarget || "");
+  const place = where(key);
+  if (!args.length) {
+    const parsed = parseTarget(current);
+    if (parsed?.runtime === "hermes") return `Hermes profile for ${place}: \`${parsed.profile || "default"}\`. Profiles: ${listing}. Switch with \`/profile <name>\` or \`/profile default\`.`;
+    return `${place[0].toUpperCase()}${place.slice(1)} runs on ${runtimeTitle(current) || "the agent default"}. Hermes profiles: ${listing}. Switch to one with \`/profile <name>\`.`;
+  }
+  const name = String(args[0]).trim();
+  if (name.toLowerCase() !== "default" && !parseTarget(`hermes:${name}`)) return `\`${name}\` isn't a Hermes profile name. Profiles: ${listing}.`;
+  const target = name.toLowerCase() === "default" ? "hermes" : `hermes:${name}`;
+  if (!profileList(runtimes).includes(name.toLowerCase() === "default" ? "default" : name)) {
+    return `Hermes profile \`${name}\` doesn't exist on ${os.hostname()}. Profiles: ${listing}. Nothing changed.`;
+  }
+  return runtimeCommand({ args: [target, ...args.slice(1)], key, agentDir, freshDir, noOrchestrate, runtimes, catalog, settings });
+}
+
+/**
+ * `runtimes`: `{defaultTarget, status(target) → {available, reason?}, profiles() → [names]}`
+ * (main.mjs builds it from drivers/acp/targets.mjs). `catalog(target)` is the
+ * older availability hook, still honoured when it says `available:false`.
+ */
+export async function runCommand({ events, ownerPubkey, agentPubkey, agentName, key, agentDir, freshDir = "", control = {}, reply = async () => {}, catalog = async () => ({}), workspace = {}, runtimes = {} }) {
   const command = commandFromEvents(events, { ownerPubkey, agentPubkey, agentName });
   if (!command) return { handled: false, continueTurn: true };
   const { name, args } = command;
@@ -90,29 +178,11 @@ export async function runCommand({ events, ownerPubkey, agentPubkey, agentName, 
       else if (args[0] === "default") { await setChatSetting(settingsFile, key, {}, { clear: ["effort"] }); response = "Effort reset to the runtime default."; }
       else { await setChatSetting(settingsFile, key, { effort: args[0] }); response = `Effort set to ${args[0]}.`; }
       break;
-    case "runtime": {
-      if (!args.length) { response = `Runtime: ${current.runtime || "agent default"}`; break; }
-      if (noOrchestrate) { response = "Worker chats cannot switch runtimes."; break; }
-      if (args[0] === "default") {
-        await setChatSetting(settingsFile, key, {}, { clear: ["runtime", "profile", "model", "effort"] });
-        await requestFresh(agentDir, key, freshDir);
-        response = "Runtime reset to the agent default; next turn starts a fresh session.";
-        break;
-      }
-      const target = args[0];
-      const available = await catalog(target);
-      if (available?.available === false) { response = `${target} is not available on this runner.`; break; }
-      const patch = { runtime: target, handoff: { from: current.runtime ?? "default", at: Date.now() } };
-      if (args[1]) patch.model = args[1];
-      await setChatSetting(settingsFile, key, patch, { clear: ["effort", ...(args[1] ? [] : ["model"])] });
-      await requestFresh(agentDir, key, freshDir);
-      response = `Runtime set to ${target}; the next turn starts a fresh session.`;
+    case "runtime":
+      response = await runtimeCommand({ args, key, agentDir, freshDir, noOrchestrate, runtimes, catalog, settings: currentSettings });
       break;
-    }
     case "profile":
-      if (!args.length) response = `Profile: ${current.profile || "default"}`;
-      else if (args[0] === "default") { await setChatSetting(settingsFile, key, {}, { clear: ["profile", "model", "effort"] }); response = "Profile reset to default."; }
-      else { await setChatSetting(settingsFile, key, { profile: args[0] }, { clear: ["model", "effort"] }); response = `Profile set to ${args[0]}.`; }
+      response = await profileCommand({ args, key, agentDir, freshDir, noOrchestrate, runtimes, catalog, settings: currentSettings });
       break;
     case "new": {
       const result = await control.new?.(key);
@@ -128,7 +198,12 @@ export async function runCommand({ events, ownerPubkey, agentPubkey, agentName, 
     }
     case "status": {
       const status = await control.state?.(key);
-      response = `Session status: ${status?.state ?? "idle"}${current.model ? ` · model ${current.model}` : ""}${current.runtime ? ` · runtime ${current.runtime}` : ""}.`;
+      const configured = chatTarget(currentSettings, key, runtimes.defaultTarget || "");
+      let runtimeText = "";
+      if (configured && isDeferred(configured)) {
+        runtimeText = ` · runtime ${runtimeTitle(configured)} (deferred; running on ${runtimeTitle(runtimes.defaultTarget || "the agent default")})`;
+      } else if (configured) runtimeText = ` · runtime ${runtimeTitle(configured)}`;
+      response = `Session status: ${status?.state ?? "idle"}${current.model ? ` · model ${current.model}` : ""}${runtimeText}.`;
       break;
     }
     case "help": response = HELP; break;

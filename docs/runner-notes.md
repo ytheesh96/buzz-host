@@ -1,0 +1,65 @@
+# Native runner notes: runtime behaviour
+
+Facts the native runner (`server/runner/`) relies on for each runtime it
+drives, with where each was verified. Update this file when a runtime changes
+behaviour or a live check settles an open question.
+
+## Runtimes
+
+| Target | Driver | Protocol | Session cwd | Extra folders | Compact | Steering |
+|---|---|---|---|---|---|---|
+| `claude` | `drivers/claude/` | stream-json | chat's first folder | `--add-dir` | `/compact` | folded mid-turn (UUID-acknowledged) |
+| `hermes`, `hermes:<profile>` | `drivers/acp/` | ACP v1 | agent workspace, always | not passed (note only) | `/compress` unless advertised | **queued** for the next turn |
+| `antigravity` | `drivers/acp/` | ACP v1 | chat's first folder | ACP `additionalDirectories` | `/compact` unless advertised | **queued** for the next turn |
+| `codex`, `pi`, `goose` | — | — | — | — | — | deferred: "deferred — the native runner does not drive this runtime yet" |
+
+A chat-settings entry that names a deferred runtime (`runtime: "codex"`) does
+not crash the runner: its turns run on the agent's own runtime, and `/status`
+and `/runtime` say the chat's runtime is deferred.
+
+## Hermes (`hermes-acp`)
+
+Verified against the installed adapter source (`~/.hermes/hermes-agent/acp_adapter/server.py`) on omarchy, 2026-11-30:
+
+- `initialize` advertises `loadSession: true` and `sessionCapabilities.resume`. The runner always sends `protocolVersion: 1`.
+- `session/new` takes `cwd` and `mcpServers` only. There is no system-prompt parameter, so a new session's first prompt carries the standing context (`<base>`, `<agent-instructions>`), as buzz-acp does for such adapters. A resumed session doesn't get it again.
+- `session/new` returns `models` (the unstable `availableModels` / `currentModelId` shape), not `configOptions`. The runner switches models with `session/set_model {sessionId, modelId}`. `session/set_config_option` is accepted but only stored, and it returns `configOptions: []`.
+- `session/load` streams the stored history as `session/update` chunks before it answers. The runner drops updates while a load is in flight, so replayed history never becomes a turn's reply or activity. A load of an unknown session answers `null`, and the runner then starts a new session.
+- **Steering:** a second `session/prompt` during a running turn is either redirected into that turn or queued by Hermes itself. Either way it answers `end_turn` at once, with its own "Queued…" or "Redirected…" chunk on the *same* session. `/steer <text>` behaves the same way. Because `session/update` carries no request id, those chunks would be counted in the running turn's reply. So the native driver reports `steer: false`, and the runner's queue holds the message and sends it as the next turn: the message is delayed, never lost.
+- The prompt result carries a per-turn `usage` (`inputTokens`, `outputTokens`, `totalTokens`, `cachedReadTokens`). This feeds kind:44200. `usage_update` reports context pressure (`used`/`size`), not tokens.
+- A failed provider call ends `end_turn` with the failure as the whole reply (for example `API call failed after 3 retries: HTTP 429: …`). A tool-free reply that is wholly such a notice is reported as `usageLimited` (`errorCode -32001`). An ordinary answer that mentions 429s is not.
+- Hermes can stream its reasoning a second time as one quoted `💭` block that ends with the reply. Such a chunk is dropped (OpenMausBot `hermes-replay.ts`).
+- Profiles: `HERMES_HOME=~/.hermes/profiles/<name>`, `HERMES_ACP_SKIP_CONFIGURED_MCP=1`. Before the first spawn on a host, the runner calls buzz-host `_ensure_hermes_profile` over `attention.sock`. That installs and enables the `buzz-host-session-env` plugin.
+
+## Antigravity (`agy acp`)
+
+`agy acp --help` on omarchy (agy 1.5.20, 2026-11-30) confirms `--dangerously-skip-permissions`, `--disable-telemetry`, `--cloud_code_endpoint` and `--add-dir`. Not yet verified live (needs the m1 stage-2 run):
+
+- whether `available_commands_update` lists `compact` (the runner falls back to `/compact`);
+- mid-turn steering. The driver queues, as for Hermes, until a live run shows a safe fold.
+
+Handled from the OpenMausBot references (`antigravity-turn-outcome.ts`, `antigravity-usage-limits.ts`, `antigravity-acp.ts`):
+
+- `stopReason: "refusal"` is how agy reports an exhausted quota (the SDK's `QUOTA_EXHAUSTED`). It becomes `usageLimited`. Harness lines such as `Error 429, Message: …, Status: RESOURCE_EXHAUSTED` or `RESOURCE_EXHAUSTED (code 429): …` (stderr, or the whole reply) do too, and so does a JSON-RPC error that names a quota. The reset time comes from `quotaResetTimeStamp`, `quotaResetDelay` or `retryDelay` when it falls within the next 8 days.
+- A lost sign-in shows up as `Open the following link to authenticate the ACP server: …` on stderr. The runner never logs the link. It fails the running turns as `authFailed` (`errorCode -32002`) and stops the adapter. The next turn starts a fresh adapter, which recovers once the owner signs in again.
+- Late `session/update`s after a cancel are ignored: only a running turn takes updates.
+
+## Shared ACP client behaviour
+
+- One adapter process per target (`hermes`, `hermes:<profile>`, `antigravity`) per agent, in its own process group. Each scope gets its own ACP session inside it. When the last session of a target closes (lazy-pool idle release), the process exits.
+- Adapter-initiated requests are answered with the adapter's original id. `session/request_permission` gets `allow_always`, else `allow_once`, so a turn never stalls. Every other method gets `-32601`.
+- Crash failover: when an adapter exits, every in-flight request rejects with `-32000 "<runtime> adapter exited unexpectedly (<code>)"`. The turn settles, `_acp_turn_done` carries that error code, and the next turn respawns the adapter and reloads the session (`session/load`).
+- `BUZZ_PRIVATE_KEY` is scrubbed from every MCP server `env` list. The adapter's own env keeps the agent markers (`BUZZ_HOST_AGENT`, `BUZZHOST_AGENT`, `BUZZ_MANAGED_AGENT`) that `buzz-host-guards` and the Hermes plugin key on.
+
+## Runtime switching
+
+`/runtime <target> [<model>]`, `/profile <name>` and a composer pick that
+names another runtime (`hermes:career-lead::go:flash`, or a `runtime` tag)
+all move the chat. The move rewrites the chat's settings entry: the old
+runtime's model and effort go, and `handoff {from, at}` is set. The scope
+then starts a fresh session on the new target. That session's first turn
+gets a `<conversation-history>` note: the last 2 messages within 2,000
+bytes, skipping `/runtime` noise. If the new runtime cannot open a session
+(for example, it isn't signed in), the move is rolled back, the chat is
+told, and the turn runs on the previous runtime. Worker chats
+(`noOrchestrate`) refuse moves.

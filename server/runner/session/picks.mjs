@@ -30,23 +30,27 @@ export async function applyTurnPicks({ events, agentPubkey, ownerPubkey, setting
   let model = pick.model || chat.model || "";
   let effort = pick.effort || chat.effort || "";
   let runtime = pick.runtime || chat.runtime || "";
+  // A pick naming a runtime ("hermes:career-lead::go:flash", or a `runtime` tag) asks to move the chat there.
+  let moveTo = "";
   if (model) {
     const split = splitRuntimeModel(model);
     if (split.runtime) {
       if (workerBlocked) return { accepted: false, reason: "worker chats cannot switch runtimes", runtime: chat.runtime || "", model: "", effort: "" };
       runtime = split.runtime;
       model = split.model;
+      if (pick.model) moveTo = split.runtime;
     }
   }
   if (pick.runtime) {
     if (workerBlocked) return { accepted: false, reason: "worker chats cannot switch runtimes", runtime: chat.runtime || "", model, effort };
     runtime = pick.runtime;
+    moveTo = pick.runtime;
   }
   let restore = {};
   if (agentDir && sessionId) restore = (await readModelRestore(agentDir))[sessionId] ?? {};
   if (!model) model = restore.model ?? "";
   if (!effort) effort = restore.effort ?? "";
-  return { accepted: true, runtime, model, effort, picked: { ...pick }, settings: chat, restore };
+  return { accepted: true, runtime, model, effort, picked: { ...pick }, settings: chat, restore, ...(moveTo ? { moveTo } : {}) };
 }
 
 /** Apply resolved model before effort on a driver session, persisting restore points when changed. */
@@ -85,7 +89,11 @@ export async function applyModelEffortToSession({ driver, session, sessionId, pi
   if (agentDir && sessionId && Object.keys(restorePatch).length) {
     await setModelRestore(agentDir, sessionId, restorePatch).catch(() => {});
   }
-  return { modelApplied, effortApplied, model: wanted.model, effort: wanted.effort };
+  // A picked or configured value the session refused (not offered): the caller may tell the chat.
+  const missed = [];
+  if (wanted.model && !modelApplied && typeof driver?.setModel === "function") missed.push({ kind: "model", value: wanted.model, source: picks.picked?.model ? "pick" : (picks.model ? "setting" : "restore") });
+  if (wanted.effort && !effortApplied && typeof driver?.setEffort === "function") missed.push({ kind: "effort", value: wanted.effort, source: picks.picked?.effort ? "pick" : (picks.effort ? "setting" : "restore") });
+  return { modelApplied, effortApplied, model: wanted.model, effort: wanted.effort, missed };
 }
 
 async function sessionModel(driver, session) {
