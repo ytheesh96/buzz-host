@@ -3232,6 +3232,13 @@ function createType({ React, client, ctx, uiKit, invalidateCatalog, ActivityTab,
 			wordBreak: "break-word"
 		} }, logs || "(no log lines)"), !settingsSection && settingsContent);
 	}
+	function machineLabel(agent) {
+		const machine = machineById(agent?.config?.machineId) ?? machineForAgent(agent?.pubkey);
+		const name = typeof machine?.name === "string" ? machine.name.trim() : "";
+		if (!name || name === "Remote machine") return "";
+		if (/^[\w-]+(\.[\w-]+)+(:\d+)?$|^[\w-]+:\d+$/.test(name)) return name.split(/[.:]/)[0];
+		return name;
+	}
 	const omarchyType = {
 		id: "omarchy",
 		title: "Self-hosted",
@@ -3242,7 +3249,10 @@ function createType({ React, client, ctx, uiKit, invalidateCatalog, ActivityTab,
 			instructions: carry.instructions ?? asConfig(saved).instructions
 		}),
 		carry: (config) => ({ instructions: asConfig(config).instructions }),
-		summary: () => "Runs on your server",
+		summary: (agent) => {
+			const name = machineLabel(agent);
+			return name ? `Runs on ${name}` : "Runs on your server";
+		},
 		Create,
 		CreateConfiguration,
 		tabs: [{
