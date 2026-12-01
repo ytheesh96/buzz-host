@@ -3,7 +3,7 @@
 // Self-hosted Agents (`local.buzz-host`) is the only plugin that constructs a
 // client. It provides a facade of that client as the Cordis service
 // `buzzHostClient` and alone closes it when its own scope is disposed.
-// Companion plugins (Host Sharing, Orchestrator, Viewport, Hive Watch) read the
+// Companion plugins (Host Sharing, Orchestrator, Viewport) read the
 // service through a deferred `ctx.inject(["buzzHostClient"], …)` so they stay
 // loadable while Self-hosted Agents is disabled, and their contributions are
 // removed when the service goes away.
