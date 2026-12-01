@@ -164,7 +164,7 @@ After changing the plugin: `systemctl --user reload hermes-gateway` while it is 
   else (`allowlist`/`anyone`), and every admin-created agent, keeps its own
   `~/buzz-agents/<pubkey>`. Chat workspace folders (`/workspace <path>` and Canvas folders)
   work inside the sandbox too, limited to `/workspace`.
-- Sharing an agent: the Agents page's **Shared** tab → Share your agents → **Manage access** (Self-hosted Agents plugin)
+- Sharing an agent: the agent's profile → **Share access** (share icon right of **⋯**; Self-hosted Agents plugin)
   sets whom it answers: only you (`owner-only`), specific community members
   (`allowlist`) or everyone in the community (`anyone`). That is the agent's `respondTo` in
   `meta.json`, independent of its runner: a shared agent may run on the host, where the
