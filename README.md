@@ -164,6 +164,14 @@ After changing the plugin: `systemctl --user reload hermes-gateway` while it is 
   else (`allowlist`/`anyone`), and every admin-created agent, keeps its own
   `~/buzz-agents/<pubkey>`. Chat workspace folders (`/workspace <path>` and Canvas folders)
   work inside the sandbox too, limited to `/workspace`.
+- Sharing an agent: the agent's profile → **Share access** (share icon right of **⋯**; Self-hosted Agents plugin)
+  sets whom it answers: only you (`owner-only`), specific community members
+  (`allowlist`) or everyone in the community (`anyone`). That is the agent's `respondTo` in
+  `meta.json`, independent of its runner: a shared agent may run on the host, where the
+  people it answers can run commands as you (the tab says so). The plugin also keeps
+  the owner's kind:30177 record of each agent in step (`plugin/src/agent-records.js`:
+  at start, after a save, on reconnect and every 3 minutes), which is what other
+  members' Buzz reads to list an agent as shared with them.
 - Agent logs on the server: `buzz-host logs [agent]`, i.e. `journalctl --user -u buzz-agent@<pubkey>` (macOS:
   `~/Library/Logs/buzz-host/agent-<pubkey>.log`, server in `server.log` there)
 - macOS hosts: `./deploy.sh --local` installs the `com.buzz-host.server`

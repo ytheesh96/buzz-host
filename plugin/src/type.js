@@ -4,6 +4,7 @@ import {
   CONCURRENCY_VALUES,
   DEFAULT_CONCURRENCY,
   EMPTY,
+  HOST_SHARED_NOTE,
   PROFILE_HINT,
   RESPOND_TO_OPTIONS,
   RUNNERS,
@@ -44,6 +45,7 @@ export function createType({
   uiKit,
   invalidateCatalog,
   ActivityTab,
+  shareAccess,
   hostedModels,
   hostedSessions,
 }) {
@@ -122,10 +124,9 @@ export function createType({
     const choice = modelChoices(models);
     const respondTo = effective.respondTo || "owner-only";
     const showMore = part !== "identity" && (!collapsible || expanded);
-    const runnerChoices =
-      canUseHost && respondTo === "owner-only"
-        ? RUNNERS.map((r) => ({ value: r.id, label: r.title }))
-        : RUNNERS.filter((r) => r.id !== "host").map((r) => ({ value: r.id, label: r.title }));
+    const runnerChoices = canUseHost
+      ? RUNNERS.map((r) => ({ value: r.id, label: r.title }))
+      : RUNNERS.filter((r) => r.id !== "host").map((r) => ({ value: r.id, label: r.title }));
     const profileRow =
       hermes &&
       h(ui.Select, {
@@ -206,8 +207,8 @@ export function createType({
           disabled: disabled || !canUseHost,
           ...(!canUseHost
             ? { description: "Guest accounts always run agents in an isolated Docker sandbox." }
-            : respondTo !== "owner-only"
-              ? { description: "Shared agents always run in an isolated sandbox container." }
+            : respondTo !== "owner-only" && (effective.runner || "host") === "host"
+              ? { description: HOST_SHARED_NOTE }
               : {}),
           groups: one(runnerChoices),
           onValueChange: (nextRunner) => onChange(applyRunnerChange(effective, nextRunner)),
@@ -251,7 +252,9 @@ export function createType({
           const text = [
             runtime,
             s.runner && s.runner !== "host" && s.runner,
-            s.respondTo && s.respondTo !== "owner-only" && s.respondTo,
+            s.respondTo === "anyone"
+              ? "shared with everyone"
+              : s.respondTo === "allowlist" && `shared with ${(s.respondToAllowlist ?? []).length} ${(s.respondToAllowlist ?? []).length === 1 ? "person" : "people"}`,
             s.profile && `profile ${s.profile}`,
             s.model || "harness default",
           ]
@@ -424,7 +427,7 @@ export function createType({
       ),
       h(
         Row,
-        { label: "Who can talk to this agent", hint: "Shared agents automatically run inside a Docker sandbox." },
+        { label: "Who can talk to this agent", hint: "Also under Share access on the agent's profile." },
         h(Select, {
           value: draft.respondTo || "owner-only",
           disabled,
@@ -444,17 +447,16 @@ export function createType({
           label: "Sandbox runner",
           hint: !canUseHost
             ? "Guest accounts always run agents in an isolated Docker sandbox."
-            : (draft.respondTo || "owner-only") !== "owner-only"
-              ? "Shared agents always run in an isolated sandbox container."
+            : (draft.respondTo || "owner-only") !== "owner-only" && (draft.runner || "host") === "host"
+              ? HOST_SHARED_NOTE
               : "Choose Docker sandbox to isolate this agent from host files and keys.",
         },
         h(Select, {
           value: draft.runner || (canUseHost ? "host" : "docker"),
           disabled: disabled || !canUseHost,
-          options:
-            canUseHost && (draft.respondTo || "owner-only") === "owner-only"
-              ? RUNNERS.map((r) => ({ value: r.id, label: r.title }))
-              : RUNNERS.filter((r) => r.id !== "host").map((r) => ({ value: r.id, label: r.title })),
+          options: canUseHost
+            ? RUNNERS.map((r) => ({ value: r.id, label: r.title }))
+            : RUNNERS.filter((r) => r.id !== "host").map((r) => ({ value: r.id, label: r.title })),
           onChange: (nextRunner) => onChange(applyRunnerChange(draft, nextRunner)),
         }),
       ),
@@ -958,7 +960,7 @@ export function createType({
       ),
       h(
         Row,
-        { label: "Who can talk to this agent", hint: "Shared agents automatically run inside a Docker sandbox." },
+        { label: "Who can talk to this agent", hint: "Also under Share access on the agent's profile." },
         h(Select, {
           value: draft.respondTo || "owner-only",
           disabled: !!busy,
@@ -989,15 +991,15 @@ export function createType({
           label: "Sandbox runner",
           hint: isGuest
             ? "Guest accounts always run agents in an isolated Docker sandbox."
-            : (draft.respondTo || "owner-only") !== "owner-only"
-              ? "Shared agents always run in an isolated sandbox container."
+            : (draft.respondTo || "owner-only") !== "owner-only" && (draft.runner || "host") === "host"
+              ? HOST_SHARED_NOTE
               : "Choose Docker sandbox to isolate this agent from host files and keys.",
         },
         h(Select, {
           value: draft.runner || (isGuest ? "docker" : "host"),
           disabled: !!busy || isGuest,
           options:
-            !isGuest && (draft.respondTo || "owner-only") === "owner-only"
+            !isGuest
               ? RUNNERS.map((r) => ({ value: r.id, label: r.title }))
               : RUNNERS.filter((r) => r.id !== "host").map((r) => ({ value: r.id, label: r.title })),
           onChange: (nextRunner) => setDraft(applyRunnerChange(draft, nextRunner)),
@@ -1100,6 +1102,8 @@ export function createType({
       { id: "activity", title: "Activity", role: "activity", component: ActivityTab },
       { id: "settings", title: "Settings", role: "settings", splitSettings: true, component: SettingsTab },
     ],
+    // Buzz's Share access dialog (share button on the agent's profile) reads and writes this.
+    ...(shareAccess ? { shareAccess } : {}),
     remote: {
       async provision({ name, picture, community, config, signal }) {
         const machineId = typeof config?.machineId === "string" ? config.machineId : "";

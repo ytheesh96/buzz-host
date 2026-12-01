@@ -15,14 +15,17 @@ export const RUNTIMES = [
   { id: "antigravity", title: "Antigravity" },
 ];
 export const RUNNERS = [
-  { id: "host", title: "Host (owner-only)" },
+  { id: "host", title: "Host" },
   { id: "docker", title: "Docker sandbox" },
 ];
 export const RESPOND_TO_OPTIONS = [
-  { value: "owner-only", label: "Owner only" },
-  { value: "allowlist", label: "Allowlist (specific pubkeys)" },
-  { value: "anyone", label: "Anyone in shared channels" },
+  { value: "owner-only", label: "Only me" },
+  { value: "allowlist", label: "Specific people" },
+  { value: "anyone", label: "Everyone in this community" },
 ];
+/** Shown wherever a host agent is shared: informational, it blocks nothing. */
+export const HOST_SHARED_NOTE =
+  "This agent runs on the host: people you share it with can run commands on this computer as you.";
 export const DEFAULT_CONCURRENCY = 4;
 export const CONCURRENCY_VALUES = [1, 2, 4, 6, 8, 12, 16];
 export const CONCURRENCY_OPTIONS = CONCURRENCY_VALUES.map((n) => ({
@@ -104,28 +107,19 @@ export function parseInviteInput(raw) {
   return { url: base, token };
 }
 
-/** Update respondTo while enforcing the sandbox invariant in the UI draft. */
+/** Update respondTo in the UI draft; the runner is chosen separately. */
 export function applyRespondToChange(draft, respondTo) {
   const next = { ...draft, respondTo };
-  if (respondTo !== "owner-only" && next.runner === "host") {
-    next.runner = "docker";
-    next.profile = "";
-  }
   if (respondTo !== "allowlist") {
     next.respondToAllowlist = [];
   }
   return next;
 }
 
-/** Update runner while keeping respondTo/profile consistent in the UI draft. */
+/** Update runner in the UI draft (host Hermes profiles apply on the host only). */
 export function applyRunnerChange(draft, runner) {
   const next = { ...draft, runner };
-  if (runner !== "host") {
-    next.profile = "";
-  } else if (next.respondTo !== "owner-only") {
-    next.respondTo = "owner-only";
-    next.respondToAllowlist = [];
-  }
+  if (runner !== "host") next.profile = "";
   return next;
 }
 
@@ -139,8 +133,7 @@ export function applyGuestConstraints(draft, serverInfo) {
   const maxConcurrency = Number(limits.maxConcurrency) > 0 ? Number(limits.maxConcurrency) : 2;
   const allowHostDesktop = limits.allowHostDesktop === true;
   const next = { ...draft };
-  const respondTo = next.respondTo || "owner-only";
-  if (allowHostDesktop && respondTo === "owner-only") {
+  if (allowHostDesktop) {
     next.runner = next.runner === "docker" ? "docker" : "host";
   } else {
     next.runner = "docker";
@@ -162,7 +155,7 @@ export function applyGuestConstraints(draft, serverInfo) {
 
 export const asConfig = (value) => {
   const merged = { ...EMPTY, ...(value && typeof value === "object" ? value : {}) };
-  merged.runner = merged.runner || (merged.respondTo && merged.respondTo !== "owner-only" ? "docker" : "host");
+  merged.runner = merged.runner || "host";
   merged.respondTo = merged.respondTo || "owner-only";
   merged.respondToAllowlist = parseAllowlistText(merged.respondToAllowlist);
   merged.quotaRecovery = normalizeRecoveryDraft(merged.quotaRecovery, merged.runtime);

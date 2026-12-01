@@ -62,6 +62,7 @@ import {
   createRunnerManager,
   isSandboxed,
   normalizeAllowlist,
+  agentRecordFields,
   normalizeRespondTo,
   normalizeRunner,
 } from "./sandbox/index.mjs";
@@ -426,9 +427,6 @@ async function writeRuntimeEnv(pubkey, m) {
     assertSandboxRestrictions(m);
     await runnerManager.prepareAgent(pubkey, { ...m, runner, respondTo, respondToAllowlist: allowlist });
   } else {
-    if (respondTo !== "owner-only") {
-      throw new Error('Shared agents (respondTo != "owner-only") must use a sandboxed runner (docker)');
-    }
     await runnerManager.cleanupAgent(pubkey).catch(() => {});
   }
   const profile = m.runtime === "hermes" && !sandboxed ? m.profile || "" : "";
@@ -449,7 +447,6 @@ async function writeRuntimeEnv(pubkey, m) {
     BUZZ_ACP_MODEL: m.model || undefined,
     BUZZ_ACP_RESPOND_TO: respondTo,
     BUZZ_ACP_RESPOND_TO_ALLOWLIST: allowlist.length ? allowlist.join(",") : undefined,
-    BUZZ_ACP_ALLOWED_RESPOND_TO: sandboxed ? undefined : "owner-only",
     // The Hermes profile: hermes-acp and its gateway session use this home.
     HERMES_HOME: profile ? hermesHome(profile) : undefined,
     BUZZ_HOST_HERMES_PROFILE: profile || undefined,
@@ -986,10 +983,7 @@ const methods = {
         throw new Error(`Agent limit reached (${existing.length}/${maxAgents} agents for this guest token)`);
       }
     }
-    const defaultGuestRunner =
-      session?.limits?.allowHostDesktop && (settings?.respondTo ?? "owner-only") === "owner-only"
-        ? "host"
-        : "docker";
+    const defaultGuestRunner = session?.limits?.allowHostDesktop ? "host" : "docker";
     const rawSettings = isGuest
       ? {
           ...settings,
@@ -1319,6 +1313,10 @@ const methods = {
         harness: normalizeHarness(m.harness, "acp"),
         respondTo: normalizeRespondTo(m.respondTo, "owner-only"),
         quotaRecovery: { autoResume: storedQuotaRecovery(m.quotaRecovery).autoResume, backupRuntime: storedQuotaRecovery(m.quotaRecovery).backupRuntime },
+        // For the owner's kind:30177 record (plugin/src/agent-records.js).
+        owner: m.owner,
+        community: m.community,
+        record: agentRecordFields(m),
         activated: m.activated,
         desktop: m.desktop === true,
         desktopRunning: dst ? dst.running === true : false,

@@ -37,7 +37,7 @@ export function loadConfig(env = process.env) {
     wakeDir,
     freshDir,
     sessionPolicy: env.BUZZ_ACP_SESSION_POLICY === "channel" ? "channel" : "thread",
-    respondTo: env.BUZZ_ACP_ALLOWED_RESPOND_TO || env.BUZZ_ACP_RESPOND_TO || "owner-only",
+    respondTo: env.BUZZ_ACP_RESPOND_TO || "owner-only",
     respondToAllowlist: String(env.BUZZ_ACP_RESPOND_TO_ALLOWLIST || "").split(",").map((x) => x.trim()).filter(Boolean),
     concurrency,
     lazyPool: bool(env.BUZZ_ACP_LAZY_POOL, true),

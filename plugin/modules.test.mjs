@@ -95,16 +95,23 @@ test("config helpers normalize drafts, recognize self-hosted agents, and fall ba
   assert.equal(isSelfHostedAgent(undefined), false);
   assert.equal(isSelfHostedAgent(null), false);
 
-  // Sandbox runner & respondTo helpers enforce shared-agent isolation in UI drafts.
+  // Runner and respondTo are independent: sharing keeps the host runner, and
+  // moving to the host keeps whom the agent answers.
   const shared = applyRespondToChange({ ...EMPTY, runtime: "hermes", profile: "work" }, "anyone");
-  assert.equal(shared.runner, "docker");
-  assert.equal(shared.profile, "");
+  assert.equal(shared.runner, "host");
+  assert.equal(shared.profile, "work");
   assert.equal(shared.respondTo, "anyone");
+  const listed = applyRespondToChange({ ...EMPTY, respondTo: "allowlist", respondToAllowlist: ["a".repeat(64)] }, "owner-only");
+  assert.deepEqual(listed.respondToAllowlist, []);
 
-  const backToHost = applyRunnerChange(shared, "host");
+  const sandboxed = applyRunnerChange(shared, "docker");
+  assert.equal(sandboxed.runner, "docker");
+  assert.equal(sandboxed.profile, "", "host Hermes profiles do not apply in the sandbox");
+  assert.equal(sandboxed.respondTo, "anyone");
+  const backToHost = applyRunnerChange(sandboxed, "host");
   assert.equal(backToHost.runner, "host");
-  assert.equal(backToHost.respondTo, "owner-only");
-  assert.deepEqual(backToHost.respondToAllowlist, []);
+  assert.equal(backToHost.respondTo, "anyone");
+  assert.equal(asConfig({ respondTo: "anyone" }).runner, "host");
 
   const pk1 = "a".repeat(64);
   const pk2 = "b".repeat(64);
@@ -148,7 +155,7 @@ test("config helpers normalize drafts, recognize self-hosted agents, and fall ba
   assert.equal(constrained.concurrency, 2);
   assert.equal(constrained.respondTo, "anyone");
 
-  // Trusted guest (allowHostDesktop) may use host runner for owner-only agents, still docker for shared
+  // Trusted guest (allowHostDesktop) may use the host runner, shared or not
   const trustedGuestInfo = {
     role: "guest",
     limits: { maxAgents: 2, maxConcurrency: 2, allowedRuntimes: ["hermes", "claude"], allowHostDesktop: true },
@@ -165,7 +172,8 @@ test("config helpers normalize drafts, recognize self-hosted agents, and fall ba
     { ...EMPTY, runtime: "claude", concurrency: 2, runner: "host", respondTo: "anyone" },
     trustedGuestInfo,
   );
-  assert.equal(trustedShared.runner, "docker");
+  assert.equal(trustedShared.runner, "host");
+  assert.equal(trustedShared.respondTo, "anyone");
 
   // Admin draft is unchanged by applyGuestConstraints
   const adminDraft = { ...EMPTY, runtime: "codex", runner: "host", concurrency: 8 };
@@ -364,6 +372,7 @@ test("Self-hosted Agents: src and bundled plugin.js expose the same API surface"
       assert.deepEqual(registered.types.map((t) => t.id), ["omarchy"]);
       assert.equal(registered.types[0].title, "Self-hosted");
       assert.deepEqual(registered.types[0].tabs.map((t) => t.id), ["activity", "settings"]);
+      assert.equal(typeof registered.types[0].shareAccess?.read, "function");
       assert.deepEqual(registered.tabs.map((t) => t.id), ["catalog-sync", "attention"]);
       // Buzz's own Attention tab, only for self-hosted agents and only where
       // Buzz's Attention plugin offers it (patch 0005); this ctx has none.

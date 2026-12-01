@@ -18,6 +18,7 @@ import {
   normalizeAllowlist,
   normalizeRespondTo,
   normalizeRunner,
+  agentRecordFields,
 } from "./index.mjs";
 import { createSandboxProxy, parseDotEnvValue } from "./proxy.mjs";
 import { createSandboxMcpBridge, isAllowedSandboxTool } from "./mcp-bridge.mjs";
@@ -85,21 +86,24 @@ function unixJsonLine(sockPath, payload) {
   });
 }
 
-test("runner and respondTo policy enforces sandbox invariant and allowlist validation", () => {
+test("runner and respondTo are independent; respondTo and allowlist are validated", () => {
   assert.equal(normalizeRespondTo(undefined), "owner-only");
   assert.equal(normalizeRespondTo("ALLOWLIST"), "allowlist");
   assert.equal(normalizeRespondTo("anyone"), "anyone");
   assert.throws(() => normalizeRespondTo("everybody"), /Invalid respondTo/);
 
-  // Auto-selects docker when respondTo != owner-only and runner is omitted.
+  // An omitted runner takes the fallback (host by default), shared or not.
   assert.equal(normalizeRunner(undefined, "owner-only"), "host");
-  assert.equal(normalizeRunner(undefined, "anyone"), "docker");
-  assert.equal(normalizeRunner("", "allowlist"), "docker");
+  assert.equal(normalizeRunner(undefined, "anyone"), "host");
+  assert.equal(normalizeRunner("", "allowlist"), "host");
+  assert.equal(normalizeRunner("", "anyone", "docker"), "docker");
   assert.equal(normalizeRunner("docker", "owner-only"), "docker");
+  assert.equal(normalizeRunner("docker", "anyone"), "docker");
 
-  // Explicitly requesting host with shared access fails closed.
-  assert.throws(() => normalizeRunner("host", "anyone"), /must use a sandboxed runner/);
-  assert.throws(() => normalizeRunner("host", "allowlist"), /must use a sandboxed runner/);
+  // A shared agent may run on the host.
+  assert.equal(normalizeRunner("host", "anyone"), "host");
+  assert.equal(normalizeRunner("host", "allowlist"), "host");
+  assert.throws(() => normalizeRunner("host", "everybody"), /Invalid respondTo/);
 
   // OpenShell stub is registered but clearly refused until installed.
   assert.throws(() => normalizeRunner("openshell", "anyone"), /OpenShell/);
@@ -119,6 +123,18 @@ test("runner and respondTo policy enforces sandbox invariant and allowlist valid
   assert.doesNotThrow(() => assertSandboxRestrictions({ runner: "host", desktop: true, orchestrate: true }));
   assert.doesNotThrow(() => assertSandboxRestrictions({ runner: "docker", desktop: true }));
   assert.throws(() => assertSandboxRestrictions({ runner: "docker", orchestrate: true }), /host orchestration/);
+});
+
+test("agentRecordFields gives the kind:30177 respond_to fields for meta.json", () => {
+  assert.deepEqual(agentRecordFields({}), { respond_to: "owner-only" });
+  assert.deepEqual(agentRecordFields({ respondTo: "anyone", respondToAllowlist: [PUBKEY_A] }), { respond_to: "anyone" });
+  assert.deepEqual(agentRecordFields({ respondTo: "allowlist", owner: PUBKEY_A, respondToAllowlist: [PUBKEY_A, PUBKEY_B.toUpperCase()] }), {
+    respond_to: "allowlist",
+    respond_to_allowlist: [PUBKEY_B],
+  });
+  assert.deepEqual(agentRecordFields({ respondTo: "allowlist", owner: PUBKEY_A, respondToAllowlist: [PUBKEY_A] }), { respond_to: "owner-only" });
+  assert.equal(agentRecordFields({ respondTo: "everybody" }), null);
+  assert.equal(agentRecordFields({ respondTo: "allowlist", respondToAllowlist: ["bad"] }), null);
 });
 
 test("parseDotEnvValue parses quoted, unquoted, and export dotenv lines", () => {
