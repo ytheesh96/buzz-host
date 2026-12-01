@@ -9,8 +9,6 @@
 #   plugins/orchestrator/   Orchestrator       (local.buzz-host.orchestrator)
 #   plugins/viewport/       Viewport           (local.buzz-host.viewport)
 #
-# Hive Watch is built locally only and is never synced.
-#
 # Each mirror README is the plugin's README in this repo plus a generated
 # "Install from Git" section, so the user-facing copy has one source.
 #

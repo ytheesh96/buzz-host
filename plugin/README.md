@@ -21,6 +21,9 @@ answering while this computer is off.
 - **Composer:** pick the runtime (Claude Code, Codex, Hermes, Antigravity),
   model, effort, and Hermes profile for each chat, and switch them mid-chat.
 - **Activity** tab: live and recent work on the server.
+- **Attention** tab: the agent's Interests, watches, and timers, in Buzz's own
+  Attention tab. They run on your machine, so they wake the agent while this
+  computer is off. Needs Buzz's **Attention** plugin.
 - **Settings** tab: default runtime and model, parallel conversations, and
   instructions.
 - **Invites you receive:** when someone shares their machine with you in a
@@ -37,4 +40,3 @@ is off:
 - **Orchestrator:** an **Orchestrator** tab on each self-hosted agent, so it
   can hand tasks to Solo-chat workers.
 - **Viewport:** agent desktops inside Buzz.
-- **Hive Watch:** Attention (Interests, watches, timers).

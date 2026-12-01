@@ -1,7 +1,7 @@
 // node --test plugin/
 // The plugin split: Self-hosted Agents owns the one buzz-host client and
-// provides it as `buzzHostClient`; Host Sharing, Orchestrator, Viewport and
-// Hive Watch consume it through a deferred inject. Lifecycle tests run the
+// provides it as `buzzHostClient`; Host Sharing, Orchestrator and Viewport
+// consume it through a deferred inject. Lifecycle tests run the
 // real plugin modules (source and generated bundles) in buzz-app's Cordis;
 // render tests use buzz-app's React and jsdom (BUZZ_APP or ~/Work/buzz-app).
 import { test } from "node:test";
@@ -32,8 +32,6 @@ import {
 } from "../plugins/orchestrator/src/orchestrator.js";
 import * as viewportSrc from "../plugins/viewport/src/index.js";
 import * as viewportBuilt from "../plugins/viewport/plugin.js";
-import * as hiveWatchSrc from "../plugins/hive-watch/src/index.js";
-import * as hiveWatchBuilt from "../plugins/hive-watch/plugin.js";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(here, "..");
@@ -123,14 +121,13 @@ test("only Self-hosted Agents constructs a client; consumer sources and bundles 
     "plugins/orchestrator/src/index.js",
     "plugins/orchestrator/src/orchestrator.js",
     "plugins/viewport/src/index.js",
-    "plugins/hive-watch/src/index.js",
   ]) {
     const src = read(p);
     assert.doesNotMatch(src, /createClient\b/, `${p} must not construct a client`);
     assert.doesNotMatch(src, /\.close\(\)/, `${p} must not close the client`);
     if (p.endsWith("/index.js")) assert.match(src, /withBuzzHostClient\(ctx,/, `${p} defers on the service`);
   }
-  for (const p of ["plugins/sharing/plugin.js", "plugins/orchestrator/plugin.js", "plugins/viewport/plugin.js", "plugins/hive-watch/plugin.js"]) {
+  for (const p of ["plugins/sharing/plugin.js", "plugins/orchestrator/plugin.js", "plugins/viewport/plugin.js"]) {
     const bundle = read(p);
     assert.doesNotMatch(bundle, /function createClient\(/, `${p} bundles no client`);
     assert.doesNotMatch(bundle, /function createMachineSocket\(/, `${p} bundles no socket pool`);
@@ -198,7 +195,7 @@ test("Self-hosted Agents: provides buzzHostClient, a link-only card, passive inv
       assert.equal("close" in svc, false);
       assert.deepEqual(registered.types.map((t) => t.id), ["omarchy"]);
       assert.deepEqual(registered.types[0].tabs.map((t) => t.id), ["activity", "settings"]);
-      assert.deepEqual(registered.tabs.map((t) => t.id), ["catalog-sync"], "no Orchestrator tab in core");
+      assert.deepEqual(registered.tabs.map((t) => t.id), ["catalog-sync", "attention"], "no Orchestrator tab in core");
       assert.deepEqual(registered.cards.map((c) => [c.id, c.title]), [["server", "Self-hosted Agents"]]);
       assert.deepEqual(registered.messages.map((m) => [m.id, m.title]), [["guest-invite", "Self-hosted Agents invite"]]);
       assert.deepEqual(registered.overlays.map((o) => o.id), ["guest-invite"]);
@@ -217,7 +214,6 @@ const CONSUMERS = [
   ["Host Sharing", sharingSrc, sharingBuilt, ["react", "settingsCards", "navigation"], (r) => r.cards.map((c) => [c.id, c.title]), [["sharing", "Host Sharing"]]],
   ["Orchestrator", orchestratorSrc, orchestratorBuilt, ["react", "agents"], (r) => r.tabs.map((t) => [t.id, t.title]), [["orchestrator", "Orchestrator"]]],
   ["Viewport", viewportSrc, viewportBuilt, ["react", "agents", "conversation", "pages", "navigation", "panels"], (r) => [...r.pages.map((p) => p.id), ...r.tabs.map((t) => t.id), ...r.accessories.map((a) => a.id)], ["desktops", "desktop", "desktop-preview"]],
-  ["Hive Watch", hiveWatchSrc, hiveWatchBuilt, ["react", "agents"], (r) => r.tabs.map((t) => [t.id, t.title]), [["attention", "Attention"]]],
 ];
 
 for (const [name, src, built, inject, contributions, expected] of CONSUMERS) {
@@ -297,19 +293,19 @@ test("Cordis: one provider, deferred consumers; disable tears down consumers and
     "pages.register:desktops",
     "agents.registerTab:desktop",
     "conversation.registerAccessory:desktop-preview",
-    "agents.registerTab:attention",
   ];
   const coreKeys = [
     "agents.register:omarchy",
     "agents.registerTab:catalog-sync",
+    "agents.registerTab:attention",
     "settingsCards.register:server",
     "conversation.registerMessage:guest-invite",
     "pages.registerOverlay:guest-invite",
   ];
 
-  for (const [core, sharing, orchestrator, viewport, hiveWatch] of [
-    [coreSrc, sharingSrc, orchestratorSrc, viewportSrc, hiveWatchSrc],
-    [coreBuilt, sharingBuilt, orchestratorBuilt, viewportBuilt, hiveWatchBuilt],
+  for (const [core, sharing, orchestrator, viewport] of [
+    [coreSrc, sharingSrc, orchestratorSrc, viewportSrc],
+    [coreBuilt, sharingBuilt, orchestratorBuilt, viewportBuilt],
   ]) {
     live.clear();
     // Consumers first: they load and stay active without the provider.
@@ -317,7 +313,6 @@ test("Cordis: one provider, deferred consumers; disable tears down consumers and
       plugin("local.buzz-host.sharing", sharing),
       plugin("local.buzz-host.orchestrator", orchestrator),
       plugin("local.buzz-host.viewport", viewport),
-      plugin("local.buzz-host.hive-watch", hiveWatch),
     ];
     await tick();
     assert.deepEqual([...live.keys()], [], "no consumer contributions without Self-hosted Agents");

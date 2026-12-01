@@ -29,11 +29,10 @@ Buzz (laptop) ── plugins (Self-hosted Agents + companions) ── wss://omar
 | `server/service-manager.mjs` | `~/.local/lib/buzz-host/` | Runs each agent: `systemd --user` units on Linux, launchd LaunchAgents (`~/Library/LaunchAgents/com.buzz-host.agent.<pubkey>.plist`, logs in `~/Library/Logs/buzz-host/`) on macOS |
 | `server/com.buzz-host.server.plist` | `~/Library/LaunchAgents/` (macOS) | buzz-host itself on macOS, filled in by `deploy.sh --local` |
 | `server/desktop/` | `~/.local/lib/buzz-host/desktop/` | Agent desktops (see below): `desktop.mjs` (Xvnc + Xfce + cua-driver per agent), `lease.mjs` (take over / hand back), `computer.mjs` (the agent's computer tools), `rfb-bridge.mjs` + `rfb-filter.mjs` (the `/desktop` live view), `launcher.sh` (Hermes Bot Desktop's) |
-| `plugin/` | installed in Buzz | **Self-hosted Agents** plugin (ID `local.buzz-host`): source modules under `plugin/src/` bundled into `plugin/plugin.js` by `node plugin/build.mjs`. Registers the **Self-hosted** agent type (ID `omarchy`, tabs: Activity, Settings), composer runtime/model/effort picker & session controls, accepting DM invites, and a Settings → Plugins card linking to Agent setup. Owns the one buzz-host client and provides it to the companion plugins below as the `buzzHostClient` service; they add nothing while it is off |
+| `plugin/` | installed in Buzz | **Self-hosted Agents** plugin (ID `local.buzz-host`): source modules under `plugin/src/` bundled into `plugin/plugin.js` by `node plugin/build.mjs`. Registers the **Self-hosted** agent type (ID `omarchy`, tabs: Activity, Attention, Settings), composer runtime/model/effort picker & session controls, accepting DM invites, and a Settings → Plugins card linking to Agent setup. Owns the one buzz-host client and provides it to the companion plugins below as the `buzzHostClient` service; they add nothing while it is off |
 | `plugins/sharing/` | installed in Buzz | **Host Sharing** plugin (ID `local.buzz-host.sharing`): admin-only Shared access card (guest invites, quotas, permissions, invites sent as Buzz DMs) |
 | `plugins/orchestrator/` | installed in Buzz | **Orchestrator** plugin (ID `local.buzz-host.orchestrator`): **Orchestrator** tab on self-hosted agents (per-agent switch, worker tasks, stop) |
 | `plugins/viewport/` | installed in Buzz | **Viewport** plugin (ID `local.buzz-host.viewport`): adds dedicated **Desktop** tab on self-hosted agents, in-chat desktop preview accessory, and full-screen noVNC viewer |
-| `plugins/hive-watch/` | installed in Buzz | **Hive Watch** plugin (ID `local.buzz-host.hive-watch`): adds dedicated **Attention** tab on self-hosted agents, backed by buzz-host's native Attention adapter. Built here only; not in the public mirror (`tools/sync-public-plugin.sh`) |
 | `hermes-plugin/` | `~/.hermes/plugins/` | Per-session agent identity for Hermes agents (see below) |
 
 Server-only state: `~/.config/buzz-host/config.json` (allowed Tailscale logins,
@@ -182,16 +181,9 @@ After changing the plugin: `systemctl --user reload hermes-gateway` while it is 
 
 Buzz's Attention for remote agents: Interests (ongoing responsibilities with saved
 instructions), timers and event watches that wake the agent while the laptop is off.
-Off by default; the plugin's **Attention** tab turns it on per agent (restarts it). The tab
-renders Buzz's own Attention markup and classes (buzz.watching's Interest cards, status menus,
-Triggers/Sources/Responds in/Status table, the Sources popover, Watch details, per-watch Activity,
-delete dialogs, sonar), so it looks like a local agent's; buzz-host adds the switch and "Recent wakes on
-your server". Instructions render as Buzz renders them: Buzz's Markdown parser (react-markdown's
-remark-parse plus remark-gfm), bundled into `plugin/src/generated/markdown-parser.js` by `plugin/build-markdown.mjs`
-(rerun it after a Buzz update, then run `node plugin/build.mjs`), and Buzz's Markdown stylesheet, whose hashed class names the plugin
-reads from the loaded CSS. `node --test plugin/` checks the output against react-markdown from a
-buzz-app checkout. A person link (`nostr:npub…`) shows as their name: Buzz gives an agent type's
-tabs no way to open a profile.
+Off by default; the agent's **Attention** tab turns it on per agent (restarts it). The tab is
+Buzz's own Attention tab (see "Native look in Buzz" below), so it looks like a local agent's;
+buzz-host adds the switch and "Recent wakes on your server".
 
 - **Same code as Buzz.** `attention/build-core.mjs` bundles buzz-app's own Attention
   format, validation, object contract, the 12 tools, the wake prompts and the catch-up
@@ -264,7 +256,10 @@ Buzz the plugin falls back to its own plain controls. Patch 0002 likewise gives 
 Buzz's own panel.
 
 **Attention tab:** patch 0005 provides Buzz's own Attention tab
-(`ctx.reflect.get("attentionTab").create(source, setting)`). The **Hive Watch** plugin (`plugins/hive-watch/`) feeds it from buzz-host and registers a dedicated **Attention** tab on self-hosted agents:
+(`ctx.reflect.get("attentionTab").create(source, setting)`). Self-hosted Agents feeds it from buzz-host
+(`plugin/src/attention.js`) and registers it as the **Attention** tab on self-hosted agents. Without
+that provider (stock Buzz, or Buzz's Attention plugin turned off) the tab is hidden; watches and timers
+still run on the server.
 
 - `attention.view` returns the agent's record in Buzz's shape (`attention`, `skipped`, `timers`,
   `attentionHistory`).

@@ -6,13 +6,15 @@
 // is closed. Transport is JSON over wss:// (tailscale serve) or Iroh.
 //
 // This plugin owns the one buzz-host client. It provides a facade of it as the
-// `buzzHostClient` service for Host Sharing, Orchestrator, Viewport and Hive
-// Watch, and alone closes it when disabled.
+// `buzzHostClient` service for Host Sharing, Orchestrator and Viewport, and
+// alone closes it when disabled.
 
 import { createClient } from "./client.js";
 import { createBuzzPrimitives, ui } from "./ui.js";
 import { createComposer } from "./composer.js";
 import { createActivity } from "./activity.js";
+import { createAttention } from "./attention.js";
+import { isSelfHostedAgent } from "./config.js";
 import { createType } from "./type.js";
 import { createSelfHostedCard } from "./self-hosted-card.js";
 import { createInviteFeature } from "./invite.js";
@@ -25,7 +27,7 @@ export const inject = ["react", "agents", "settingsCards", "navigation"];
 export function apply(ctx) {
   const React = ctx.react;
   const uiKit = ui(React);
-  const { Btn } = createBuzzPrimitives(React);
+  const { Btn, Icon } = createBuzzPrimitives(React);
   const owner = createClientService(createClient());
   const client = owner.service;
   // Disabling this plugin closes the client once and withdraws the service,
@@ -55,6 +57,19 @@ export function apply(ctx) {
     hostedModels,
     hostedSessions,
   });
+
+  // ----- Attention tab: Buzz's own Attention tab, fed from buzz-host -----
+  // Shown only where Buzz's Attention plugin offers its tab to hosted types
+  // (patch 0005); the agent's watches and timers run on the server either way.
+  const attention = createAttention({ React, client, ctx, Icon });
+  if (typeof ctx.agents.registerTab === "function") {
+    ctx.agents.registerTab({
+      id: "attention",
+      title: "Attention",
+      when: (agent) => isSelfHostedAgent(agent) && attention.available(),
+      component: attention.AttentionTab,
+    });
+  }
 
   // ----- Settings → Plugins → Self-hosted Agents: link to Agent setup only -----
   ctx.settingsCards.register({
