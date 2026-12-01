@@ -1,4 +1,6 @@
 #!/bin/sh
+# Legacy acp harness: rollback only (`buzz-host harness set <agent> acp`). Claude,
+# Hermes and Antigravity agents run on the native runner; this goes away in the next release.
 # Antigravity CLI's built-in ACP server (antigravity-cli >= 1.5).
 # Prefer mise's installed binary directly (no shim auto-update noise on stdio);
 # fall back to the mise shim if not yet materialized.

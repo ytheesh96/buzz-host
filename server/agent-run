@@ -94,14 +94,16 @@ export BUZZ_HOST_CONTROL_DIR="$run_dir/${pubkey:0:16}.d"
 rm -rf "$BUZZ_HOST_CONTROL_DIR"
 mkdir -p -m 700 "$BUZZ_HOST_CONTROL_DIR"
 export BUZZ_HOST_CONTROL_SOCK="$run_dir/$pubkey.sock"
-# Resolve agent harness: BUZZ_HOST_HARNESS env override > meta.json harness > default "acp".
+# Resolve agent harness: BUZZ_HOST_HARNESS env override > meta.json harness >
+# the runtime's default: "native" for claude/hermes/antigravity (native runner),
+# "acp" (patched buzz-acp + acp-proxy) for runtimes without a native driver (codex).
 _node_bin="$BUZZ_HOST_LIB/bin/node"
 if [[ ! -x "$_node_bin" ]]; then
   _node_bin="$(command -v node || true)"
 fi
 _harness="${BUZZ_HOST_HARNESS:-}"
 if [[ -z "$_harness" && -f "$d/meta.json" && -n "$_node_bin" ]]; then
-  _harness="$("$_node_bin" -e 'try{const m=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"));process.stdout.write(m&&m.harness==="native"?"native":"acp");}catch{process.stdout.write("acp");}' "$d/meta.json" 2>/dev/null || printf 'acp')"
+  _harness="$("$_node_bin" -e 'try{const m=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"))||{};const h=m.harness==="native"||m.harness==="acp"?m.harness:(["claude","hermes","antigravity"].includes(m.runtime)?"native":"acp");process.stdout.write(h);}catch{process.stdout.write("acp");}' "$d/meta.json" 2>/dev/null || printf 'acp')"
 fi
 _harness="${_harness:-acp}"
 if [[ "$_harness" == "native" || -f "$BUZZ_HOST_LIB/bin/buzz-acp.version" ]]; then
@@ -115,6 +117,11 @@ fi
 cd "$HOME/buzz-agents/$pubkey"
 if [[ "$_harness" == "native" ]]; then
   export BUZZ_HOST_HARNESS="native"
+  # A runtime.env written before the agent moved to native has no runtime: take meta.json's.
+  if [[ -z "${BUZZ_HOST_RUNTIME:-}" && -f "$d/meta.json" && -n "$_node_bin" ]]; then
+    BUZZ_HOST_RUNTIME="$("$_node_bin" -e 'try{const m=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"))||{};process.stdout.write(typeof m.runtime==="string"?m.runtime:"");}catch{}' "$d/meta.json" 2>/dev/null || true)"
+    export BUZZ_HOST_RUNTIME
+  fi
   export BUZZ_HOST_WORKSPACE="$HOME/buzz-agents/$pubkey"
   [[ -n "$_node_bin" ]] || { echo "agent-run: node not found for native harness" >&2; exit 78; }
   exec "$_node_bin" "$BUZZ_HOST_LIB/runner/main.mjs" "$pubkey"

@@ -13,6 +13,15 @@ behaviour or a live check settles an open question.
 | `antigravity` | `drivers/acp/` | ACP v1 | chat's first folder | ACP `additionalDirectories` | `/compact` unless advertised | **queued** for the next turn |
 | `codex`, `pi`, `goose` | — | — | — | — | — | deferred: "deferred — the native runner does not drive this runtime yet" |
 
+Harness per agent: `native` is the default for `claude`, `hermes` and
+`antigravity` (agent-run, buzz-host and the sandbox all derive it from the
+runtime when `meta.json` names none); `codex` stays on the legacy `acp`
+harness (patched buzz-acp + acp-proxy). buzz-host moves existing agents of the
+three native runtimes from `acp` to `native` once at start
+(`server/harness-migration.mjs`, logged, recorded as `harnessMigration` in
+`meta.json`); `buzz-host harness set <agent> acp` / `buzz-host harness
+rollback` move them back until the next release. See README "Harness".
+
 A chat-settings entry that names a deferred runtime (`runtime: "codex"`) does
 not crash the runner: its turns run on the agent's own runtime, and `/status`
 and `/runtime` say the chat's runtime is deferred.
