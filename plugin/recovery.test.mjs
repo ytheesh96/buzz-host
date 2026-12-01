@@ -45,8 +45,9 @@ test("guest constraints: the backup must be one of the token's runtimes; no host
   const hermes = applyGuestConstraints({ ...draft, quotaRecovery: { backupRuntime: "hermes", backupProfile: "work" } }, guest);
   assert.deepEqual(hermes.quotaRecovery, { autoResume: false, backupRuntime: "hermes", backupModel: "", backupProfile: "" });
   assert.deepEqual(backupOptions({ primary: "claude", serverInfo: guest }).map((o) => o.value), ["", "hermes"]);
-  assert.deepEqual(backupOptions({ primary: "claude", harness: "native" }).map((o) => o.value), ["", "hermes", "antigravity"], "no Codex under the native harness");
-  assert.deepEqual(backupOptions({ primary: "hermes", harness: "acp" }).map((o) => o.value), ["", "claude", "codex", "antigravity"]);
+  assert.deepEqual(backupOptions({ primary: "claude" }).map((o) => o.value), ["", "hermes", "antigravity"], "never Codex");
+  assert.deepEqual(backupOptions({ primary: "hermes", harness: "acp" }).map((o) => o.value), ["", "claude", "antigravity"], "no Codex under the ACP harness either");
+  assert.deepEqual(backupOptions({ primary: "codex" }).map((o) => o.value), ["", "claude", "hermes", "antigravity"], "a Codex primary still gets backups");
 });
 
 test("summarizeRecoveryStatus: Off / Ready / On hold / Failed over / Auto-resume queued", () => {

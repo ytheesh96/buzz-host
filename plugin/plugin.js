@@ -1896,7 +1896,7 @@ function createAttention({ React, client, ctx, Icon }) {
 
 //#endregion
 //#region plugin/src/recovery.js
-/** Runtimes the native runner drives (a backup must be one of these under the native harness). */
+/** Runtimes the native runner drives: a backup must be one of these (whatever the harness). */
 const NATIVE_RUNTIMES = Object.freeze([
 	"claude",
 	"hermes",
@@ -1909,13 +1909,13 @@ function recoveryChanged(a, b) {
 	const y = normalizeRecoveryDraft(b);
 	return x.autoResume !== y.autoResume || x.backupRuntime !== y.backupRuntime || x.backupModel.trim() !== y.backupModel.trim() || x.backupProfile !== y.backupProfile;
 }
-/** Backup choices: "None" plus the allowed runtimes other than the primary (native ones under the native harness). */
-function backupOptions({ primary, harness = "acp", serverInfo } = {}) {
+/** Backup choices: "None" plus the allowed native runtimes other than the primary. */
+function backupOptions({ primary, serverInfo } = {}) {
 	const allowed = serverInfo?.role === "guest" && Array.isArray(serverInfo.limits?.allowedRuntimes) && serverInfo.limits.allowedRuntimes.length ? new Set(serverInfo.limits.allowedRuntimes) : null;
 	return [{
 		value: "",
 		label: "None (wait for reset)"
-	}, ...RUNTIMES.filter((r) => r.id !== primary && (!allowed || allowed.has(r.id)) && (harness !== "native" || NATIVE_RUNTIMES.includes(r.id))).map((r) => ({
+	}, ...RUNTIMES.filter((r) => r.id !== primary && (!allowed || allowed.has(r.id)) && NATIVE_RUNTIMES.includes(r.id)).map((r) => ({
 		value: r.id,
 		label: r.title
 	}))];
@@ -2114,7 +2114,6 @@ function QuotaRecoveryRows({ React, ui, client, draft, onChange, disabled, serve
 		description: BACKUP_SUBTITLE,
 		groups: one(backupOptions({
 			primary: draft.runtime,
-			harness,
 			serverInfo
 		})),
 		onValueChange: (backupRuntime) => set({
@@ -2217,7 +2216,6 @@ function OwnQuotaRecoveryRows({ React, uiKit, client, draft, onChange, disabled,
 		disabled,
 		options: backupOptions({
 			primary: draft.runtime,
-			harness,
 			serverInfo
 		}),
 		onChange: (backupRuntime) => set({
