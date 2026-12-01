@@ -1,0 +1,59 @@
+// Reply fallback (acp-proxy rule 7, ported): an agent replies by running
+// `buzz messages send`, so text it only writes as its answer never reaches
+// the chat. When a turn someone asked the agent for (a person's event that
+// tags it: a mention, a Solo chat or DM message), or a delegated worker
+// chat's turn, ends normally with text after its last tool call, and the
+// relay shows the agent posted nothing in that chat since the turn started,
+// that text is posted for it where its reply would go. Turns nobody
+// addressed, and turns the relay can't be asked about, are left alone.
+const HEX64 = /^[0-9a-f]{64}$/i;
+/** Characters of a fallback reply. */
+export const REPLY_LIMIT = 30_000;
+const POSTED_QUERY_TIMEOUT_MS = 10_000;
+
+/** A person's event that tags this agent (a mention, or a Solo chat / DM message). */
+export function addressesAgent(event, agentPubkey) {
+  const agent = String(agentPubkey ?? "").toLowerCase();
+  const author = String(event?.pubkey ?? "").toLowerCase();
+  if (!HEX64.test(agent) || !HEX64.test(author) || author === agent) return false;
+  return (event.tags ?? []).some((tag) => Array.isArray(tag) && tag[0] === "p" && String(tag[1] ?? "").toLowerCase() === agent);
+}
+
+/** The orchestrator's own visible prompt in a worker chat is not the agent's reply. */
+function isOrchPrompt(event) {
+  return (event?.tags ?? []).some((tag) => Array.isArray(tag) && tag[0] === "t" && tag[1] === "buzz.orch.prompt");
+}
+
+/** Whether the agent posted in `channelId` at or after `sinceSec`. Throws when the relay can't be asked. */
+export async function agentPosted(relay, { channelId, agentPubkey, sinceSec }) {
+  const events = await relay.query({ kinds: [9], authors: [agentPubkey], "#h": [channelId], since: Math.max(0, sinceSec - 2), limit: 200 }, POSTED_QUERY_TIMEOUT_MS);
+  return events.some((event) => String(event?.pubkey ?? "").toLowerCase() === agentPubkey.toLowerCase()
+    && Number(event?.created_at ?? 0) >= sinceSec
+    && !isOrchPrompt(event));
+}
+
+/**
+ * The SessionPool `replyFallback`: resolves true when it posted.
+ * `post(channelId, text, replyTo)` sends as the agent; `isWorkerChat(scope)`
+ * marks delegated worker chats (their wake-driven turns still get a reply).
+ */
+export function createReplyFallback({ relay, agentPubkey, post, isWorkerChat = async () => false, log = console } = {}) {
+  return async function replyFallback({ scope, batch, result, startedAtMs } = {}) {
+    const text = String(result?.text ?? "").trim();
+    const channelId = scope?.channelId;
+    if (!text || !channelId || typeof post !== "function" || typeof relay?.query !== "function") return false;
+    const asked = (batch?.events ?? []).some((event) => addressesAgent(event, agentPubkey));
+    if (!asked && !(await isWorkerChat(scope).catch(() => false))) return false;
+    const sinceSec = Math.floor(Number(startedAtMs ?? Date.now()) / 1000);
+    try {
+      if (await agentPosted(relay, { channelId, agentPubkey, sinceSec })) return false;
+    } catch (error) {
+      log.warn?.(`${channelId}: reply fallback skipped, can't tell whether the agent replied: ${error.message}`);
+      return false;
+    }
+    const body = text.length > REPLY_LIMIT ? `${text.slice(0, REPLY_LIMIT).trimEnd()}…` : text;
+    log.log?.(`${channelId}: the agent ended its turn without replying; posting its final text (${body.length} chars)`);
+    await post(channelId, body, scope.replyTo || "");
+    return true;
+  };
+}

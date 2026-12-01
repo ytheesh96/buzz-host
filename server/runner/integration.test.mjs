@@ -337,7 +337,7 @@ test("host plumbing: buzz-host harness CLI lists, gets, sets, updates runtime.en
   t.after(() => fs.rm(home, { recursive: true, force: true }));
   const agentDir = path.join(home, ".local", "share", "buzz-host", "agents", AGENT_PK);
   await fs.mkdir(agentDir, { recursive: true });
-  await fs.writeFile(path.join(agentDir, "meta.json"), JSON.stringify({ pubkey: AGENT_PK, name: "Canary", runtime: "claude", activated: true }));
+  await fs.writeFile(path.join(agentDir, "meta.json"), JSON.stringify({ pubkey: AGENT_PK, name: "Canary", runtime: "hermes", activated: true }));
   await fs.writeFile(path.join(agentDir, "runtime.env"), "export BUZZ_HOST_RUNNER='host'\n");
 
   const calls = [];
@@ -352,8 +352,8 @@ test("host plumbing: buzz-host harness CLI lists, gets, sets, updates runtime.en
   assert.equal(await runHarness(["get", "Canary", "--json"], host, io), 0);
   assert.equal(JSON.parse(io.lines.join("\n")).harness, "acp");
 
-  // No native driver exists for "claude" in 3a: switching a live agent is refused...
-  await assert.rejects(runHarness(["set", "Canary", "native", "--json"], host, io), /No native driver is available for runtime "claude"/);
+  // No native driver exists for "hermes" before PR 3c: switching a live agent is refused...
+  await assert.rejects(runHarness(["set", "Canary", "native", "--json"], host, io), /No native driver is available for runtime "hermes"/);
   assert.equal(JSON.parse(await fs.readFile(path.join(agentDir, "meta.json"), "utf8")).harness, undefined);
   assert.equal(calls.length, 0);
 
@@ -375,6 +375,20 @@ test("host plumbing: buzz-host harness CLI lists, gets, sets, updates runtime.en
   assert.equal(JSON.parse(await fs.readFile(path.join(agentDir, "meta.json"), "utf8")).harness, "acp");
   assert.ok(!(await fs.readFile(path.join(agentDir, "runtime.env"), "utf8")).includes("BUZZ_HOST_HARNESS="));
   assert.ok(!(await fs.readFile(path.join(agentDir, "runtime.env"), "utf8")).includes("BUZZ_RUNNER_DRIVER="));
+
+  // PR 3b: a Claude agent switches to the native harness with no mock opt-in.
+  const claudeDir = path.join(home, ".local", "share", "buzz-host", "agents", OWNER_PK);
+  await fs.mkdir(claudeDir, { recursive: true });
+  await fs.writeFile(path.join(claudeDir, "meta.json"), JSON.stringify({ pubkey: OWNER_PK, name: "Claudia", runtime: "claude", activated: true }));
+  await fs.writeFile(path.join(claudeDir, "runtime.env"), "export BUZZ_HOST_RUNNER='host'\n");
+  host.env = { HOME: home, PATH: "/usr/bin:/bin", XDG_RUNTIME_DIR: path.join(home, "run") };
+  io.lines.length = 0;
+  assert.equal(await runHarness(["set", "Claudia", "native", "--json"], host, io), 0);
+  assert.equal(JSON.parse(io.lines.join("\n")).harness, "native");
+  const claudeEnv = await fs.readFile(path.join(claudeDir, "runtime.env"), "utf8");
+  assert.match(claudeEnv, /BUZZ_HOST_HARNESS='native'/);
+  assert.match(claudeEnv, /BUZZ_HOST_RUNTIME='claude'/);
+  assert.ok(!claudeEnv.includes("BUZZ_RUNNER_DRIVER="), "the real Claude driver, not the mock");
 });
 
 test("host plumbing: deploy.sh --local copies runner/ (excluding tests) and installs working bin/git-sign-nostr", async (t) => {

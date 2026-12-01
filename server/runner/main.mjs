@@ -1,10 +1,11 @@
 import fs from "node:fs/promises";
+import { existsSync } from "node:fs";
 import path from "node:path";
 import net from "node:net";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { loadConfig } from "./config.mjs";
-import { loadIdentity } from "./identity.mjs";
+import { gitEnv, loadIdentity } from "./identity.mjs";
 import { RelayClient } from "./relay/client.mjs";
 import { ChannelDirectory } from "./relay/channels.mjs";
 import { classify, KIND_EDIT } from "./intake/admission.mjs";
@@ -12,6 +13,8 @@ import { scopeFor, threadRoot } from "./intake/scope.mjs";
 import { EventQueue } from "./intake/queue.mjs";
 import { formatPrompt, formatSteerMessage, formatTimestamp, bech32Npub } from "./prompt/format.mjs";
 import { createMockDriver } from "./drivers/mock/driver.mjs";
+import { CLAUDE_DRIVER_ID, createClaudeDriver } from "./drivers/claude/driver.mjs";
+import { appendSessionModel, framedSystemPrompt, loadBasePrompt, loadInstructions } from "./prompt/system.mjs";
 import { nativeDriverMode } from "./drivers/registry.mjs";
 import { createTurnNotes } from "./prompt/notes.mjs";
 import { SessionPool } from "./session/pool.mjs";
@@ -21,7 +24,10 @@ import { serveControl } from "./session/control.mjs";
 import { WakeScanner } from "./session/wake.mjs";
 import { commandOf, runCommand } from "./session/commands.mjs";
 import { applyTurnPicks } from "./session/picks.mjs";
-import { readChatSettings, takeHandoff } from "./session/chat-settings.mjs";
+import { readChatSettings, readSessionChats, takeHandoff, wantedFor } from "./session/chat-settings.mjs";
+import { createReplyFallback } from "./session/fallback.mjs";
+import { createWorkspaceProvider } from "./session/workspace.mjs";
+import { readWorkspace } from "../workspace.mjs";
 
 const runFile = promisify(execFile);
 const MCP_SECRET_ENV = new Set(["BUZZ_PRIVATE_KEY"]);
@@ -70,35 +76,86 @@ async function callAttention(pubkey, name, args = {}, { sock = attentionSocketPa
   });
 }
 
-async function sendBuzz(config, identity, channelId, content, replyTo = "") {
-  const binary = process.env.BUZZ_HOST_BUNDLE_BIN
-    ? path.join(process.env.BUZZ_HOST_BUNDLE_BIN, "buzz")
-    : path.join(process.env.BUZZ_HOST_LIB || "", "bin", "buzz");
-  const args = ["messages", "send", "--channel", channelId, "--content", content];
-  if (replyTo) args.push("--reply-to", replyTo);
+/** Run the bundled `buzz` CLI as this agent; resolves with its stdout. */
+async function runBuzz(config, identity, args, { timeout = 30_000, env: baseEnv = process.env } = {}) {
+  const dir = baseEnv.BUZZ_HOST_BUNDLE_BIN || (baseEnv.BUZZ_HOST_LIB ? path.join(baseEnv.BUZZ_HOST_LIB, "bin") : "");
+  if (!dir) throw new Error("no buzz CLI (BUZZ_HOST_BUNDLE_BIN / BUZZ_HOST_LIB unset)");
+  const binary = path.join(dir, "buzz");
   const env = {
-    ...process.env,
+    ...baseEnv,
     BUZZ_PRIVATE_KEY: identity.privateKey,
     BUZZ_AUTH_TAG: config.authTag,
     BUZZ_RELAY_URL: config.relayUrl.replace(/^ws/, "http"),
     BUZZ_OUTPUT_FORMAT: "json",
   };
-  await runFile(binary, args, { env, timeout: 30_000, maxBuffer: 1 << 20 });
+  const { stdout } = await runFile(binary, args, { env, timeout, maxBuffer: 1 << 20 });
+  return String(stdout ?? "");
+}
+
+async function sendBuzz(config, identity, channelId, content, replyTo = "", env = process.env) {
+  const args = ["messages", "send", "--channel", channelId, "--content", content];
+  if (replyTo) args.push("--reply-to", replyTo);
+  await runBuzz(config, identity, args, { env });
 }
 
 export function scrubMcpEnv(envList = []) {
   return (envList ?? []).filter((entry) => !MCP_SECRET_ENV.has(String(entry?.name ?? "")));
 }
 
-function defaultDriverFactory(config, env) {
+/** The agent's git identity (GIT_CONFIG_* pairs, signing via bin/git-sign-nostr) for spawned runtimes; {} when it cannot be built. */
+export function agentGitEnv(config, identity, env = process.env, log = console) {
+  const keyfile = config.agentDir ? path.join(config.agentDir, "key") : "";
+  if (!keyfile || !existsSync(keyfile)) return {};
+  try {
+    return gitEnv({ pubkey: identity.agentPubkey, relayUrl: config.relayUrl, keyfile, privateKey: identity.privateKey }, env);
+  } catch (error) {
+    log.warn?.(`git identity: ${error.message}`);
+    return {};
+  }
+}
+
+function defaultDriverFactory(config, env, { identity, log = console } = {}) {
   if (nativeDriverMode(env) === "mock") {
     const driver = createMockDriver({ id: "mock" });
     return async () => driver;
   }
+  if (config.runtime === CLAUDE_DRIVER_ID) {
+    let git;
+    const driver = createClaudeDriver({
+      env,
+      extraEnv: () => (git ??= identity ? agentGitEnv(config, identity, env, log) : {}),
+      idleTimeoutMs: config.turnIdleTimeoutMs,
+      hardTimeoutMs: config.turnHardTimeoutMs,
+      log,
+    });
+    return async () => driver;
+  }
   return async () => {
     const runtime = config.runtime || "unknown";
-    throw new Error(`The native ${runtime} driver is not included in PR 3a; use a mock driver in tests or wait for the runtime driver PR.`);
+    throw new Error(`The native runner has no ${runtime} driver yet; keep this agent on the "acp" harness (buzz-host harness set <agent> acp).`);
   };
+}
+
+/** The newest saved session for a scope on `runtime` (session-chats.json), for `--resume` after a restart. */
+export async function latestSessionFor(agentDir, key, runtime) {
+  if (!agentDir || !key) return "";
+  const sessions = await readSessionChats(agentDir).catch(() => ({}));
+  let best = "";
+  let bestAt = -Infinity;
+  for (const [sid, entry] of Object.entries(sessions ?? {})) {
+    if (entry?.key !== key || (runtime && entry?.runtime !== runtime)) continue;
+    const at = Number(entry?.at ?? 0);
+    if (at > bestAt) { best = sid; bestAt = at; }
+  }
+  return best;
+}
+
+/** cwd + extra folders: the chat's first existing folder (else the agent workspace); the rest and the agent workspace as extra dirs. */
+export function sessionFolders(workspace = {}, agentWorkspace = "") {
+  const folders = (workspace?.folders ?? []).map(String).filter((folder) => folder && existsSync(folder));
+  const cwd = folders[0] || agentWorkspace;
+  const additionalDirectories = [...new Set([...folders.slice(1), ...(agentWorkspace && agentWorkspace !== cwd ? [agentWorkspace] : [])])];
+  return { cwd, additionalDirectories };
 }
 
 function displayName(event) {
@@ -161,6 +218,22 @@ export async function createRunner(options = {}) {
     onError: (error) => (options.log ?? console).warn?.(`queue: ${error.message}`),
   });
   const settingsProvider = options.settingsProvider ?? (async () => (config.agentDir ? readChatSettings(config.agentDir) : {}));
+  const log = options.log ?? console;
+  // The chat's folders: `/workspace` setting, else the owner-approved Canvas (read as this agent).
+  const workspaceProvider = options.workspaceProvider ?? createWorkspaceProvider({
+    settingsProvider,
+    ownerPubkey: identity.ownerPubkey,
+    readCanvas: (channelId) => readWorkspace(channelId, identity.ownerPubkey, (args) => runBuzz(config, identity, ["--format", "json", ...args], { timeout: 8_000, env })),
+    log,
+  });
+  // Final text of an addressed turn the agent never posted itself goes to the chat (acp-proxy rule 7).
+  const replyFallback = options.replyFallback ?? createReplyFallback({
+    relay,
+    agentPubkey: identity.agentPubkey,
+    post: (channelId, text, replyTo) => (options.sendReply ? options.sendReply(text, { channelId, replyTo }) : sendBuzz(config, identity, channelId, text, replyTo, env)),
+    isWorkerChat: async (scope) => config.noOrchestrate || wantedFor(await settingsProvider(scope), scope.key, scope.channelId).noOrchestrate === true,
+    log,
+  });
   const activity = options.activity ?? createActivityPublisher({
     privateKey: identity.privateKey,
     agentPubkey: identity.agentPubkey,
@@ -181,7 +254,7 @@ export async function createRunner(options = {}) {
       try { return await callAttention(identity.agentPubkey, "memory_core", {}); }
       catch { return ""; }
     },
-    workspace: options.workspaceProvider ?? (async () => ({})),
+    workspace: workspaceProvider,
     attentionEnabled: options.attentionEnabled ?? true,
   });
   const pool = options.pool ?? new SessionPool({
@@ -190,23 +263,30 @@ export async function createRunner(options = {}) {
     agentDir: config.agentDir,
     agentPubkey: identity.agentPubkey,
     ownerPubkey: identity.ownerPubkey,
-    driverFactory: options.driverFactory ?? defaultDriverFactory(config, env),
+    driverFactory: options.driverFactory ?? defaultDriverFactory(config, env, { identity, log: options.log ?? console }),
     freshDir: config.freshDir,
     activity,
     usagePublisher,
     relay,
     notifyHost: options.notifyHost ?? ((name, args) => callAttention(identity.agentPubkey, name, args).catch(() => null)),
-    replyFallback: options.replyFallback ?? (async () => false),
+    replyFallback,
     settingsProvider,
-    sessionOptions: options.sessionOptions ?? (async (scope) => {
+    sessionOptions: options.sessionOptions ?? (async (scope, _state, { fresh = false } = {}) => {
       const mcpEnv = [{ name: "BUZZHOST_CHAT", value: scope.key }];
       if (config.noOrchestrate) mcpEnv.push({ name: "BUZZHOST_NO_ORCHESTRATE", value: "1" });
+      const agentWorkspace = config.workspaceDir || path.join(env.HOME || ".", "buzz-agents", identity.agentPubkey);
+      const workspace = await workspaceProvider({ scope, key: scope.key }).catch(() => ({}));
+      const { cwd, additionalDirectories } = sessionFolders(workspace, agentWorkspace);
       return {
-        cwd: config.workspaceDir || path.join(env.HOME || ".", "buzz-agents", identity.agentPubkey),
+        cwd,
+        additionalDirectories,
         runtime: config.runtime,
         profile: config.profile,
         model: env.BUZZ_ACP_MODEL || "",
         mcp: config.mcpCommand ? { name: "buzz", command: config.mcpCommand, env: scrubMcpEnv(mcpEnv) } : null,
+        // Read per session, so an instructions edit applies to the next new session.
+        systemPrompt: framedSystemPrompt({ cwd, basePrompt: appendSessionModel(loadBasePrompt(env), config.sessionPolicy), instructions: loadInstructions(config.systemPromptFile) }),
+        ...(!fresh && config.runtime ? { resumeSessionId: await latestSessionFor(config.agentDir, scope.key, config.runtime) } : {}),
       };
     }),
     promptBuilder: async (batch, { scope, sessionId, firstTurn, options: turnOptions }) => {
@@ -312,7 +392,7 @@ export async function createRunner(options = {}) {
         cancel: async (key) => pool.cancel(key),
         state: async (key) => pool.getState(key),
       };
-      const replyFn = options.sendReply ?? (async (text) => sendBuzz(config, identity, channelId, text, threadRoot(event) || ""));
+      const replyFn = options.sendReply ?? (async (text) => sendBuzz(config, identity, channelId, text, threadRoot(event) || "", env));
       return runCommand({
         events: [event], ownerPubkey: identity.ownerPubkey, agentPubkey: identity.agentPubkey,
         agentName: options.agentName, key: settingsKey, agentDir: config.agentDir, freshDir: config.freshDir, control,
@@ -436,7 +516,7 @@ export async function main(argv = process.argv.slice(2), { env = process.env, ru
     process.once("SIGTERM", stop);
     process.once("SIGINT", stop);
   }
-  log.log?.(`native runner core started for ${identity.agentPubkey.slice(0, 8)} (PR 3a core; driver not bundled)`);
+  log.log?.(`native runner started for ${identity.agentPubkey.slice(0, 8)} (driver: ${nativeDriverMode(env) || config.runtime || "none"})`);
   return runner;
 }
 

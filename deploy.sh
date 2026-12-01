@@ -170,6 +170,8 @@ deploy_local() {
     runner_tmp="$(mktemp -d "$lib_dir/.runner.tmp.XXXXXX")"
     cp -r "$SERVER_DIR/runner/." "$runner_tmp/"
     find "$runner_tmp" -name '*.test.mjs' -delete
+    # Test-only stand-ins (drivers/<id>/testing, e.g. fake-claude.mjs) never ship.
+    find "$runner_tmp" -path '*/drivers/*/testing' -type d -prune -exec rm -rf {} +
     chmod 0755 "$runner_tmp/git-sign-nostr.mjs" 2>/dev/null || true
     rm -rf "$lib_dir/runner"
     mv "$runner_tmp" "$lib_dir/runner"
@@ -311,6 +313,7 @@ deploy_ssh() {
     ssh "$host" 'rm -rf ~/.local/lib/buzz-host/runner && mkdir -p ~/.local/lib/buzz-host/runner'
     scp -q -r runner/* "$host":.local/lib/buzz-host/runner/
     ssh "$host" 'find ~/.local/lib/buzz-host/runner -name "*.test.mjs" -delete
+      find ~/.local/lib/buzz-host/runner -path "*/drivers/*/testing" -type d -prune -exec rm -rf {} +
       chmod 0755 ~/.local/lib/buzz-host/runner/git-sign-nostr.mjs 2>/dev/null || true
       cat > ~/.local/lib/buzz-host/bin/git-sign-nostr <<"EOF"
 #!/bin/sh
