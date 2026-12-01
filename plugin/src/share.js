@@ -1,4 +1,6 @@
-// "Share access" tab for self-hosted agents: whom the agent answers.
+// "Share access" view for self-hosted agents: whom the agent answers. Buzz
+// shows it for each of the owner's agents on the Agents page's Shared tab
+// (the type's `ShareAccess`), not as a tab of the agent's own panel.
 //
 // The owner picks Only me / Specific people / Everyone in this community. The
 // choice is buzz-host's respondTo (+ respondToAllowlist), saved with
@@ -174,7 +176,7 @@ export function createShareAccess({ React, client, relay, ctx }) {
     );
   }
 
-  function ShareAccessTab({ agent }) {
+  function ShareAccess({ agent }) {
     const pubkey = agent?.pubkey;
     const ui = agentUi();
     const { members, profiles, error: membersError, viewer } = useMembers();
@@ -383,5 +385,5 @@ export function createShareAccess({ React, client, relay, ctx }) {
     );
   }
 
-  return { ShareAccessTab };
+  return { ShareAccess };
 }

@@ -1,5 +1,5 @@
 // node --test plugin/
-// The "Share access" tab: whom a self-hosted agent answers (buzz-host respondTo).
+// The "Share access" view (Agents page → Shared tab): whom a self-hosted agent answers (buzz-host respondTo).
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -151,8 +151,8 @@ function fakes({ settings }) {
 test("rendered: Share access picks specific people from the member list and saves respondTo", { skip: !hasReact && "no buzz-app react/jsdom" }, async (t) => {
   const r = await renderer(t);
   const f = fakes({ settings: { respondTo: "owner-only", respondToAllowlist: [], runner: "host" } });
-  const { ShareAccessTab } = createShareAccess({ React: r.React, client: f.client, relay: f.relay });
-  await r.render(r.React.createElement(ShareAccessTab, { agent: { pubkey: AGENT, owner: OWNER } }));
+  const { ShareAccess } = createShareAccess({ React: r.React, client: f.client, relay: f.relay });
+  await r.render(r.React.createElement(ShareAccess, { agent: { pubkey: AGENT, owner: OWNER } }));
 
   assert.match(r.text(), /Shared withOnly you/);
   assert.match(r.text(), new RegExp(HOST_NOTE.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")), "host agents carry the note");
@@ -182,8 +182,8 @@ test("rendered: Share access picks specific people from the member list and save
 test("rendered: a sandboxed agent shows no host note; a saved allowlist is preselected", { skip: !hasReact && "no buzz-app react/jsdom" }, async (t) => {
   const r = await renderer(t);
   const f = fakes({ settings: { respondTo: "allowlist", respondToAllowlist: [BEA, CY], runner: "docker" } });
-  const { ShareAccessTab } = createShareAccess({ React: r.React, client: f.client, relay: f.relay });
-  await r.render(r.React.createElement(ShareAccessTab, { agent: { pubkey: AGENT, owner: OWNER } }));
+  const { ShareAccess } = createShareAccess({ React: r.React, client: f.client, relay: f.relay });
+  await r.render(r.React.createElement(ShareAccess, { agent: { pubkey: AGENT, owner: OWNER } }));
   assert.doesNotMatch(r.text(), /run commands on this computer/);
   assert.match(r.text(), /Shared withB3You and Bea and 33333333…/, "avatars, then the names");
   const checked = [...r.container.querySelectorAll('ul input[type="checkbox"]')].map((i) => [i.closest("label").textContent, i.checked]);

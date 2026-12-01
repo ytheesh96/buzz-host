@@ -2321,7 +2321,7 @@ function recoveryActions({ client, pubkey, recovery, setBusy, setError }) {
 
 //#endregion
 //#region plugin/src/type.js
-function createType({ React, client, ctx, uiKit, invalidateCatalog, ActivityTab, ShareAccessTab, hostedModels, hostedSessions }) {
+function createType({ React, client, ctx, uiKit, invalidateCatalog, ActivityTab, ShareAccess, hostedModels, hostedSessions }) {
 	const { h, Row, Select, Area, Note, control } = uiKit;
 	const runtimeOptions = RUNTIMES.map((r) => ({
 		value: r.id,
@@ -2683,7 +2683,7 @@ function createType({ React, client, ctx, uiKit, invalidateCatalog, ActivityTab,
 			onChange: (v) => change({ concurrency: Number(v) || 4 })
 		})), h(Row, {
 			label: "Who can talk to this agent",
-			hint: "Also on this agent's Share access tab."
+			hint: "Also on the Agents page's Shared tab."
 		}, h(Select, {
 			value: draft.respondTo || "owner-only",
 			disabled,
@@ -3165,7 +3165,7 @@ function createType({ React, client, ctx, uiKit, invalidateCatalog, ActivityTab,
 			})
 		})), h(Row, {
 			label: "Who can talk to this agent",
-			hint: "Also on this agent's Share access tab."
+			hint: "Also on the Agents page's Shared tab."
 		}, h(Select, {
 			value: draft.respondTo || "owner-only",
 			disabled: !!busy,
@@ -3282,26 +3282,19 @@ function createType({ React, client, ctx, uiKit, invalidateCatalog, ActivityTab,
 		},
 		Create,
 		CreateConfiguration,
-		tabs: [
-			{
-				id: "activity",
-				title: "Activity",
-				role: "activity",
-				component: ActivityTab
-			},
-			{
-				id: "settings",
-				title: "Settings",
-				role: "settings",
-				splitSettings: true,
-				component: SettingsTab
-			},
-			...ShareAccessTab ? [{
-				id: "share-access",
-				title: "Share access",
-				component: ShareAccessTab
-			}] : []
-		],
+		tabs: [{
+			id: "activity",
+			title: "Activity",
+			role: "activity",
+			component: ActivityTab
+		}, {
+			id: "settings",
+			title: "Settings",
+			role: "settings",
+			splitSettings: true,
+			component: SettingsTab
+		}],
+		...ShareAccess ? { ShareAccess } : {},
 		remote: {
 			async provision({ name, picture, community, config, signal }) {
 				const machineId = typeof config?.machineId === "string" ? config.machineId : "";
@@ -4415,7 +4408,7 @@ function createShareAccess({ React, client, relay, ctx }) {
 			size: 24
 		})))), h("span", { className: "text-body-sm" }, shareSummary(respondTo, allowlist, profiles)));
 	}
-	function ShareAccessTab({ agent }) {
+	function ShareAccess({ agent }) {
 		const pubkey = agent?.pubkey;
 		const ui = agentUi();
 		const { members, profiles, error: membersError, viewer } = useMembers();
@@ -4609,7 +4602,7 @@ function createShareAccess({ React, client, relay, ctx }) {
 			className: "m-0 text-body-sm text-secondary"
 		}, notice));
 	}
-	return { ShareAccessTab };
+	return { ShareAccess };
 }
 
 //#endregion
@@ -4657,7 +4650,7 @@ function apply(ctx) {
 		uiKit,
 		Btn
 	});
-	const { ShareAccessTab } = createShareAccess({
+	const { ShareAccess } = createShareAccess({
 		React,
 		client,
 		relay,
@@ -4670,7 +4663,7 @@ function apply(ctx) {
 		uiKit,
 		invalidateCatalog,
 		ActivityTab,
-		ShareAccessTab,
+		ShareAccess,
 		hostedModels,
 		hostedSessions
 	});

@@ -194,7 +194,8 @@ test("Self-hosted Agents: provides buzzHostClient, a link-only card, passive inv
       assert.deepEqual(Object.keys(svc).sort(), [...CLIENT_FACADE_METHODS].sort());
       assert.equal("close" in svc, false);
       assert.deepEqual(registered.types.map((t) => t.id), ["omarchy"]);
-      assert.deepEqual(registered.types[0].tabs.map((t) => t.id), ["activity", "settings", "share-access"]);
+      assert.deepEqual(registered.types[0].tabs.map((t) => t.id), ["activity", "settings"]);
+      assert.equal(typeof registered.types[0].ShareAccess, "function");
       assert.deepEqual(registered.tabs.map((t) => t.id), ["catalog-sync", "attention"], "no Orchestrator tab in core");
       assert.deepEqual(registered.cards.map((c) => [c.id, c.title]), [["server", "Self-hosted Agents"]]);
       assert.deepEqual(registered.messages.map((m) => [m.id, m.title]), [["guest-invite", "Self-hosted Agents invite"]]);
