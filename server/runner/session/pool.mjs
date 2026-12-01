@@ -14,7 +14,7 @@ function normalizeStopReason(result) {
 const SHUTTING_DOWN = "The runner is shutting down";
 
 export class SessionPool {
-  constructor({ maxConcurrent = 4, idlePoolSleepMs = 0, agentDir = "", agentPubkey = "", ownerPubkey = "", driverFactory, promptBuilder, activity, usagePublisher, relay, freshDir = "", notifyHost = async () => {}, replyFallback = async () => false, settingsProvider = async () => ({}), sessionOptions = async () => ({}), workspace = async () => ({}), clock = Date.now, log = console } = {}) {
+  constructor({ maxConcurrent = 4, idlePoolSleepMs = 0, agentDir = "", agentPubkey = "", ownerPubkey = "", driverFactory, promptBuilder, activity, usagePublisher, relay, freshDir = "", notifyHost = async () => {}, replyFallback = async () => false, settingsProvider = async () => ({}), sessionOptions = async () => ({}), workspace = async () => ({}), targetOf = null, onOpenFailed = null, onPicksApplied = null, clock = Date.now, log = console } = {}) {
     this.maxConcurrent = Math.max(1, Math.min(16, Number(maxConcurrent) || 4));
     this.idlePoolSleepMs = Math.max(0, Number(idlePoolSleepMs) || 0);
     this.agentDir = agentDir;
@@ -32,6 +32,11 @@ export class SessionPool {
     this.settingsProvider = settingsProvider;
     this.sessionOptions = sessionOptions;
     this.workspace = workspace;
+    // Multi-runtime: the target a scope should run on now (chat settings), a hook that may roll a
+    // failed runtime switch back (true = retry the open once), and one told what picks applied.
+    this.targetOf = targetOf;
+    this.onOpenFailed = onOpenFailed;
+    this.onPicksApplied = onPicksApplied;
     this.clock = clock;
     this.log = log;
     this.scopes = new Map();
@@ -43,7 +48,7 @@ export class SessionPool {
   state(key) {
     let state = this.scopes.get(key);
     if (!state) {
-      state = { key, driver: null, session: null, sessionId: "", runtime: "", model: "", effort: "", active: null, tail: Promise.resolve(), pendingTurns: 0, lastUsed: 0, firstTurn: true, idleTimer: null };
+      state = { key, driver: null, session: null, sessionId: "", runtime: "", target: "", model: "", effort: "", active: null, tail: Promise.resolve(), pendingTurns: 0, lastUsed: 0, firstTurn: true, idleTimer: null };
       this.scopes.set(key, state);
     }
     return state;
@@ -108,11 +113,16 @@ export class SessionPool {
     });
   }
 
-  async ensureSession(state, scope, { fresh = false, consumeForceFresh = true } = {}) {
+  async ensureSession(state, scope, { fresh = false, consumeForceFresh = true, retried = false } = {}) {
     // `/new` (newSession) asks for a fresh session too: never resume the old one.
     // A chat wake leaves that request pending for the next conversational turn.
     fresh = fresh || (consumeForceFresh && state.forceFresh === true);
     if (consumeForceFresh) state.forceFresh = false;
+    // The chat moved to another runtime (settings changed under a live session): start there.
+    if (!fresh && state.session && typeof this.targetOf === "function") {
+      const wanted = await this.targetOf(scope, state);
+      if (wanted && state.target && wanted !== state.target) fresh = true;
+    }
     if (fresh && state.session) {
       await state.driver?.close?.(state.session).catch?.(() => {});
       state.driver = null;
@@ -125,10 +135,24 @@ export class SessionPool {
     // Shutdown: a queued turn (fresh or cold) must not open a child that close() never sees.
     if (this.closed) throw new Error(SHUTTING_DOWN);
     if (typeof this.driverFactory !== "function") throw new Error("runner has no configured driver factory");
-    const selected = await this.driverFactory(scope, state);
-    const driver = selected?.driver ?? selected;
-    const options = { ...(await this.sessionOptions(scope, state, { fresh })), ...(selected?.options ?? {}), scopeKey: state.key };
-    const session = await driver.open(options);
+    let selected;
+    let driver;
+    let target;
+    let options;
+    let session;
+    try {
+      selected = await this.driverFactory(scope, state);
+      driver = selected?.driver ?? selected;
+      target = selected?.target ?? driver?.id ?? "";
+      options = { ...(await this.sessionOptions(scope, state, { fresh, target, driver })), ...(selected?.options ?? {}), scopeKey: state.key };
+      session = await driver.open(options);
+    } catch (error) {
+      // A chat that just moved to a runtime that can't start (not signed in) goes back and retries once.
+      if (!retried && !this.closed && typeof this.onOpenFailed === "function" && await this.onOpenFailed(scope, error, { target, state }).catch(() => false)) {
+        return this.ensureSession(state, scope, { fresh: true, consumeForceFresh: false, retried: true });
+      }
+      throw error;
+    }
     if (this.closed) {
       await Promise.resolve(driver.close?.(session)).catch(() => {});
       throw new Error(SHUTTING_DOWN);
@@ -136,7 +160,8 @@ export class SessionPool {
     state.driver = driver;
     state.session = session;
     state.sessionId = session.sessionId ?? session.id ?? randomUUID();
-    state.runtime = driver.id ?? options.runtime ?? "unknown";
+    state.target = target || driver.id || options.runtime || "unknown";
+    state.runtime = state.target;
     state.model = options.model ?? "";
     state.effort = options.effort ?? "";
     state.hasSession = true;
@@ -194,6 +219,7 @@ export class SessionPool {
         });
         if (applied.modelApplied) state.model = applied.model;
         if (applied.effortApplied) state.effort = applied.effort;
+        await this.bestEffort("picks applied", () => this.onPicksApplied?.(scope, options.picks, applied, { ...options, target: state.target }));
       }
       const active = { turnId, driver: state.driver, session, wake: options.wake === true, compacting: false, route: options.route ?? "", startedAt: startedAtMs };
       state.active = active;
@@ -201,7 +227,7 @@ export class SessionPool {
       await this.bestEffort("host turn start", () => this.notifyHost("_acp_turn_start", { channel: scope?.channelId, root: scope?.root, runtime: state.runtime, model: state.model, effort: state.effort, turnId, startedAt }));
       await this.bestEffort("activity turnStarted", () => this.activity?.turnStarted?.(context));
       const text = typeof this.promptBuilder === "function"
-        ? await this.promptBuilder(batch, { scope, session, sessionId: state.sessionId, firstTurn: state.firstTurn, options })
+        ? await this.promptBuilder(batch, { scope, session, sessionId: state.sessionId, firstTurn: state.firstTurn, options, driver: state.driver, target: state.target })
         : Array.isArray(batch?.blocks) ? batch.blocks.join("\n") : String(batch?.prompt ?? batch?.content ?? "");
       await this.bestEffort("activity promptWrite", () => this.activity?.promptWrite?.(text, context, turnId));
       let emittedMessage = false;

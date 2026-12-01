@@ -14,6 +14,8 @@ import { EventQueue } from "./intake/queue.mjs";
 import { formatPrompt, formatSteerMessage, formatTimestamp, bech32Npub } from "./prompt/format.mjs";
 import { createMockDriver } from "./drivers/mock/driver.mjs";
 import { CLAUDE_DRIVER_ID, createClaudeDriver } from "./drivers/claude/driver.mjs";
+import { createAcpDriver } from "./drivers/acp/driver.mjs";
+import { ACP_RUNTIMES, formatTarget, hermesProfiles, parseTarget, resolveTarget, runtimeTitle } from "./drivers/acp/targets.mjs";
 import { appendSessionModel, framedSystemPrompt, loadBasePrompt, loadInstructions } from "./prompt/system.mjs";
 import { nativeDriverMode } from "./drivers/registry.mjs";
 import { createTurnNotes } from "./prompt/notes.mjs";
@@ -24,7 +26,8 @@ import { serveControl } from "./session/control.mjs";
 import { WakeScanner } from "./session/wake.mjs";
 import { commandOf, runCommand } from "./session/commands.mjs";
 import { applyTurnPicks } from "./session/picks.mjs";
-import { readChatSettings, readSessionChats, takeHandoff, wantedFor } from "./session/chat-settings.mjs";
+import { readChatSettings, readSessionChats, setChatSetting, wantedFor } from "./session/chat-settings.mjs";
+import { chatTarget, effectiveTarget, fetchHistoryRows, handoffNoteBody, historyLines, rollbackSwitch, switchChatRuntime, takeChatHandoff } from "./session/runtimes.mjs";
 import { createReplyFallback } from "./session/fallback.mjs";
 import { createWorkspaceProvider } from "./session/workspace.mjs";
 import { readWorkspace } from "../workspace.mjs";
@@ -114,25 +117,53 @@ export function agentGitEnv(config, identity, env = process.env, log = console) 
   }
 }
 
-function defaultDriverFactory(config, env, { identity, log = console } = {}) {
+/** The agent's own runtime target: "claude", "antigravity", "hermes" or "hermes:<profile>". */
+export function defaultTargetOf(config) {
+  return formatTarget(config.runtime, config.runtime === "hermes" ? config.profile : "");
+}
+
+/**
+ * One driver per runtime target, created on first use: Claude (stream-json),
+ * Hermes + its profiles and Antigravity (ACP). `get(target)` throws for a
+ * target with no native driver (deferred runtimes never get here: chat
+ * targets resolve through `effectiveTarget`).
+ */
+export function createDriverSet(config, env, { identity, log = console, overrides = {} } = {}) {
+  const drivers = new Map();
+  let git;
+  const extraEnv = () => (git ??= identity ? agentGitEnv(config, identity, env, log) : {});
+  function build(target) {
+    if (overrides[target]) return overrides[target];
+    const parsed = parseTarget(target);
+    if (parsed?.runtime === CLAUDE_DRIVER_ID) {
+      return createClaudeDriver({ env, extraEnv, idleTimeoutMs: config.turnIdleTimeoutMs, hardTimeoutMs: config.turnHardTimeoutMs, log });
+    }
+    if (parsed && ACP_RUNTIMES.has(parsed.runtime)) {
+      return createAcpDriver({ target: parsed.target, env, extraEnv, idleTimeoutMs: config.turnIdleTimeoutMs, hardTimeoutMs: config.turnHardTimeoutMs, log });
+    }
+    throw new Error(`The native runner has no ${target || "unknown"} driver; keep this agent on the "acp" harness (buzz-host harness set <agent> acp).`);
+  }
+  return {
+    get(target) {
+      const key = parseTarget(target)?.target ?? String(target ?? "");
+      if (!drivers.has(key)) drivers.set(key, build(key));
+      return drivers.get(key);
+    },
+    has(target) { return drivers.has(parseTarget(target)?.target ?? String(target ?? "")); },
+    async shutdown() {
+      await Promise.allSettled([...drivers.values()].map((driver) => driver.shutdown?.()));
+    },
+  };
+}
+
+function defaultDriverFactory(config, env, { identity, log = console, driverSet, targetFor } = {}) {
   if (nativeDriverMode(env) === "mock") {
     const driver = createMockDriver({ id: "mock" });
     return async () => driver;
   }
-  if (config.runtime === CLAUDE_DRIVER_ID) {
-    let git;
-    const driver = createClaudeDriver({
-      env,
-      extraEnv: () => (git ??= identity ? agentGitEnv(config, identity, env, log) : {}),
-      idleTimeoutMs: config.turnIdleTimeoutMs,
-      hardTimeoutMs: config.turnHardTimeoutMs,
-      log,
-    });
-    return async () => driver;
-  }
-  return async () => {
-    const runtime = config.runtime || "unknown";
-    throw new Error(`The native runner has no ${runtime} driver yet; keep this agent on the "acp" harness (buzz-host harness set <agent> acp).`);
+  return async (scope) => {
+    const target = await targetFor(scope);
+    return { driver: driverSet.get(target), target };
   };
 }
 
@@ -196,6 +227,16 @@ async function fetchConversationContext({ relay, scope, events, limit }) {
   };
 }
 
+/** `<base>` (+ the session model) and `<agent-instructions>` for a runtime that takes no system prompt. */
+export function standingContextFor(env, config) {
+  const base = appendSessionModel(loadBasePrompt(env), config.sessionPolicy);
+  const instructions = loadInstructions(config.systemPromptFile);
+  return [
+    ...(String(base ?? "").trim() ? [{ tag: "base", body: String(base).trimEnd() }] : []),
+    ...(String(instructions ?? "").trim() ? [{ tag: "agent-instructions", body: String(instructions) }] : []),
+  ];
+}
+
 export async function createRunner(options = {}) {
   const env = options.env ?? process.env;
   const config = options.config ?? loadConfig(env);
@@ -257,13 +298,57 @@ export async function createRunner(options = {}) {
     workspace: workspaceProvider,
     attentionEnabled: options.attentionEnabled ?? true,
   });
+  // Multi-runtime: the agent's own target, one driver per target, and each chat's target from its settings.
+  const defaultTarget = options.defaultTarget ?? defaultTargetOf(config);
+  const driverSet = options.driverSet ?? createDriverSet(config, env, { identity, log, overrides: options.drivers ?? {} });
+  const mockDrivers = nativeDriverMode(env) === "mock" && !options.driverFactory && !options.driverSet;
+  const targetFor = async (scope) => {
+    // Heartbeat wakes (no chat) and unknown/deferred chat targets run on the agent's own runtime.
+    if (!scope?.channelId) return defaultTarget;
+    const settings = await settingsProvider(scope).catch(() => ({}));
+    return effectiveTarget(settings, scope.key, defaultTarget) || defaultTarget;
+  };
+  const runtimeStatus = (target) => {
+    if (mockDrivers) return { available: true };
+    const spec = resolveTarget(target, { env });
+    return { available: spec.available === true, ...(spec.reason ? { reason: spec.reason } : {}) };
+  };
+  const runtimes = { defaultTarget, status: runtimeStatus, profiles: () => hermesProfiles(env) };
+  // Runtime moves in flight, by scope key: rollback on a failed open, and the handoff note.
+  const switches = new Map();
+  const chatReply = (scope, text) => (options.sendReply
+    ? options.sendReply(text, { channelId: scope.channelId, replyTo: scope.replyTo || scope.root || "" })
+    : sendBuzz(config, identity, scope.channelId, text, scope.replyTo || scope.root || "", env));
   const pool = options.pool ?? new SessionPool({
     maxConcurrent: config.concurrency,
     idlePoolSleepMs: config.lazyPool ? config.idlePoolSleepMs : 0,
     agentDir: config.agentDir,
     agentPubkey: identity.agentPubkey,
     ownerPubkey: identity.ownerPubkey,
-    driverFactory: options.driverFactory ?? defaultDriverFactory(config, env, { identity, log: options.log ?? console }),
+    driverFactory: options.driverFactory ?? defaultDriverFactory(config, env, { identity, log, driverSet, targetFor }),
+    targetOf: options.driverFactory || mockDrivers ? null : targetFor,
+    // A chat that just moved to a runtime that can't start a session goes back, and says so.
+    onOpenFailed: async (scope, error, { target } = {}) => {
+      const move = switches.get(scope?.key);
+      if (!move || move.rolledBack || (target && move.to !== target) || !config.agentDir) return false;
+      move.rolledBack = true;
+      const now = await rollbackSwitch(config.agentDir, move.settingsKey, move.to, move.from, { defaultTarget, freshDir: config.freshDir });
+      log.warn?.(`${move.settingsKey}: ${move.to} couldn't start a session (${error.message}); back on ${now}`);
+      await chatReply(scope, `Couldn't start a ${runtimeTitle(move.to)} session (${error.message}), so this chat stays on ${runtimeTitle(now)}.`).catch((replyError) => log.warn?.(`rollback reply: ${replyError.message}`));
+      return true;
+    },
+    // After a move: a model/effort the new runtime doesn't offer is dropped from the chat, which is told.
+    onPicksApplied: async (scope, _picks, applied, turnOptions = {}) => {
+      const move = switches.get(scope?.key);
+      const gone = (applied?.missed ?? []).filter((miss) => miss.source !== "restore");
+      if (!move || move.rolledBack || !turnOptions.runtimeSwitch || !gone.length || !config.agentDir) return;
+      const settings = await readChatSettings(config.agentDir);
+      const entry = settings[move.settingsKey] ?? {};
+      const clear = gone.filter((miss) => entry[miss.kind] === miss.value).map((miss) => miss.kind);
+      if (clear.length) await setChatSetting(config.agentDir, move.settingsKey, {}, { clear });
+      const title = runtimeTitle(turnOptions.target || move.to);
+      await chatReply(scope, `${gone.map((miss) => `${miss.kind} \`${miss.value}\``).join(" and ")} isn't offered on ${title}, so this chat uses ${title}'s default.`).catch(() => {});
+    },
     freshDir: config.freshDir,
     activity,
     usagePublisher,
@@ -271,25 +356,31 @@ export async function createRunner(options = {}) {
     notifyHost: options.notifyHost ?? ((name, args) => callAttention(identity.agentPubkey, name, args).catch(() => null)),
     replyFallback,
     settingsProvider,
-    sessionOptions: options.sessionOptions ?? (async (scope, _state, { fresh = false } = {}) => {
+    sessionOptions: options.sessionOptions ?? (async (scope, _state, { fresh = false, target = "" } = {}) => {
       const mcpEnv = [{ name: "BUZZHOST_CHAT", value: scope.key }];
-      if (config.noOrchestrate) mcpEnv.push({ name: "BUZZHOST_NO_ORCHESTRATE", value: "1" });
+      const settings = scope?.channelId ? await settingsProvider(scope).catch(() => ({})) : {};
+      // A delegated worker chat (orchestrator `noOrchestrate`) gets no orch_* tools (acp-proxy label_mcp).
+      if (config.noOrchestrate || (scope?.key && wantedFor(settings, scope.key, scope.channelId).noOrchestrate === true)) mcpEnv.push({ name: "BUZZHOST_NO_ORCHESTRATE", value: "1" });
       const agentWorkspace = config.workspaceDir || path.join(env.HOME || ".", "buzz-agents", identity.agentPubkey);
-      const workspace = await workspaceProvider({ scope, key: scope.key }).catch(() => ({}));
+      // Peek: the per-turn workspace note is the one that reports (and consumes) a vanished workspace.
+      const workspace = await workspaceProvider({ scope, key: scope.key, peek: true }).catch(() => ({}));
       const { cwd, additionalDirectories } = sessionFolders(workspace, agentWorkspace);
+      const runtimeTarget = target || defaultTarget;
+      const parsedTarget = parseTarget(runtimeTarget);
       return {
         cwd,
+        agentWorkspace,
         additionalDirectories,
-        runtime: config.runtime,
-        profile: config.profile,
+        runtime: parsedTarget?.runtime ?? config.runtime,
+        profile: parsedTarget?.profile ?? config.profile,
         model: env.BUZZ_ACP_MODEL || "",
         mcp: config.mcpCommand ? { name: "buzz", command: config.mcpCommand, env: scrubMcpEnv(mcpEnv) } : null,
         // Read per session, so an instructions edit applies to the next new session.
         systemPrompt: framedSystemPrompt({ cwd, basePrompt: appendSessionModel(loadBasePrompt(env), config.sessionPolicy), instructions: loadInstructions(config.systemPromptFile) }),
-        ...(!fresh && config.runtime ? { resumeSessionId: await latestSessionFor(config.agentDir, scope.key, config.runtime) } : {}),
+        ...(!fresh && runtimeTarget ? { resumeSessionId: await latestSessionFor(config.agentDir, scope.key, runtimeTarget) } : {}),
       };
     }),
-    promptBuilder: async (batch, { scope, sessionId, firstTurn, options: turnOptions }) => {
+    promptBuilder: async (batch, { scope, session, sessionId, firstTurn, options: turnOptions, driver }) => {
       const injected = await notes({ scope, sessionId, key: scope.key });
       let conversationContext = batch.conversationContext;
       if (!conversationContext && firstTurn && batch.events?.length) {
@@ -299,14 +390,21 @@ export async function createRunner(options = {}) {
           (options.log ?? console).warn?.(`conversation context: ${error.message}`);
         }
       }
+      // Runtimes without a system prompt (Hermes, Antigravity) get the standing context in a new
+      // session's first prompt, as buzz-acp sends it to such adapters; a resumed session already has it.
+      const standingContext = firstTurn && driver?.capabilities?.systemPrompt === false && !session?.resumed
+        ? standingContextFor(env, config)
+        : undefined;
+      const rolledBack = switches.get(scope?.key)?.rolledBack === true;
       return formatPrompt({ ...batch, ...(conversationContext ? { conversationContext } : {}), scope, channel: batch.channelInfo ?? batch.channel, wake: batch.wake }, {
         channel: batch.channelInfo ?? batch.channel,
         notes: injected,
         firstTurn,
+        ...(standingContext?.length ? { standingContext } : {}),
         startedByAttention: turnOptions.wake === true,
         wakePrompt: batch.wakePrompt ?? batch.wake?.prompt,
-        runtimeSwitch: turnOptions.runtimeSwitch === true,
-        historyNote: turnOptions.historyNote,
+        runtimeSwitch: turnOptions.runtimeSwitch === true && !rolledBack,
+        historyNote: rolledBack ? "" : turnOptions.historyNote,
         basePrompt: turnOptions.basePrompt,
         systemPrompt: turnOptions.systemPrompt,
       });
@@ -336,6 +434,8 @@ export async function createRunner(options = {}) {
       const scope = request.channel
         ? { kind: request.root ? "thread" : "channel", channelId: request.channel, root: request.root, key: metadata.scope }
         : { kind: "heartbeat", key: `wake-${metadata.id}` };
+      // A thread wake's fallback reply belongs in its thread.
+      if (request.channel && request.root) scope.replyTo = request.root;
       const execute = async () => {
         try {
           const result = await pool.runTurn(
@@ -396,7 +496,8 @@ export async function createRunner(options = {}) {
       return runCommand({
         events: [event], ownerPubkey: identity.ownerPubkey, agentPubkey: identity.agentPubkey,
         agentName: options.agentName, key: settingsKey, agentDir: config.agentDir, freshDir: config.freshDir, control,
-        catalog: options.catalog ?? (async () => ({ available: true })),
+        catalog: options.catalog,
+        runtimes,
         workspace: options.workspaceCommand ?? {},
         reply: replyFn,
       });
@@ -415,19 +516,55 @@ export async function createRunner(options = {}) {
         agentDir: config.agentDir,
         noOrchestrate: config.noOrchestrate,
       });
-      const handoff = config.agentDir ? await takeHandoff(config.agentDir, settingsKey).catch(() => null) : null;
-      return pool.runTurn(scope, fullBatch, {
-        ...active,
-        route: scope.key,
-        picks: pickResult,
-        runtimeSwitch: Boolean(handoff),
-        historyNote: handoff ? (await options.historyProvider?.(scope, handoff) ?? "") : "",
-      });
+      // A composer pick naming another runtime moves the chat there, like /runtime (worker chats refused above).
+      if (pickResult.accepted && pickResult.moveTo && config.agentDir) {
+        const wanted = parseTarget(pickResult.moveTo);
+        const current = chatTarget(currentSettings, settingsKey, defaultTarget);
+        if (!wanted) {
+          log.warn?.(`${settingsKey}: ignoring unknown runtime pick ${pickResult.moveTo}`);
+          pickResult.model = "";
+        } else if (wanted.target !== current) {
+          const status = runtimeStatus(wanted.target);
+          if (status.available) {
+            await switchChatRuntime(config.agentDir, settingsKey, wanted.target, { model: pickResult.model, from: current, defaultTarget, freshDir: config.freshDir });
+          } else {
+            log.warn?.(`${settingsKey}: ignoring a pick on ${wanted.target}: ${status.reason ?? "not available here"}`);
+            pickResult.model = "";
+          }
+        }
+      }
+      const handoff = config.agentDir ? await takeChatHandoff(config.agentDir, settingsKey).catch(() => null) : null;
+      let historyNote = "";
+      if (handoff) {
+        const to = await targetFor(scope);
+        switches.set(scope.key, { from: handoff.from || defaultTarget, to, settingsKey: handoff.key || settingsKey, rolledBack: false });
+        historyNote = options.historyProvider
+          ? (await options.historyProvider(scope, handoff) ?? "")
+          : handoffNoteBody({
+            key: scope.key,
+            from: handoff.from || defaultTarget,
+            to,
+            lines: historyLines(await fetchHistoryRows(relay, scope.key), { ownerPubkey: identity.ownerPubkey, agentPubkey: identity.agentPubkey, exclude: (batch.events ?? []).map((ev) => ev.id) }),
+          });
+      }
+      try {
+        return await pool.runTurn(scope, fullBatch, {
+          ...active,
+          route: scope.key,
+          picks: pickResult,
+          runtimeSwitch: Boolean(handoff),
+          historyNote,
+          ...(handoff ? { fresh: true } : {}),
+        });
+      } finally {
+        if (handoff) switches.delete(scope.key);
+      }
     };
     batchHandler.capabilities = { steer: true };
     batchHandler.steer = async (ev, ctx) => {
       const st = pool.scopes.get(scope.key);
-      if (!st?.driver?.steer || !st?.session) return false;
+      // A driver that can't fold a message into a running turn (ACP): the queue keeps it for the next turn.
+      if (!st?.driver?.steer || !st?.session || st.driver.capabilities?.steer === false) return false;
       return st.driver.steer(st.session, formatSteerMessage(ev, channelInfo), ctx);
     };
     const isDm = channelInfo.type === "dm" || channelInfo.channel_type === "dm";
@@ -475,6 +612,7 @@ export async function createRunner(options = {}) {
       await channelDirectory.stop();
       await control?.close();
       await pool.close();
+      if (!options.driverSet) await driverSet.shutdown();
       await relay.close?.();
     },
   };
@@ -516,7 +654,7 @@ export async function main(argv = process.argv.slice(2), { env = process.env, ru
     process.once("SIGTERM", stop);
     process.once("SIGINT", stop);
   }
-  log.log?.(`native runner started for ${identity.agentPubkey.slice(0, 8)} (driver: ${nativeDriverMode(env) || config.runtime || "none"})`);
+  log.log?.(`native runner started for ${identity.agentPubkey.slice(0, 8)} (driver: ${nativeDriverMode(env) || defaultTargetOf(config) || "none"})`);
   return runner;
 }
 
