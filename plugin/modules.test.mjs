@@ -16,10 +16,15 @@ import {
   applyRespondToChange,
   applyRunnerChange,
   asConfig,
+  ADMINS_WARNING,
   formatAllowlistText,
   isSelfHostedAgent,
   parseAllowlistText,
   parseInviteInput,
+  RESPOND_TO_OPTIONS,
+  respondToHint,
+  runnerChoicesFor,
+  runnerHint,
   storedToken,
   storedUrl,
 } from "./src/config.js";
@@ -107,6 +112,35 @@ test("config helpers normalize drafts, recognize self-hosted agents, and fall ba
   assert.equal(backToHost.runner, "host");
   assert.equal(backToHost.respondTo, "owner-only");
   assert.deepEqual(backToHost.respondToAllowlist, []);
+
+  // Owner + community admins may stay on the host (and keep a Hermes profile).
+  assert.deepEqual(RESPOND_TO_OPTIONS.find((o) => o.value === "admins"), { value: "admins", label: "Owner + community admins" });
+  const admins = applyRespondToChange({ ...EMPTY, runtime: "hermes", profile: "work" }, "admins");
+  assert.equal(admins.runner, "host");
+  assert.equal(admins.profile, "work");
+  assert.equal(applyRunnerChange(admins, "host").respondTo, "admins", "host keeps admins");
+  assert.equal(applyRunnerChange(admins, "docker").respondTo, "admins");
+  assert.equal(applyRespondToChange({ ...admins, runner: "docker" }, "admins").runner, "docker", "docker stays docker");
+  assert.equal(asConfig({ respondTo: "admins", runner: "" }).runner, "host");
+  assert.equal(asConfig({ respondTo: "anyone", runner: "" }).runner, "docker");
+  const ids = (choices) => choices.map((c) => c.value);
+  assert.deepEqual(ids(runnerChoicesFor("admins")), ["host", "docker"]);
+  assert.deepEqual(ids(runnerChoicesFor("owner-only")), ["host", "docker"]);
+  assert.deepEqual(ids(runnerChoicesFor("anyone")), ["docker"]);
+  assert.deepEqual(ids(runnerChoicesFor("allowlist")), ["docker"]);
+  assert.deepEqual(ids(runnerChoicesFor("admins", false)), ["docker"]);
+  assert.deepEqual(ids(runnerChoicesFor("admins", true, { guest: true })), ["docker"], "a guest's host agents stay owner-only");
+  assert.deepEqual(ids(runnerChoicesFor("owner-only", true, { guest: true })), ["host", "docker"]);
+  // The admins choice warns that admins can run commands on this machine.
+  assert.match(ADMINS_WARNING, /run commands on this machine as you/);
+  assert.equal(respondToHint("admins"), ADMINS_WARNING);
+  assert.equal(runnerHint("admins"), ADMINS_WARNING);
+  assert.doesNotMatch(respondToHint("admins", { guest: true }), /this machine/);
+  assert.match(runnerHint("anyone"), /sandbox/);
+  assert.match(runnerHint("owner-only", { canUseHost: false }), /Guest accounts/);
+  // Guests never get host agents for admins (the server forces docker too).
+  const hostGuestInfo = { role: "guest", limits: { allowHostDesktop: true } };
+  assert.equal(applyGuestConstraints({ ...EMPTY, respondTo: "admins", runner: "host" }, hostGuestInfo).runner, "docker");
 
   const pk1 = "a".repeat(64);
   const pk2 = "b".repeat(64);

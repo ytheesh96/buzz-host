@@ -29,7 +29,7 @@ const RUNTIMES = [
 ];
 const RUNNERS = [{
 	id: "host",
-	title: "Host (owner-only)"
+	title: "Host (owner or admins)"
 }, {
 	id: "docker",
 	title: "Docker sandbox"
@@ -40,6 +40,10 @@ const RESPOND_TO_OPTIONS = [
 		label: "Owner only"
 	},
 	{
+		value: "admins",
+		label: "Owner + community admins"
+	},
+	{
 		value: "allowlist",
 		label: "Allowlist (specific pubkeys)"
 	},
@@ -48,6 +52,31 @@ const RESPOND_TO_OPTIONS = [
 		label: "Anyone in shared channels"
 	}
 ];
+/** Who-can-talk modes the host runner allows; the others need a sandbox. */
+const HOST_RESPOND_TO = ["owner-only", "admins"];
+const hostAllowsRespondTo = (respondTo) => HOST_RESPOND_TO.includes(respondTo || "owner-only");
+const ADMINS_WARNING = "Your community's admins can talk to this agent. On the Host runner they can run commands on this machine as you.";
+/** Hint for the "Who can talk to this agent" row. */
+function respondToHint(respondTo, { canUseHost = true, guest = false } = {}) {
+	if ((respondTo || "owner-only") === "admins") return canUseHost && !guest ? ADMINS_WARNING : "Your community's admins can talk to this agent, in its Docker sandbox.";
+	return "Owner + community admins can run on the host; other shared agents run inside a Docker sandbox.";
+}
+/** Hint for the "Sandbox runner" row. */
+function runnerHint(respondTo, { canUseHost = true, guest = false } = {}) {
+	if (!canUseHost) return "Guest accounts always run agents in an isolated Docker sandbox.";
+	if (!hostAllowsRespondTo(respondTo) || guest && (respondTo || "owner-only") !== "owner-only") return "Shared agents always run in an isolated sandbox container.";
+	if ((respondTo || "owner-only") === "admins") return ADMINS_WARNING;
+	return "Choose Docker sandbox to isolate this agent from host files and keys.";
+}
+/** The runner choices for a draft: Host only when allowed for its respondTo
+*  (a guest's host agents stay owner-only, as the server enforces). */
+function runnerChoicesFor(respondTo, canUseHost = true, { guest = false } = {}) {
+	const hostOk = guest ? (respondTo || "owner-only") === "owner-only" : hostAllowsRespondTo(respondTo);
+	return RUNNERS.filter((r) => r.id !== "host" || canUseHost && hostOk).map((r) => ({
+		value: r.id,
+		label: r.title
+	}));
+}
 const DEFAULT_CONCURRENCY = 4;
 const CONCURRENCY_VALUES = [
 	1,
@@ -94,7 +123,7 @@ function applyRespondToChange(draft, respondTo) {
 		...draft,
 		respondTo
 	};
-	if (respondTo !== "owner-only" && next.runner === "host") {
+	if (!hostAllowsRespondTo(respondTo) && next.runner === "host") {
 		next.runner = "docker";
 		next.profile = "";
 	}
@@ -108,7 +137,7 @@ function applyRunnerChange(draft, runner) {
 		runner
 	};
 	if (runner !== "host") next.profile = "";
-	else if (next.respondTo !== "owner-only") {
+	else if (!hostAllowsRespondTo(next.respondTo)) {
 		next.respondTo = "owner-only";
 		next.respondToAllowlist = [];
 	}
@@ -139,7 +168,7 @@ const asConfig = (value) => {
 		...EMPTY,
 		...value && typeof value === "object" ? value : {}
 	};
-	merged.runner = merged.runner || (merged.respondTo && merged.respondTo !== "owner-only" ? "docker" : "host");
+	merged.runner = merged.runner || (hostAllowsRespondTo(merged.respondTo) ? "host" : "docker");
 	merged.respondTo = merged.respondTo || "owner-only";
 	merged.respondToAllowlist = parseAllowlistText(merged.respondToAllowlist);
 	return merged;
@@ -1723,13 +1752,7 @@ function createType({ React, client, ctx, uiKit, invalidateCatalog, ActivityTab,
 		const choice = modelChoices(models);
 		const respondTo = effective.respondTo || "owner-only";
 		const showMore = !collapsible || expanded;
-		const runnerChoices = canUseHost && respondTo === "owner-only" ? RUNNERS.map((r) => ({
-			value: r.id,
-			label: r.title
-		})) : RUNNERS.filter((r) => r.id !== "host").map((r) => ({
-			value: r.id,
-			label: r.title
-		}));
+		const runnerChoices = runnerChoicesFor(respondTo, canUseHost, { guest: isGuest });
 		const profileRow = hermes && h(ui.Select, {
 			label: "Hermes profile",
 			variant: "preference",
@@ -1796,6 +1819,10 @@ function createType({ React, client, ctx, uiKit, invalidateCatalog, ActivityTab,
 			variant: "preference",
 			value: respondTo,
 			disabled,
+			...respondTo === "admins" ? { description: respondToHint(respondTo, {
+				canUseHost,
+				guest: isGuest
+			}) } : {},
 			groups: one(RESPOND_TO_OPTIONS),
 			onValueChange: (nextMode) => onChange({
 				...applyRespondToChange(effective, nextMode),
@@ -1810,7 +1837,10 @@ function createType({ React, client, ctx, uiKit, invalidateCatalog, ActivityTab,
 			variant: "preference",
 			value: effective.runner || (canUseHost ? "host" : "docker"),
 			disabled: disabled || !canUseHost,
-			...!canUseHost ? { description: "Guest accounts always run agents in an isolated Docker sandbox." } : respondTo !== "owner-only" ? { description: "Shared agents always run in an isolated sandbox container." } : {},
+			...!canUseHost || respondTo !== "owner-only" ? { description: runnerHint(respondTo, {
+				canUseHost,
+				guest: isGuest
+			}) } : {},
 			groups: one(runnerChoices),
 			onValueChange: (nextRunner) => onChange(applyRunnerChange(effective, nextRunner))
 		}));
@@ -2017,7 +2047,10 @@ function createType({ React, client, ctx, uiKit, invalidateCatalog, ActivityTab,
 			onChange: (v) => change({ concurrency: Number(v) || 4 })
 		})), h(Row, {
 			label: "Who can talk to this agent",
-			hint: "Shared agents automatically run inside a Docker sandbox."
+			hint: respondToHint(draft.respondTo, {
+				canUseHost,
+				guest: isGuest
+			})
 		}, h(Select, {
 			value: draft.respondTo || "owner-only",
 			disabled,
@@ -2036,17 +2069,14 @@ function createType({ React, client, ctx, uiKit, invalidateCatalog, ActivityTab,
 			disabled
 		}), h(Row, {
 			label: "Sandbox runner",
-			hint: !canUseHost ? "Guest accounts always run agents in an isolated Docker sandbox." : (draft.respondTo || "owner-only") !== "owner-only" ? "Shared agents always run in an isolated sandbox container." : "Choose Docker sandbox to isolate this agent from host files and keys."
+			hint: runnerHint(draft.respondTo, {
+				canUseHost,
+				guest: isGuest
+			})
 		}, h(Select, {
 			value: draft.runner || (canUseHost ? "host" : "docker"),
 			disabled: disabled || !canUseHost,
-			options: canUseHost && (draft.respondTo || "owner-only") === "owner-only" ? RUNNERS.map((r) => ({
-				value: r.id,
-				label: r.title
-			})) : RUNNERS.filter((r) => r.id !== "host").map((r) => ({
-				value: r.id,
-				label: r.title
-			})),
+			options: runnerChoicesFor(draft.respondTo, canUseHost, { guest: isGuest }),
 			onChange: (nextRunner) => onChange(applyRunnerChange(draft, nextRunner))
 		})));
 	}
@@ -2384,7 +2414,7 @@ function createType({ React, client, ctx, uiKit, invalidateCatalog, ActivityTab,
 			})
 		})), h(Row, {
 			label: "Who can talk to this agent",
-			hint: "Shared agents automatically run inside a Docker sandbox."
+			hint: respondToHint(draft.respondTo, { canUseHost: !isGuest })
 		}, h(Select, {
 			value: draft.respondTo || "owner-only",
 			disabled: !!busy,
@@ -2403,17 +2433,11 @@ function createType({ React, client, ctx, uiKit, invalidateCatalog, ActivityTab,
 			onChange: setDraft
 		}), h(Row, {
 			label: "Sandbox runner",
-			hint: isGuest ? "Guest accounts always run agents in an isolated Docker sandbox." : (draft.respondTo || "owner-only") !== "owner-only" ? "Shared agents always run in an isolated sandbox container." : "Choose Docker sandbox to isolate this agent from host files and keys."
+			hint: runnerHint(draft.respondTo, { canUseHost: !isGuest })
 		}, h(Select, {
 			value: draft.runner || (isGuest ? "docker" : "host"),
 			disabled: !!busy || isGuest,
-			options: !isGuest && (draft.respondTo || "owner-only") === "owner-only" ? RUNNERS.map((r) => ({
-				value: r.id,
-				label: r.title
-			})) : RUNNERS.filter((r) => r.id !== "host").map((r) => ({
-				value: r.id,
-				label: r.title
-			})),
+			options: runnerChoicesFor(draft.respondTo, !isGuest),
 			onChange: (nextRunner) => setDraft(applyRunnerChange(draft, nextRunner))
 		})), h(Row, {
 			label: "Instructions",

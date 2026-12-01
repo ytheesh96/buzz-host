@@ -41,7 +41,10 @@ export function classify(event, context = {}) {
   const allowlist = new Set((context.respondToAllowlist ?? []).map((item) => String(item).toLowerCase()));
   if (respondTo === "owner-only" && sender !== owner) return { type: "ignore", reason: "owner-only" };
   if (respondTo === "allowlist" && !allowlist.has(sender) && sender !== owner) return { type: "ignore", reason: "not-allowlisted" };
-  if (respondTo !== "owner-only" && respondTo !== "allowlist" && respondTo !== "anyone") {
+  // "admins": the same allowlist path, fed with the community's owner/admin
+  // pubkeys from the relay roster (empty while unread: the owner only).
+  if (respondTo === "admins" && !allowlist.has(sender) && sender !== owner) return { type: "ignore", reason: "not-admin" };
+  if (respondTo !== "owner-only" && respondTo !== "admins" && respondTo !== "allowlist" && respondTo !== "anyone") {
     return { type: "ignore", reason: "invalid-policy" };
   }
 

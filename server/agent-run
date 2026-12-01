@@ -14,10 +14,29 @@ source "$d/runtime.env"
 if [[ "${BUZZ_HOST_RUNNER:-host}" == "docker" ]]; then
   exec "$HOME/.local/lib/buzz-host/sandbox/docker-run" "$pubkey"
 fi
-# Defense-in-depth: host-native agents may ONLY run in owner-only mode.
-export BUZZ_ACP_ALLOWED_RESPOND_TO="owner-only"
-export BUZZ_ACP_RESPOND_TO="owner-only"
-unset BUZZ_ACP_RESPOND_TO_ALLOWLIST
+# Defense-in-depth: host-native agents may ONLY answer their owner, or their
+# owner plus the community's admins (respondTo "admins"). For "admins",
+# buzz-host writes the admins it read from the relay's kind:13534 roster as
+# buzz-acp's allowlist (buzz-acp has no "admins" mode); the native runner
+# re-reads the roster itself. Any other mode (allowlist, anyone) is forced
+# back to owner-only here.
+if [[ "${BUZZ_HOST_RESPOND_TO:-}" == "admins" && "${BUZZ_ACP_RESPOND_TO:-}" == "allowlist" && -n "${BUZZ_ACP_RESPOND_TO_ALLOWLIST:-}" ]]; then
+  export BUZZ_HOST_RESPOND_TO="admins"
+  export BUZZ_ACP_ALLOWED_RESPOND_TO="owner-only,allowlist"
+  export BUZZ_ACP_RESPOND_TO="allowlist"
+  export BUZZ_ACP_RESPOND_TO_ALLOWLIST
+elif [[ "${BUZZ_HOST_RESPOND_TO:-}" == "admins" ]]; then
+  # No admins resolved (or the roster was unreadable): the owner only.
+  export BUZZ_HOST_RESPOND_TO="admins"
+  export BUZZ_ACP_ALLOWED_RESPOND_TO="owner-only"
+  export BUZZ_ACP_RESPOND_TO="owner-only"
+  unset BUZZ_ACP_RESPOND_TO_ALLOWLIST
+else
+  unset BUZZ_HOST_RESPOND_TO
+  export BUZZ_ACP_ALLOWED_RESPOND_TO="owner-only"
+  export BUZZ_ACP_RESPOND_TO="owner-only"
+  unset BUZZ_ACP_RESPOND_TO_ALLOWLIST
+fi
 # Parallel conversations: buzz-acp spawns this many acp-proxy worker processes
 # so multiple chats/threads run concurrently instead of queuing behind one turn.
 export BUZZ_ACP_AGENTS="${BUZZ_ACP_AGENTS:-4}"

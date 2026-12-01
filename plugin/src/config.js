@@ -15,14 +15,46 @@ export const RUNTIMES = [
   { id: "antigravity", title: "Antigravity" },
 ];
 export const RUNNERS = [
-  { id: "host", title: "Host (owner-only)" },
+  { id: "host", title: "Host (owner or admins)" },
   { id: "docker", title: "Docker sandbox" },
 ];
 export const RESPOND_TO_OPTIONS = [
   { value: "owner-only", label: "Owner only" },
+  { value: "admins", label: "Owner + community admins" },
   { value: "allowlist", label: "Allowlist (specific pubkeys)" },
   { value: "anyone", label: "Anyone in shared channels" },
 ];
+/** Who-can-talk modes the host runner allows; the others need a sandbox. */
+export const HOST_RESPOND_TO = ["owner-only", "admins"];
+export const hostAllowsRespondTo = (respondTo) => HOST_RESPOND_TO.includes(respondTo || "owner-only");
+export const ADMINS_WARNING =
+  "Your community's admins can talk to this agent. On the Host runner they can run commands on this machine as you.";
+
+/** Hint for the "Who can talk to this agent" row. */
+export function respondToHint(respondTo, { canUseHost = true, guest = false } = {}) {
+  if ((respondTo || "owner-only") === "admins") {
+    return canUseHost && !guest ? ADMINS_WARNING : "Your community's admins can talk to this agent, in its Docker sandbox.";
+  }
+  return "Owner + community admins can run on the host; other shared agents run inside a Docker sandbox.";
+}
+
+/** Hint for the "Sandbox runner" row. */
+export function runnerHint(respondTo, { canUseHost = true, guest = false } = {}) {
+  if (!canUseHost) return "Guest accounts always run agents in an isolated Docker sandbox.";
+  if (!hostAllowsRespondTo(respondTo) || (guest && (respondTo || "owner-only") !== "owner-only")) return "Shared agents always run in an isolated sandbox container.";
+  if ((respondTo || "owner-only") === "admins") return ADMINS_WARNING;
+  return "Choose Docker sandbox to isolate this agent from host files and keys.";
+}
+
+/** The runner choices for a draft: Host only when allowed for its respondTo
+ *  (a guest's host agents stay owner-only, as the server enforces). */
+export function runnerChoicesFor(respondTo, canUseHost = true, { guest = false } = {}) {
+  const hostOk = guest ? (respondTo || "owner-only") === "owner-only" : hostAllowsRespondTo(respondTo);
+  return RUNNERS.filter((r) => r.id !== "host" || (canUseHost && hostOk)).map((r) => ({
+    value: r.id,
+    label: r.title,
+  }));
+}
 export const DEFAULT_CONCURRENCY = 4;
 export const CONCURRENCY_VALUES = [1, 2, 4, 6, 8, 12, 16];
 export const CONCURRENCY_OPTIONS = CONCURRENCY_VALUES.map((n) => ({
@@ -90,7 +122,7 @@ export function parseInviteInput(raw) {
 /** Update respondTo while enforcing the sandbox invariant in the UI draft. */
 export function applyRespondToChange(draft, respondTo) {
   const next = { ...draft, respondTo };
-  if (respondTo !== "owner-only" && next.runner === "host") {
+  if (!hostAllowsRespondTo(respondTo) && next.runner === "host") {
     next.runner = "docker";
     next.profile = "";
   }
@@ -105,7 +137,7 @@ export function applyRunnerChange(draft, runner) {
   const next = { ...draft, runner };
   if (runner !== "host") {
     next.profile = "";
-  } else if (next.respondTo !== "owner-only") {
+  } else if (!hostAllowsRespondTo(next.respondTo)) {
     next.respondTo = "owner-only";
     next.respondToAllowlist = [];
   }
@@ -140,7 +172,7 @@ export function applyGuestConstraints(draft, serverInfo) {
 
 export const asConfig = (value) => {
   const merged = { ...EMPTY, ...(value && typeof value === "object" ? value : {}) };
-  merged.runner = merged.runner || (merged.respondTo && merged.respondTo !== "owner-only" ? "docker" : "host");
+  merged.runner = merged.runner || (hostAllowsRespondTo(merged.respondTo) ? "host" : "docker");
   merged.respondTo = merged.respondTo || "owner-only";
   merged.respondToAllowlist = parseAllowlistText(merged.respondToAllowlist);
   return merged;

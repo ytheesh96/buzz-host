@@ -22,6 +22,10 @@ const STUB = `#!/bin/bash
   printf 'BUZZ_ACP_LAZY_POOL=%s\\n' "\${BUZZ_ACP_LAZY_POOL-<unset>}"
   printf 'BUZZ_ACP_IDLE_POOL_SLEEP=%s\\n' "\${BUZZ_ACP_IDLE_POOL_SLEEP-<unset>}"
   printf 'BUZZ_ACP_AGENTS=%s\\n' "\${BUZZ_ACP_AGENTS-<unset>}"
+  printf 'BUZZ_HOST_RESPOND_TO=%s\\n' "\${BUZZ_HOST_RESPOND_TO-<unset>}"
+  printf 'BUZZ_ACP_RESPOND_TO=%s\\n' "\${BUZZ_ACP_RESPOND_TO-<unset>}"
+  printf 'BUZZ_ACP_ALLOWED_RESPOND_TO=%s\\n' "\${BUZZ_ACP_ALLOWED_RESPOND_TO-<unset>}"
+  printf 'BUZZ_ACP_RESPOND_TO_ALLOWLIST=%s\\n' "\${BUZZ_ACP_RESPOND_TO_ALLOWLIST-<unset>}"
 } > "\${AGENT_RUN_CAPTURE:?}"
 `;
 
@@ -126,6 +130,47 @@ test("agent-run honours the lazy-pool opt-out from the agent's runtime.env", (t)
   const { env } = runAgentRun(home, capture);
   assert.equal(env.BUZZ_ACP_LAZY_POOL, "<unset>");
   assert.equal(env.BUZZ_ACP_IDLE_POOL_SLEEP, "<unset>");
+});
+
+const ADMIN = "c".repeat(64);
+
+test("agent-run caps a host agent to owner-only for allowlist/anyone", (t) => {
+  for (const mode of ["anyone", "allowlist"]) {
+    const { home, capture } = makeHome(t, {
+      runtimeEnv: `export BUZZ_ACP_RESPOND_TO='${mode}'\nexport BUZZ_ACP_RESPOND_TO_ALLOWLIST='${ADMIN}'\n`,
+    });
+    const { env } = runAgentRun(home, capture);
+    assert.equal(env.BUZZ_ACP_RESPOND_TO, "owner-only", mode);
+    assert.equal(env.BUZZ_ACP_ALLOWED_RESPOND_TO, "owner-only", mode);
+    assert.equal(env.BUZZ_ACP_RESPOND_TO_ALLOWLIST, "<unset>", mode);
+    assert.equal(env.BUZZ_HOST_RESPOND_TO, "<unset>", mode);
+  }
+});
+
+test("agent-run lets an admins host agent answer the resolved admins as buzz-acp's allowlist", (t) => {
+  const { home, capture } = makeHome(t, {
+    runtimeEnv: `export BUZZ_HOST_RESPOND_TO='admins'\nexport BUZZ_ACP_RESPOND_TO='allowlist'\nexport BUZZ_ACP_RESPOND_TO_ALLOWLIST='${ADMIN}'\n`,
+  });
+  const { env } = runAgentRun(home, capture);
+  assert.equal(env.BUZZ_HOST_RESPOND_TO, "admins");
+  assert.equal(env.BUZZ_ACP_RESPOND_TO, "allowlist");
+  assert.equal(env.BUZZ_ACP_ALLOWED_RESPOND_TO, "owner-only,allowlist");
+  assert.equal(env.BUZZ_ACP_RESPOND_TO_ALLOWLIST, ADMIN);
+});
+
+test("agent-run keeps an admins host agent owner-only when no admins were resolved, and never widens to anyone", (t) => {
+  for (const runtimeEnv of [
+    "export BUZZ_HOST_RESPOND_TO='admins'\nexport BUZZ_ACP_RESPOND_TO='owner-only'\n",
+    "export BUZZ_HOST_RESPOND_TO='admins'\nexport BUZZ_ACP_RESPOND_TO='allowlist'\n",
+    "export BUZZ_HOST_RESPOND_TO='admins'\nexport BUZZ_ACP_RESPOND_TO='anyone'\n",
+  ]) {
+    const { home, capture } = makeHome(t, { runtimeEnv });
+    const { env } = runAgentRun(home, capture);
+    assert.equal(env.BUZZ_HOST_RESPOND_TO, "admins");
+    assert.equal(env.BUZZ_ACP_RESPOND_TO, "owner-only", runtimeEnv);
+    assert.equal(env.BUZZ_ACP_ALLOWED_RESPOND_TO, "owner-only", runtimeEnv);
+    assert.equal(env.BUZZ_ACP_RESPOND_TO_ALLOWLIST, "<unset>", runtimeEnv);
+  }
 });
 
 test("agent-run still rejects a malformed pubkey with exit 78", (t) => {

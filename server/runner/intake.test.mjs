@@ -52,6 +52,17 @@ test("admission matrix: owner-only, allowlist, anyone, self, edits, mentions, DM
   assert.equal(classify(ev({ pubkey: STRANGER }), { ...base, respondTo: "allowlist", respondToAllowlist: [GUEST] }).reason, "not-allowlisted");
   assert.equal(classify(ev({ pubkey: STRANGER }), { ...base, respondTo: "anyone" }).type, "answer");
 
+  // Admins: the owner plus the community's owner/admin roles (the roster's list).
+  const admins = { ...base, respondTo: "admins", respondToAllowlist: [GUEST] };
+  assert.equal(classify(ev(), admins).type, "answer", "the owner always gets through");
+  assert.equal(classify(ev({ pubkey: GUEST }), admins).type, "answer");
+  assert.equal(classify(ev({ pubkey: STRANGER }), admins).reason, "not-admin");
+  // An unread roster is an empty list: the owner only (fail closed).
+  assert.equal(classify(ev({ pubkey: GUEST }), { ...admins, respondToAllowlist: [] }).reason, "not-admin");
+  assert.equal(classify(ev(), { ...admins, respondToAllowlist: [] }).type, "answer");
+  assert.equal(classify(ev({ pubkey: GUEST }), { ...admins, ownerPubkey: "" }).reason, "no-owner");
+  assert.equal(classify(ev({ pubkey: STRANGER }), { ...base, respondTo: "everybody" }).reason, "invalid-policy");
+
   // Mention rules: p-tag, text npub, reply-to-agent, DM, Solo
   const noP = ev({ tags: [["h", CHANNEL]], content: "plain message" });
   assert.equal(classify(noP, base).reason, "not-addressed");

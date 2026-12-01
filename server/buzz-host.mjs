@@ -61,10 +61,14 @@ import {
   assertSandboxRestrictions,
   createRunnerManager,
   isSandboxed,
+  MAX_ALLOWLIST,
   normalizeAllowlist,
   normalizeRespondTo,
   normalizeRunner,
+  requiresSandbox,
 } from "./sandbox/index.mjs";
+import { RelayClient } from "./runner/relay/client.mjs";
+import { adminsAcpEnv, createAdminRoster } from "./runner/relay/roster.mjs";
 import {
   assertAgentAccess,
   assertMethodAllowed,
@@ -405,18 +409,101 @@ const workspaceDirOf = (pubkey, m) => agentWorkspaceDir(pubkey, m, { homeDir: HO
 const sandboxDesktopOpts = (pubkey, m) =>
   isSandboxed(m) ? { sandboxed: true, workspaceDir: workspaceDirOf(pubkey, m) } : { sandboxed: false };
 
+// respondTo "admins": the owner plus the community's owner/admin roles, read
+// from the relay's kind:13534 roster as the agent itself (one connection per
+// such agent). buzz-acp knows no "admins" mode, so the admins go into its
+// runtime.env as an allowlist; when the admin set changes, runtime.env is
+// rewritten and a buzz-acp agent restarts to pick it up (the native runner
+// reads the roster itself and keeps running). Unreadable roster: owner only.
+const adminRosters = new Map(); // pubkey -> { community, client, roster }
+
+function stopAdminRoster(pubkey) {
+  const entry = adminRosters.get(pubkey);
+  if (!entry) return;
+  adminRosters.delete(pubkey);
+  entry.roster.stop();
+  void entry.client.close().catch(() => {});
+}
+
+/** The community admins for an "admins" agent (connecting on first use), else []. */
+async function communityAdmins(pubkey, m) {
+  if (normalizeRespondTo(m.respondTo, "owner-only") !== "admins" || !m.community) {
+    stopAdminRoster(pubkey);
+    return [];
+  }
+  let entry = adminRosters.get(pubkey);
+  if (entry && entry.community !== m.community) {
+    stopAdminRoster(pubkey);
+    entry = undefined;
+  }
+  if (!entry) {
+    let client;
+    try {
+      client = new RelayClient({
+        url: m.community,
+        privateKey: (await fs.readFile(path.join(dir(pubkey), "key"), "utf8")).trim(),
+        pubkey,
+        authTag: await fs.readFile(path.join(dir(pubkey), "auth.json"), "utf8"),
+        noPresence: true,
+        noTyping: true,
+        log: console,
+        onEvent: (event, sub) => {
+          if (sub?.type === "roster") adminRosters.get(pubkey)?.roster.handleEvent(event);
+        },
+      });
+    } catch (error) {
+      console.warn(`agent ${pubkey.slice(0, 8)}: community admins unavailable (${error.message}); owner only`);
+      return [];
+    }
+    const roster = createAdminRoster({
+      relay: client,
+      label: `agent ${pubkey.slice(0, 8)}`,
+      onChange: () => void adminsChanged(pubkey),
+    });
+    entry = { community: m.community, client, roster };
+    adminRosters.set(pubkey, entry);
+    await roster.start();
+    client.subscribeRoster();
+    return roster.admins();
+  }
+  return entry.roster.admins();
+}
+
+/** The admin set changed: rewrite runtime.env; restart a buzz-acp agent that is running. */
+async function adminsChanged(pubkey) {
+  try {
+    const m = await meta(pubkey);
+    if (!m.activated || normalizeRespondTo(m.respondTo, "owner-only") !== "admins") return;
+    const changed = await writeRuntimeEnv(pubkey, m);
+    const live = normalizeHarness(m.harness, "acp") === "native" && !isSandboxed(m);
+    if (changed && !live && (await active(pubkey)) === "active") {
+      console.log(`agent ${pubkey.slice(0, 8)}: community admins changed; restarting`);
+      await services.restart(pubkey);
+    }
+  } catch (error) {
+    console.error(`agent ${pubkey.slice(0, 8)}: community admins update failed: ${error.message}`);
+  }
+}
+
+/** Write the agent's runtime.env; true when its content changed. */
 async function writeRuntimeEnv(pubkey, m) {
   const runtime = RUNTIMES[m.runtime];
   const sandboxed = isSandboxed(m);
   const runner = m.runner || "host";
   const respondTo = normalizeRespondTo(m.respondTo, "owner-only");
-  const allowlist = respondTo === "allowlist" ? normalizeAllowlist(m.respondToAllowlist, []) : [];
+  const admins = respondTo === "admins" ? await communityAdmins(pubkey, m) : (stopAdminRoster(pubkey), []);
+  const allowlist =
+    respondTo === "allowlist"
+      ? normalizeAllowlist(m.respondToAllowlist, [])
+      : respondTo === "admins"
+        ? normalizeAllowlist(admins.filter((p) => p !== String(m.owner ?? "").toLowerCase()).slice(0, MAX_ALLOWLIST), [])
+        : [];
   if (sandboxed) {
     assertSandboxRestrictions(m);
     await runnerManager.prepareAgent(pubkey, { ...m, runner, respondTo, respondToAllowlist: allowlist });
   } else {
-    if (respondTo !== "owner-only") {
-      throw new Error('Shared agents (respondTo != "owner-only") must use a sandboxed runner (docker)');
+    if (requiresSandbox(respondTo)) {
+      throw new Error(`Shared agents (respondTo "${respondTo}") must use a sandboxed runner (docker)`);
     }
     await runnerManager.cleanupAgent(pubkey).catch(() => {});
   }
@@ -436,9 +523,16 @@ async function writeRuntimeEnv(pubkey, m) {
     BUZZ_ACP_AGENT_COMMAND: runtime.command,
     BUZZ_ACP_AGENTS: String(concurrency),
     BUZZ_ACP_MODEL: m.model || undefined,
-    BUZZ_ACP_RESPOND_TO: respondTo,
+    // "admins" reaches buzz-acp as an allowlist of the resolved admins (or
+    // owner-only with none); agent-run caps host agents to exactly that.
+    BUZZ_HOST_RESPOND_TO: respondTo === "admins" ? "admins" : undefined,
+    BUZZ_ACP_RESPOND_TO: respondTo === "admins" ? adminsAcpEnv(allowlist, m.owner).BUZZ_ACP_RESPOND_TO : respondTo,
     BUZZ_ACP_RESPOND_TO_ALLOWLIST: allowlist.length ? allowlist.join(",") : undefined,
-    BUZZ_ACP_ALLOWED_RESPOND_TO: sandboxed ? undefined : "owner-only",
+    BUZZ_ACP_ALLOWED_RESPOND_TO: sandboxed
+      ? undefined
+      : respondTo === "admins" && allowlist.length
+        ? "owner-only,allowlist"
+        : "owner-only",
     // The Hermes profile: hermes-acp and its gateway session use this home.
     HERMES_HOME: profile ? hermesHome(profile) : undefined,
     BUZZ_HOST_HERMES_PROFILE: profile || undefined,
@@ -452,8 +546,11 @@ async function writeRuntimeEnv(pubkey, m) {
     .filter(([, value]) => value)
     .map(([key, value]) => `export ${key}=${sq(value)}`)
     .join("\n");
-  await writePrivate(path.join(dir(pubkey), "runtime.env"), `${text}\n`);
+  const file = path.join(dir(pubkey), "runtime.env");
+  const before = await fs.readFile(file, "utf8").catch(() => null);
+  await writePrivate(file, `${text}\n`);
   await attention.syncNotes([pubkey]);
+  return before !== `${text}\n`;
 }
 
 // The agent's Buzz MCP server: a per-agent wrapper, because buzz-acp starts
@@ -1660,6 +1757,7 @@ const methods = {
     if (!existing) return {};
     assertAgentAccess(session, existing);
     await services.disableAndStop(pubkey).catch(() => {});
+    stopAdminRoster(pubkey);
     await runnerManager.cleanupAgent(pubkey).catch(() => {});
     await orchestrator.forget(pubkey).catch(() => {});
     if (DESKTOP_SUPPORTED) await desktop.stop(pubkey).catch(() => {});
@@ -1943,6 +2041,13 @@ for (const name of (await fs.readdir(DATA).catch(() => [])).filter((n) => HEX64.
   if (m) allAgentMetas.push(m);
 }
 await runnerManager.reconcileOnStartup(allAgentMetas);
+// "admins" agents: read each one's community roster and keep it fresh; a
+// roster that changed while buzz-host was down rewrites runtime.env (and
+// restarts a buzz-acp agent) now. In the background: a slow relay must not
+// hold up startup.
+for (const m of allAgentMetas) {
+  if (m?.activated && m.respondTo === "admins") void adminsChanged(m.pubkey);
+}
 // Machine discovery: this host's status, encrypted to each owner, on their relay.
 discovery = config.discovery
   ? createDiscoveryPublisher({

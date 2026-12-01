@@ -27,7 +27,7 @@ const OWNER_PK = bytesToHex(schnorr.getPublicKey(hexToBytes(OWNER_SK)));
 const STRANGER_SK = "33".repeat(32);
 const CHANNEL = "22222222-2222-4222-8222-222222222222";
 
-function createFakeRelay({ memberships = [CHANNEL] } = {}) {
+function createFakeRelay({ memberships = [CHANNEL], roster = null } = {}) {
   const published = [];
   const authEvents = [];
   const subs = new Map();
@@ -63,6 +63,9 @@ function createFakeRelay({ memberships = [CHANNEL] } = {}) {
             const mem = signEvent(OWNER_SK, { kind: 39002, tags: [["d", ch], ["p", AGENT_PK]], content: "" });
             this.emit("message", { data: JSON.stringify(["EVENT", a, mem]) });
           }
+          this.emit("message", { data: JSON.stringify(["EOSE", a]) });
+        } else if (b?.kinds?.includes(13534) && a.startsWith("q-")) {
+          if (roster) this.emit("message", { data: JSON.stringify(["EVENT", a, roster]) });
           this.emit("message", { data: JSON.stringify(["EOSE", a]) });
         } else if (a.startsWith("q-")) {
           this.emit("message", { data: JSON.stringify(["EOSE", a]) });
@@ -116,6 +119,67 @@ function sendControl(sockPath, req) {
     sock.on("error", reject);
   });
 }
+
+test("respondTo admins: the native runner admits the owner and the relay roster's admins, live", async (t) => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "runner-admins-"));
+  const ADMIN_SK = "44".repeat(32);
+  const ADMIN_PK = bytesToHex(schnorr.getPublicKey(hexToBytes(ADMIN_SK)));
+  const MEMBER_SK = "55".repeat(32);
+  const MEMBER_PK = bytesToHex(schnorr.getPublicKey(hexToBytes(MEMBER_SK)));
+  const RELAY_SK = "66".repeat(32);
+  const rosterOf = (created_at, adminRole) => signEvent(RELAY_SK, {
+    kind: 13534,
+    created_at,
+    tags: [["-"], ["member", OWNER_PK, "owner"], ["member", ADMIN_PK, adminRole], ["member", MEMBER_PK, "member"]],
+    content: "",
+  });
+  const fakeRelay = createFakeRelay({ roster: rosterOf(1_800_000_000, "admin") });
+  const driver = createMockDriver({ script: [{ text: "ok" }, { text: "ok" }, { text: "ok" }] });
+  const runner = await createRunner({
+    env: {
+      HOME: dir,
+      BUZZ_HOST_HARNESS: "native",
+      BUZZ_HOST_AGENT: AGENT_PK,
+      BUZZ_ACP_AGENT_OWNER: OWNER_PK,
+      BUZZ_PRIVATE_KEY: AGENT_SK,
+      BUZZ_AUTH_TAG: JSON.stringify(["auth", OWNER_PK, "", "0".repeat(128)]),
+      BUZZ_RELAY_URL: "wss://relay.local",
+      BUZZ_HOST_AGENT_DIR: dir,
+      // As agent-run hands a host "admins" agent over when no admins were resolved yet.
+      BUZZ_HOST_RESPOND_TO: "admins",
+      BUZZ_ACP_RESPOND_TO: "owner-only",
+      BUZZ_ACP_ALLOWED_RESPOND_TO: "owner-only",
+      BUZZ_ACP_NO_PRESENCE: "true",
+      BUZZ_ACP_RELAY_OBSERVER: "false",
+    },
+    WebSocketImpl: fakeRelay.WebSocketImpl,
+    driverFactory: async () => driver,
+    notifyHost: async () => {},
+    replyFallback: async () => true,
+    wakes: false,
+    batchWindowMs: 5,
+    log: { warn() {}, error() {}, log() {} },
+  });
+  t.after(async () => {
+    await runner.stop();
+    // Admitted turns may still be writing session files as they wind down.
+    await fs.rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+  });
+  await runner.start();
+  assert.ok([...fakeRelay.subs.values()].some((f) => f.kinds?.includes(13534)), "subscribes to roster changes");
+
+  const mention = (sk, content) => signEvent(sk, { kind: 9, tags: [["h", CHANNEL], ["p", AGENT_PK]], content });
+  const decide = (sk, content) => runner.handleEvent(mention(sk, content), { channelId: CHANNEL });
+  assert.equal((await decide(OWNER_SK, "owner")).type, "answer");
+  assert.equal((await decide(ADMIN_SK, "admin")).type !== "ignore", true, "a community admin is admitted");
+  assert.equal((await decide(MEMBER_SK, "member")).reason, "not-admin", "a plain member is not");
+  assert.equal((await decide(STRANGER_SK, "stranger")).reason, "not-admin");
+
+  // The relay pushes a new roster: the admin was demoted to member.
+  fakeRelay.deliver(rosterOf(1_800_000_100, "member"));
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal((await decide(ADMIN_SK, "admin again")).reason, "not-admin", "demotion applies without a restart");
+});
 
 test("end-to-end: fake relay + mock driver runs mention, drops stranger, publishes activity/usage, executes wake & control ops", async (t) => {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), "runner-e2e-"));
