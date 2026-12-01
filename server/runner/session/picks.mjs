@@ -50,8 +50,13 @@ export async function applyTurnPicks({ events, agentPubkey, ownerPubkey, setting
 }
 
 /** Apply resolved model before effort on a driver session, persisting restore points when changed. */
+/**
+ * Returns what was applied: `model`/`effort` are the values actually sent
+ * (including ones filled from the SID's restore point on a cold resume), so
+ * the caller records those, not the turn's raw picks.
+ */
 export async function applyModelEffortToSession({ driver, session, sessionId, picks, currentModel = "", currentEffort = "", agentDir = "" }) {
-  if (!picks || !picks.accepted) return { modelApplied: false, effortApplied: false };
+  if (!picks || !picks.accepted) return { modelApplied: false, effortApplied: false, model: "", effort: "" };
   let modelApplied = false;
   let effortApplied = false;
   const existingRestore = agentDir && sessionId ? ((await readModelRestore(agentDir))[sessionId] ?? {}) : {};
@@ -80,7 +85,7 @@ export async function applyModelEffortToSession({ driver, session, sessionId, pi
   if (agentDir && sessionId && Object.keys(restorePatch).length) {
     await setModelRestore(agentDir, sessionId, restorePatch).catch(() => {});
   }
-  return { modelApplied, effortApplied };
+  return { modelApplied, effortApplied, model: wanted.model, effort: wanted.effort };
 }
 
 async function sessionModel(driver, session) {

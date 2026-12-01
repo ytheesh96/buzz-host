@@ -12,6 +12,7 @@ import {
   semanticSectionWithAttributes,
 } from "./prompt/framing.mjs";
 import { bech32Npub, formatEventBlock, formatPrompt, formatSteerMessage, formatTimestamp } from "./prompt/format.mjs";
+import { SESSION_MODEL_FILES, appendSessionModel, framedSystemPrompt, loadBasePrompt } from "./prompt/system.mjs";
 import {
   NO_SCHEDULER_OFF,
   NO_SCHEDULER_ON,
@@ -276,4 +277,25 @@ test("turn notes: core memory + drafts once per session, workspace & attention e
 
   const offNote = attentionNote("", false);
   assert.ok(offNote.includes(NO_SCHEDULER_OFF));
+});
+
+test("system prompt: the session policy's ## Session Model follows the base, once (buzz-acp append_session_model)", async () => {
+  const base = loadBasePrompt({});
+  assert.ok(base.trim(), "bundled base prompt");
+  assert.ok(!base.includes("## Session Model"), "the base itself has none");
+  const thread = appendSessionModel(base, "thread");
+  const channel = appendSessionModel(base, "channel");
+  for (const prompt of [thread, channel]) {
+    assert.ok(prompt.startsWith(base.trimEnd()));
+    assert.equal(prompt.split("## Session Model").length - 1, 1);
+    assert.ok(prompt.endsWith("assume the owning session has it handled."));
+  }
+  assert.match(thread, /each thread gets its own independent conversation context/);
+  assert.match(channel, /Threads within a channel share that channel's session/);
+  assert.equal(appendSessionModel(base, "anything-else"), thread, "thread is the default policy");
+  assert.equal(appendSessionModel("", "thread"), "", "no base prompt (BUZZ_ACP_NO_BASE_PROMPT): nothing appended");
+  assert.equal(appendSessionModel("Custom base.\n", "channel"), `Custom base.\n\n${(await fs.readFile(SESSION_MODEL_FILES.channel, "utf8")).trimEnd()}`, "custom base files get it too");
+  const framed = framedSystemPrompt({ cwd: "/w", basePrompt: thread, instructions: "be brief" });
+  assert.ok(framed.indexOf("## Session Model") < framed.indexOf("</base>"), "inside <base>");
+  assert.ok(framed.indexOf("</base>") < framed.indexOf("<workspace>"));
 });

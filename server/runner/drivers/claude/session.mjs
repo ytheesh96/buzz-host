@@ -16,6 +16,7 @@ import {
   controlRequest,
   detectLimit,
   isAuthFailure,
+  isLimitRefusal,
   normalizeEffort,
   normalizeModel,
   turnEventsOf,
@@ -185,6 +186,11 @@ export class ClaudeSession {
       stopReasons: [],
       model: "",
       steers: 0,
+      // Messages that belong to this turn (prompt + steers), and whether Claude has started one yet.
+      uuids: new Set(),
+      started: false,
+      // Sent while autonomous background work was running: that work's own idle/result is not this turn's.
+      behindBackground: this.working || this.continuation !== undefined,
       timers: [],
       lastActivity: Date.now(),
     };
@@ -235,7 +241,8 @@ export class ClaudeSession {
 
   enqueueMessage(text, receipt = null) {
     const uuid = randomUUID();
-    if (receipt) this.receipts.set(uuid, receipt);
+    this.work?.uuids.add(uuid);
+    if (receipt) { receipt.uuid = uuid; this.receipts.set(uuid, receipt); }
     this.pending++;
     const settled = new Promise((resolve) => this.waiters.push(resolve));
     this.write(userMessage(text, uuid)).then(
@@ -261,14 +268,27 @@ export class ClaudeSession {
     const work = this.work;
     return new Promise((resolve) => {
       let done = false;
-      const finish = (value) => { if (!done) { done = true; resolve(value); } };
+      let ackTimer = null;
+      const finish = (value) => {
+        if (done) return;
+        done = true;
+        clearTimeout(ackTimer);
+        // Only a steer Claude acknowledged counts toward the turn.
+        if (value) work.steers++;
+        resolve(value);
+      };
       const receipt = {
         acked: () => finish(true),
-        written: () => this.timer(STEER_ACK_MS, () => finish(false)),
+        written: () => {
+          if (done) return;
+          ackTimer = this.timer(STEER_ACK_MS, () => {
+            if (this.receipts.get(receipt.uuid) === receipt) this.receipts.delete(receipt.uuid);
+            finish(false);
+          });
+        },
         failed: () => finish(false),
         settled: () => finish(false),
       };
-      work.steers++;
       void this.enqueueMessage(text, receipt);
     });
   }
@@ -315,10 +335,9 @@ export class ClaudeSession {
     if (next === this.model) return true;
     const answer = await this.call({ subtype: "set_model", model: next });
     if (answer.subtype !== "success") {
-      this.log.warn?.(`claude: set_model ${next || "(default)"} failed: ${String(answer.error)}`);
+      this.log.warn?.(`claude: set_model ${next} failed: ${String(answer.error)}`);
       return false;
     }
-    if (!next) this.log.warn?.("claude: session's own model is unknown; Claude's default applies");
     this.model = next;
     return true;
   }
@@ -377,10 +396,12 @@ export class ClaudeSession {
         return;
       case "rate_limit_event":
         this.rateLimitInfo = message.rate_limit_info ?? null;
-        if (work) work.rateLimitInfo = this.rateLimitInfo;
+        if (work && this.ownsTurnEdge(work)) work.rateLimitInfo = this.rateLimitInfo;
         return;
       case "command_lifecycle": {
-        const receipt = this.receipts.get(String(message.command_uuid ?? ""));
+        const commandUuid = String(message.command_uuid ?? "");
+        if (message.state === "started" && work?.uuids.has(commandUuid)) work.started = true;
+        const receipt = this.receipts.get(commandUuid);
         if (message.state === "queued" || message.state === "started") receipt?.acked?.();
         // Stop means stop: a message queued behind the stopped turn is stopped as it starts.
         if (message.state === "started" && work?.stopping && this.alive) void this.call({ subtype: "interrupt" });
@@ -388,6 +409,7 @@ export class ClaudeSession {
       }
       case "user":
         if (message.isReplay === true) {
+          if (work?.uuids.has(String(message.uuid ?? ""))) work.started = true;
           const receipt = this.receipts.get(String(message.uuid ?? ""));
           if (receipt) { this.receipts.delete(String(message.uuid)); receipt.acked?.(); }
           return;
@@ -419,7 +441,7 @@ export class ClaudeSession {
       this.working = message.state !== "idle";
       if (this.working && this.continuation === "waiting") this.continuation = "running";
       if (!this.working && (this.continuation === "running" || work?.stopping)) this.continuation = undefined;
-      if (!this.working && this.pending) this.done();
+      if (!this.working && this.pending && this.ownsTurnEdge(work)) this.done();
       return;
     }
     if (message.subtype === "task_notification" && this.taskIds.has(String(message.task_id ?? ""))) {
@@ -439,13 +461,24 @@ export class ClaudeSession {
     }
   }
 
+  /**
+   * Whether an `idle`/`result` edge can end `work`. A prompt sent while
+   * autonomous background work ran is queued behind it; that work's own end
+   * must not settle the prompt before Claude has even started it.
+   */
+  ownsTurnEdge(work) {
+    return !work || !work.behindBackground || work.started;
+  }
+
   emitEvents(message, work) {
     if (!work || work.compacting) return;
+    const ours = this.ownsTurnEdge(work);
     for (const event of turnEventsOf(message)) {
-      if (event.type === "tool_start") {
+      // Background work's own output (before this turn started) is never this turn's reply text.
+      if (ours && event.type === "tool_start") {
         work.hadTool = true;
         work.textAfterTool = "";
-      } else if (event.type === "message") {
+      } else if (ours && event.type === "message") {
         work.assistantText += (work.assistantText ? "\n\n" : "") + event.text;
         work.textAfterTool += (work.textAfterTool ? "\n\n" : "") + event.text;
       }
@@ -454,6 +487,11 @@ export class ClaudeSession {
   }
 
   handleResult(message, work) {
+    if (!this.ownsTurnEdge(work)) {
+      // Background work's result: keep the cumulative cost baseline, nothing else.
+      if (Number.isFinite(message.total_cost_usd)) this.costSoFar = message.total_cost_usd;
+      return;
+    }
     if (work) {
       const usage = usageOfResult(message);
       if (usage) work.usage = addUsage(work.usage, usage);
@@ -488,9 +526,13 @@ export class ClaudeSession {
     // Claude can surface a quota stop as assistant text or a rejected
     // rate_limit_event followed by a nominally successful result. Classify it
     // at the turn boundary too; tool output is deliberately never scanned.
+    // Text only counts when Claude marked the turn an error, or the whole
+    // reply is one of its own quota refusals: a normal answer that talks
+    // about 429s or usage limits is not a limit.
     if (!work.stopped && !work.limit) {
+      const refusal = !work.error && !work.hadTool && isLimitRefusal(work.assistantText) ? work.assistantText.trim() : "";
       work.limit = detectLimit({
-        text: work.error || (!work.hadTool ? work.assistantText : ""),
+        text: work.error || refusal,
         rateLimitInfo: work.rateLimitInfo,
         apiErrorStatus: work.apiErrorStatus,
       });
@@ -518,7 +560,9 @@ export class ClaudeSession {
       ? (outcome.stopped ? "cancelled" : (work.stopReasons.includes("max_tokens") ? "max_tokens" : "end_turn"))
       : (work.stopped ? "cancelled" : "error");
     const usage = work.usage ? { ...work.usage, ...(work.costUsd != null ? { costUsd: Number(work.costUsd.toFixed(8)) } : {}) } : null;
-    const text = work.textAfterTool || (outcome.ok ? work.resultText : "");
+    // `result.result` is the last assistant text, which after a tool call can be
+    // narration from before it: only a tool-free turn falls back to it.
+    const text = work.textAfterTool || (outcome.ok && !work.hadTool ? work.resultText : "");
     return {
       ...outcome,
       stopReason,
@@ -561,7 +605,8 @@ export class ClaudeSession {
   /** SIGTERM, then SIGKILL to the whole process group. Resolves once the child is reaped. */
   async kill() {
     if (!this.alive) return this.exited;
-    try { this.child.kill("SIGTERM"); } catch {}
+    // The child leads its own process group: grandchildren (tools, MCP servers) get SIGTERM too.
+    this.signal("SIGTERM");
     const reaped = await Promise.race([this.exited.then(() => true), new Promise((resolve) => this.timer(this.killGraceMs, () => resolve(false)))]);
     if (!reaped) this.signal("SIGKILL");
     return this.exited;

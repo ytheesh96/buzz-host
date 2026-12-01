@@ -107,6 +107,9 @@ export function createClaudeDriver({
     await child.start();
     handle.process = child;
     handle.sessionId = sessionId;
+    // A respawn (crash restart, resume-miss) launches with the open-time model/effort: re-apply the picks in force.
+    if (handle.pickedModel) await child.setModel(handle.pickedModel);
+    if (handle.pickedEffort) await child.setEffort(handle.pickedEffort);
     return child;
   }
 
@@ -118,7 +121,7 @@ export function createClaudeDriver({
     const resume = Boolean(handle.sessionId) && (handle.started || handle.resumeRequested);
     if (previous) {
       handle.restarts++;
-      log.warn?.(`claude ${handle.sessionId.slice(0, 8)}: process gone (${previous.exitInfo?.error?.message ?? "exited"}); restarting with --resume`);
+      log.warn?.(`claude ${handle.sessionId.slice(0, 8)}: process gone (${previous.exitInfo?.error?.message ?? "exited"}); ${resume ? "restarting with --resume" : "restarting in a new session"}`);
     }
     if (!resume) return spawnSession(handle, { resume: false });
     if (!(await sessionExists(handle.sessionId))) return startFresh(handle);
@@ -129,6 +132,13 @@ export function createClaudeDriver({
       if (!error?.resumeMiss && !error?.initTimeout) throw error;
       return startFresh(handle);
     }
+  }
+
+  /** Report a resume-miss once (on the turn that hit it), then forget it. */
+  function takeResumeMiss(handle) {
+    const missed = handle.resumeMiss;
+    handle.resumeMiss = false;
+    return missed ? { resumeMiss: missed } : {};
   }
 
   /** A session Claude no longer has: start a new one (logged as resume-miss). */
@@ -165,6 +175,10 @@ export function createClaudeDriver({
         process: null,
         restarts: 0,
         closed: false,
+        resumeMiss: false,
+        /** The model/effort last set on the session ("" = its own), re-applied after a respawn. */
+        pickedModel: "",
+        pickedEffort: "",
       };
       await ensureProcess(handle);
       handle.id = handle.sessionId;
@@ -188,12 +202,14 @@ export function createClaudeDriver({
           child = await startFresh(handle);
           settled = await child.send(text, { onEvent });
         } catch (error) {
-          return { stopReason: "error", error: error.message, sessionId: handle.sessionId };
+          return { stopReason: "error", error: error.message, sessionId: handle.sessionId, ...takeResumeMiss(handle) };
         }
       }
-      handle.started = true;
+      // Established: the turn ran, failed inside Claude, or Claude saved a transcript before dying.
+      // A first turn that crashed before any of that stays unstarted, so the restart is not a --resume of nothing.
+      if (!settled.resumeMiss && (settled.ok || !settled.exited || await sessionExists(handle.sessionId))) handle.started = true;
       handle.id = handle.sessionId;
-      return { ...settled, sessionId: handle.sessionId, ...(handle.resumeMiss ? { resumeMiss: handle.resumeMiss } : {}) };
+      return { ...settled, sessionId: handle.sessionId, ...takeResumeMiss(handle) };
     },
 
     async steer(handle, text) {
@@ -216,12 +232,16 @@ export function createClaudeDriver({
 
     async setModel(handle, model) {
       const child = handle?.process?.alive ? handle.process : await ensureProcess(handle).catch(() => null);
-      return child ? child.setModel(model) : false;
+      const applied = child ? await child.setModel(model) : false;
+      if (applied) handle.pickedModel = normalizeModel(model);
+      return applied;
     },
 
     async setEffort(handle, level) {
       const child = handle?.process?.alive ? handle.process : await ensureProcess(handle).catch(() => null);
-      return child ? child.setEffort(level) : false;
+      const applied = child ? await child.setEffort(level) : false;
+      if (applied) handle.pickedEffort = normalizeEffort(level);
+      return applied;
     },
 
     /** The session's own model, concrete when known (`/status` shows what actually runs). */

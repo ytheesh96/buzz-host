@@ -1,5 +1,5 @@
 // `claude` launch contract: argv, environment and the `--mcp-config` entry
-// for the agent's `buzz` MCP server. Pure; `process.mjs` spawns it.
+// for the agent's `buzz` MCP server. Pure; `session.mjs` spawns it.
 import { CRON_GUARD_TOOLS, normalizeEffort, normalizeModel } from "./protocol.mjs";
 
 /** Never forwarded to an MCP server's env (argv is world-readable via /proc). */
@@ -66,9 +66,10 @@ export function cliFeatures(version = "") {
 }
 
 /**
- * argv for one session process. Never `-p`: `--input-format stream-json`
- * keeps stdin a live channel for steering, interrupts and control calls.
- * `--resume` XOR `--session-id`. The system prompt is not here: it goes in
+ * argv for one session process. `--print` is what `--input-format
+ * stream-json` requires (the CLI refuses it otherwise when attached to a
+ * terminal); stdin stays a live channel for steering, interrupts and control
+ * calls, and the process ends on stdin EOF. `--resume` XOR `--session-id`. The system prompt is not here: it goes in
  * the `initialize` control request (stdin), never argv.
  */
 export function launchArgs({
@@ -84,6 +85,7 @@ export function launchArgs({
   extraArgs = [],
 } = {}) {
   const args = [
+    "--print",
     "--output-format", "stream-json",
     "--input-format", "stream-json",
     "--verbose",

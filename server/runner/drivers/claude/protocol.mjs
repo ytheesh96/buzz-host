@@ -174,6 +174,8 @@ export function usageOfResult(result) {
   const cacheWrite = count(usage.cache_creation_input_tokens);
   const output = count(usage.output_tokens);
   const input = fresh + cacheRead + cacheWrite;
+  // `usage: {}` (a resume-miss or crash result) carries no tokens: no usage, not a zero row.
+  if (input + output === 0) return null;
   return { inputTokens: input, outputTokens: output, totalTokens: input + output, cacheReadTokens: cacheRead, cacheWriteTokens: cacheWrite };
 }
 
@@ -190,9 +192,16 @@ export function addUsage(a, b) {
   return out;
 }
 
+/** Broad: only for text Claude itself marked as an error (`result.is_error`). */
 const LIMIT_TEXT = /usage[-_ ]?limit|rate[-_ ]?limit|5-hour limit|five[- ]hour limit|weekly limit|session limit|opus limit|hit your limit|limit reached|too many requests|\b429\b|plan limit|credits? (are )?required|out of (extra )?usage/i;
 const RATE_TEXT = /rate[-_ ]?limit|too many requests|\b429\b|overloaded/i;
 const AUTH_TEXT = /authentication_error|invalid api key|invalid x-api-key|please run \/login|not logged in|oauth token (has )?(expired|been revoked)|\b401\b/i;
+/**
+ * Strict: the whole of a nominally successful reply is one of Claude's own
+ * quota refusals. Ordinary assistant text that discusses HTTP 429, rate
+ * limits or usage limits must never turn a good turn into a failed one.
+ */
+const LIMIT_REFUSAL = /^(?:Claude AI usage limit reached\|\s*\d{9,13}\b|You(?:'|\u2019)ve hit your (?:\d+-hour |five-hour |weekly |session |opus |sonnet )?limit\b|Out of (?:extra )?usage\b)/i;
 const WINDOW_TYPES = new Set(["five_hour", "seven_day", "seven_day_opus", "seven_day_sonnet", "overage"]);
 
 function epochToIso(seconds) {
@@ -253,6 +262,13 @@ export function detectLimit({ text = "", rateLimitInfo = null, apiErrorStatus = 
     ...(rejected?.utilization != null ? { utilization: rejected.utilization } : {}),
     message: message.slice(0, 500),
   };
+}
+
+/** True when a successful turn's whole reply is a single Claude quota refusal (see LIMIT_REFUSAL). */
+export function isLimitRefusal(text) {
+  const reply = String(text ?? "").trim();
+  if (!reply || reply.length > 500 || /\n\s*\n/.test(reply)) return false;
+  return LIMIT_REFUSAL.test(reply);
 }
 
 /** A sign-in/auth failure's text, or false. */

@@ -8,7 +8,8 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { encrypt, getConversationKey } from "../nip44.mjs";
+import { decrypt, encrypt, getConversationKey } from "../nip44.mjs";
+import { buildTurns } from "../../plugin/src/activity.js";
 import { bytesToHex, hexToBytes, schnorr } from "../noble.mjs";
 import { signEvent } from "../attention-relay.mjs";
 import { createRunner, wakeOutcome, EXIT_CONFIG, EXIT_TRANSIENT } from "./main.mjs";
@@ -429,6 +430,29 @@ test("native runner: the default Claude factory publishes activity, usage, and s
   assert.equal(done[0].limit.resetsAtEpoch, 1796025000);
   assert.ok(relay.published.some((event) => event.kind === 24200), "kind:24200 activity frames");
   assert.ok(relay.published.some((event) => event.kind === 44200), "kind:44200 usage telemetry");
+
+  // The session's system prompt carries the thread policy's Session Model (buzz-acp parity).
+  const fakeLog = (await fs.readFile(path.join(dir, "fake.jsonl"), "utf8")).split("\n").filter(Boolean).map((line) => JSON.parse(line));
+  const init = fakeLog.find((entry) => entry.in?.request?.subtype === "initialize");
+  assert.equal(init.in.request.appendSystemPrompt.split("## Session Model").length - 1, 1);
+  assert.match(init.in.request.appendSystemPrompt, /each thread gets its own independent conversation context/);
+
+  // Real Claude activity frames, decrypted as the owner's Buzz does, rebuild in the plugin's Activity tab.
+  await runner.handleEvent(chat(OWNER_SK, { content: "[tool] check the repo" }), { channelId: SOLO, channelInfo: SOLO_INFO });
+  assert.ok(await until(() => done.length === 2));
+  const ownerKey = getConversationKey(hexToBytes(OWNER_SK), AGENT_PK);
+  const records = relay.published.filter((event) => event.kind === 24200).map((event) => ({ agent: event.pubkey, createdAt: event.created_at, plaintext: decrypt(event.content, ownerKey) }));
+  const turns = buildTurns(records, AGENT_PK);
+  assert.equal(turns.length, 2);
+  const toolTurn = turns.find((turn) => turn.request.includes("[tool] check the repo"));
+  assert.ok(toolTurn, JSON.stringify(turns.map((turn) => turn.request)));
+  assert.equal(toolTurn.channelId, SOLO);
+  assert.equal(toolTurn.ended, true);
+  assert.equal(toolTurn.outcome, "end_turn");
+  assert.match(toolTurn.reply, /Let me check\.[\s\S]*done/);
+  assert.deepEqual([...toolTurn.tools.values()], [{ title: "Bash: git status", status: "completed", kind: "execute" }]);
+  const limitTurn = turns.find((turn) => turn !== toolTurn);
+  assert.equal(limitTurn.outcome, "error");
 });
 
 // --- Should-fix 8: observer control frames ---------------------------------

@@ -3,7 +3,8 @@
 // Message shapes copy what `claude` 2.1.332 really emits (see protocol.mjs).
 // Behaviour is picked by markers in the user message text:
 //   [tool] [slow] [thinking] [limit] [weekly] [rate] [error] [auth] [crash]
-//   [host-request] [big] [junk] [hang] [max] ; "/compact" compacts.
+//   [crash-early] [host-request] [big] [junk] [hang] [max] [limit-chat]
+//   [silent] (with [tool]: no text after the tool) ; "/compact" compacts.
 // Env: FAKE_CLAUDE_LOG (JSON-lines log of argv + stdin), FAKE_CLAUDE_SESSIONS
 // (dir of known session ids), FAKE_CLAUDE_TOOL_MS, FAKE_CLAUDE_IGNORE_TERM=1,
 // FAKE_CLAUDE_COMPACT_FAIL=1, FAKE_CLAUDE_NO_STATE=1 (old CLI: no state events),
@@ -19,6 +20,11 @@ const logFile = env.FAKE_CLAUDE_LOG || "";
 const log = (entry) => { if (logFile) fs.appendFileSync(logFile, `${JSON.stringify({ pid: process.pid, ...entry })}\n`); };
 log({ argv, cwd: process.cwd(), env: Object.fromEntries(Object.entries(env).filter(([k]) => /^(CLAUDE|BUZZ|GIT_CONFIG|DISABLE_AUTOUPDATER|FAKE_MARK)/.test(k))) });
 
+// Same refusal as the real CLI: stream-json input only works in print mode.
+if (argv.includes("--input-format") && argv[argv.indexOf("--input-format") + 1] === "stream-json" && !argv.includes("--print") && !argv.includes("-p")) {
+  process.stderr.write("Error: --input-format=stream-json requires --print.\n");
+  process.exit(1);
+}
 const flag = (name) => { const i = argv.indexOf(name); return i >= 0 ? argv[i + 1] : undefined; };
 const sessionsDir = env.FAKE_CLAUDE_SESSIONS || "";
 const resume = flag("--resume");
@@ -73,6 +79,8 @@ async function runTurn(item) {
     result({ subtype: "error_during_execution", is_error: true, stop_reason: null, total_cost_usd: 0, usage: {} });
     process.exit(1);
   }
+  // Dies before Claude saved any transcript for the session.
+  if (text.includes("[crash-early]")) { process.stderr.write("boom: died before saving\n"); process.exit(3); }
   if (sessionsDir) fs.writeFileSync(path.join(sessionsDir, sessionId), "");
   out({ type: "system", subtype: "init", cwd: process.cwd(), session_id: sessionId, model: resolved(model), tools: ["Bash", "Read"].filter((t) => !(flag("--disallowed-tools") ?? "").split(",").includes(t)), mcp_servers: [] });
   out({ type: "user", message: { role: "user", content: text }, parent_tool_use_id: null, isReplay: true, ...base(), uuid: item.message.uuid });
@@ -110,6 +118,13 @@ async function runTurn(item) {
     result({ result: refusal });
     return;
   }
+  if (text.includes("[limit-chat]")) {
+    // A normal answer that only talks about limits.
+    const answer = "HTTP 429 means you hit a rate limit. When the usage limit is reached, Claude AI shows when it resets.";
+    assistant([{ type: "text", text: answer }]);
+    result({ result: answer });
+    return;
+  }
   if (text.includes("[limit-event-success]")) {
     out({ type: "rate_limit_event", rate_limit_info: { status: "rejected", resetsAt: 1796025000, rateLimitType: "five_hour", utilization: 1 }, ...base() });
     result({ result: "" });
@@ -140,6 +155,8 @@ async function runTurn(item) {
     for (const steer of folded) {
       if (env.FAKE_CLAUDE_NO_STEER_ACK !== "1") out({ type: "user", message: { role: "user", content: steer.message.message.content }, parent_tool_use_id: null, isReplay: true, ...base(), uuid: steer.message.uuid });
     }
+    // The agent posted its reply with a tool and ends with no text: `result` repeats the pre-tool narration.
+    if (text.includes("[silent]")) { result({ result: "Let me check." }); return; }
     assistant([{ type: "text", text: folded.length ? `done; folded: ${folded.map((s) => s.message.message.content).join(" | ")}` : "done" }]);
     result({ result: "done", stop_reason: text.includes("[max]") ? "max_tokens" : "end_turn" });
     return;

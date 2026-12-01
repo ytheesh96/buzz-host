@@ -14,7 +14,7 @@ import { EventQueue } from "./intake/queue.mjs";
 import { formatPrompt, formatSteerMessage, formatTimestamp, bech32Npub } from "./prompt/format.mjs";
 import { createMockDriver } from "./drivers/mock/driver.mjs";
 import { CLAUDE_DRIVER_ID, createClaudeDriver } from "./drivers/claude/driver.mjs";
-import { framedSystemPrompt, loadBasePrompt, loadInstructions } from "./prompt/system.mjs";
+import { appendSessionModel, framedSystemPrompt, loadBasePrompt, loadInstructions } from "./prompt/system.mjs";
 import { nativeDriverMode } from "./drivers/registry.mjs";
 import { createTurnNotes } from "./prompt/notes.mjs";
 import { SessionPool } from "./session/pool.mjs";
@@ -24,7 +24,10 @@ import { serveControl } from "./session/control.mjs";
 import { WakeScanner } from "./session/wake.mjs";
 import { commandOf, runCommand } from "./session/commands.mjs";
 import { applyTurnPicks } from "./session/picks.mjs";
-import { readChatSettings, readSessionChats, takeHandoff } from "./session/chat-settings.mjs";
+import { readChatSettings, readSessionChats, takeHandoff, wantedFor } from "./session/chat-settings.mjs";
+import { createReplyFallback } from "./session/fallback.mjs";
+import { createWorkspaceProvider } from "./session/workspace.mjs";
+import { readWorkspace } from "../workspace.mjs";
 
 const runFile = promisify(execFile);
 const MCP_SECRET_ENV = new Set(["BUZZ_PRIVATE_KEY"]);
@@ -73,20 +76,26 @@ async function callAttention(pubkey, name, args = {}, { sock = attentionSocketPa
   });
 }
 
-async function sendBuzz(config, identity, channelId, content, replyTo = "") {
-  const binary = process.env.BUZZ_HOST_BUNDLE_BIN
-    ? path.join(process.env.BUZZ_HOST_BUNDLE_BIN, "buzz")
-    : path.join(process.env.BUZZ_HOST_LIB || "", "bin", "buzz");
-  const args = ["messages", "send", "--channel", channelId, "--content", content];
-  if (replyTo) args.push("--reply-to", replyTo);
+/** Run the bundled `buzz` CLI as this agent; resolves with its stdout. */
+async function runBuzz(config, identity, args, { timeout = 30_000, env: baseEnv = process.env } = {}) {
+  const dir = baseEnv.BUZZ_HOST_BUNDLE_BIN || (baseEnv.BUZZ_HOST_LIB ? path.join(baseEnv.BUZZ_HOST_LIB, "bin") : "");
+  if (!dir) throw new Error("no buzz CLI (BUZZ_HOST_BUNDLE_BIN / BUZZ_HOST_LIB unset)");
+  const binary = path.join(dir, "buzz");
   const env = {
-    ...process.env,
+    ...baseEnv,
     BUZZ_PRIVATE_KEY: identity.privateKey,
     BUZZ_AUTH_TAG: config.authTag,
     BUZZ_RELAY_URL: config.relayUrl.replace(/^ws/, "http"),
     BUZZ_OUTPUT_FORMAT: "json",
   };
-  await runFile(binary, args, { env, timeout: 30_000, maxBuffer: 1 << 20 });
+  const { stdout } = await runFile(binary, args, { env, timeout, maxBuffer: 1 << 20 });
+  return String(stdout ?? "");
+}
+
+async function sendBuzz(config, identity, channelId, content, replyTo = "", env = process.env) {
+  const args = ["messages", "send", "--channel", channelId, "--content", content];
+  if (replyTo) args.push("--reply-to", replyTo);
+  await runBuzz(config, identity, args, { env });
 }
 
 export function scrubMcpEnv(envList = []) {
@@ -209,6 +218,22 @@ export async function createRunner(options = {}) {
     onError: (error) => (options.log ?? console).warn?.(`queue: ${error.message}`),
   });
   const settingsProvider = options.settingsProvider ?? (async () => (config.agentDir ? readChatSettings(config.agentDir) : {}));
+  const log = options.log ?? console;
+  // The chat's folders: `/workspace` setting, else the owner-approved Canvas (read as this agent).
+  const workspaceProvider = options.workspaceProvider ?? createWorkspaceProvider({
+    settingsProvider,
+    ownerPubkey: identity.ownerPubkey,
+    readCanvas: (channelId) => readWorkspace(channelId, identity.ownerPubkey, (args) => runBuzz(config, identity, ["--format", "json", ...args], { timeout: 8_000, env })),
+    log,
+  });
+  // Final text of an addressed turn the agent never posted itself goes to the chat (acp-proxy rule 7).
+  const replyFallback = options.replyFallback ?? createReplyFallback({
+    relay,
+    agentPubkey: identity.agentPubkey,
+    post: (channelId, text, replyTo) => (options.sendReply ? options.sendReply(text, { channelId, replyTo }) : sendBuzz(config, identity, channelId, text, replyTo, env)),
+    isWorkerChat: async (scope) => config.noOrchestrate || wantedFor(await settingsProvider(scope), scope.key, scope.channelId).noOrchestrate === true,
+    log,
+  });
   const activity = options.activity ?? createActivityPublisher({
     privateKey: identity.privateKey,
     agentPubkey: identity.agentPubkey,
@@ -229,7 +254,7 @@ export async function createRunner(options = {}) {
       try { return await callAttention(identity.agentPubkey, "memory_core", {}); }
       catch { return ""; }
     },
-    workspace: options.workspaceProvider ?? (async () => ({})),
+    workspace: workspaceProvider,
     attentionEnabled: options.attentionEnabled ?? true,
   });
   const pool = options.pool ?? new SessionPool({
@@ -244,13 +269,13 @@ export async function createRunner(options = {}) {
     usagePublisher,
     relay,
     notifyHost: options.notifyHost ?? ((name, args) => callAttention(identity.agentPubkey, name, args).catch(() => null)),
-    replyFallback: options.replyFallback ?? (async () => false),
+    replyFallback,
     settingsProvider,
     sessionOptions: options.sessionOptions ?? (async (scope, _state, { fresh = false } = {}) => {
       const mcpEnv = [{ name: "BUZZHOST_CHAT", value: scope.key }];
       if (config.noOrchestrate) mcpEnv.push({ name: "BUZZHOST_NO_ORCHESTRATE", value: "1" });
       const agentWorkspace = config.workspaceDir || path.join(env.HOME || ".", "buzz-agents", identity.agentPubkey);
-      const workspace = await (options.workspaceProvider ?? (async () => ({})))({ scope, key: scope.key }).catch(() => ({}));
+      const workspace = await workspaceProvider({ scope, key: scope.key }).catch(() => ({}));
       const { cwd, additionalDirectories } = sessionFolders(workspace, agentWorkspace);
       return {
         cwd,
@@ -260,7 +285,7 @@ export async function createRunner(options = {}) {
         model: env.BUZZ_ACP_MODEL || "",
         mcp: config.mcpCommand ? { name: "buzz", command: config.mcpCommand, env: scrubMcpEnv(mcpEnv) } : null,
         // Read per session, so an instructions edit applies to the next new session.
-        systemPrompt: framedSystemPrompt({ cwd, basePrompt: loadBasePrompt(env), instructions: loadInstructions(config.systemPromptFile) }),
+        systemPrompt: framedSystemPrompt({ cwd, basePrompt: appendSessionModel(loadBasePrompt(env), config.sessionPolicy), instructions: loadInstructions(config.systemPromptFile) }),
         ...(!fresh && config.runtime ? { resumeSessionId: await latestSessionFor(config.agentDir, scope.key, config.runtime) } : {}),
       };
     }),
@@ -367,7 +392,7 @@ export async function createRunner(options = {}) {
         cancel: async (key) => pool.cancel(key),
         state: async (key) => pool.getState(key),
       };
-      const replyFn = options.sendReply ?? (async (text) => sendBuzz(config, identity, channelId, text, threadRoot(event) || ""));
+      const replyFn = options.sendReply ?? (async (text) => sendBuzz(config, identity, channelId, text, threadRoot(event) || "", env));
       return runCommand({
         events: [event], ownerPubkey: identity.ownerPubkey, agentPubkey: identity.agentPubkey,
         agentName: options.agentName, key: settingsKey, agentDir: config.agentDir, freshDir: config.freshDir, control,

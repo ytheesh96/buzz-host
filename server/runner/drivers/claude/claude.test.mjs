@@ -6,10 +6,14 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
+import { EventEmitter } from "node:events";
+import { PassThrough } from "node:stream";
+
 import { createClaudeDriver, claudeSessionExists } from "./driver.mjs";
+import { ClaudeSession } from "./session.mjs";
 import { SessionPool } from "../../session/pool.mjs";
 import { cliFeatures, launchArgs, launchEnv, mcpConfigFor } from "./spawn.mjs";
-import { LineFramer, catalogModels, detectLimit, isAuthFailure, normalizeEffort, toolTitle, turnEventsOf, usageOfResult } from "./protocol.mjs";
+import { LineFramer, catalogModels, detectLimit, isAuthFailure, isLimitRefusal, normalizeEffort, toolTitle, turnEventsOf, usageOfResult } from "./protocol.mjs";
 
 const FAKE = path.join(path.dirname(fileURLToPath(import.meta.url)), "testing", "fake-claude.mjs");
 const quiet = { warn() {}, debug() {}, log() {}, error() {} };
@@ -63,7 +67,7 @@ const waitFor = async (predicate, ms = 3_000) => {
 
 // --- launch contract ------------------------------------------------------
 
-test("launch: argv/env contract (stream-json pair, no -p, cron guard, folders, model/effort, MCP config without secrets, system prompt off argv)", async (t) => {
+test("launch: argv/env contract (stream-json pair with --print, cron guard, folders, model/effort, MCP config without secrets, system prompt off argv)", async (t) => {
   const h = await harness(t);
   const extra = path.join(h.dir, "extra");
   const handle = await h.open({
@@ -79,7 +83,8 @@ test("launch: argv/env contract (stream-json pair, no -p, cron guard, folders, m
   assert.equal(pair("--output-format"), "stream-json");
   assert.equal(pair("--input-format"), "stream-json");
   for (const flag of ["--verbose", "--replay-user-messages"]) assert.ok(argv.includes(flag), flag);
-  assert.ok(!argv.includes("-p") && !argv.includes("--print"), "never one-shot print mode");
+  assert.ok(argv.includes("--print"), "--input-format stream-json requires --print");
+  assert.ok(!argv.includes("-p"), "one print flag only");
   assert.equal(pair("--system-prompt-snapshot"), "off");
   assert.equal(pair("--thinking-display"), "summarized");
   assert.equal(pair("--permission-mode"), "bypassPermissions");
@@ -211,8 +216,23 @@ test("steer: settlement without a UUID-correlated acknowledgement is not deliver
   const turn = h.driver.prompt(handle, ["[slow] build it"], {
     onEvent: (event) => { if (event.type === "tool_start" && !steered) steered = h.driver.steer(handle, "do not lose this"); },
   });
-  assert.equal((await turn).stopReason, "end_turn");
+  const result = await turn;
+  assert.equal(result.stopReason, "end_turn");
   assert.equal(await steered, false, "the runner must leave the queued copy for the next turn");
+  assert.equal(result.steers, 0, "an unacknowledged steer is not counted");
+  assert.equal(handle.process.receipts.size, 0, "no receipt left behind");
+});
+
+test("steer: an acknowledged steer clears its ack timer and its receipt", async (t) => {
+  const h = await harness(t);
+  const handle = await h.open();
+  let steered;
+  const result = await h.driver.prompt(handle, ["[slow] build it"], {
+    onEvent: (event) => { if (event.type === "tool_start" && !steered) steered = h.driver.steer(handle, "and this"); },
+  });
+  assert.equal(await steered, true);
+  assert.equal(result.steers, 1);
+  assert.equal(handle.process.receipts.size, 0);
 });
 
 // --- interrupt --------------------------------------------------------------
@@ -364,6 +384,30 @@ test("usage limits: an assistant-only refusal becomes a structured limit even wi
   assert.equal(result.limit.resetsAtEpoch, 1796025000);
 });
 
+test("usage limits: a normal text-only reply about HTTP 429 / usage limits is a successful turn", async (t) => {
+  const h = await harness(t);
+  const handle = await h.open();
+  const result = await h.driver.prompt(handle, ["[limit-chat] what does 429 mean?"]);
+  assert.equal(result.stopReason, "end_turn", JSON.stringify(result));
+  assert.equal(result.usageLimited ?? false, false);
+  assert.equal(result.errorCode, undefined);
+  assert.equal(result.error, undefined);
+  assert.match(result.text, /HTTP 429/);
+});
+
+test("usage limits: isLimitRefusal matches only a whole-reply Claude refusal", () => {
+  for (const refusal of ["Claude AI usage limit reached|1796025000", "You've hit your limit · resets 3pm (UTC)", "You’ve hit your weekly limit · resets Mon", "Out of extra usage · resets 4pm"]) {
+    assert.equal(isLimitRefusal(refusal), true, refusal);
+  }
+  for (const normal of [
+    "HTTP 429 means you hit a rate limit.",
+    "The usage limit reached path lives in protocol.mjs.",
+    "Rate limit handling: Claude AI usage limit reached|1796025000 is the CLI form.",
+    "Claude AI usage limit reached|1796025000\n\nBut here is the rest of my answer.",
+    "",
+  ]) assert.equal(isLimitRefusal(normal), false, normal);
+});
+
 test("usage limits: a rejected structured event becomes a limit even with a successful result", async (t) => {
   const h = await harness(t);
   const handle = await h.open();
@@ -391,6 +435,25 @@ test("usage limits: detectLimit unit cases", () => {
   assert.equal(isAuthFailure("all fine"), false);
 });
 
+test("turn: pre-tool narration never becomes the reply text after a tool call (no fallback post)", async (t) => {
+  const h = await harness(t);
+  const handle = await h.open();
+  const result = await h.driver.prompt(handle, ["[tool][silent] post it"]);
+  assert.equal(result.stopReason, "end_turn");
+  assert.equal(result.text, "", "result.result repeats pre-tool narration; it is not the reply");
+
+  const fallbacks = [];
+  const pool = new SessionPool({ driverFactory: async () => h.driver, sessionOptions: async () => ({ cwd: h.dir }), replyFallback: async (info) => { fallbacks.push(info.result.text); return true; } });
+  t.after(() => pool.close());
+  const pooled = await pool.runTurn({ kind: "channel", channelId: "chan", key: "chan" }, { prompt: "[tool][silent] post it" });
+  h.track(pool.scopes.get("chan").session);
+  assert.equal(pooled.text, "");
+  assert.equal(pooled.fallbackPosted, false);
+  assert.deepEqual(fallbacks, []);
+  // A tool-free turn still falls back to result.result.
+  assert.equal((await h.driver.prompt(handle, ["plain"])).text, "echo: plain");
+});
+
 // --- crash / restart / resume --------------------------------------------------
 
 test("crash: a mid-turn exit fails the turn with stderr; the next turn restarts the process with --resume of the same session", async (t) => {
@@ -412,6 +475,36 @@ test("crash: a mid-turn exit fails the turn with stderr; the next turn restarts 
   assert.ok(h.warnings.some((line) => /restarting with --resume/.test(line)));
 });
 
+test("crash: a first turn that dies before Claude saved anything restarts in a new session, not a --resume", async (t) => {
+  const h = await harness(t);
+  const handle = await h.open();
+  const sid = handle.sessionId;
+  const crashed = await h.driver.prompt(handle, ["[crash-early] go"]);
+  assert.equal(crashed.stopReason, "error");
+  assert.equal(handle.started, false, "not established");
+  assert.equal((await h.driver.prompt(handle, ["again"])).stopReason, "end_turn");
+  const launches = (await h.readLog()).filter((entry) => entry.argv);
+  assert.equal(launches.length, 2);
+  assert.ok(!launches[1].argv.includes("--resume"));
+  assert.equal(launches[1].argv[launches[1].argv.indexOf("--session-id") + 1], sid);
+  assert.ok(h.warnings.some((line) => /restarting in a new session/.test(line)));
+  assert.equal(handle.started, true);
+});
+
+test("crash: model/effort picks in force are re-applied to the restarted process", async (t) => {
+  const h = await harness(t);
+  const handle = await h.open({ model: "sonnet" });
+  await h.driver.prompt(handle, ["first"]);
+  assert.equal(await h.driver.setModel(handle, "haiku"), true);
+  assert.equal(await h.driver.setEffort(handle, "high"), true);
+  await h.driver.prompt(handle, ["[crash] now"]);
+  assert.equal((await h.driver.prompt(handle, ["again"])).model, "claude-haiku-5-5", "the restarted session runs the pick");
+  const pids = [...new Set((await h.readLog()).filter((entry) => entry.argv).map((entry) => entry.pid))];
+  assert.equal(pids.length, 2);
+  const second = (await h.controls()).filter((entry) => entry.pid === pids[1]).map((entry) => [entry.in.request.subtype, entry.in.request.model ?? entry.in.request.settings?.effortLevel]);
+  assert.deepEqual(second.filter(([subtype]) => subtype !== "initialize" && subtype !== "get_settings"), [["set_model", "haiku"], ["apply_flag_settings", "high"]]);
+});
+
 test("resume: a saved session resumes with --resume; a missing one (or one that never answers initialize) falls back to a new session", async (t) => {
   const h = await harness(t);
   const first = await h.open();
@@ -430,6 +523,7 @@ test("resume: a saved session resumes with --resume; a missing one (or one that 
   assert.equal(result.resumeMiss, "0b1c2d3e-0000-4000-8000-000000000000");
   assert.equal(result.sessionId, missing.sessionId);
   assert.ok(h.warnings.some((line) => /resume-miss/.test(line)));
+  assert.equal((await h.driver.prompt(missing, ["and again"])).resumeMiss, undefined, "a resume-miss is reported once");
 
   // The session store says it exists, but Claude cannot load it: initialize never answers.
   const lying = await harness(t, { sessionExists: async () => true, initTimeoutMs: 400 });
@@ -473,6 +567,75 @@ test("background: pool idle release does not kill active background work", async
 
   await pool.runTurn(scope, { prompt: "[background-clear]" });
   assert.ok(await waitFor(() => !pool.scopes.get("chan").session), "once quiet, normal idle release closes the child");
+});
+
+/** A scripted stand-in child for ClaudeSession unit tests: answers `initialize`, records stdin. */
+function stubChild() {
+  const child = new EventEmitter();
+  child.pid = 999_999_999;
+  child.stdout = new PassThrough();
+  child.stderr = new PassThrough();
+  child.stdin = new PassThrough();
+  child.lines = [];
+  child.signals = [];
+  child.kill = (sig) => { child.signals.push(["child", sig]); return true; };
+  let buffer = "";
+  child.stdin.on("data", (chunk) => {
+    buffer += chunk;
+    let index;
+    while ((index = buffer.indexOf("\n")) >= 0) {
+      const message = JSON.parse(buffer.slice(0, index));
+      buffer = buffer.slice(index + 1);
+      child.lines.push(message);
+      if (message.type === "control_request" && message.request.subtype === "initialize") {
+        child.emitLine({ type: "control_response", response: { subtype: "success", request_id: message.request_id, response: { models: [] } } });
+      }
+    }
+  });
+  child.emitLine = (message) => child.stdout.write(`${JSON.stringify(message)}\n`);
+  return child;
+}
+
+test("background: an autonomous continuation's idle does not settle a foreground prompt queued behind it", async (t) => {
+  const child = stubChild();
+  const session = new ClaudeSession({ spawnImpl: () => child, log: quiet, idleTimeoutMs: 0, hardTimeoutMs: 0 });
+  await session.start();
+  t.after(() => { session.alive = false; });
+  // Autonomous background continuation running (no foreground turn).
+  session.handle({ type: "system", subtype: "session_state_changed", state: "running" });
+  let settled = null;
+  const turn = session.send("foreground question").then((result) => { settled = result; return result; });
+  await waitFor(() => child.lines.some((line) => line.type === "user"));
+  const uuid = child.lines.find((line) => line.type === "user").uuid;
+  // The background work finishes: its text, result and idle are not this turn's.
+  session.handle({ type: "assistant", message: { model: "m", content: [{ type: "text", text: "background summary" }] }, parent_tool_use_id: null });
+  session.handle({ type: "result", subtype: "success", is_error: false, result: "background summary", total_cost_usd: 0.5, usage: { input_tokens: 1, output_tokens: 1 } });
+  session.handle({ type: "system", subtype: "session_state_changed", state: "idle" });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(settled, null, "the queued foreground prompt has not even started");
+  assert.equal(session.busy, true);
+  // Now Claude starts the foreground prompt and answers it.
+  session.handle({ type: "system", subtype: "session_state_changed", state: "running" });
+  session.handle({ type: "command_lifecycle", command_uuid: uuid, state: "started" });
+  session.handle({ type: "assistant", message: { model: "m", content: [{ type: "text", text: "foreground answer" }] }, parent_tool_use_id: null });
+  session.handle({ type: "result", subtype: "success", is_error: false, result: "foreground answer", total_cost_usd: 0.75, usage: { input_tokens: 2, output_tokens: 3 } });
+  session.handle({ type: "system", subtype: "session_state_changed", state: "idle" });
+  const result = await turn;
+  assert.equal(result.stopReason, "end_turn");
+  assert.equal(result.text, "foreground answer");
+  assert.equal(result.usage.inputTokens, 2, "only the foreground result's usage");
+  assert.equal(result.usage.costUsd, 0.25, "cost delta from the background result's baseline");
+});
+
+test("kill: SIGTERM goes to the whole process group (grandchildren too)", async (t) => {
+  const child = stubChild();
+  const session = new ClaudeSession({ spawnImpl: () => child, log: quiet, killGraceMs: 20 });
+  await session.start();
+  const signals = [];
+  session.signal = (sig) => { signals.push(sig); if (sig === "SIGKILL") child.emit("exit", null, "SIGKILL"); };
+  await session.kill();
+  assert.deepEqual(signals, ["SIGTERM", "SIGKILL"]);
+  assert.deepEqual(child.signals, [], "never only the direct child");
 });
 
 // --- process supervision ----------------------------------------------------
@@ -546,5 +709,6 @@ test("protocol: event mapping skips sub-agent traffic and replays; tool titles; 
   assert.equal(toolTitle("Read", { file_path: "/a/b.mjs" }), "Read: /a/b.mjs");
   assert.equal(toolTitle("TodoWrite", {}), "TodoWrite");
   assert.equal(usageOfResult({}), null);
+  assert.equal(usageOfResult({ usage: {} }), null, "a result without tokens is not a zero-usage row");
   assert.deepEqual(usageOfResult({ usage: { input_tokens: 2, output_tokens: 4, cache_read_input_tokens: 9446, cache_creation_input_tokens: 11638 } }), { inputTokens: 21086, outputTokens: 4, totalTokens: 21090, cacheReadTokens: 9446, cacheWriteTokens: 11638 });
 });
