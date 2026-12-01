@@ -60,6 +60,19 @@ block/buzz desktop amd64 deb; adapters are npm packages in `~/.local/lib/buzz-ho
 - `allowLogins` is optional. Leave it out (or empty) on a token-only host: the
   `Tailscale-User-Login` listener does not start at all.
 - Agents only answer their owner by default (`BUZZ_ACP_RESPOND_TO=owner-only`).
+- Who an agent answers (`respondTo`): `owner-only`, `admins` (the owner plus
+  everyone whose role on the agent's community is `owner` or `admin`),
+  `allowlist`, or `anyone`. Host-runner agents may only use `owner-only` or
+  `admins`; `allowlist` and `anyone` always run in the Docker sandbox. On the
+  host, `admins` means the community's admins can run commands on this
+  machine as the owner. The admins come from the relay's own kind:13534
+  membership roster (`["member", <pubkey>, <role>]` tags; clients cannot
+  publish that kind), read as the agent and kept fresh from the relay's live
+  updates plus a 60 s re-read. If the roster cannot be read (or none has been
+  read for 10 minutes), only the owner gets through. buzz-acp has no
+  `admins` mode, so buzz-host writes the admins into its runtime.env as an
+  allowlist and restarts the agent when the admin set changes; native-harness
+  agents read the roster themselves and need no restart.
 - Sandboxed (Docker) agents run on their own bridge network `buzz-sandbox`
   (`buzzsbx0`, 172.30.0.0/24, no container-to-container traffic). A root
   nftables table (`server/sandbox/firewall/`) drops everything from that bridge

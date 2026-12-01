@@ -1,13 +1,16 @@
 // Pluggable sandbox runner registry & policy enforcement for buzz-host.
 //
 // Runners:
-//   - "host":      native systemd process on the host (owner-only ONLY)
+//   - "host":      native systemd process on the host (owner-only or admins ONLY)
 //   - "docker":    hardened Docker container + host-side credential proxy
 //   - "openshell": reserved stub for future NVIDIA OpenShell VPS deployments
 //
 // Security invariant:
-//   Any agent with respondTo !== "owner-only" ("allowlist" or "anyone") MUST
-//   run in a sandboxed runner (never "host"), and sandboxed agents cannot
+//   Any agent that answers arbitrary people (respondTo "allowlist" or
+//   "anyone") MUST run in a sandboxed runner (never "host"). The one shared
+//   mode allowed on "host" is "admins": the owner plus the community's
+//   owner/admin roles, read live from the relay's kind:13534 roster. Those
+//   admins can run commands on the host as the owner. Sandboxed agents cannot
 //   enable host orchestration or host Hermes profiles. A sandboxed agent may
 //   have a desktop: it runs in its own sidecar container
 //   (desktop-sidecar.mjs), never on the host.
@@ -31,10 +34,17 @@ import { GUEST_TOKEN_ID, guestSandboxDir } from "../fs.mjs";
 const HEX64 = /^[0-9a-f]{64}$/;
 export const MAX_ALLOWLIST = 200;
 
-export const RESPOND_TO_MODES = new Set(["owner-only", "allowlist", "anyone"]);
+export const RESPOND_TO_MODES = new Set(["owner-only", "admins", "allowlist", "anyone"]);
+/** Modes the host runner may use; every other mode needs a sandboxed runner. */
+export const HOST_RESPOND_TO_MODES = new Set(["owner-only", "admins"]);
+
+/** True when `respondTo` must run in a sandboxed runner (never "host"). */
+export function requiresSandbox(respondTo) {
+  return !HOST_RESPOND_TO_MODES.has(respondTo);
+}
 
 export const RUNNERS = {
-  host: { id: "host", title: "Host (owner-only)", sandboxed: false },
+  host: { id: "host", title: "Host (owner or admins only)", sandboxed: false },
   docker: { id: "docker", title: "Docker sandbox", sandboxed: true },
   openshell: { id: "openshell", title: "NVIDIA OpenShell", sandboxed: true },
 };
@@ -43,7 +53,7 @@ export function normalizeRespondTo(value, fallback = "owner-only") {
   if (value === undefined || value === null || value === "") return fallback;
   const clean = String(value).trim().toLowerCase();
   if (!RESPOND_TO_MODES.has(clean)) {
-    throw new Error(`Invalid respondTo mode "${value}" (expected owner-only, allowlist, or anyone)`);
+    throw new Error(`Invalid respondTo mode "${value}" (expected owner-only, admins, allowlist, or anyone)`);
   }
   return clean;
 }
@@ -83,7 +93,7 @@ export function normalizeRunner(value, respondTo = "owner-only", fallback = "hos
   let runner = explicit ? String(value).trim().toLowerCase() : "";
 
   if (!runner) {
-    if (mode !== "owner-only") {
+    if (requiresSandbox(mode)) {
       runner = fallback && fallback !== "host" ? fallback : "docker";
     } else {
       runner = fallback || "host";
@@ -96,8 +106,8 @@ export function normalizeRunner(value, respondTo = "owner-only", fallback = "hos
   if (runner === "openshell") {
     openshellRunner.validateSelectable();
   }
-  if (mode !== "owner-only" && runner === "host") {
-    throw new Error('Shared agents (respondTo != "owner-only") must use a sandboxed runner (docker)');
+  if (requiresSandbox(mode) && runner === "host") {
+    throw new Error(`Shared agents (respondTo "${mode}") must use a sandboxed runner (docker)`);
   }
   return runner;
 }
@@ -112,7 +122,7 @@ export { GUEST_TOKEN_ID, guestSandboxDir };
  *  agents). Only a guest-created, sandboxed, owner-only agent shares its
  *  guest's ~/buzz-sandboxes/<tokenId>; every other agent (host agents,
  *  admin-created sandboxed agents, and any agent that answers other people —
- *  allowlist/anyone) keeps its own ~/buzz-agents/<pubkey>, so outsiders who
+ *  admins/allowlist/anyone) keeps its own ~/buzz-agents/<pubkey>, so outsiders who
  *  talk to a shared agent never reach the guest's personal files. */
 export function agentWorkspaceDir(pubkey, meta, { homeDir = os.homedir(), workDir = path.join(homeDir, "buzz-agents") } = {}) {
   if (!HEX64.test(pubkey ?? "")) throw new Error("Invalid agent pubkey");
@@ -184,9 +194,9 @@ export function createRunnerManager({
     return [
       {
         id: "host",
-        title: "Host (owner-only)",
+        title: "Host (owner or admins only)",
         available: true,
-        note: "Runs natively as a systemd service; restricted to owner-only.",
+        note: "Runs natively as a systemd service; answers only its owner, or its owner plus community admins.",
       },
       docker,
       openshell,

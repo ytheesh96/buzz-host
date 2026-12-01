@@ -22,6 +22,7 @@ import { randomBytes } from "node:crypto";
 import { promisify } from "node:util";
 import fs from "node:fs/promises";
 import path from "node:path";
+import { adminsAcpEnv } from "../runner/relay/roster.mjs";
 
 const run = promisify(execFile);
 
@@ -248,11 +249,18 @@ export async function writeSandboxEnv({
     BUZZ_ACP_AGENT_COMMAND: containerShimFor(meta.runtime),
     BUZZ_ACP_AGENTS: String(meta.concurrency ?? 4),
     BUZZ_ACP_MODEL: meta.model || "",
-    BUZZ_ACP_RESPOND_TO: meta.respondTo || "owner-only",
-    BUZZ_ACP_RESPOND_TO_ALLOWLIST:
-      meta.respondTo === "allowlist" && Array.isArray(meta.respondToAllowlist)
-        ? meta.respondToAllowlist.join(",")
-        : "",
+    // "admins": buzz-host resolved the community admins into
+    // meta.respondToAllowlist (buzz-acp gets them as an allowlist); the native
+    // runner reads the roster itself (BUZZ_HOST_RESPOND_TO).
+    ...(meta.respondTo === "admins"
+      ? { BUZZ_HOST_RESPOND_TO: "admins", ...adminsAcpEnv(meta.respondToAllowlist, meta.owner) }
+      : {
+          BUZZ_ACP_RESPOND_TO: meta.respondTo || "owner-only",
+          BUZZ_ACP_RESPOND_TO_ALLOWLIST:
+            meta.respondTo === "allowlist" && Array.isArray(meta.respondToAllowlist)
+              ? meta.respondToAllowlist.join(",")
+              : "",
+        }),
     BUZZ_ACP_SESSION_POLICY: "thread",
     BUZZ_ACP_RELAY_OBSERVER: "true",
     BUZZ_ACP_LAZY_POOL: meta.lazyPool === false ? "" : "true",

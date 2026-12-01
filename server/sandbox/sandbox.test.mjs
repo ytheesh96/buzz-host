@@ -18,6 +18,7 @@ import {
   normalizeAllowlist,
   normalizeRespondTo,
   normalizeRunner,
+  requiresSandbox,
 } from "./index.mjs";
 import { createSandboxProxy, parseDotEnvValue } from "./proxy.mjs";
 import { createSandboxMcpBridge, isAllowedSandboxTool } from "./mcp-bridge.mjs";
@@ -100,6 +101,18 @@ test("runner and respondTo policy enforces sandbox invariant and allowlist valid
   // Explicitly requesting host with shared access fails closed.
   assert.throws(() => normalizeRunner("host", "anyone"), /must use a sandboxed runner/);
   assert.throws(() => normalizeRunner("host", "allowlist"), /must use a sandboxed runner/);
+
+  // "admins" (owner + community admins) is the one shared mode allowed on the host.
+  assert.equal(normalizeRespondTo("Admins"), "admins");
+  assert.equal(normalizeRunner("host", "admins"), "host");
+  assert.equal(normalizeRunner(undefined, "admins"), "host", "admins keeps the host default");
+  assert.equal(normalizeRunner(undefined, "admins", "docker"), "docker", "and an existing docker runner");
+  assert.equal(normalizeRunner("docker", "admins"), "docker");
+  assert.equal(requiresSandbox("owner-only"), false);
+  assert.equal(requiresSandbox("admins"), false);
+  assert.equal(requiresSandbox("allowlist"), true);
+  assert.equal(requiresSandbox("anyone"), true);
+  assert.equal(requiresSandbox("everybody"), true, "unknown modes fail closed");
 
   // OpenShell stub is registered but clearly refused until installed.
   assert.throws(() => normalizeRunner("openshell", "anyone"), /OpenShell/);
@@ -573,6 +586,32 @@ test("Docker sandbox config and args harden container and never leak host secret
   });
   const envContent = await fs.readFile(envFile, "utf8");
   assert.match(envContent, /BUZZ_ACP_RESPOND_TO=anyone/);
+  assert.doesNotMatch(envContent, /BUZZ_HOST_RESPOND_TO=/);
+
+  // A sandboxed "admins" agent: buzz-host's resolved admins reach buzz-acp as
+  // an allowlist (owner left out: buzz-acp implies it), or owner-only with none.
+  const adminsMeta = {
+    community: "wss://buzz.example.ts.net",
+    owner: OWNER,
+    runtime: "claude",
+    model: "",
+    concurrency: 2,
+    respondTo: "admins",
+    respondToAllowlist: [PUBKEY_B, OWNER],
+  };
+  const adminsEnv = await fs.readFile(
+    await writeSandboxEnv({ agentDir, sandboxRunDir, pubkey: PUBKEY_A, meta: adminsMeta, proxyToken }),
+    "utf8",
+  );
+  assert.match(adminsEnv, /BUZZ_HOST_RESPOND_TO=admins/);
+  assert.match(adminsEnv, /BUZZ_ACP_RESPOND_TO=allowlist/);
+  assert.match(adminsEnv, new RegExp(`BUZZ_ACP_RESPOND_TO_ALLOWLIST=${PUBKEY_B}\n`));
+  const noAdminsEnv = await fs.readFile(
+    await writeSandboxEnv({ agentDir, sandboxRunDir, pubkey: PUBKEY_A, meta: { ...adminsMeta, respondToAllowlist: [] }, proxyToken }),
+    "utf8",
+  );
+  assert.match(noAdminsEnv, /BUZZ_ACP_RESPOND_TO=owner-only/);
+  assert.doesNotMatch(noAdminsEnv, /BUZZ_ACP_RESPOND_TO_ALLOWLIST=[0-9a-f]/);
   assert.match(envContent, /BUZZ_ACP_LAZY_POOL=true/);
   assert.match(envContent, /BUZZ_ACP_IDLE_POOL_SLEEP=300/);
   assert.match(envContent, /ANTHROPIC_BASE_URL=http:\/\/127\.0\.0\.1:18461\/anthropic/);

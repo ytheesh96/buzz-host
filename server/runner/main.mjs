@@ -8,6 +8,7 @@ import { loadConfig } from "./config.mjs";
 import { gitEnv, loadIdentity } from "./identity.mjs";
 import { RelayClient } from "./relay/client.mjs";
 import { ChannelDirectory } from "./relay/channels.mjs";
+import { createAdminRoster } from "./relay/roster.mjs";
 import { classify, KIND_EDIT } from "./intake/admission.mjs";
 import { scopeFor, threadRoot } from "./intake/scope.mjs";
 import { EventQueue } from "./intake/queue.mjs";
@@ -417,7 +418,14 @@ export async function createRunner(options = {}) {
     log: options.log ?? console,
     onMessage: async (event, eventContext) => handleEvent(event, eventContext),
   });
+  // respondTo "admins": the owner plus the community's owner/admin roles,
+  // read from the relay's kind:13534 roster (live, fail closed).
+  const adminRoster = config.respondTo !== "admins"
+    ? null
+    : options.adminRoster ?? createAdminRoster({ relay, log: options.log ?? console, label: `agent ${String(identity.agentPubkey).slice(0, 8)}` });
+  const rosterSubIds = [];
   async function routeRelayEvent(event, subscription = {}) {
+    if (subscription.type === "roster") return adminRoster?.handleEvent(event);
     if (subscription.type === "observer-control") {
       const outcome = await activity.handleControl?.(event, { cancel: async (key) => pool.cancel(key) });
       if (outcome && !outcome.handled && outcome.reason !== "not-control") (options.log ?? console).warn?.(`observer control ignored: ${outcome.reason}`);
@@ -467,7 +475,7 @@ export async function createRunner(options = {}) {
       agentPubkey: identity.agentPubkey,
       ownerPubkey: identity.ownerPubkey,
       respondTo: config.respondTo,
-      respondToAllowlist: config.respondToAllowlist,
+      respondToAllowlist: adminRoster ? adminRoster.admins() : config.respondToAllowlist,
       channelId,
       channelInfo,
       noMentionFilter: config.noMentionFilter,
@@ -589,6 +597,12 @@ export async function createRunner(options = {}) {
     wakes: wakeScanner,
     handleEvent,
     async start() {
+      // Before any channel replays, so admins' replayed messages are admitted.
+      if (adminRoster) {
+        await adminRoster.start();
+        const id = relay.subscribeRoster?.();
+        if (id) rosterSubIds.push(id);
+      }
       let channels = [];
       if (typeof relay.query === "function") {
         try {
@@ -609,6 +623,8 @@ export async function createRunner(options = {}) {
     async stop() {
       await wakeScanner?.stop();
       for (const id of observerSubIds.splice(0)) relay.closeSubscription?.(id);
+      for (const id of rosterSubIds.splice(0)) relay.closeSubscription?.(id);
+      adminRoster?.stop();
       await channelDirectory.stop();
       await control?.close();
       await pool.close();

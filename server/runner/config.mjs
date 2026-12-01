@@ -14,6 +14,19 @@ function integer(value, fallback, min, max) {
   return Number.isInteger(parsed) && parsed >= min && parsed <= max ? parsed : fallback;
 }
 
+/**
+ * The admission mode. "admins" (BUZZ_HOST_RESPOND_TO, set by buzz-host and
+ * agent-run) means the owner plus the community's admins, read live from the
+ * relay roster. Otherwise BUZZ_ACP_RESPOND_TO, unless BUZZ_ACP_ALLOWED_RESPOND_TO
+ * (agent-run's host cap) does not list it: then owner-only (fail closed).
+ */
+function respondToOf(env) {
+  if (env.BUZZ_HOST_RESPOND_TO === "admins") return "admins";
+  const requested = env.BUZZ_ACP_RESPOND_TO || "owner-only";
+  const allowed = String(env.BUZZ_ACP_ALLOWED_RESPOND_TO || "").split(",").map((x) => x.trim()).filter(Boolean);
+  return allowed.length && !allowed.includes(requested) ? "owner-only" : requested;
+}
+
 export function loadConfig(env = process.env) {
   const harness = env.BUZZ_HOST_HARNESS === "native" ? "native" : "acp";
   const concurrency = integer(env.BUZZ_RUNNER_CONCURRENCY ?? env.BUZZ_ACP_AGENTS, 4, 1, 16);
@@ -35,7 +48,7 @@ export function loadConfig(env = process.env) {
     wakeDir,
     freshDir,
     sessionPolicy: env.BUZZ_ACP_SESSION_POLICY === "channel" ? "channel" : "thread",
-    respondTo: env.BUZZ_ACP_ALLOWED_RESPOND_TO || env.BUZZ_ACP_RESPOND_TO || "owner-only",
+    respondTo: respondToOf(env),
     respondToAllowlist: String(env.BUZZ_ACP_RESPOND_TO_ALLOWLIST || "").split(",").map((x) => x.trim()).filter(Boolean),
     concurrency,
     lazyPool: bool(env.BUZZ_ACP_LAZY_POOL, true),

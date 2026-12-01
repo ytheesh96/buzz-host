@@ -212,6 +212,11 @@ export class RelayClient {
     return this.addSubscription(id, { channelId: "", type: "membership", filter });
   }
 
+  /** The relay's kind:13534 membership roster (community roles), pushed on each change. */
+  subscribeRoster() {
+    return this.addSubscription(`roster-${randomUUID().slice(0, 8)}`, { channelId: "", type: "roster", filter: { kinds: [13534], limit: 1 } });
+  }
+
   /** Owner -> agent kind:24200 observer control frames. */
   subscribeObserverControl(filter) {
     return this.addSubscription(`obs-${randomUUID().slice(0, 8)}`, { channelId: "", type: "observer-control", filter });
