@@ -11,8 +11,10 @@ import {
   CONTINUE_PROMPT,
   MAX_OVERDUE_ARM_MS,
   RecoveryCoordinator,
+  normalizeRecoverySettings,
   targetSpec,
 } from "./coordinator.mjs";
+import { quotaRecoveryFrom } from "../config.mjs";
 import { classifyTurnLimit } from "./limits.mjs";
 import { readRecoveryState, updateRecoveryState } from "./state.mjs";
 import { runCommand } from "../session/commands.mjs";
@@ -422,4 +424,98 @@ test("Try primary now: releasing a hold fires its resumes now; status snapshot h
   await h.advance(0);
   assert.deepEqual(h.dispatched.map((d) => d.key), ["c1"]);
   assert.deepEqual(h.coordinator.state.pendingResumes, {});
+});
+
+test("an effort-only composer pick ends a failover, like /effort", async () => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "rec-effort-"));
+  const h = harness({ settings: { backupRuntime: "antigravity" }, agentDir: dir });
+  await h.coordinator.start();
+  const failOver = async () => {
+    const results = [() => limited("claude", h.now, { resetMs: h.now + 60 * MIN }), () => ok()];
+    await h.coordinator.execute({ scope: scopeOf(CHANNEL), batch: msgBatch(), primary: h.primary, run: async () => results.shift()() });
+    assert.ok(h.coordinator.state.failovers[CHANNEL], "on the backup");
+  };
+  await failOver();
+  await h.coordinator.onOwnerMessage(CHANNEL, {});
+  assert.ok(h.coordinator.state.failovers[CHANNEL], "a plain message keeps the failover");
+  await h.coordinator.onOwnerMessage(CHANNEL, { picked: { effort: "high" } });
+  assert.deepEqual(h.coordinator.state.failovers, {}, "an effort pick ends it");
+  await failOver();
+  const done = await runCommand({ events: [{ id: "x", pubkey: OWNER, content: "/effort high", tags: [] }], ownerPubkey: OWNER, agentPubkey: AGENT, key: CHANNEL, agentDir: dir, runtimes: { defaultTarget: "claude", status: () => ({ available: true }), profiles: () => [] }, recovery: h.coordinator, reply: async () => {} });
+  assert.equal(done.handled, true);
+  assert.deepEqual(h.coordinator.state.failovers, {}, "/effort ends it the same way");
+});
+
+test("a backup runtime with no native driver (codex) is ignored by the runner", () => {
+  assert.equal(normalizeRecoverySettings({ backupRuntime: "codex", backupModel: "gpt-5" }).backupRuntime, "");
+  assert.equal(new RecoveryCoordinator({ settings: { backupRuntime: "codex" } }).enabled, false);
+  assert.equal(quotaRecoveryFrom({ BUZZ_HOST_QUOTA_BACKUP_RUNTIME: "codex", BUZZ_HOST_QUOTA_BACKUP_MODEL: "gpt-5" }, "claude").backupRuntime, "");
+  assert.equal(quotaRecoveryFrom({ BUZZ_HOST_QUOTA_BACKUP_MODEL: "gpt-5" }, "claude").backupModel, "");
+  for (const runtime of ["claude", "hermes", "antigravity"]) {
+    assert.equal(normalizeRecoverySettings({ backupRuntime: runtime }).backupRuntime, runtime);
+    assert.equal(quotaRecoveryFrom({ BUZZ_HOST_QUOTA_BACKUP_RUNTIME: runtime }, "other").backupRuntime, runtime);
+  }
+});
+
+test("persisted resumes and failovers carry no notice timestamps (notice dedup is in memory)", async () => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "rec-notice-"));
+  const h = harness({ settings: { autoResume: true, backupRuntime: "antigravity" }, agentDir: dir });
+  await h.coordinator.start();
+  const results = [() => limited("claude", h.now, { resetMs: h.now + 60 * MIN }), () => limited("antigravity", h.now, { resetMs: h.now + 30 * MIN })];
+  await h.coordinator.execute({ scope: scopeOf("c1"), batch: msgBatch(), primary: h.primary, run: async () => results.shift()() });
+  await h.coordinator.stop();
+  const raw = JSON.parse(await fs.readFile(path.join(dir, "recovery-state.json"), "utf8"));
+  assert.ok(raw.pendingResumes.c1 && raw.failovers.c1);
+  assert.equal("noticeSentAtMs" in raw.pendingResumes.c1, false);
+  assert.equal("lastNoticeAtMs" in raw.failovers.c1, false);
+});
+
+test("auto-resume off, nothing to fail over to: a known hold answers with its reset instead of a model call", async () => {
+  // Backup = the chat's own runtime, so there is no backup for it; auto-resume is off.
+  const h = harness({ settings: { backupRuntime: "antigravity" } });
+  await h.coordinator.start();
+  const primary = targetSpec("antigravity");
+  const reset = h.now + 45 * MIN;
+  let calls = 0;
+  const first = await h.coordinator.execute({ scope: scopeOf("c1"), batch: msgBatch("e1"), primary, run: async () => { calls++; return limited("antigravity", h.now, { resetMs: reset }); } });
+  assert.equal(first.stopReason, "error");
+  assert.equal(calls, 1);
+  assert.match(h.notices.at(-1).text, /Antigravity hit its usage limit \(resets .*\)\. Send a message to try again after that/);
+
+  for (const id of ["e2", "e3"]) {
+    const held = await h.coordinator.execute({ scope: scopeOf("c1"), batch: msgBatch(id), primary, run: async () => { calls++; return ok(); } });
+    assert.equal(held.stopReason, "held");
+    assert.equal(held.recovery.resetsAtMs, reset);
+  }
+  assert.equal(calls, 1, "no model call while the named reset is ahead");
+  assert.equal(h.notices.length, 3, "every message gets a reply");
+  assert.match(h.notices.at(-1).text, /Antigravity is at its usage limit \(resets .*\), so this message wasn't sent/);
+  assert.deepEqual(h.coordinator.state.pendingResumes, {}, "nothing armed");
+
+  // A wake (not an owner message) still runs as before.
+  await h.coordinator.execute({ scope: scopeOf("c1"), batch: msgBatch("w1"), primary, kind: "wake", run: async () => { calls++; return limited("antigravity", h.now, { resetMs: reset }); } });
+  assert.equal(calls, 2);
+  assert.equal(h.notices.length, 3, "and stays quiet");
+
+  await h.advance(reset + AFTER_RESET_GRACE_MS - h.now);
+  // Refused again at the boundary: the hold backs off, but the next message is not blocked by it.
+  await h.coordinator.execute({ scope: scopeOf("c1"), batch: msgBatch("e4"), primary, run: async () => { calls++; return limited("antigravity", h.now, { resetMs: reset }); } });
+  assert.equal(h.coordinator.state.holds[Object.keys(h.coordinator.state.holds)[0]].boundaryAttempts, 1);
+  const after = await h.coordinator.execute({ scope: scopeOf("c1"), batch: msgBatch("e5"), primary, run: async () => { calls++; return ok(); } });
+  assert.equal(after.stopReason, "end_turn");
+  assert.equal(calls, 4, "past the reset every message runs");
+  assert.deepEqual(h.coordinator.state.holds, {}, "a success releases the hold");
+});
+
+test("auto-resume off, guessed hold (no reset named): later messages still run, and each one is told", async () => {
+  const h = harness({ settings: { backupRuntime: "antigravity" } });
+  await h.coordinator.start();
+  const primary = targetSpec("antigravity");
+  let calls = 0;
+  for (const id of ["e1", "e2"]) {
+    await h.coordinator.execute({ scope: scopeOf("c1"), batch: msgBatch(id), primary, run: async () => { calls++; return limited("antigravity", h.now); } });
+  }
+  assert.equal(calls, 2, "a guessed hold never blocks the owner");
+  assert.equal(h.notices.length, 2);
+  assert.ok(h.notices.every((n) => /Antigravity hit its usage limit\. Send a message to try again\.$/.test(n.text)));
 });

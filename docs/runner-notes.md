@@ -82,7 +82,14 @@ by default, and both apply only under the native harness.
   runtime (its own model and Hermes profile) with a short
   `<conversation-history>` note. After the reset the next turn switches back
   and posts one notice. If the backup is limited too, the runner arms one
-  auto-resume for the earlier of the two resets.
+  auto-resume for the earlier of the two resets. Only runtimes with a native
+  driver (Claude, Hermes, Antigravity) can be the backup; a deferred one such
+  as Codex is ignored by the runner.
+
+With auto-resume off, a message that arrives while every usable target is
+held until a named reset is not sent to the runtime: the chat gets a reply
+with the reset time instead. A hold with no named reset (guessed) never
+blocks a message; each one that hits the limit again is told so.
 
 Holds are per quota meter: Claude's account vs. its per-model weekly
 windows, Antigravity's quota families (Gemini, argon, carbon, and the shared
@@ -91,7 +98,8 @@ is not treated as a limit.
 
 The owner always wins. Any message to the chat, `/stop`, `/new`, Stop in
 Buzz, or a control-socket `cancel` cancels the chat's armed resume. `/model`,
-`/effort`, `/runtime`, `/profile` and a composer pick also end a failover.
+`/effort`, `/runtime`, `/profile` and a composer pick (runtime, model or
+effort) also end a failover.
 Worker chats (`noOrchestrate`) and heartbeat wakes are never failed over or
 resumed.
 
