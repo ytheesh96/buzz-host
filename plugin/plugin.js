@@ -2379,19 +2379,23 @@ function createType({ React, client, ctx, uiKit, invalidateCatalog, ActivityTab,
 	* SettingsGroup. With `collapsible` (the Create popup), only Harness and
 	* Model show; the rest sit behind a "More options" row whose subtitle names
 	* their current values, so the defaults stay visible without crowding.
+	* An existing agent splits them: `part: "identity"` is Harness, Hermes
+	* profile and Model (the Identity tab); `part: "operations"` is
+	* Concurrency, Access and Runner (the Settings tab).
 	*/
-	function RuntimeRows({ ui, draft, onChange, disabled, serverInfo, machineId = "", collapsible = false }) {
+	function RuntimeRows({ ui, draft, onChange, disabled, serverInfo, machineId = "", collapsible = false, part = "all" }) {
 		const [expanded, setExpanded] = React.useState(false);
+		const showIdentity = part !== "operations";
 		const isGuest = serverInfo?.role === "guest";
 		const canUseHost = !isGuest || serverInfo?.limits?.allowHostDesktop === true;
 		const effective = isGuest ? applyGuestConstraints(draft, serverInfo) : draft;
 		const sandboxed = (effective.runner || (canUseHost ? "host" : "docker")) !== "host";
 		const { models, error } = useModels(React, client, effective.runtime, !isGuest && !sandboxed ? effective.profile : "", machineId);
 		const hermes = !isGuest && effective.runtime === "hermes" && !sandboxed;
-		const { profiles, error: profileError } = useProfiles(React, client, hermes, machineId);
+		const { profiles, error: profileError } = useProfiles(React, client, hermes && showIdentity, machineId);
 		const choice = modelChoices(models);
 		const respondTo = effective.respondTo || "owner-only";
-		const showMore = !collapsible || expanded;
+		const showMore = part !== "identity" && (!collapsible || expanded);
 		const runnerChoices = canUseHost && respondTo === "owner-only" ? RUNNERS.map((r) => ({
 			value: r.id,
 			label: r.title
@@ -2411,7 +2415,7 @@ function createType({ React, client, ctx, uiKit, invalidateCatalog, ActivityTab,
 				profile
 			})
 		});
-		return h(React.Fragment, null, h(ui.Select, {
+		return h(React.Fragment, null, showIdentity && h(ui.Select, {
 			label: "Harness",
 			variant: "preference",
 			value: effective.runtime,
@@ -2423,7 +2427,7 @@ function createType({ React, client, ctx, uiKit, invalidateCatalog, ActivityTab,
 				model: "",
 				profile: ""
 			})
-		}), !collapsible && profileRow, h(ui.ModelPicker, {
+		}), showIdentity && !collapsible && profileRow, showIdentity && h(ui.ModelPicker, {
 			label: "Model",
 			models: choice.models,
 			groupByFamily: choice.byFamily,
@@ -2807,22 +2811,59 @@ function createType({ React, client, ctx, uiKit, invalidateCatalog, ActivityTab,
 			role: "status",
 			className: "m-0 text-body-sm text-secondary"
 		}, notice));
+		const heading = (text) => h("h3", { className: "m-0 text-body-sm font-medium text-secondary" }, text);
 		if (!draft || !loaded) return h("div", { className: "grid gap-4" }, loadError ? h("div", { className: "grid gap-2 justify-items-start" }, messages, h(ui.Button, { onClick: retry }, "Retry")) : h("p", {
 			role: "status",
 			className: "m-0 text-body-sm text-secondary"
 		}, "Loading from buzz-host…"), runtimeSide && settingsContent);
+		const submit = (dirty, save) => (event) => {
+			event.preventDefault();
+			if (dirty && !busy) save();
+		};
+		const saved = (patch, status) => {
+			setLoaded({
+				...loaded,
+				...patch,
+				status
+			});
+			recovery.refresh();
+			setNotice("Saved. The agent restarted with the new settings.");
+		};
 		if (runtimeSide) {
 			const host = client.snapshot().url.replace(/^wss:\/\//, "").replace(/:\d+$/, "");
+			const draftAllowlist = parseAllowlistText(draft.allowlistText ?? draft.respondToAllowlist);
+			const loadedAllowlist = parseAllowlistText(loaded.respondToAllowlist);
+			const dirty = (draft.concurrency ?? 4) !== loaded.concurrency || (draft.runner || "host") !== (loaded.runner || "host") || (draft.respondTo || "owner-only") !== (loaded.respondTo || "owner-only") || draftAllowlist.join(",") !== loadedAllowlist.join(",") || recoveryChanged(draft.quotaRecovery, loaded.quotaRecovery);
+			const qr = normalizeRecoveryDraft(draft.quotaRecovery, loaded.runtime);
+			const savedRecovery = {
+				...qr,
+				backupModel: qr.backupModel.trim(),
+				backupProfile: (draft.runner || "host") === "host" ? qr.backupProfile : ""
+			};
+			const save = () => act("save", async () => {
+				const { status } = await client.call("settings.set", {
+					pubkey,
+					concurrency: draft.concurrency ?? 4,
+					runner: draft.runner || "host",
+					respondTo: draft.respondTo || "owner-only",
+					respondToAllowlist: draftAllowlist,
+					quotaRecovery: savedRecovery
+				});
+				invalidateCatalog(pubkey);
+				saved({
+					concurrency: draft.concurrency ?? 4,
+					runner: draft.runner || "host",
+					respondTo: draft.respondTo || "owner-only",
+					respondToAllowlist: draftAllowlist,
+					allowlistText: formatAllowlistText(draftAllowlist),
+					quotaRecovery: savedRecovery,
+					...(draft.runner || "host") !== "host" ? { profile: "" } : {}
+				}, status);
+			});
 			return h("div", { className: "grid gap-4" }, messages, h(ui.SettingsGroup, null, h(ui.PreferenceRow, {
 				title: "Server",
 				subtitle: `buzz-host on ${host}`,
 				trailing: h("span", { className: "text-body-sm text-secondary" }, `Service ${loaded.status}`)
-			}), h(ui.PreferenceRow, {
-				title: "Isolation & access",
-				subtitle: `${RUNNERS.find((r) => r.id === loaded.runner)?.title ?? loaded.runner} · ${RESPOND_TO_OPTIONS.find((o) => o.value === loaded.respondTo)?.label ?? loaded.respondTo}`
-			}), h(ui.PreferenceRow, {
-				title: "Sessions",
-				subtitle: `One session per thread; Solo chats and DMs keep one. Runs up to ${loaded.concurrency} conversation${loaded.concurrency === 1 ? "" : "s"} in parallel.`
 			}), h(ui.PreferenceRow, {
 				title: "Restart",
 				subtitle: "A turn in progress is cut short.",
@@ -2849,7 +2890,7 @@ function createType({ React, client, ctx, uiKit, invalidateCatalog, ActivityTab,
 						lines: 120
 					})).text))
 				}, logs !== void 0 ? "Hide logs" : busy === "logs" ? "Loading…" : "Show logs")
-			})), recoveryCard(false), logs !== void 0 && h("pre", {
+			})), logs !== void 0 && h("pre", {
 				className: "m-0 text-caption",
 				style: {
 					maxHeight: 360,
@@ -2861,25 +2902,44 @@ function createType({ React, client, ctx, uiKit, invalidateCatalog, ActivityTab,
 					background: "var(--surface-inset)",
 					border: "1px solid var(--border-standard)"
 				}
-			}, logs || "(no log lines)"), settingsContent);
+			}, logs || "(no log lines)"), h("form", {
+				id: form,
+				className: "grid gap-4 [container-type:inline-size]",
+				onSubmit: submit(dirty, save)
+			}, heading("Access and sessions"), h(ui.SettingsGroup, null, h(RuntimeRows, {
+				ui,
+				draft,
+				part: "operations",
+				disabled: !!busy,
+				onChange: setDraft,
+				serverInfo
+			})), h(AllowlistField, {
+				draft,
+				disabled: !!busy,
+				onChange: setDraft
+			}), heading("Usage limits"), recoveryCard(false), h(ui.SettingsGroup, null, h(QuotaRecoveryRows, {
+				React,
+				ui,
+				client,
+				draft,
+				disabled: !!busy,
+				serverInfo,
+				harness: loaded.harness,
+				onChange: (quotaRecovery) => setDraft({
+					...draft,
+					quotaRecovery
+				})
+			})), h(ui.AgentSaveButton, {
+				form,
+				saving: busy === "save",
+				dirty,
+				disabled: !dirty || !!busy
+			})), settingsContent);
 		}
-		const draftAllowlist = parseAllowlistText(draft.allowlistText ?? draft.respondToAllowlist);
-		const loadedAllowlist = parseAllowlistText(loaded.respondToAllowlist);
-		const runtimeChanged = draft.runtime !== loaded.runtime || draft.model.trim() !== loaded.model || draft.profile !== loaded.profile || (draft.concurrency ?? 4) !== loaded.concurrency || (draft.runner || "host") !== (loaded.runner || "host") || (draft.respondTo || "owner-only") !== (loaded.respondTo || "owner-only") || draftAllowlist.join(",") !== loadedAllowlist.join(",") || recoveryChanged(draft.quotaRecovery, loaded.quotaRecovery);
+		const runtimeChanged = draft.runtime !== loaded.runtime || draft.model.trim() !== loaded.model || draft.profile !== loaded.profile;
 		const instructionsChanged = draft.instructions !== loaded.instructions;
 		const dirty = runtimeChanged || instructionsChanged;
-		const savedRecovery = (() => {
-			const qr = normalizeRecoveryDraft(draft.quotaRecovery, draft.runtime);
-			return {
-				...qr,
-				backupModel: qr.backupModel.trim(),
-				backupProfile: (draft.runner || "host") === "host" ? qr.backupProfile : ""
-			};
-		})();
-		const withRecovery = (next) => ({
-			...next,
-			quotaRecovery: normalizeRecoveryDraft(next.quotaRecovery, next.runtime)
-		});
+		const hostRunner = (loaded.runner || "host") === "host";
 		const save = () => act("save", async () => {
 			if (instructionsChanged) await client.call("instructions.set", {
 				pubkey,
@@ -2887,61 +2947,37 @@ function createType({ React, client, ctx, uiKit, invalidateCatalog, ActivityTab,
 				base: loaded.instructions
 			});
 			let status = loaded.status;
+			let quotaRecovery = loaded.quotaRecovery;
 			if (runtimeChanged) {
 				status = (await client.call("settings.set", {
 					pubkey,
 					runtime: draft.runtime,
 					model: draft.model.trim(),
-					profile: (draft.runner || "host") === "host" ? draft.profile : "",
-					concurrency: draft.concurrency ?? 4,
-					runner: draft.runner || "host",
-					respondTo: draft.respondTo || "owner-only",
-					respondToAllowlist: draftAllowlist,
-					quotaRecovery: savedRecovery
+					profile: hostRunner ? draft.profile : ""
 				})).status;
+				quotaRecovery = normalizeRecoveryDraft(loaded.quotaRecovery, draft.runtime);
 				invalidateCatalog(pubkey);
 			}
-			setLoaded({
-				...draft,
+			saved({
+				runtime: draft.runtime,
 				model: draft.model.trim(),
-				respondToAllowlist: draftAllowlist,
-				allowlistText: formatAllowlistText(draftAllowlist),
-				quotaRecovery: savedRecovery,
-				status
-			});
-			recovery.refresh();
-			setNotice("Saved. The agent restarted with the new settings.");
+				profile: hostRunner ? draft.profile : "",
+				instructions: draft.instructions,
+				quotaRecovery
+			}, status);
 		});
 		return h("form", {
 			id: form,
 			className: "grid gap-4 [container-type:inline-size]",
-			onSubmit: (event) => {
-				event.preventDefault();
-				if (dirty && !busy) save();
-			}
+			onSubmit: submit(dirty, save)
 		}, messages, recoveryCard(true), h(ui.SettingsGroup, null, settingsHost?.typeControl?.(dirty), h(RuntimeRows, {
 			ui,
 			draft,
+			part: "identity",
 			disabled: !!busy,
-			onChange: (next) => setDraft(withRecovery(next)),
+			onChange: setDraft,
 			serverInfo
-		})), h(ui.SettingsGroup, null, h(QuotaRecoveryRows, {
-			React,
-			ui,
-			client,
-			draft,
-			disabled: !!busy,
-			serverInfo,
-			harness: loaded.harness,
-			onChange: (quotaRecovery) => setDraft({
-				...draft,
-				quotaRecovery
-			})
-		})), h(AllowlistField, {
-			draft,
-			disabled: !!busy,
-			onChange: setDraft
-		}), h(ui.AgentInstructions, {
+		})), h(ui.AgentInstructions, {
 			value: draft.instructions,
 			disabled: !!busy,
 			description: "Saving restarts the agent; a turn in progress is cut short.",
