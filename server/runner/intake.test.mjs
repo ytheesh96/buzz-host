@@ -204,29 +204,127 @@ test("admission: same-owner sibling agents count as the owner; DMs admit only th
   assert.equal(classify(ev({ pubkey: STRANGER }), { ...base, respondTo: "anyone" }).type, "answer", "anyone still applies outside DMs");
 });
 
-test("sibling resolver: verifies the owner's NIP-OA tag on the author's kind:0, caches, fails closed", async () => {
+function siblingFixture() {
   const ownerKey = schnorr.utils.randomSecretKey();
   const owner = bytesToHex(schnorr.getPublicKey(ownerKey));
-  const sibling = bytesToHex(schnorr.getPublicKey(schnorr.utils.randomSecretKey()));
-  const other = bytesToHex(schnorr.getPublicKey(schnorr.utils.randomSecretKey()));
+  const newKey = () => bytesToHex(schnorr.getPublicKey(schnorr.utils.randomSecretKey()));
   const attest = (agent) => ["auth", owner, "", bytesToHex(schnorr.sign(sha256(new TextEncoder().encode(`nostr:agent-auth:${agent}:`)), ownerKey))];
+  const profiles = {};
+  const relay = { queries: 0, failing: false, async query(filter) { relay.queries += 1; if (relay.failing) throw new Error("relay read timed out"); return profiles[filter.authors[0]] ?? []; } };
+  const clock = { ms: 1_000_000 };
+  const resolver = (extra = {}) => createSiblingResolver({ relay, ownerPubkey: owner, log: {}, now: () => clock.ms, ...extra });
+  return { owner, newKey, attest, profiles, relay, clock, resolver };
+}
+
+test("sibling resolver: verifies the owner's NIP-OA tag on the author's kind:0, caches, fails closed", async () => {
+  const { owner, newKey, attest, profiles, relay, clock, resolver } = siblingFixture();
+  const sibling = newKey();
+  const other = newKey();
   assert.equal(ownerAttests(sibling, attest(sibling), owner), true);
   assert.equal(ownerAttests(other, attest(sibling), owner), false, "an attestation is bound to its agent");
   assert.equal(ownerAttests(sibling, attest(sibling), STRANGER), false, "and to our owner");
-  const profiles = { [sibling]: [{ pubkey: sibling, kind: 0, tags: [attest(sibling)] }], [other]: [{ pubkey: other, kind: 0, tags: [attest(sibling)] }] };
-  let queries = 0;
-  let failing = false;
-  const relay = { async query(filter) { queries += 1; if (failing) throw new Error("relay read timed out"); return profiles[filter.authors[0]] ?? []; } };
-  const isSibling = createSiblingResolver({ relay, ownerPubkey: owner, log: {} });
+  profiles[sibling] = [{ pubkey: sibling, kind: 0, tags: [attest(sibling)] }];
+  profiles[other] = [{ pubkey: other, kind: 0, tags: [attest(sibling)] }];
+  const isSibling = resolver();
   assert.equal(await isSibling(sibling), true);
   assert.equal(await isSibling(sibling), true);
-  assert.equal(queries, 1, "cached per author");
+  assert.equal(relay.queries, 1, "cached per author");
   assert.equal(await isSibling(other), false, "a copied tag doesn't make another key a sibling");
-  failing = true;
-  const fresh = bytesToHex(schnorr.getPublicKey(schnorr.utils.randomSecretKey()));
+  relay.failing = true;
+  const fresh = newKey();
   assert.equal(await isSibling(fresh), false, "fails closed");
-  failing = false;
+  relay.failing = false;
   profiles[fresh] = [{ pubkey: fresh, kind: 0, tags: [attest(fresh)] }];
+  clock.ms += 5_000;
   assert.equal(await isSibling(fresh), true, "a failed lookup isn't cached");
   assert.equal(await createSiblingResolver({ relay, ownerPubkey: "" })(sibling), false, "no owner, no siblings");
+});
+
+test("sibling resolver: no profile is indeterminate, so a profile published later is admitted without a restart", async () => {
+  const { newKey, attest, profiles, relay, clock, resolver } = siblingFixture();
+  const isSibling = resolver();
+  const late = newKey();
+  assert.equal(await isSibling(late), false, "no kind:0 yet: fail closed");
+  assert.equal(relay.queries, 1);
+  profiles[late] = [{ pubkey: late, kind: 0, tags: [attest(late)] }];
+  clock.ms += 5_000;
+  assert.equal(await isSibling(late), true, "the profile that shows up later is picked up");
+  assert.equal(relay.queries, 2);
+  clock.ms += 3_600_000;
+  assert.equal(await isSibling(late), true);
+  assert.equal(relay.queries, 2, "and the positive answer is cached");
+  const spoofed = newKey();
+  profiles[spoofed] = [{ pubkey: newKey(), kind: 0, tags: [attest(spoofed)] }];
+  assert.equal(await isSibling(spoofed), false, "a relay answer for another author is no profile, not a verdict");
+  clock.ms += 5_000;
+  profiles[spoofed] = [{ pubkey: spoofed, kind: 0, tags: [attest(spoofed)] }];
+  assert.equal(await isSibling(spoofed), true);
+});
+
+test("sibling resolver: indeterminate lookups back off per author (5s doubling to 60s); errors aren't cached for good", async () => {
+  const { newKey, attest, profiles, relay, clock, resolver } = siblingFixture();
+  const isSibling = resolver();
+  const chatty = newKey();
+  relay.failing = true;
+  assert.equal(await isSibling(chatty), false);
+  assert.equal(relay.queries, 1);
+  for (let i = 0; i < 20; i += 1) assert.equal(await isSibling(chatty), false);
+  assert.equal(relay.queries, 1, "inside the backoff window: answered false with no query");
+  const bystander = newKey();
+  assert.equal(await isSibling(bystander), false);
+  assert.equal(relay.queries, 2, "backoff is per author");
+  // The windows double: 5s, 10s, 20s, 40s, then stay at 60s.
+  const windows = [5_000, 10_000, 20_000, 40_000, 60_000, 60_000];
+  for (const windowMs of windows) {
+    const before = relay.queries;
+    clock.ms += windowMs - 1;
+    assert.equal(await isSibling(chatty), false);
+    assert.equal(relay.queries, before, `still backing off ${windowMs - 1}ms into a ${windowMs}ms window`);
+    clock.ms += 1;
+    assert.equal(await isSibling(chatty), false);
+    assert.equal(relay.queries, before + 1, `retried once the ${windowMs}ms window ends`);
+  }
+  relay.failing = false;
+  profiles[chatty] = [{ pubkey: chatty, kind: 0, tags: [attest(chatty)] }];
+  clock.ms += 60_000;
+  assert.equal(await isSibling(chatty), true, "an error is never a permanent answer");
+  const queries = relay.queries;
+  assert.equal(await isSibling(chatty), true);
+  assert.equal(relay.queries, queries, "the definitive answer is cached and the backoff is gone");
+});
+
+test("sibling resolver: a profile without our owner's attestation is a cached definitive no", async () => {
+  const { newKey, attest, profiles, relay, clock, resolver } = siblingFixture();
+  const isSibling = resolver();
+  const stranger = newKey();
+  profiles[stranger] = [{ pubkey: stranger, kind: 0, tags: [["auth", STRANGER, "", "0".repeat(128)], attest(newKey())] }];
+  assert.equal(await isSibling(stranger), false);
+  clock.ms += 3_600_000;
+  profiles[stranger] = [{ pubkey: stranger, kind: 0, tags: [attest(stranger)] }];
+  assert.equal(await isSibling(stranger), false, "cached: not re-queried");
+  assert.equal(relay.queries, 1);
+});
+
+test("sibling resolver: concurrent events share one lookup, and both caches stay bounded", async () => {
+  const { newKey, profiles, relay, clock, resolver } = siblingFixture();
+  const isSibling = resolver({ cacheCap: 3 });
+  const keys = Array.from({ length: 5 }, newKey);
+  for (const key of keys) profiles[key] = [{ pubkey: key, kind: 0, tags: [] }];
+  const burst = await Promise.all([isSibling(keys[0]), isSibling(keys[0]), isSibling(keys[0])]);
+  assert.deepEqual(burst, [false, false, false]);
+  assert.equal(relay.queries, 1, "one in-flight query per author");
+  for (const key of keys) await isSibling(key);
+  assert.equal(relay.queries, 5);
+  await isSibling(keys[0]);
+  assert.equal(relay.queries, 6, "the oldest verdict was evicted at the cap");
+  await isSibling(keys[4]);
+  assert.equal(relay.queries, 6, "a recent one wasn't");
+  relay.failing = true;
+  const flaky = Array.from({ length: 5 }, newKey);
+  for (const key of flaky) await isSibling(key);
+  const after = relay.queries;
+  await isSibling(flaky[0]);
+  assert.equal(relay.queries, after + 1, "the oldest backoff entry was evicted at the cap (worst case: one early retry)");
+  await isSibling(flaky[4]);
+  assert.equal(relay.queries, after + 1, "a recent one still backs off");
 });
