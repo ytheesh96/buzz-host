@@ -38,9 +38,22 @@ test("normalizeQuotaRecovery: off by default; validates runtime, model, profile 
   assert.equal(normalizeQuotaRecovery({ backupRuntime: "hermes", backupProfile: "work" }, undefined, { runtime: "claude", runner: "docker" }).backupProfile, "");
   assert.equal(normalizeQuotaRecovery({ backupRuntime: "antigravity", backupProfile: "work" }, undefined, { runtime: "claude" }).backupProfile, "");
   assert.equal(normalizeQuotaRecovery({ backupRuntime: "", backupModel: "x" }, undefined, { runtime: "claude" }).backupModel, "");
-  // The native harness needs a native driver for the backup (Codex has none yet).
-  assert.throws(() => normalizeQuotaRecovery({ backupRuntime: "codex" }, undefined, { runtime: "claude", harness: "native", env: {} }), /No native driver .* "codex"/);
-  assert.equal(normalizeQuotaRecovery({ backupRuntime: "codex" }, undefined, { runtime: "claude", harness: "acp", env: {} }).backupRuntime, "codex", "saved ahead of a switch to native");
+  // Codex is never a backup, whatever the harness (it stays a valid primary).
+  for (const harness of ["native", "acp"]) {
+    assert.throws(() => normalizeQuotaRecovery({ backupRuntime: "codex" }, undefined, { runtime: "claude", harness, env: {} }), /codex can't be a backup runtime/);
+  }
+  assert.equal(normalizeQuotaRecovery({ backupRuntime: "claude" }, undefined, { runtime: "codex", harness: "acp", env: {} }).backupRuntime, "claude", "a Codex primary can have a backup");
+});
+
+test("a stored Codex backup (saved before backups excluded it) loads as no backup", () => {
+  const saved = { autoResume: true, backupRuntime: "codex", backupModel: "gpt-5", backupProfile: "" };
+  const none = { autoResume: true, backupRuntime: "", backupModel: "", backupProfile: "" };
+  assert.deepEqual(storedQuotaRecovery(saved), none);
+  for (const harness of ["native", "acp"]) {
+    assert.deepEqual(normalizeQuotaRecovery(undefined, saved, { runtime: "claude", harness, env: {} }), none);
+    assert.deepEqual(normalizeQuotaRecovery({ autoResume: false }, saved, { runtime: "claude", harness, env: {} }), { ...none, autoResume: false });
+  }
+  assert.deepEqual(Object.values(quotaRecoveryEnv(saved)).filter(Boolean), ["1"], "only auto-resume reaches runtime.env");
 });
 
 test("normalizeQuotaRecovery: an omitted value keeps the saved one; a primary that became the backup clears it", () => {
