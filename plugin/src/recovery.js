@@ -8,6 +8,8 @@ import { modelChoices, ModelField, ProfileField, profileOptions, useModels, useP
 export { EMPTY_RECOVERY, normalizeRecoveryDraft };
 /** Runtimes the native runner drives: a backup must be one of these (whatever the harness). */
 export const NATIVE_RUNTIMES = Object.freeze(["claude", "hermes", "antigravity"]);
+/** An agent's harness when the server doesn't name one: native for a native runtime, else acp (Codex). */
+export const harnessFor = (agent) => agent?.harness || (NATIVE_RUNTIMES.includes(agent?.runtime) ? "native" : "acp");
 const POLL_MS = 15_000;
 const runtimeTitle = (id) => RUNTIMES.find((r) => r.id === id)?.title ?? id;
 
@@ -147,7 +149,7 @@ function Switch({ h, on, label, disabled, onToggle }) {
   );
 }
 
-const HARNESS_HINT = "Quota recovery runs on the native harness (buzz-host harness set <agent> native). These settings are saved now and apply once the agent runs on it.";
+const HARNESS_HINT = "Quota recovery runs on the native harness; this agent is on the legacy acp harness (Codex, or rolled back with buzz-host harness set <agent> acp). These settings are saved now and apply once the agent runs on native.";
 const AUTO_SUBTITLE = "Automatically continue interrupted turns once the provider's usage window resets. Cancels if you send a message, run /stop, or switch models.";
 const BACKUP_SUBTITLE = "Temporarily route turns to another runtime while the primary is rate-limited, then switch back automatically after reset.";
 

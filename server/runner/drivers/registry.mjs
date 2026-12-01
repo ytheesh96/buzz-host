@@ -1,11 +1,25 @@
-// Native runtime drivers that exist in this build. Until a runtime has an
-// entry here a live agent must not be switched to the native harness, or it
-// would start and fail every turn. PR 3b added Claude (`drivers/claude/`);
-// PR 3c adds Hermes (incl. profiles) and Antigravity (`drivers/acp/`). Codex,
-// Pi and Goose are deferred. The default harness is still "acp": nothing
-// switches unless the owner runs `buzz-host harness set <agent> native`.
+// Native runtime drivers that exist in this build, and the harness each
+// runtime runs on by default. Claude (`drivers/claude/`), Hermes (incl.
+// profiles) and Antigravity (`drivers/acp/`) run on the native harness. Codex,
+// Pi and Goose have no native driver yet: they stay on the legacy "acp"
+// harness (patched buzz-acp + acp-proxy), and an agent must never be switched
+// to native for them, or it would start and fail every turn.
+//
+// The legacy harness for a runtime that has a native driver is a rollback
+// path only (`buzz-host harness set <agent> acp` / `buzz-host harness
+// rollback`), kept until the next release. See server/harness-migration.mjs.
 // Tests opt into the mock driver explicitly with BUZZ_RUNNER_DRIVER=mock.
 export const NATIVE_DRIVER_RUNTIMES = Object.freeze(new Set(["claude", "hermes", "antigravity"]));
+
+/** The harness a runtime runs on when meta.json names none: native when it has a driver. */
+export function defaultHarness(runtime) {
+  return NATIVE_DRIVER_RUNTIMES.has(String(runtime ?? "")) ? "native" : "acp";
+}
+
+/** The legacy harness on a runtime that has a native driver: the rollback path, removed next release. */
+export function isLegacyRollback(runtime, harness) {
+  return harness === "acp" && NATIVE_DRIVER_RUNTIMES.has(String(runtime ?? ""));
+}
 
 /** "mock" when the explicit mock-driver opt-in is set, else "". */
 export function nativeDriverMode(env = process.env) {
