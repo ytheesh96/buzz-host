@@ -673,11 +673,11 @@ export function createDelegateExecutor({
     const header = isFollowUp
       ? `<delegated-worker-followup channel="${channelId}" runtime="${runtime}">\n` +
         `Follow-up instruction for your active delegated worker task in Solo chat #${channelId}.\n` +
-        `Complete the follow-up and post your reply directly in channel ${channelId} (use \`buzz messages send --channel ${channelId} --content -\` or a plain final answer). Do not delegate further tasks.\n` +
+        `Complete the follow-up and post your reply directly in channel ${channelId} (use \`buzz messages send --channel ${channelId} --content -\` or a plain final answer). Do not delegate further tasks. Do not @mention anyone (not even the agent that delegated this) — the orchestrator returns your reply to it, and a mention only wakes it for nothing.\n` +
         `</delegated-worker-followup>`
       : `<delegated-worker-task channel="${channelId}" runtime="${runtime}">\n` +
         `You are running as a Solo-chat worker for "${label}" in channel #${channelId} (workspace: ${workspace}).\n` +
-        `Complete the task below and post your final answer directly in channel ${channelId} (use \`buzz messages send --channel ${channelId} --content -\` or a plain final answer). Do not delegate further tasks.\n` +
+        `Complete the task below and post your final answer directly in channel ${channelId} (use \`buzz messages send --channel ${channelId} --content -\` or a plain final answer). Do not delegate further tasks. Do not @mention anyone (not even the agent that delegated this) — the orchestrator returns your reply to it, and a mention only wakes it for nothing.\n` +
         `The brief below is self-contained. The "Delegated from" link is for the owner; do not read the parent chat unless the brief is missing something essential.\n` +
         `</delegated-worker-task>`;
     return `${header}\n\n${prompt}`;
