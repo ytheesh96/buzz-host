@@ -573,6 +573,7 @@ export class ClaudeSession {
       usage,
       model: work.model || this.reportedModel || this.model || "",
       steers: work.steers,
+      hadTool: work.hadTool === true,
       ...(stopReason === "error" ? { error: outcome.error || work.error || "Claude turn failed" } : {}),
       ...(work.timedOut ? { timedOut: true } : {}),
       ...(work.limit ? { usageLimited: true, limit: work.limit, errorCode: LIMIT_ERROR_CODE } : {}),

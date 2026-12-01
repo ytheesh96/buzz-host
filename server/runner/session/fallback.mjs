@@ -42,7 +42,8 @@ export function createReplyFallback({ relay, agentPubkey, post, isWorkerChat = a
     const text = String(result?.text ?? "").trim();
     const channelId = scope?.channelId;
     if (!text || !channelId || typeof post !== "function" || typeof relay?.query !== "function") return false;
-    const asked = (batch?.events ?? []).some((event) => addressesAgent(event, agentPubkey));
+    // A quota-recovery continuation answers an earlier addressed message.
+    const asked = Boolean(batch?.recoveryPrompt) || (batch?.events ?? []).some((event) => addressesAgent(event, agentPubkey));
     if (!asked && !(await isWorkerChat(scope).catch(() => false))) return false;
     const sinceSec = Math.floor(Number(startedAtMs ?? Date.now()) / 1000);
     try {

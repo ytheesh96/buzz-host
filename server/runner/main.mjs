@@ -25,12 +25,15 @@ import { createUsagePublisher } from "./activity/usage.mjs";
 import { serveControl } from "./session/control.mjs";
 import { WakeScanner } from "./session/wake.mjs";
 import { commandOf, runCommand } from "./session/commands.mjs";
-import { applyTurnPicks } from "./session/picks.mjs";
+import { applyTurnPicks, picksOf } from "./session/picks.mjs";
 import { readChatSettings, readSessionChats, setChatSetting, wantedFor } from "./session/chat-settings.mjs";
 import { chatTarget, effectiveTarget, fetchHistoryRows, handoffNoteBody, historyLines, rollbackSwitch, switchChatRuntime, takeChatHandoff } from "./session/runtimes.mjs";
 import { createReplyFallback } from "./session/fallback.mjs";
 import { createWorkspaceProvider } from "./session/workspace.mjs";
 import { readWorkspace } from "../workspace.mjs";
+import { CONTINUE_PROMPT, RecoveryCoordinator, targetSpec } from "./recovery/coordinator.mjs";
+import { classifyTurnLimit } from "./recovery/limits.mjs";
+import { buildRecoveryNote } from "./recovery/handoff.mjs";
 
 const runFile = promisify(execFile);
 const MCP_SECRET_ENV = new Set(["BUZZ_PRIVATE_KEY"]);
@@ -161,8 +164,9 @@ function defaultDriverFactory(config, env, { identity, log = console, driverSet,
     const driver = createMockDriver({ id: "mock" });
     return async () => driver;
   }
-  return async (scope) => {
-    const target = await targetFor(scope);
+  // `target`: a quota-recovery override for this turn (the backup runtime, or back to the primary).
+  return async (scope, _state, { target: override = "" } = {}) => {
+    const target = override || await targetFor(scope);
     return { driver: driverSet.get(target), target };
   };
 }
@@ -319,6 +323,28 @@ export async function createRunner(options = {}) {
   const chatReply = (scope, text) => (options.sendReply
     ? options.sendReply(text, { channelId: scope.channelId, replyTo: scope.replyTo || scope.root || "" })
     : sendBuzz(config, identity, scope.channelId, text, scope.replyTo || scope.root || "", env));
+  // Quota recovery (off unless BUZZ_HOST_QUOTA_* turn it on): auto-resume after a limit resets, and
+  // failover to a backup runtime (only with real per-target drivers: not the single mock driver).
+  const multiRuntime = !options.driverFactory && !mockDrivers;
+  const recovery = options.recovery ?? new RecoveryCoordinator({
+    agentDir: config.agentDir,
+    settings: config.quotaRecovery ?? {},
+    canFailover: multiRuntime,
+    clock: options.clock ?? Date.now,
+    ...(options.timers ? { timers: options.timers } : {}),
+    notify: (scope, text) => chatReply(scope, text),
+    buildNote: ({ kind, scope, from, to, exclude }) => (options.recoveryNote
+      ? options.recoveryNote({ kind, scope, from, to, exclude })
+      : buildRecoveryNote({ relay, kind, key: scope.key, from, to, ownerPubkey: identity.ownerPubkey, agentPubkey: identity.agentPubkey, exclude })),
+    dispatchResume: (entry) => dispatchResume(entry),
+    log,
+  });
+  const classifyLimit = recovery.enabled
+    ? ({ target, model, requestedModel, result, now }) => {
+      const parsed = parseTarget(target);
+      return parsed ? classifyTurnLimit({ runtime: parsed.runtime, profile: parsed.profile ?? "", model, requestedModel, result, now }) : null;
+    }
+    : null;
   const pool = options.pool ?? new SessionPool({
     maxConcurrent: config.concurrency,
     idlePoolSleepMs: config.lazyPool ? config.idlePoolSleepMs : 0,
@@ -327,6 +353,7 @@ export async function createRunner(options = {}) {
     ownerPubkey: identity.ownerPubkey,
     driverFactory: options.driverFactory ?? defaultDriverFactory(config, env, { identity, log, driverSet, targetFor }),
     targetOf: options.driverFactory || mockDrivers ? null : targetFor,
+    classifyLimit,
     // A chat that just moved to a runtime that can't start a session goes back, and says so.
     onOpenFailed: async (scope, error, { target } = {}) => {
       const move = switches.get(scope?.key);
@@ -356,7 +383,7 @@ export async function createRunner(options = {}) {
     notifyHost: options.notifyHost ?? ((name, args) => callAttention(identity.agentPubkey, name, args).catch(() => null)),
     replyFallback,
     settingsProvider,
-    sessionOptions: options.sessionOptions ?? (async (scope, _state, { fresh = false, target = "" } = {}) => {
+    sessionOptions: options.sessionOptions ?? (async (scope, _state, { fresh = false, target = "", model: modelOverride } = {}) => {
       const mcpEnv = [{ name: "BUZZHOST_CHAT", value: scope.key }];
       const settings = scope?.channelId ? await settingsProvider(scope).catch(() => ({})) : {};
       // A delegated worker chat (orchestrator `noOrchestrate`) gets no orch_* tools (acp-proxy label_mcp).
@@ -373,7 +400,8 @@ export async function createRunner(options = {}) {
         additionalDirectories,
         runtime: parsedTarget?.runtime ?? config.runtime,
         profile: parsedTarget?.profile ?? config.profile,
-        model: env.BUZZ_ACP_MODEL || "",
+        // A quota-recovery backup turn names its own model ("" = that runtime's default).
+        model: modelOverride !== undefined ? modelOverride : env.BUZZ_ACP_MODEL || "",
         mcp: config.mcpCommand ? { name: "buzz", command: config.mcpCommand, env: scrubMcpEnv(mcpEnv) } : null,
         // Read per session, so an instructions edit applies to the next new session.
         systemPrompt: framedSystemPrompt({ cwd, basePrompt: appendSessionModel(loadBasePrompt(env), config.sessionPolicy), instructions: loadInstructions(config.systemPromptFile) }),
@@ -419,7 +447,12 @@ export async function createRunner(options = {}) {
   });
   async function routeRelayEvent(event, subscription = {}) {
     if (subscription.type === "observer-control") {
-      const outcome = await activity.handleControl?.(event, { cancel: async (key) => pool.cancel(key) });
+      const outcome = await activity.handleControl?.(event, {
+        cancel: async (key) => {
+          await recovery.onOwnerCancel(key).catch(() => {});
+          return pool.cancel(key);
+        },
+      });
       if (outcome && !outcome.handled && outcome.reason !== "not-control") (options.log ?? console).warn?.(`observer control ignored: ${outcome.reason}`);
       return outcome;
     }
@@ -438,11 +471,10 @@ export async function createRunner(options = {}) {
       if (request.channel && request.root) scope.replyTo = request.root;
       const execute = async () => {
         try {
-          const result = await pool.runTurn(
-            scope,
-            { events: [], wake: request, wakePrompt: request.prompt, scope, channelInfo: request.channel ? channelDirectory.channelInfo(request.channel) : {} },
-            { wake: true, turnId: metadata.id, fresh: !request.channel },
-          );
+          const batch = { events: [], wake: request, wakePrompt: request.prompt, scope, channelInfo: request.channel ? channelDirectory.channelInfo(request.channel) : {} };
+          const baseOptions = { wake: true, turnId: metadata.id, fresh: !request.channel };
+          // Quota recovery: a chat wake may run on the backup runtime; a heartbeat only feeds the hold ledger.
+          const result = await runRecoverable({ scope, batch, kind: request.channel ? "wake" : "heartbeat", baseOptions });
           return { turnId: result.turnId, ...wakeOutcome(result) };
         } finally {
           // Heartbeat wakes get a one-off `wake-<id>` session: drop it once done.
@@ -477,6 +509,9 @@ export async function createRunner(options = {}) {
       steerable: qState?.active?.steerable ?? true,
     });
     if (!["answer", "steer", "wait"].includes(decision.type)) return decision;
+    // Quota recovery: a new message to this conversation cancels its armed auto-resume
+    // (and an explicit runtime/model pick ends a failover).
+    if (recovery.enabled) await recovery.onOwnerMessage(scope.key, { picked: picksOf([event], identity.agentPubkey, identity.ownerPubkey) }).catch((error) => log.warn?.(`recovery: ${error.message}`));
     const editOf = event.kind === KIND_EDIT ? event.tags?.find((tag) => tag?.[0] === "e" && /^[0-9a-f]{64}$/i.test(tag?.[1] ?? ""))?.[1] : undefined;
     const promptEvent = {
       ...event,
@@ -500,6 +535,7 @@ export async function createRunner(options = {}) {
         runtimes,
         workspace: options.workspaceCommand ?? {},
         reply: replyFn,
+        recovery: recovery.enabled ? recovery : null,
       });
     }
     const batchHandler = async (batch, active) => {
@@ -548,13 +584,20 @@ export async function createRunner(options = {}) {
           });
       }
       try {
-        return await pool.runTurn(scope, fullBatch, {
-          ...active,
-          route: scope.key,
-          picks: pickResult,
-          runtimeSwitch: Boolean(handoff),
-          historyNote,
-          ...(handoff ? { fresh: true } : {}),
+        return await runRecoverable({
+          scope,
+          batch: fullBatch,
+          kind: "message",
+          pickResult,
+          isWorker: config.noOrchestrate || wantedFor(currentSettings, scope.key, channelId).noOrchestrate === true,
+          baseOptions: {
+            ...active,
+            route: scope.key,
+            picks: pickResult,
+            runtimeSwitch: Boolean(handoff),
+            historyNote,
+            ...(handoff ? { fresh: true } : {}),
+          },
         });
       } finally {
         if (handoff) switches.delete(scope.key);
@@ -573,9 +616,86 @@ export async function createRunner(options = {}) {
     return { ...decision, queue: queued, scope };
   }
 
+  /**
+   * One turn through quota recovery. `baseOptions` are the pool options the
+   * turn would run with anyway; recovery may add a target (backup runtime or
+   * back to the primary), a history note, or a continuation batch.
+   */
+  async function runRecoverable({ scope, batch, kind, pickResult = null, baseOptions = {}, isWorker = false, resumeEntry = null }) {
+    if (!recovery.enabled) return pool.runTurn(scope, batch, baseOptions);
+    const primaryTarget = await targetFor(scope);
+    const primary = targetSpec(primaryTarget, { model: pickResult?.model || env.BUZZ_ACP_MODEL || "", effort: pickResult?.effort || "" });
+    let worker = isWorker;
+    if (!worker && kind === "wake" && scope?.channelId) {
+      const settings = await settingsProvider(scope).catch(() => ({}));
+      worker = config.noOrchestrate || wantedFor(settings, scope.key, scope.channelId).noOrchestrate === true;
+    }
+    return recovery.execute({
+      scope,
+      batch,
+      primary,
+      kind,
+      isWorker: worker,
+      resumeEntry,
+      run: (overrides = {}) => {
+        const target = overrides.target;
+        const targetOptions = multiRuntime && target
+          ? {
+            target: target.target,
+            // The backup runs its own model; the chat's model/effort belong to the primary.
+            ...(target.target !== primary?.target ? { targetModel: target.model, picks: { accepted: true, model: target.model, effort: "", picked: {} } } : {}),
+          }
+          : {};
+        return pool.runTurn(scope, overrides.batch ?? batch, {
+          ...baseOptions,
+          ...targetOptions,
+          ...(overrides.runtimeSwitch ? { runtimeSwitch: true, historyNote: overrides.historyNote ?? "" } : {}),
+        });
+      },
+    });
+  }
+
+  /** Fire a pending auto-resume (coordinator timer): replay the stored batch, or continue the turn. */
+  async function dispatchResume(entry) {
+    const scope = {
+      kind: entry.scopeKind || (entry.root ? "thread" : "channel"),
+      channelId: entry.channelId,
+      ...(entry.root ? { root: entry.root } : {}),
+      key: entry.scopeKey,
+      ...(entry.replyTo ? { replyTo: entry.replyTo } : {}),
+    };
+    return handlers.beginRecovery(scope.key, async (active) => {
+      const settings = await settingsProvider(scope).catch(() => ({}));
+      if (config.noOrchestrate || wantedFor(settings, scope.key, scope.channelId).noOrchestrate === true) return "skipped";
+      const channelInfo = channelDirectory.channelInfo(entry.channelId) ?? {};
+      const events = entry.mode === "replay" ? (entry.replayEvents ?? []) : [];
+      const batch = { events, cancelledEvents: [], scope, channelInfo, scopeKey: scope.key, ...(events.length ? {} : { recoveryPrompt: CONTINUE_PROMPT }) };
+      const pickResult = await applyTurnPicks({
+        events,
+        agentPubkey: identity.agentPubkey,
+        ownerPubkey: identity.ownerPubkey,
+        settings,
+        key: scope.key,
+        channelKey: scope.channelId,
+        sessionId: pool.scopes.get(scope.key)?.sessionId,
+        agentDir: config.agentDir,
+        noOrchestrate: config.noOrchestrate,
+      }).catch(() => null);
+      log.log?.(`${scope.key}: quota recovery resuming (${entry.mode}, attempt ${entry.attempt})`);
+      return runRecoverable({
+        scope,
+        batch,
+        kind: "resume",
+        resumeEntry: entry,
+        pickResult,
+        baseOptions: { ...active, route: scope.key, ...(pickResult?.accepted ? { picks: { ...pickResult, moveTo: undefined } } : {}) },
+      });
+    });
+  }
+
   const control = options.control === false || (!config.controlDir && !config.controlSock)
     ? null
-    : await serveControl({ pool, controlDir: config.controlDir, sockPath: config.controlSock, freshDir: config.freshDir, drivers: options.driverInfo ?? {}, build: options.build ?? "native" });
+    : await serveControl({ pool, recovery, controlDir: config.controlDir, sockPath: config.controlSock, freshDir: config.freshDir, drivers: options.driverInfo ?? {}, build: options.build ?? "native" });
 
   const observerSubIds = [];
   return {
@@ -586,6 +706,7 @@ export async function createRunner(options = {}) {
     pool,
     queue: handlers,
     control,
+    recovery,
     wakes: wakeScanner,
     handleEvent,
     async start() {
@@ -604,9 +725,12 @@ export async function createRunner(options = {}) {
       }
       relay.startPresence?.();
       wakeScanner?.start();
+      // After the channel directory: a resume due while the runner was down needs live relay queries.
+      if (recovery.enabled) await recovery.start().catch((error) => log.warn?.(`quota recovery: ${error.message}`));
       return this;
     },
     async stop() {
+      await recovery.stop().catch(() => {});
       await wakeScanner?.stop();
       for (const id of observerSubIds.splice(0)) relay.closeSubscription?.(id);
       await channelDirectory.stop();

@@ -156,7 +156,12 @@ async function profileCommand({ args, key, agentDir, freshDir, noOrchestrate, ru
  * (main.mjs builds it from drivers/acp/targets.mjs). `catalog(target)` is the
  * older availability hook, still honoured when it says `available:false`.
  */
-export async function runCommand({ events, ownerPubkey, agentPubkey, agentName, key, agentDir, freshDir = "", control = {}, reply = async () => {}, catalog = async () => ({}), workspace = {}, runtimes = {} }) {
+/**
+ * `recovery` (optional, quota recovery): `/stop` and `/new` cancel a pending
+ * auto-resume, and a `/model`, `/effort`, `/runtime` or `/profile` change
+ * also ends a backup-runtime failover; `/status` reports its state.
+ */
+export async function runCommand({ events, ownerPubkey, agentPubkey, agentName, key, agentDir, freshDir = "", control = {}, reply = async () => {}, catalog = async () => ({}), workspace = {}, runtimes = {}, recovery = null }) {
   const command = commandFromEvents(events, { ownerPubkey, agentPubkey, agentName });
   if (!command) return { handled: false, continueTurn: true };
   const { name, args } = command;
@@ -204,6 +209,8 @@ export async function runCommand({ events, ownerPubkey, agentPubkey, agentName, 
         runtimeText = ` · runtime ${runtimeTitle(configured)} (deferred; running on ${runtimeTitle(runtimes.defaultTarget || "the agent default")})`;
       } else if (configured) runtimeText = ` · runtime ${runtimeTitle(configured)}`;
       response = `Session status: ${status?.state ?? "idle"}${current.model ? ` · model ${current.model}` : ""}${runtimeText}.`;
+      const recoveryText = recovery?.statusLine?.(key) ?? "";
+      if (recoveryText) response += ` ${recoveryText}`;
       break;
     }
     case "help": response = HELP; break;
@@ -228,6 +235,13 @@ export async function runCommand({ events, ownerPubkey, agentPubkey, agentName, 
       }
       break;
     }
+  }
+  if (recovery) {
+    try {
+      if (name === "stop") await recovery.onOwnerCancel?.(key);
+      else if (name === "new") await recovery.onOwnerNewSession?.(key);
+      else if (["model", "effort", "runtime", "profile"].includes(name) && args.length) await recovery.onOwnerOverride?.(key, name);
+    } catch {}
   }
   if (response) await reply(response, command.event);
   return { handled: true, command: name, continueTurn, response };

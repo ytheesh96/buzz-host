@@ -215,13 +215,24 @@ function epochToIso(seconds) {
 /** The rejected window in a `rate_limit_event`'s info, if any. */
 export function rejectedWindow(info) {
   if (!info || typeof info !== "object") return null;
+  // Over the plan window but running on extra usage (overage): the turn goes on, so it is no limit.
+  if (info.isUsingOverage === true) return null;
   if (info.status === "rejected") {
-    return { window: WINDOW_TYPES.has(info.rateLimitType) ? info.rateLimitType : (info.rateLimitType ? String(info.rateLimitType) : null), resetsAt: info.resetsAt, utilization: info.utilization };
+    return { window: WINDOW_TYPES.has(info.rateLimitType) ? info.rateLimitType : (info.rateLimitType ? String(info.rateLimitType) : null), resetsAt: info.resetsAt, utilization: info.utilization, ...(creditsOut(info) ? { credits: true } : {}) };
   }
   for (const [name, window] of Object.entries(info.unifiedWindows ?? {})) {
     if (window?.status === "rejected") return { window: name, resetsAt: window.resetsAt, utilization: window.utilization };
   }
   return null;
+}
+
+/**
+ * True when the account is out of credits: `credits_required`, or out of
+ * credits with no plan window reset to wait for (a rejected window that does
+ * reset is a window limit, even with overage off for lack of credits).
+ */
+function creditsOut(info) {
+  return info?.errorCode === "credits_required" || (info?.overageDisabledReason === "out_of_credits" && info?.resetsAt == null);
 }
 
 /**
@@ -253,9 +264,11 @@ export function detectLimit({ text = "", rateLimitInfo = null, apiErrorStatus = 
   const kind = window || /usage|weekly|hit your limit|plan limit|credit|out of (extra )?usage/i.test(message)
     ? "usage_limit"
     : (RATE_TEXT.test(message) || Number(apiErrorStatus) === 429 ? "rate_limit" : "usage_limit");
+  const credits = rejected?.credits === true || /credits? (?:are )?required|out of credits/i.test(message);
   return {
     errorKind: kind,
     window,
+    ...(credits ? { credits: true } : {}),
     resetsAt: resetsAtEpoch != null ? epochToIso(resetsAtEpoch) : "",
     resetsAtEpoch,
     resetsAtText: textual ? textual[1].trim() : "",

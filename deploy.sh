@@ -38,6 +38,7 @@ SERVER_FILES=(
   links.mjs
   links-cli.mjs
   delegate-executor.mjs
+  quota-recovery.mjs
 )
 
 atomic_copy() {

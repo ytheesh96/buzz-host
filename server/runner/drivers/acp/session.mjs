@@ -424,6 +424,7 @@ export class AcpSession {
       sessionId: this.sessionId,
       model: this.activeModel(),
       steers: 0,
+      hadTool: turn.hadTool === true,
       ...(usage ? { usage } : {}),
       ...(turn.timedOut ? { timedOut: true } : {}),
     };

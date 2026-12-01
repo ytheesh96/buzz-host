@@ -1,0 +1,257 @@
+// TMPDIR=/tmp node --test plugin/recovery.test.mjs
+// Self-hosted Agents: quota-recovery settings (draft, guest limits, dirty
+// check), the live status summary, and the rendered rows / status card.
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import { createRequire } from "node:module";
+import os from "node:os";
+import path from "node:path";
+
+import { EMPTY, applyGuestConstraints, asConfig } from "./src/config.js";
+import {
+  OwnQuotaRecoveryRows,
+  QuotaRecoveryRows,
+  RecoveryStatusCard,
+  backupOptions,
+  formatResetRelative,
+  normalizeRecoveryDraft,
+  plainUi,
+  recoveryActions,
+  recoveryChanged,
+  summarizeRecoveryStatus,
+} from "./src/recovery.js";
+import { ui as uiKitOf } from "./src/ui.js";
+import * as coreBuilt from "./plugin.js";
+
+const NOW = Date.parse("2026-11-30T12:00:00Z");
+const app = process.env.BUZZ_APP ?? path.join(os.homedir(), "Work/buzz-app");
+const hasReact = fs.existsSync(path.join(app, "node_modules/react-dom")) && fs.existsSync(path.join(app, "node_modules/jsdom"));
+
+test("config: quotaRecovery defaults off; asConfig normalizes; a backup equal to the primary is dropped", () => {
+  assert.deepEqual(EMPTY.quotaRecovery, { autoResume: false, backupRuntime: "", backupModel: "", backupProfile: "" });
+  assert.deepEqual(asConfig({ runtime: "claude", quotaRecovery: { autoResume: true, backupRuntime: "claude", backupModel: "x" } }).quotaRecovery, { autoResume: true, backupRuntime: "", backupModel: "", backupProfile: "" });
+  assert.deepEqual(normalizeRecoveryDraft({ backupRuntime: "antigravity", backupProfile: "work", backupModel: "g" }, "claude"), { autoResume: false, backupRuntime: "antigravity", backupModel: "g", backupProfile: "" });
+  assert.deepEqual(normalizeRecoveryDraft({ backupRuntime: "hermes", backupProfile: "work" }, "claude").backupProfile, "work");
+  assert.equal(recoveryChanged({ autoResume: true }, { autoResume: false }), true);
+  assert.equal(recoveryChanged({ backupRuntime: "hermes", backupModel: " m " }, { backupRuntime: "hermes", backupModel: "m" }), false);
+  assert.equal(recoveryChanged(undefined, EMPTY.quotaRecovery), false);
+});
+
+test("guest constraints: the backup must be one of the token's runtimes; no host profile", () => {
+  const guest = { role: "guest", limits: { allowedRuntimes: ["claude", "hermes"], maxConcurrency: 2 } };
+  const draft = { ...EMPTY, runtime: "claude", quotaRecovery: { autoResume: true, backupRuntime: "antigravity", backupModel: "g", backupProfile: "" } };
+  assert.deepEqual(applyGuestConstraints(draft, guest).quotaRecovery, { autoResume: true, backupRuntime: "", backupModel: "", backupProfile: "" });
+  const hermes = applyGuestConstraints({ ...draft, quotaRecovery: { backupRuntime: "hermes", backupProfile: "work" } }, guest);
+  assert.deepEqual(hermes.quotaRecovery, { autoResume: false, backupRuntime: "hermes", backupModel: "", backupProfile: "" });
+  assert.deepEqual(backupOptions({ primary: "claude", serverInfo: guest }).map((o) => o.value), ["", "hermes"]);
+  assert.deepEqual(backupOptions({ primary: "claude", harness: "native" }).map((o) => o.value), ["", "hermes", "antigravity"], "no Codex under the native harness");
+  assert.deepEqual(backupOptions({ primary: "hermes", harness: "acp" }).map((o) => o.value), ["", "claude", "codex", "antigravity"]);
+});
+
+test("summarizeRecoveryStatus: Off / Ready / On hold / Failed over / Auto-resume queued", () => {
+  assert.equal(summarizeRecoveryStatus({ settings: {}, holds: [], pendingResumes: [], failovers: [] }, NOW).label, "Off");
+  assert.equal(summarizeRecoveryStatus({ settings: { autoResume: true }, holds: [], pendingResumes: [], failovers: [] }, NOW).label, "Ready");
+  const reset = NOW + 2 * 3_600_000 + 15 * 60_000;
+  const hold = { holdKey: "claude:engine", runtime: "claude", resetsAtMs: reset, nextProbeAtMs: reset + 30_000, active: true };
+  const held = summarizeRecoveryStatus({ settings: { autoResume: true }, holds: [hold], pendingResumes: [], failovers: [] }, NOW);
+  assert.equal(held.tone, "warning");
+  assert.match(held.label, /^On hold · resets /);
+  assert.match(held.lines[0], /^Claude Code at its usage limit · resets .* \(in 2h 15m\)$/);
+  const failed = summarizeRecoveryStatus({ settings: { backupRuntime: "antigravity" }, holds: [hold], pendingResumes: [], failovers: [{ channelId: "c", primary: { runtime: "claude" }, backup: { runtime: "antigravity" } }] }, NOW);
+  assert.match(failed.label, /^Failed over → Antigravity · back ~/);
+  const queued = summarizeRecoveryStatus({ settings: { autoResume: true }, holds: [{ ...hold, nextProbeAtMs: NOW - 1 }], pendingResumes: [{ resumeAtMs: NOW + 45_000 }, { resumeAtMs: NOW + 90_000 }], failovers: [] }, NOW);
+  assert.equal(queued.tone, "info");
+  assert.equal(queued.label, "Auto-resume queued (2)");
+  assert.match(queued.lines.at(-1), /^2 conversations will resume in 45s/);
+  const family = summarizeRecoveryStatus({ holds: [{ ...hold, holdKey: "antigravity:family:gemini", runtime: "antigravity", resetsAtMs: null }] }, NOW);
+  assert.equal(family.lines[0], "Antigravity (gemini) at its usage limit · no reset time given");
+  assert.equal(formatResetRelative(NOW - 1, NOW), "now");
+  assert.equal(formatResetRelative(NOW + 26 * 3_600_000, NOW), "in 1d 2h");
+});
+
+test("the Self-hosted Agents bundle carries the quota-recovery UI", () => {
+  const source = fs.readFileSync(new URL("./plugin.js", import.meta.url), "utf8");
+  for (const text of ["Auto-resume after quota reset", "Backup runtime on quota hold", "Try primary now", "Cancel auto-resume", "recovery.status", "recovery.releaseHold", "recovery.cancel"]) {
+    assert.ok(source.includes(text), text);
+  }
+  assert.ok(coreBuilt.default ?? Object.keys(coreBuilt).length, "the built bundle imports");
+});
+
+/** Minimal agentUi stand-ins (Buzz's real ones render the same props). */
+function fakeAgentUi(React) {
+  const h = React.createElement;
+  return {
+    SettingsGroup: ({ children }) => h("section", null, children),
+    PreferenceRow: ({ title, subtitle, trailing }) => h("div", { "data-row": title }, h("b", null, title), subtitle && h("i", null, subtitle), trailing),
+    Select: ({ label, value, groups, onValueChange, disabled }) =>
+      h("label", null, label, h("select", { "aria-label": label, value, disabled, onChange: (e) => onValueChange(e.target.value) }, groups.flatMap((g) => g.options).map((o) => h("option", { key: o.value, value: o.value }, o.label)))),
+    ModelPicker: ({ label, value }) => h("div", { "data-picker": label }, `${label}: ${value || "default"}`),
+    Button: ({ children, size: _size, ...props }) => h("button", { type: "button", ...props }, children),
+  };
+}
+
+async function renderer(t) {
+  const require = createRequire(path.join(app, "package.json"));
+  const React = require("react");
+  const { act } = React;
+  const { createRoot } = require("react-dom/client");
+  const { JSDOM } = require("jsdom");
+  const dom = new JSDOM("<!doctype html><div id=root></div>", { url: "https://buzz.test/" });
+  const saved = {};
+  for (const key of ["window", "document", "navigator", "IS_REACT_ACT_ENVIRONMENT"]) saved[key] = Object.getOwnPropertyDescriptor(globalThis, key);
+  Object.defineProperty(globalThis, "window", { value: dom.window, configurable: true, writable: true });
+  Object.defineProperty(globalThis, "document", { value: dom.window.document, configurable: true, writable: true });
+  Object.defineProperty(globalThis, "navigator", { value: dom.window.navigator, configurable: true, writable: true });
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+  const container = dom.window.document.getElementById("root");
+  const root = createRoot(container);
+  t.after(() => {
+    act(() => root.unmount());
+    for (const [key, desc] of Object.entries(saved)) {
+      if (desc) Object.defineProperty(globalThis, key, desc);
+      else delete globalThis[key];
+    }
+  });
+  const flush = () => act(async () => { await new Promise((r) => setTimeout(r, 0)); });
+  return {
+    React,
+    container,
+    async render(element) { await act(async () => root.render(element)); await flush(); },
+    text: () => container.textContent,
+    async click(label) {
+      const button = [...container.querySelectorAll("button")].find((b) => b.textContent === label || b.getAttribute("aria-label") === label);
+      assert.ok(button, `no button ${label}`);
+      await act(async () => button.dispatchEvent(new window.MouseEvent("click", { bubbles: true })));
+      await flush();
+    },
+    async select(label, value) {
+      const el = container.querySelector(`select[aria-label="${label}"]`);
+      assert.ok(el, `no select ${label}`);
+      await act(async () => {
+        const setter = Object.getOwnPropertyDescriptor(window.HTMLSelectElement.prototype, "value").set;
+        setter.call(el, value);
+        el.dispatchEvent(new window.Event("change", { bubbles: true }));
+      });
+      await flush();
+    },
+  };
+}
+
+function stubClient(answers = {}) {
+  const calls = [];
+  return {
+    calls,
+    async call(method, params = {}) {
+      calls.push({ method, params });
+      const answer = answers[method];
+      return typeof answer === "function" ? answer(params) : answer;
+    },
+  };
+}
+
+test("rendered: Quota recovery rows toggle auto-resume, pick a backup (not the primary), and show its model", { skip: !hasReact && "no buzz-app react/jsdom" }, async (t) => {
+  const r = await renderer(t);
+  const ui = fakeAgentUi(r.React);
+  const client = stubClient({ models: { models: [{ id: "gemini-3-pro", name: "Gemini 3 Pro" }] } });
+  let draft = { ...EMPTY, runtime: "claude" };
+  const changes = [];
+  function Host() {
+    const [value, setValue] = r.React.useState(draft);
+    draft = value;
+    return r.React.createElement(QuotaRecoveryRows, { React: r.React, ui, client, draft: value, harness: "native", onChange: (quotaRecovery) => { changes.push(quotaRecovery); setValue({ ...value, quotaRecovery }); } });
+  }
+  await r.render(r.React.createElement(Host));
+  const sw = r.container.querySelector('[role="switch"]');
+  assert.equal(sw.getAttribute("aria-checked"), "false");
+  assert.doesNotMatch(r.text(), /Backup model/);
+  assert.equal(client.calls.length, 0, "no model list until a backup is chosen");
+  await r.click("Auto-resume after quota reset");
+  assert.equal(r.container.querySelector('[role="switch"]').getAttribute("aria-checked"), "true");
+  const options = [...r.container.querySelectorAll('select[aria-label="Backup runtime on quota hold"] option')].map((o) => o.value);
+  assert.deepEqual(options, ["", "hermes", "antigravity"]);
+  await r.select("Backup runtime on quota hold", "antigravity");
+  assert.match(r.text(), /Backup model: default/);
+  assert.deepEqual(client.calls.map((c) => [c.method, c.params.runtime]), [["models", "antigravity"]]);
+  assert.deepEqual(changes.at(-1), { autoResume: true, backupRuntime: "antigravity", backupModel: "", backupProfile: "" });
+  assert.doesNotMatch(r.text(), /native harness/, "no hint on the native harness");
+});
+
+test("rendered: the plugin's own controls say recovery needs the native harness", { skip: !hasReact && "no buzz-app react/jsdom" }, async (t) => {
+  const own = await renderer(t);
+  await own.render(own.React.createElement(OwnQuotaRecoveryRows, { React: own.React, uiKit: uiKitOf(own.React), client: stubClient(), draft: { ...EMPTY, runtime: "claude" }, harness: "acp", onChange() {} }));
+  assert.match(own.text(), /Quota recovery runs on the native harness/);
+});
+
+test("rendered: status card shows the hold and runs Try primary now / Cancel auto-resume", { skip: !hasReact && "no buzz-app react/jsdom" }, async (t) => {
+  const r = await renderer(t);
+  const ui = fakeAgentUi(r.React);
+  const reset = Date.now() + 3_600_000;
+  const status = { live: true, settings: { autoResume: true }, holds: [{ holdKey: "claude:engine", runtime: "claude", resetsAtMs: reset, nextProbeAtMs: reset + 30_000, active: true }], pendingResumes: [{ scopeKey: "c", resumeAtMs: reset + 30_000 }], failovers: [] };
+  const client = stubClient({ "recovery.releaseHold": { releasedKeys: ["claude:engine"] }, "recovery.cancel": { cancelledCount: 1 } });
+  let refreshed = 0;
+  const recovery = { refresh: () => refreshed++ };
+  const actions = recoveryActions({ client, pubkey: "p", recovery, setBusy() {}, setError() {} });
+  await r.render(r.React.createElement(RecoveryStatusCard, { React: r.React, ui, status, ...actions }));
+  assert.match(r.text(), /On hold · resets/);
+  assert.match(r.text(), /Claude Code at its usage limit/);
+  await r.click("Try primary now");
+  await r.click("Cancel auto-resume");
+  assert.deepEqual(client.calls.map((c) => [c.method, c.params]), [["recovery.releaseHold", { pubkey: "p", all: true }], ["recovery.cancel", { pubkey: "p", all: true }]]);
+  assert.equal(refreshed, 2);
+  // Compact (Identity banner): nothing while idle.
+  await r.render(r.React.createElement(RecoveryStatusCard, { React: r.React, ui, status: { settings: {}, holds: [], pendingResumes: [], failovers: [] }, compact: true }));
+  assert.equal(r.text(), "");
+  // Plain fallback kit renders the same card.
+  await r.render(r.React.createElement(RecoveryStatusCard, { React: r.React, ui: plainUi(r.React, uiKitOf(r.React)), status }));
+  assert.match(r.text(), /Try primary now/);
+});
+
+test("rendered: Settings tab (agentUi) shows the hold banner, the Quota recovery rows, the status card, and saves quotaRecovery", { skip: !hasReact && "no buzz-app react/jsdom" }, async (t) => {
+  const { createType } = await import("./src/type.js");
+  const r = await renderer(t);
+  const h = r.React.createElement;
+  const agentUi = {
+    version: 1,
+    ...fakeAgentUi(r.React),
+    AgentInstructions: ({ value }) => h("textarea", { "aria-label": "Instructions", value, readOnly: true }),
+    AgentSaveButton: ({ form, dirty }) => h("button", { type: "submit", form, "aria-label": "Save", disabled: !dirty }, "Save"),
+  };
+  const reset = Date.now() + 3_600_000;
+  let saved;
+  const answers = {
+    hello: { role: "admin" },
+    "settings.get": { runtime: "claude", model: "", profile: "", concurrency: 4, runner: "host", harness: "native", respondTo: "owner-only", respondToAllowlist: [], quotaRecovery: { autoResume: false, backupRuntime: "", backupModel: "", backupProfile: "" }, status: "active" },
+    "instructions.get": { instructions: "be nice" },
+    "recovery.status": { live: true, settings: { autoResume: false }, holds: [{ holdKey: "claude:engine", runtime: "claude", resetsAtMs: reset, nextProbeAtMs: reset + 30_000, active: true }], pendingResumes: [], failovers: [] },
+    models: { models: [] },
+    "hermes.profiles": { profiles: [{ name: "default", model: "" }, { name: "work", model: "" }] },
+    "settings.set": (params) => ((saved = params), { status: "active" }),
+  };
+  const snap = { status: "ready", url: "wss://host.example", session: { role: "admin" }, epoch: 0 };
+  const client = {
+    calls: [],
+    async call(method, params = {}) { this.calls.push({ method, params }); const a = answers[method]; return typeof a === "function" ? a(params) : a; },
+    snapshot: () => snap,
+    subscribe: () => () => {},
+    sessionFor: () => null,
+    machineFor: () => undefined,
+  };
+  const ctx = { reflect: { get: (key) => (key === "agentUi" ? agentUi : undefined) }, agents: { register() {} } };
+  const { SettingsTab } = createType({ React: r.React, client, ctx, uiKit: uiKitOf(r.React), invalidateCatalog() {}, ActivityTab: () => null, hostedModels: {}, hostedSessions: {} });
+  await r.render(h(SettingsTab, { agent: { pubkey: "d".repeat(64), name: "Po" } }));
+  assert.match(r.text(), /On hold · resets/, "the Identity banner while a hold is active");
+  assert.match(r.text(), /Auto-resume after quota reset/);
+  assert.match(r.text(), /Backup runtime on quota hold/);
+  await r.click("Auto-resume after quota reset");
+  await r.select("Backup runtime on quota hold", "hermes");
+  const form = r.container.querySelector("form");
+  await r.React.act(async () => form.dispatchEvent(new window.Event("submit", { bubbles: true, cancelable: true })));
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.deepEqual(saved?.quotaRecovery, { autoResume: true, backupRuntime: "hermes", backupModel: "", backupProfile: "" });
+  assert.equal(saved.runtime, "claude");
+
+  await r.render(h(SettingsTab, { agent: { pubkey: "d".repeat(64), name: "Po" }, settingsSection: "runtime" }));
+  assert.match(r.text(), /Quota recovery/);
+  assert.match(r.text(), /Try primary now/);
+});
