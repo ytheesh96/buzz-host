@@ -26,6 +26,8 @@ import { WakeScanner, validateWakeRequest } from "./session/wake.mjs";
 import { serveControl } from "./session/control.mjs";
 import { SessionPool } from "./session/pool.mjs";
 import { createMockDriver } from "./drivers/mock/driver.mjs";
+import { REPLY_LIMIT, addressesAgent, createReplyFallback } from "./session/fallback.mjs";
+import { CANVAS_TTL_MS, createWorkspaceProvider, localPath } from "./session/workspace.mjs";
 import { proxyControl } from "../control.mjs";
 
 const AGENT = "a".repeat(64);
@@ -207,6 +209,49 @@ test("picks, model-restore.json, chat-settings inheritance, and lock concurrency
   );
   const merged = await readChatSettings(dir);
   for (let i = 0; i < 12; i++) assert.equal(merged[`ch-${i}`]?.model, `m-${i}`);
+});
+
+test("picks: a one-turn effort pick records and restores the driver's own effort", async (t) => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "runner-effort-restore-"));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const driver = { ...createMockDriver(), currentEffort: async () => "medium" };
+  const session = await driver.open({});
+  await applyModelEffortToSession({ driver, session, sessionId: "effort-sid", picks: { accepted: true, model: "", effort: "xhigh" }, agentDir: dir });
+  assert.deepEqual((await readModelRestore(dir))["effort-sid"], { effort: "medium" });
+
+  await applyModelEffortToSession({ driver, session, sessionId: "effort-sid", picks: { accepted: true, model: "", effort: "" }, agentDir: dir });
+  assert.deepEqual(driver.calls.filter((call) => call.method === "setEffort").map((call) => call.effort), ["xhigh", "medium"]);
+});
+
+test("picks: a cold session applies its persisted restore point before the prompt", async (t) => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "runner-cold-restore-"));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  await setModelRestore(dir, "cold-sid", { model: "sonnet", effort: "medium" });
+  const driver = createMockDriver();
+  const session = await driver.open({});
+  await applyModelEffortToSession({ driver, session, sessionId: "cold-sid", picks: { accepted: true, model: "", effort: "" }, agentDir: dir });
+  assert.deepEqual(driver.calls.filter((call) => ["setModel", "setEffort"].includes(call.method)).map((call) => [call.method, call.model ?? call.effort]), [["setModel", "sonnet"], ["setEffort", "medium"]]);
+});
+
+test("wakes: /new stays pending through a chat wake and applies to the next conversational turn", async (t) => {
+  const driver = createMockDriver();
+  const pool = new SessionPool({
+    driverFactory: async () => driver,
+    sessionOptions: async (_scope, _state, { fresh }) => ({ resumeSessionId: fresh ? "" : "saved-old" }),
+  });
+  t.after(() => pool.close());
+  const scope = { kind: "channel", channelId: CHANNEL, key: CHANNEL };
+  assert.deepEqual(await pool.newSession(CHANNEL), { ok: true });
+  await pool.runTurn(scope, { prompt: "wake" }, { wake: true });
+  assert.equal(driver.calls.filter((call) => call.method === "open").length, 1);
+  assert.equal(driver.calls.find((call) => call.method === "open").options.resumeSessionId, "saved-old", "the wake resumes, not fresh");
+  assert.equal(pool.scopes.get(CHANNEL).forceFresh, true, "the conversational fresh request survives the wake");
+
+  await pool.runTurn(scope, { prompt: "ordinary" });
+  const opens = driver.calls.filter((call) => call.method === "open");
+  assert.equal(opens.length, 2, "the next ordinary message starts a new session");
+  assert.equal(opens[1].options.resumeSessionId, "");
+  assert.equal(pool.scopes.get(CHANNEL).forceFresh, false);
 });
 
 test("persistence: turn-authors.json (0600, cap 200) and session-chats.json (0600, cap 500, expiresAt GC)", async (t) => {
@@ -408,4 +453,180 @@ test("control socket: K1-K5 (state/detail, cancel/all, new refusal, compact hold
   const newIdle = await sendControlLine(sock, { op: "new", channel: CHANNEL });
   assert.deepEqual(newIdle, { ok: true });
   assert.equal(await fs.stat(path.join(freshDir, CHANNEL)).then(() => true, () => false), true);
+});
+
+// --- PR #18 review regressions ----------------------------------------------
+
+test("picks: a cold resume records the restore point's model/effort as the session's state (not the empty picks)", async (t) => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "runner-cold-state-"));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  await setModelRestore(dir, "cold-sid", { model: "sonnet", effort: "medium" });
+  const driver = createMockDriver();
+  const host = [];
+  const pool = new SessionPool({ agentDir: dir, driverFactory: async () => driver, sessionOptions: async () => ({ sessionId: "cold-sid", model: "", effort: "" }), notifyHost: async (name, args) => { host.push({ name, args }); } });
+  t.after(() => pool.close());
+  const scope = { kind: "channel", channelId: CHANNEL, key: CHANNEL };
+  await pool.runTurn(scope, { prompt: "hi" }, { picks: { accepted: true, model: "", effort: "" } });
+  const state = pool.scopes.get(CHANNEL);
+  assert.equal(state.model, "sonnet");
+  assert.equal(state.effort, "medium");
+  const start = host.find((entry) => entry.name === "_acp_turn_start");
+  assert.equal(start.args.model, "sonnet");
+  assert.equal(start.args.effort, "medium");
+  const applied = await applyModelEffortToSession({ driver, session: state.session, sessionId: "cold-sid", picks: { accepted: true, model: "haiku", effort: "" }, agentDir: dir });
+  assert.deepEqual([applied.model, applied.effort], ["haiku", "medium"]);
+});
+
+test("picks: a driver that replaces the saved session keeps its restore point under the new session id", async (t) => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "runner-restore-move-"));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  await setModelRestore(dir, "old-sid", { model: "sonnet" });
+  const mock = createMockDriver();
+  // Open: the saved session is gone, a new one starts. Prompt: a second replacement mid-turn.
+  const driver = {
+    ...mock,
+    async open(options) { const session = await mock.open({ ...options, sessionId: "new-sid" }); session.sessionId = "new-sid"; return session; },
+    async prompt(session, blocks, options) { const result = await mock.prompt(session, blocks, options); return { ...result, sessionId: "newer-sid" }; },
+  };
+  const pool = new SessionPool({ agentDir: dir, driverFactory: async () => driver, sessionOptions: async () => ({ resumeSessionId: "old-sid" }) });
+  t.after(() => pool.close());
+  await pool.runTurn({ kind: "channel", channelId: CHANNEL, key: CHANNEL }, { prompt: "hi" });
+  const restore = await readModelRestore(dir);
+  assert.deepEqual(restore["new-sid"], { model: "sonnet" });
+  assert.deepEqual(restore["newer-sid"], { model: "sonnet" });
+  assert.equal(pool.scopes.get(CHANNEL).sessionId, "newer-sid");
+});
+
+test("shutdown: close() stops queued turns from opening new driver sessions", async (t) => {
+  let opens = 0;
+  const pending = new Set();
+  const driver = {
+    id: "stub",
+    async open() { opens++; return { id: `s-${opens}`, sessionId: `s-${opens}` }; },
+    prompt() { return new Promise((resolve) => pending.add(resolve)); },
+    async close() { for (const resolve of pending) resolve({ stopReason: "cancelled" }); pending.clear(); },
+  };
+  const pool = new SessionPool({ maxConcurrent: 1, driverFactory: async () => driver });
+  const scope = { kind: "channel", channelId: CHANNEL, key: CHANNEL };
+  const other = { kind: "channel", channelId: "22222222-2222-4222-8222-222222222222", key: "22222222-2222-4222-8222-222222222222" };
+  const first = pool.runTurn(scope, { prompt: "long" });
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  const queuedFresh = pool.runTurn(scope, { prompt: "after /new" }, { fresh: true });
+  const waitingForSlot = pool.runTurn(other, { prompt: "other chat" });
+  await pool.close();
+  assert.equal((await first).stopReason, "cancelled");
+  assert.match((await queuedFresh).error, /shutting down/);
+  assert.match((await waitingForSlot).error, /shutting down/);
+  assert.equal(opens, 1, "no child spawned during shutdown");
+  assert.match((await pool.runTurn(scope, { prompt: "late" })).error, /shutting down/);
+});
+
+test("fresh: chat /new persists fresh/<key>; a disk marker survives a wake (options.wake) and a runner restart", async (t) => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "runner-fresh-disk-"));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const freshDir = path.join(dir, "fresh");
+  const marker = path.join(freshDir, CHANNEL);
+  const scope = { kind: "channel", channelId: CHANNEL, key: CHANNEL };
+  const sessionOptions = async (_scope, _state, { fresh }) => ({ resumeSessionId: fresh ? "" : "saved-old" });
+  const driver = createMockDriver();
+  const pool = new SessionPool({ agentDir: dir, freshDir, driverFactory: async () => driver, sessionOptions });
+  // The chat command path: runCommand → control.new → pool.newSession.
+  const replies = [];
+  await runCommand({ events: [{ id: "e".repeat(64), pubkey: OWNER, kind: 9, content: "/new", tags: [["p", AGENT]] }], ownerPubkey: OWNER, agentPubkey: AGENT, key: CHANNEL, agentDir: dir, freshDir, control: { new: (key) => pool.newSession(key) }, reply: async (text) => replies.push(text) });
+  assert.ok(await fs.stat(marker).then(() => true, () => false), "fresh/<key> written for chat /new");
+  await pool.close();
+
+  // Restart before the next turn: a new pool (no in-memory forceFresh) still starts fresh.
+  const restarted = createMockDriver();
+  const pool2 = new SessionPool({ agentDir: dir, freshDir, driverFactory: async () => restarted, sessionOptions });
+  t.after(() => pool2.close());
+  await pool2.runTurn(scope, { prompt: "wake" }, { wake: true });
+  assert.equal(restarted.calls.find((call) => call.method === "open").options.resumeSessionId, "saved-old", "a wake leaves the marker");
+  assert.ok(await fs.stat(marker).then(() => true, () => false), "marker still on disk after the wake");
+  await pool2.runTurn(scope, { prompt: "ordinary" });
+  const opens = restarted.calls.filter((call) => call.method === "open");
+  assert.equal(opens.length, 2);
+  assert.equal(opens[1].options.resumeSessionId, "", "the next conversational turn is fresh");
+  assert.equal(await fs.stat(marker).then(() => true, () => false), false, "consumed");
+});
+
+test("reply fallback: posts an addressed turn's text only when the agent didn't post; worker chats; relay errors skip", async () => {
+  const posts = [];
+  const queries = [];
+  let relayEvents = [];
+  let relayError = null;
+  const relay = { async query(filter) { queries.push(filter); if (relayError) throw relayError; return relayEvents; } };
+  let worker = false;
+  const fallback = createReplyFallback({ relay, agentPubkey: AGENT, post: async (...args) => { posts.push(args); }, isWorkerChat: async () => worker, log: { warn() {}, log() {} } });
+  const scope = { kind: "thread", channelId: CHANNEL, key: `${CHANNEL}_${ROOT}`, replyTo: ROOT };
+  const asked = { events: [{ pubkey: OWNER, tags: [["p", AGENT]] }] };
+  const startedAtMs = 1_796_000_000_000;
+  const result = { text: "  the answer  " };
+
+  assert.equal(await fallback({ scope, batch: asked, result, startedAtMs }), true);
+  assert.deepEqual(posts.pop(), [CHANNEL, "the answer", ROOT]);
+  assert.deepEqual(queries.at(-1), { kinds: [9], authors: [AGENT], "#h": [CHANNEL], since: 1_795_999_998, limit: 200 });
+
+  relayEvents = [{ pubkey: AGENT, created_at: 1_796_000_005, tags: [] }];
+  assert.equal(await fallback({ scope, batch: asked, result, startedAtMs }), false, "the agent replied itself");
+  relayEvents = [{ pubkey: AGENT, created_at: 1_796_000_005, tags: [["t", "buzz.orch.prompt"]] }, { pubkey: AGENT, created_at: 1_795_999_999, tags: [] }];
+  assert.equal(await fallback({ scope, batch: asked, result, startedAtMs }), true, "orch prompts and older posts are not replies");
+  posts.length = 0;
+  relayEvents = [];
+
+  assert.equal(await fallback({ scope, batch: { events: [{ pubkey: STRANGER, tags: [] }] }, result, startedAtMs }), false, "nobody asked");
+  assert.equal(await fallback({ scope, batch: { events: [{ pubkey: AGENT, tags: [["p", AGENT]] }] }, result, startedAtMs }), false, "its own event");
+  assert.equal(await fallback({ scope, batch: { events: [] }, result, startedAtMs }), false, "a wake");
+  worker = true;
+  assert.equal(await fallback({ scope, batch: { events: [] }, result, startedAtMs }), true, "a worker chat's wake still gets its reply");
+  worker = false;
+  assert.equal(await fallback({ scope, batch: asked, result: { text: "   " }, startedAtMs }), false, "no text");
+  relayError = new Error("relay read timed out");
+  assert.equal(await fallback({ scope, batch: asked, result, startedAtMs }), false, "can't tell → don't post");
+  relayError = null;
+  posts.length = 0;
+  await fallback({ scope: { ...scope, replyTo: "" }, batch: asked, result: { text: "x".repeat(REPLY_LIMIT + 10) }, startedAtMs });
+  assert.equal(posts[0][1].length, REPLY_LIMIT + 1);
+  assert.equal(posts[0][2], "");
+  assert.equal(addressesAgent({ pubkey: OWNER.toUpperCase(), tags: [["p", AGENT.toUpperCase()]] }, AGENT), true);
+});
+
+test("workspace provider: /workspace setting wins over the Canvas; laptop paths map home; missing folders; TTL cache; disappeared", async (t) => {
+  const home = await fs.mkdtemp(path.join(os.tmpdir(), "runner-ws-home-"));
+  t.after(() => fs.rm(home, { recursive: true, force: true }));
+  await fs.mkdir(path.join(home, "Work", "proj"), { recursive: true });
+  await fs.mkdir(path.join(home, "trees"), { recursive: true });
+  let settings = {};
+  let canvas = { canvas: "## Project folders\n- /Users/alice/Work/proj", folders: ["/Users/alice/Work/proj", "/nowhere/else"], worktree: { location: "~/trees", baseBranch: "main" } };
+  let reads = 0;
+  let now = 0;
+  const provider = createWorkspaceProvider({ settingsProvider: async () => settings, readCanvas: async () => { reads++; return canvas; }, home, clock: () => now, log: { warn() {} } });
+  const scope = { kind: "channel", channelId: CHANNEL, key: CHANNEL };
+
+  const fromCanvas = await provider({ scope, key: CHANNEL });
+  assert.equal(fromCanvas.source, "canvas");
+  assert.deepEqual(fromCanvas.folders, [path.join(home, "Work", "proj"), path.join(home, "trees")]);
+  assert.deepEqual(fromCanvas.missing, ["/nowhere/else"]);
+  assert.match(fromCanvas.canvasText, /Project folders/);
+  await provider({ scope, key: CHANNEL });
+  assert.equal(reads, 1, "Canvas reads are reused within the TTL");
+  now += CANVAS_TTL_MS + 1;
+  await provider({ scope, key: CHANNEL });
+  assert.equal(reads, 2);
+
+  settings = { [CHANNEL]: { workspace: ["~/Work/proj"] } };
+  const fromCommand = await provider({ scope, key: CHANNEL });
+  assert.equal(fromCommand.source, "command");
+  assert.deepEqual(fromCommand.folders, [path.join(home, "Work", "proj")]);
+  assert.equal(fromCommand.canvasText, "");
+
+  settings = { [CHANNEL]: { workspace: [] } };
+  const off = await provider({ scope, key: CHANNEL });
+  assert.deepEqual([off.source, off.folders, off.disappeared], [null, [], true], "/workspace off: told to disregard the earlier one");
+  assert.equal((await provider({ scope, key: CHANNEL })).disappeared, false, "said once");
+
+  assert.equal(localPath("relative/path", home), "");
+  assert.equal(localPath(path.join(home, "Work", "proj"), home), path.join(home, "Work", "proj"));
+  const none = createWorkspaceProvider({ settingsProvider: async () => ({}), readCanvas: async () => { throw new Error("relay down"); }, home, clock: () => 0, log: { warn() {} } });
+  assert.deepEqual((await none({ scope, key: CHANNEL })).folders, []);
 });

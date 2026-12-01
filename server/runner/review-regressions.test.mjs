@@ -8,14 +8,15 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { encrypt, getConversationKey } from "../nip44.mjs";
+import { decrypt, encrypt, getConversationKey } from "../nip44.mjs";
+import { buildTurns } from "../../plugin/src/activity.js";
 import { bytesToHex, hexToBytes, schnorr } from "../noble.mjs";
 import { signEvent } from "../attention-relay.mjs";
 import { createRunner, wakeOutcome, EXIT_CONFIG, EXIT_TRANSIENT } from "./main.mjs";
 import { createMockDriver } from "./drivers/mock/driver.mjs";
 import { assertHarnessRunnable, hasNativeDriver } from "./drivers/registry.mjs";
 import { RelayClient, CHAT_KINDS } from "./relay/client.mjs";
-import { ChannelDirectory } from "./relay/channels.mjs";
+import { ChannelDirectory, METADATA_RETRY_MS } from "./relay/channels.mjs";
 import { EventQueue, MAX_DELIVERED_IDS } from "./intake/queue.mjs";
 import { SessionPool } from "./session/pool.mjs";
 import { applyModelEffortToSession, picksOf } from "./session/picks.mjs";
@@ -24,6 +25,7 @@ import { serveControl, MAX_CONTROL_LINE_BYTES } from "./session/control.mjs";
 import { createActivityPublisher, OBSERVER_KIND } from "./activity/frames.mjs";
 
 const MAIN = path.join(path.dirname(fileURLToPath(import.meta.url)), "main.mjs");
+const FAKE_CLAUDE = path.join(path.dirname(fileURLToPath(import.meta.url)), "drivers", "claude", "testing", "fake-claude.mjs");
 const AGENT_SK = "11".repeat(32);
 const AGENT_PK = bytesToHex(schnorr.getPublicKey(hexToBytes(AGENT_SK)));
 const OWNER_SK = "22".repeat(32);
@@ -238,6 +240,26 @@ test("channels: a channel joined after startup fetches kind:39000 (Solo label) b
   assert.equal(queries.length, 1);
 });
 
+test("channels: failed kind:39000 queries use a short negative cache, then retry", async () => {
+  let now = 1_000;
+  let queries = 0;
+  const relay = {
+    async query() {
+      queries++;
+      if (queries === 1) throw new Error("relay unavailable");
+      return [{ kind: 39000, tags: [["d", CHANNEL], ["name", "Recovered"]] }];
+    },
+  };
+  const dir = new ChannelDirectory({ relay, agentPubkey: AGENT_PK, clock: () => now, log: { warn() {} } });
+  await dir.ensureChannelInfo(CHANNEL);
+  await dir.ensureChannelInfo(CHANNEL);
+  assert.equal(queries, 1, "the failure is not retried for every message");
+  now += METADATA_RETRY_MS;
+  const recovered = await dir.ensureChannelInfo(CHANNEL);
+  assert.equal(queries, 2);
+  assert.equal(recovered.name, "Recovered");
+});
+
 test("channels: an h-tagged event on the p-tag subscription is never classified as a DM", async () => {
   const relay = {
     async connect() {},
@@ -350,13 +372,22 @@ test("relay reconnect resumes each subscription from max(original since, newest 
 // --- Should-fix 7: native harness guard ------------------------------------
 
 test("native harness guard: refused without a registered driver unless the mock driver is opted into", () => {
-  assert.equal(hasNativeDriver("claude", {}), false);
-  assert.equal(hasNativeDriver("claude", { BUZZ_RUNNER_DRIVER: "mock" }), true);
-  assert.throws(() => assertHarnessRunnable({ harness: "native", runtime: "claude" }, { harness: "acp", runtime: "claude" }, {}), /No native driver is available for runtime "claude"/);
-  assert.doesNotThrow(() => assertHarnessRunnable({ harness: "native", runtime: "claude" }, { harness: "acp" }, { BUZZ_RUNNER_DRIVER: "mock" }));
-  assert.doesNotThrow(() => assertHarnessRunnable({ harness: "acp", runtime: "claude" }, { harness: "native", runtime: "claude" }, {}), "switching back to acp is always allowed");
+  for (const runtime of ["hermes", "antigravity"]) {
+    assert.equal(hasNativeDriver(runtime, {}), false, `${runtime} waits for PR 3c`);
+    assert.equal(hasNativeDriver(runtime, { BUZZ_RUNNER_DRIVER: "mock" }), true);
+    assert.throws(() => assertHarnessRunnable({ harness: "native", runtime }, { harness: "acp", runtime }, {}), new RegExp(`No native driver is available for runtime "${runtime}"`));
+  }
+  assert.doesNotThrow(() => assertHarnessRunnable({ harness: "native", runtime: "hermes" }, { harness: "acp" }, { BUZZ_RUNNER_DRIVER: "mock" }));
+  assert.doesNotThrow(() => assertHarnessRunnable({ harness: "acp", runtime: "hermes" }, { harness: "native", runtime: "hermes" }, {}), "switching back to acp is always allowed");
   assert.doesNotThrow(() => assertHarnessRunnable({ harness: "native", runtime: "claude", model: "x" }, { harness: "native", runtime: "claude" }, {}), "unrelated settings on an already-native agent");
   assert.throws(() => assertHarnessRunnable({ harness: "native", runtime: "codex" }, { harness: "native", runtime: "claude" }, {}), /runtime "codex"/);
+  assert.throws(() => assertHarnessRunnable({ harness: "native", runtime: "antigravity" }, { harness: "native", runtime: "claude" }, {}), /runtime "antigravity"/, "moving a native agent onto an unported runtime is refused");
+});
+
+test("native harness guard: PR 3b registers the Claude driver (no mock opt-in needed)", () => {
+  assert.equal(hasNativeDriver("claude", {}), true);
+  assert.doesNotThrow(() => assertHarnessRunnable({ harness: "native", runtime: "claude" }, { harness: "acp", runtime: "claude" }, {}));
+  assert.doesNotThrow(() => assertHarnessRunnable({ harness: "native", runtime: "claude" }, { harness: "native", runtime: "hermes" }, {}), "moving a native agent onto claude");
 });
 
 test("native runner: BUZZ_RUNNER_DRIVER=mock selects the mock driver when no factory is injected", async (t) => {
@@ -364,6 +395,64 @@ test("native runner: BUZZ_RUNNER_DRIVER=mock selects the mock driver when no fac
   const result = await runner.pool.runTurn({ kind: "channel", channelId: SOLO, key: SOLO }, { prompt: "hello" });
   assert.equal(result.stopReason, "end_turn");
   assert.equal(result.text, "mock reply");
+});
+
+test("native runner: the default Claude factory publishes activity, usage, and structured quota telemetry", async (t) => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "runner-claude-native-"));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const sessions = path.join(dir, "fake-sessions");
+  await fs.mkdir(sessions);
+  const relay = stubRelay();
+  const done = [];
+  const runner = await createRunner({
+    env: runnerEnv(dir, {
+      PATH: process.env.PATH,
+      BUZZ_HOST_RUNTIME: "claude",
+      BUZZ_HOST_WORKSPACE: dir,
+      BUZZ_HOST_CLAUDE_BIN: FAKE_CLAUDE,
+      BUZZ_ACP_MODEL: "sonnet",
+      FAKE_CLAUDE_LOG: path.join(dir, "fake.jsonl"),
+      FAKE_CLAUDE_SESSIONS: sessions,
+    }),
+    relayClient: relay,
+    notifyHost: async (name, args) => { if (name === "_acp_turn_done") done.push(args); },
+    control: false,
+    batchWindowMs: 5,
+    log: { warn() {}, error() {}, log() {}, debug() {} },
+  });
+  t.after(() => runner.stop());
+  await runner.handleEvent(chat(OWNER_SK, { content: "[limit] go" }), { channelId: SOLO, channelInfo: SOLO_INFO });
+  assert.ok(await until(() => done.length === 1));
+  assert.equal(done[0].stopReason, "error");
+  assert.equal(done[0].errorCode, -32001, JSON.stringify(done[0]));
+  assert.equal(done[0].usageLimited, true);
+  assert.equal(done[0].limit.window, "five_hour");
+  assert.equal(done[0].limit.resetsAtEpoch, 1796025000);
+  assert.ok(relay.published.some((event) => event.kind === 24200), "kind:24200 activity frames");
+  assert.ok(relay.published.some((event) => event.kind === 44200), "kind:44200 usage telemetry");
+
+  // The session's system prompt carries the thread policy's Session Model (buzz-acp parity).
+  const fakeLog = (await fs.readFile(path.join(dir, "fake.jsonl"), "utf8")).split("\n").filter(Boolean).map((line) => JSON.parse(line));
+  const init = fakeLog.find((entry) => entry.in?.request?.subtype === "initialize");
+  assert.equal(init.in.request.appendSystemPrompt.split("## Session Model").length - 1, 1);
+  assert.match(init.in.request.appendSystemPrompt, /each thread gets its own independent conversation context/);
+
+  // Real Claude activity frames, decrypted as the owner's Buzz does, rebuild in the plugin's Activity tab.
+  await runner.handleEvent(chat(OWNER_SK, { content: "[tool] check the repo" }), { channelId: SOLO, channelInfo: SOLO_INFO });
+  assert.ok(await until(() => done.length === 2));
+  const ownerKey = getConversationKey(hexToBytes(OWNER_SK), AGENT_PK);
+  const records = relay.published.filter((event) => event.kind === 24200).map((event) => ({ agent: event.pubkey, createdAt: event.created_at, plaintext: decrypt(event.content, ownerKey) }));
+  const turns = buildTurns(records, AGENT_PK);
+  assert.equal(turns.length, 2);
+  const toolTurn = turns.find((turn) => turn.request.includes("[tool] check the repo"));
+  assert.ok(toolTurn, JSON.stringify(turns.map((turn) => turn.request)));
+  assert.equal(toolTurn.channelId, SOLO);
+  assert.equal(toolTurn.ended, true);
+  assert.equal(toolTurn.outcome, "end_turn");
+  assert.match(toolTurn.reply, /Let me check\.[\s\S]*done/);
+  assert.deepEqual([...toolTurn.tools.values()], [{ title: "Bash: git status", status: "completed", kind: "execute" }]);
+  const limitTurn = turns.find((turn) => turn !== toolTurn);
+  assert.equal(limitTurn.outcome, "error");
 });
 
 // --- Should-fix 8: observer control frames ---------------------------------

@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { recordTurnAuthor, writeSessionChat } from "./chat-settings.mjs";
+import { moveModelRestore, recordTurnAuthor, requestFresh, writeSessionChat } from "./chat-settings.mjs";
 import { applyModelEffortToSession } from "./picks.mjs";
 import { UsageTracker, usageOfTurn } from "../activity/usage.mjs";
 import { consumeFreshMarker } from "../intake/scope.mjs";
@@ -10,6 +10,8 @@ function normalizeStopReason(result) {
   if (["end_turn", "max_tokens", "refusal", "unknown"].includes(result?.stopReason)) return result.stopReason;
   return "error";
 }
+
+const SHUTTING_DOWN = "The runner is shutting down";
 
 export class SessionPool {
   constructor({ maxConcurrent = 4, idlePoolSleepMs = 0, agentDir = "", agentPubkey = "", ownerPubkey = "", driverFactory, promptBuilder, activity, usagePublisher, relay, freshDir = "", notifyHost = async () => {}, replyFallback = async () => false, settingsProvider = async () => ({}), sessionOptions = async () => ({}), workspace = async () => ({}), clock = Date.now, log = console } = {}) {
@@ -35,6 +37,7 @@ export class SessionPool {
     this.scopes = new Map();
     this.running = 0;
     this.slotWaiters = [];
+    this.closed = false;
   }
 
   state(key) {
@@ -53,6 +56,12 @@ export class SessionPool {
     state.idleTimer = setTimeout(() => {
       state.idleTimer = null;
       if (state.active || state.pendingTurns > 0 || !state.session) return;
+      // Claude can have non-ambient background tasks after the foreground
+      // turn settles. Keep the child and re-check after the next idle window.
+      if (state.driver?.isActive?.(state.session)) {
+        this.scheduleIdleRelease(state);
+        return;
+      }
       const driver = state.driver;
       const session = state.session;
       state.driver = null;
@@ -86,6 +95,7 @@ export class SessionPool {
   runTurn(scope, batch, options = {}) {
     const key = typeof scope === "string" ? scope : scope.key;
     if (!key) return Promise.reject(new Error("scope key is required"));
+    if (this.closed) return Promise.resolve({ stopReason: "error", error: SHUTTING_DOWN });
     const state = this.state(key);
     clearTimeout(state.idleTimer);
     state.idleTimer = null;
@@ -98,7 +108,11 @@ export class SessionPool {
     });
   }
 
-  async ensureSession(state, scope, { fresh = false } = {}) {
+  async ensureSession(state, scope, { fresh = false, consumeForceFresh = true } = {}) {
+    // `/new` (newSession) asks for a fresh session too: never resume the old one.
+    // A chat wake leaves that request pending for the next conversational turn.
+    fresh = fresh || (consumeForceFresh && state.forceFresh === true);
+    if (consumeForceFresh) state.forceFresh = false;
     if (fresh && state.session) {
       await state.driver?.close?.(state.session).catch?.(() => {});
       state.driver = null;
@@ -108,11 +122,17 @@ export class SessionPool {
       state.firstTurn = true;
     }
     if (state.driver && state.session) return state.session;
+    // Shutdown: a queued turn (fresh or cold) must not open a child that close() never sees.
+    if (this.closed) throw new Error(SHUTTING_DOWN);
     if (typeof this.driverFactory !== "function") throw new Error("runner has no configured driver factory");
     const selected = await this.driverFactory(scope, state);
     const driver = selected?.driver ?? selected;
-    const options = { ...(await this.sessionOptions(scope, state)), ...(selected?.options ?? {}), scopeKey: state.key };
+    const options = { ...(await this.sessionOptions(scope, state, { fresh })), ...(selected?.options ?? {}), scopeKey: state.key };
     const session = await driver.open(options);
+    if (this.closed) {
+      await Promise.resolve(driver.close?.(session)).catch(() => {});
+      throw new Error(SHUTTING_DOWN);
+    }
     state.driver = driver;
     state.session = session;
     state.sessionId = session.sessionId ?? session.id ?? randomUUID();
@@ -121,6 +141,10 @@ export class SessionPool {
     state.effort = options.effort ?? "";
     state.hasSession = true;
     state.firstTurn = true;
+    // The driver could not resume the saved session and started a new one: keep its restore point.
+    if (this.agentDir && options.resumeSessionId && options.resumeSessionId !== state.sessionId) {
+      await this.bestEffort("model restore", () => moveModelRestore(this.agentDir, options.resumeSessionId, state.sessionId));
+    }
     if (this.agentDir) {
       await writeSessionChat(this.agentDir, state.sessionId, {
         key: state.key,
@@ -134,6 +158,10 @@ export class SessionPool {
 
   async executeTurn(state, scope, batch, options = {}) {
     await this.acquireSlot();
+    if (this.closed) {
+      this.releaseSlot();
+      return { stopReason: "error", error: SHUTTING_DOWN, turnId: options.turnId };
+    }
     const key = state.key;
     const turnId = options.turnId ?? randomUUID();
     const startedAtMs = this.clock();
@@ -145,11 +173,14 @@ export class SessionPool {
     try {
       // A `fresh/<key>` marker is consumed only here, when a turn really starts:
       // ignored or still-queued messages must leave it in place.
+      // Wake turns leave it for the next conversational turn.
       let markerFresh = false;
-      try { markerFresh = await consumeFreshMarker({ key }, this.freshDir); }
-      catch (markerError) { this.log.warn?.(`fresh marker: ${markerError.message}`); }
+      if (options.wake !== true) {
+        try { markerFresh = await consumeFreshMarker({ key }, this.freshDir); }
+        catch (markerError) { this.log.warn?.(`fresh marker: ${markerError.message}`); }
+      }
       const fresh = markerFresh || scope?.fresh === true || batch?.fresh === true || options.fresh === true;
-      session = await this.ensureSession(state, scope, { fresh });
+      session = await this.ensureSession(state, scope, { fresh, consumeForceFresh: options.wake !== true });
       context.sessionId = state.sessionId;
       if (options.picks) {
         const applied = await applyModelEffortToSession({
@@ -161,8 +192,8 @@ export class SessionPool {
           currentEffort: state.effort,
           agentDir: this.agentDir,
         });
-        if (applied.modelApplied) state.model = options.picks.model;
-        if (applied.effortApplied) state.effort = options.picks.effort;
+        if (applied.modelApplied) state.model = applied.model;
+        if (applied.effortApplied) state.effort = applied.effort;
       }
       const active = { turnId, driver: state.driver, session, wake: options.wake === true, compacting: false, route: options.route ?? "", startedAt: startedAtMs };
       state.active = active;
@@ -195,6 +226,16 @@ export class SessionPool {
       result = await state.driver.prompt(session, [text], { turnId, steerOf: options.steerOf, signal: options.signal, onEvent: emit });
       const stopReason = normalizeStopReason(result);
       result = { ...result, stopReason };
+      // A driver may replace its session mid-turn (Claude resume-miss → new session): follow it.
+      if (result.sessionId && result.sessionId !== state.sessionId) {
+        const previousSessionId = state.sessionId;
+        state.sessionId = result.sessionId;
+        context.sessionId = state.sessionId;
+        if (this.agentDir) {
+          await this.bestEffort("model restore", () => moveModelRestore(this.agentDir, previousSessionId, state.sessionId));
+          await this.bestEffort("session chat", async () => writeSessionChat(this.agentDir, state.sessionId, { key: state.key, runtime: state.runtime, chatSettings: await this.settingsProvider(scope), at: this.clock() }));
+        }
+      }
       if (result.text && !emittedMessage) emit({ type: "message", text: result.text });
       const usage = usageOfTurn({
         sessionId: state.sessionId,
@@ -216,7 +257,7 @@ export class SessionPool {
       }
       state.firstTurn = false;
       state.lastUsed = this.clock();
-      await this.bestEffort("host turn done", () => this.notifyHost("_acp_turn_done", { channel: scope?.channelId, root: scope?.root, runtime: state.runtime, model: state.model, effort: state.effort, turnId, stopReason, error: result.error, finalText: result.text, fallbackPosted: Boolean(fallbackPosted) }));
+      await this.bestEffort("host turn done", () => this.notifyHost("_acp_turn_done", { channel: scope?.channelId, root: scope?.root, runtime: state.runtime, model: state.model, effort: state.effort, turnId, stopReason, error: result.error, ...(result.errorCode !== undefined ? { errorCode: result.errorCode } : {}), ...(result.limit ? { usageLimited: true, limit: result.limit } : {}), finalText: result.text, fallbackPosted: Boolean(fallbackPosted) }));
       return { ...result, turnId, fallbackPosted: Boolean(fallbackPosted) };
     } catch (cause) {
       error = cause;
@@ -260,6 +301,9 @@ export class SessionPool {
     state.sessionId = "";
     state.hasSession = false;
     state.firstTurn = true;
+    state.forceFresh = true;
+    // Persist the request too: a runner restart before the next turn must not resume the old session.
+    if (this.freshDir) await this.bestEffort("fresh marker", () => requestFresh(this.agentDir, key, this.freshDir));
     return { ok: true };
   }
 
@@ -296,9 +340,15 @@ export class SessionPool {
   }
 
   async close() {
-    for (const state of this.scopes.values()) clearTimeout(state.idleTimer);
-    await Promise.allSettled([...this.scopes.values()].map((state) => state.tail));
-    await Promise.allSettled([...this.scopes.values()].map((state) => state.driver?.close?.(state.session)));
+    // First: turns still queued behind a slot or a scope's tail must not open new children.
+    this.closed = true;
+    const states = [...this.scopes.values()];
+    for (const state of states) clearTimeout(state.idleTimer);
+    // Settle protocol turns by closing their processes first. Awaiting the
+    // tails before this would leave a wedged Claude turn running until its
+    // idle/hard timeout and hang runner shutdown.
+    await Promise.allSettled(states.map((state) => state.driver?.close?.(state.session)));
+    await Promise.allSettled(states.map((state) => state.tail));
   }
 }
 

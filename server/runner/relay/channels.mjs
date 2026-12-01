@@ -1,9 +1,11 @@
 import { eventChannelId, recordChannelLabels } from "../intake/scope.mjs";
 
 const METADATA_FETCH_TIMEOUT_MS = 5_000;
+/** After a failed kind:39000 query, messages in that channel skip re-querying for this long. */
+export const METADATA_RETRY_MS = 30_000;
 
 export class ChannelDirectory {
-  constructor({ relay, agentPubkey, onMessage = () => {}, onChannel = () => {}, onMembership = () => {}, log = console } = {}) {
+  constructor({ relay, agentPubkey, onMessage = () => {}, onChannel = () => {}, onMembership = () => {}, log = console, clock = Date.now } = {}) {
     this.relay = relay;
     this.agentPubkey = agentPubkey;
     this.onMessage = onMessage;
@@ -16,6 +18,8 @@ export class ChannelDirectory {
     this.controlSubIds = [];
     this.metaSubs = new Map();
     this.metaFetches = new Map();
+    this.metaFailures = new Map();
+    this.clock = clock;
     this.startupChannels = new Set();
   }
 
@@ -26,6 +30,8 @@ export class ChannelDirectory {
    */
   async ensureChannelInfo(channelId) {
     if (!channelId || this.channels.has(channelId) || typeof this.relay?.query !== "function") return this.channelInfo(channelId);
+    // Short negative cache: a relay that just failed is not asked again for every message.
+    if ((this.metaFailures.get(channelId) ?? 0) > this.clock()) return this.channelInfo(channelId);
     let pending = this.metaFetches.get(channelId);
     if (!pending) {
       pending = this.relay.query({ kinds: [39000], "#d": [channelId], limit: 1 }, METADATA_FETCH_TIMEOUT_MS)
@@ -34,8 +40,12 @@ export class ChannelDirectory {
           // Remember "no metadata" so every message does not re-query; a later
           // kind:39000 on a live subscription still fills it in.
           if (!this.channels.has(channelId)) this.channels.set(channelId, { id: channelId, labels: [], solo: false });
+          this.metaFailures.delete(channelId);
         })
-        .catch((error) => this.log.warn?.(`channel metadata ${channelId.slice(0, 8)}: ${error.message}`))
+        .catch((error) => {
+          this.metaFailures.set(channelId, this.clock() + METADATA_RETRY_MS);
+          this.log.warn?.(`channel metadata ${channelId.slice(0, 8)}: ${error.message}`);
+        })
         .finally(() => this.metaFetches.delete(channelId));
       this.metaFetches.set(channelId, pending);
     }

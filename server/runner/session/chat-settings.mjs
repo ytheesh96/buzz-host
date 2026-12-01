@@ -105,6 +105,16 @@ export async function setModelRestore(agentDirOrFile, sessionId, value) {
   });
 }
 
+/** A driver replaced `from` with a new session `to`: the restore point follows the conversation. */
+export async function moveModelRestore(agentDirOrFile, from, to) {
+  if (!from || !to || from === to) return;
+  const file = agentDirOrFile.endsWith(".json") ? agentDirOrFile : path.join(agentDirOrFile, "model-restore.json");
+  await updateJsonLocked(file, (restore) => {
+    if (restore[from] && !restore[to]) restore[to] = { ...restore[from] };
+    return restore;
+  });
+}
+
 export async function readSessionChats(agentDirOrFile) {
   const file = agentDirOrFile.endsWith(".json") ? agentDirOrFile : path.join(agentDirOrFile, "session-chats.json");
   return readJsonObject(file);
