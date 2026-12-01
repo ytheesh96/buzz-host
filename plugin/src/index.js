@@ -19,6 +19,8 @@ import { createType } from "./type.js";
 import { createSelfHostedCard } from "./self-hosted-card.js";
 import { createInviteFeature } from "./invite.js";
 import { CLIENT_SERVICE, createClientService } from "./service.js";
+import { createAgentRecordSync } from "./agent-records.js";
+import { createShareAccess } from "./share.js";
 
 export { catalogKey, catalogParams, composerModels } from "./composer.js";
 
@@ -28,15 +30,26 @@ export function apply(ctx) {
   const React = ctx.react;
   const uiKit = ui(React);
   const { Btn, Icon } = createBuzzPrimitives(React);
-  const owner = createClientService(createClient());
+  const relay = ctx.reflect?.get?.("relay");
+  // The owner's kind:30177 agent records follow buzz-host's respondTo
+  // (agent-records.js); saves through any consumer of the client request a pass.
+  // Its own reads go through the facade, which refuses calls once closed.
+  const records = createAgentRecordSync({
+    client: { call: (...args) => client.call(...args), listMachines: () => client.listMachines() },
+    relay,
+  });
+  const owner = createClientService(records.observe(createClient()));
   const client = owner.service;
   // Disabling this plugin closes the client once and withdraws the service,
   // which disposes every consumer's deferred scope and its contributions.
   // After close the facade rejects calls instead of reopening sockets.
   ctx.effect(() => () => owner.close());
   ctx.provide(CLIENT_SERVICE, client);
+  ctx.effect(() => {
+    records.start();
+    return () => records.stop();
+  });
 
-  const relay = ctx.reflect?.get?.("relay");
   const { invalidateCatalog, hostedModels, hostedSessions } = createComposer({ client, ctx });
   const { ActivityTab } = createActivity({ React, ctx, uiKit, relay });
   const { InviteOverlay, InviteMessageCard, matchesInviteMessage } = createInviteFeature({
@@ -47,6 +60,8 @@ export function apply(ctx) {
     Btn,
   });
 
+  const { shareAccess } = createShareAccess({ client });
+
   createType({
     React,
     client,
@@ -54,6 +69,7 @@ export function apply(ctx) {
     uiKit,
     invalidateCatalog,
     ActivityTab,
+    shareAccess,
     hostedModels,
     hostedSessions,
   });

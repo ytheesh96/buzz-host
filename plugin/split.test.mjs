@@ -114,7 +114,7 @@ test("buzzHostClient facade exposes the client API without close, closes once, a
 
 test("only Self-hosted Agents constructs a client; consumer sources and bundles never do", () => {
   const read = (p) => fs.readFileSync(path.join(root, p), "utf8");
-  assert.match(read("plugin/src/index.js"), /createClientService\(createClient\(\)\)/);
+  assert.match(read("plugin/src/index.js"), /createClientService\(records\.observe\(createClient\(\)\)\)/);
   for (const p of [
     "plugins/sharing/src/index.js",
     "plugins/sharing/src/server-card.js",
@@ -195,6 +195,7 @@ test("Self-hosted Agents: provides buzzHostClient, a link-only card, passive inv
       assert.equal("close" in svc, false);
       assert.deepEqual(registered.types.map((t) => t.id), ["omarchy"]);
       assert.deepEqual(registered.types[0].tabs.map((t) => t.id), ["activity", "settings"]);
+      assert.equal(typeof registered.types[0].shareAccess?.read, "function");
       assert.deepEqual(registered.tabs.map((t) => t.id), ["catalog-sync", "attention"], "no Orchestrator tab in core");
       assert.deepEqual(registered.cards.map((c) => [c.id, c.title]), [["server", "Self-hosted Agents"]]);
       assert.deepEqual(registered.messages.map((m) => [m.id, m.title]), [["guest-invite", "Self-hosted Agents invite"]]);
