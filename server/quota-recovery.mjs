@@ -6,8 +6,12 @@
 import path from "node:path";
 import { readRecoveryState, updateRecoveryState } from "./runner/recovery/state.mjs";
 import { hasNativeDriver } from "./runner/drivers/registry.mjs";
+import { BACKUP_RUNTIMES } from "./runner/recovery/coordinator.mjs";
 
+/** Primary runtimes quota recovery knows (a hold can name any of them). */
 export const QUOTA_RECOVERY_RUNTIMES = Object.freeze(["claude", "codex", "hermes", "antigravity"]);
+/** Runtimes a backup may name: the native runner's failover targets (no Codex). */
+export const QUOTA_BACKUP_RUNTIMES = BACKUP_RUNTIMES;
 const MODEL = /^[A-Za-z0-9._:/@+-]{0,200}$/;
 const PROFILE = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/;
 const HOLD_KEY = /^[A-Za-z0-9:._@/+-]{1,200}$/;
@@ -16,14 +20,20 @@ const HEX64 = /^[0-9a-f]{64}$/;
 
 export const EMPTY_QUOTA_RECOVERY = Object.freeze({ autoResume: false, backupRuntime: "", backupModel: "", backupProfile: "" });
 
-/** A stored value as-is (no validation): missing → both features off. */
+/**
+ * A stored value without further validation: missing → both features off. A
+ * stored backup that can't be one (e.g. Codex, saved before backups were
+ * limited to QUOTA_BACKUP_RUNTIMES) reads as no backup.
+ */
 export function storedQuotaRecovery(value) {
   const raw = value && typeof value === "object" ? value : {};
+  const backupRuntime = typeof raw.backupRuntime === "string" ? raw.backupRuntime : "";
+  const usable = !backupRuntime || QUOTA_BACKUP_RUNTIMES.includes(backupRuntime.trim());
   return {
     autoResume: raw.autoResume === true,
-    backupRuntime: typeof raw.backupRuntime === "string" ? raw.backupRuntime : "",
-    backupModel: typeof raw.backupModel === "string" ? raw.backupModel : "",
-    backupProfile: typeof raw.backupProfile === "string" ? raw.backupProfile : "",
+    backupRuntime: usable ? backupRuntime : "",
+    backupModel: usable && typeof raw.backupModel === "string" ? raw.backupModel : "",
+    backupProfile: usable && typeof raw.backupProfile === "string" ? raw.backupProfile : "",
   };
 }
 
@@ -41,7 +51,9 @@ export function normalizeQuotaRecovery(input, previous, { runtime, runner = "hos
   if (raw.autoResume !== undefined && typeof raw.autoResume !== "boolean") throw new Error("quotaRecovery.autoResume must be true or false");
   const autoResume = raw.autoResume === true;
   let backupRuntime = String(raw.backupRuntime ?? "").trim();
-  if (backupRuntime && !QUOTA_RECOVERY_RUNTIMES.includes(backupRuntime)) throw new Error("Unknown backup runtime");
+  if (backupRuntime && !QUOTA_BACKUP_RUNTIMES.includes(backupRuntime)) {
+    throw new Error(QUOTA_RECOVERY_RUNTIMES.includes(backupRuntime) ? `${backupRuntime} can't be a backup runtime (choose Claude, Hermes or Antigravity)` : "Unknown backup runtime");
+  }
   if (backupRuntime && backupRuntime === runtime) {
     if (explicit && Object.hasOwn(input, "backupRuntime")) throw new Error("Backup runtime must be different from the primary runtime");
     backupRuntime = "";
