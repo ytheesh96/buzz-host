@@ -591,13 +591,10 @@ export function enforceGuestSettings(session, settings) {
     throw new Error(`Runtime "${settings.runtime}" is not enabled for this guest token`);
   }
   const allowHostDesktop = limits.allowHostDesktop === true;
-  const respondTo = settings.respondTo || "owner-only";
   let runner;
   if (allowHostDesktop) {
-    if (settings.runner === "host" && respondTo !== "owner-only") {
-      throw new Error('Shared agents (respondTo != "owner-only") must use a sandboxed runner (docker)');
-    }
-    runner = respondTo !== "owner-only" ? "docker" : settings.runner || "host";
+    // A trusted token may run on the host; who the agent answers is separate.
+    runner = settings.runner || "host";
   } else {
     if (settings.runner === "host") {
       throw new Error("Guest agents must run in a sandboxed runner (docker)");

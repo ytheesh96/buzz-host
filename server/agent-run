@@ -14,10 +14,10 @@ source "$d/runtime.env"
 if [[ "${BUZZ_HOST_RUNNER:-host}" == "docker" ]]; then
   exec "$HOME/.local/lib/buzz-host/sandbox/docker-run" "$pubkey"
 fi
-# Defense-in-depth: host-native agents may ONLY run in owner-only mode.
-export BUZZ_ACP_ALLOWED_RESPOND_TO="owner-only"
-export BUZZ_ACP_RESPOND_TO="owner-only"
-unset BUZZ_ACP_RESPOND_TO_ALLOWLIST
+# Who the agent answers (BUZZ_ACP_RESPOND_TO / _ALLOWLIST) comes from
+# runtime.env as the owner set it; host agents may be shared too. Drop a stale
+# cap a runtime.env written by an older buzz-host may still carry.
+unset BUZZ_ACP_ALLOWED_RESPOND_TO
 # Parallel conversations: buzz-acp spawns this many acp-proxy worker processes
 # so multiple chats/threads run concurrently instead of queuing behind one turn.
 export BUZZ_ACP_AGENTS="${BUZZ_ACP_AGENTS:-4}"

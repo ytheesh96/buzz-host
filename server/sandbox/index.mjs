@@ -1,13 +1,13 @@
 // Pluggable sandbox runner registry & policy enforcement for buzz-host.
 //
 // Runners:
-//   - "host":      native systemd process on the host (owner-only ONLY)
+//   - "host":      native systemd process on the host
 //   - "docker":    hardened Docker container + host-side credential proxy
 //   - "openshell": reserved stub for future NVIDIA OpenShell VPS deployments
 //
-// Security invariant:
-//   Any agent with respondTo !== "owner-only" ("allowlist" or "anyone") MUST
-//   run in a sandboxed runner (never "host"), and sandboxed agents cannot
+// Runner choice and respondTo are independent: the owner may share a host
+//   agent (people it answers can then run commands on this computer as the
+//   owner; the Share access picker says so). Sandboxed agents cannot
 //   enable host orchestration or host Hermes profiles. A sandboxed agent may
 //   have a desktop: it runs in its own sidecar container
 //   (desktop-sidecar.mjs), never on the host.
@@ -34,7 +34,7 @@ export const MAX_ALLOWLIST = 200;
 export const RESPOND_TO_MODES = new Set(["owner-only", "allowlist", "anyone"]);
 
 export const RUNNERS = {
-  host: { id: "host", title: "Host (owner-only)", sandboxed: false },
+  host: { id: "host", title: "Host", sandboxed: false },
   docker: { id: "docker", title: "Docker sandbox", sandboxed: true },
   openshell: { id: "openshell", title: "NVIDIA OpenShell", sandboxed: true },
 };
@@ -76,30 +76,39 @@ export function normalizeAllowlist(value, fallback = []) {
   return out;
 }
 
-/** Validate and normalize runner + respondTo together, enforcing the sandbox invariant. */
+/** Validate and normalize a runner. respondTo is accepted (and validated) for
+ *  callers that pass both, but no longer constrains the runner. */
 export function normalizeRunner(value, respondTo = "owner-only", fallback = "host") {
-  const mode = normalizeRespondTo(respondTo);
+  normalizeRespondTo(respondTo);
   const explicit = value !== undefined && value !== null && String(value).trim() !== "";
-  let runner = explicit ? String(value).trim().toLowerCase() : "";
-
-  if (!runner) {
-    if (mode !== "owner-only") {
-      runner = fallback && fallback !== "host" ? fallback : "docker";
-    } else {
-      runner = fallback || "host";
-    }
-  }
-
+  const runner = explicit ? String(value).trim().toLowerCase() : fallback || "host";
   if (!Object.hasOwn(RUNNERS, runner)) {
     throw new Error(`Unknown runner "${runner}"`);
   }
   if (runner === "openshell") {
     openshellRunner.validateSelectable();
   }
-  if (mode !== "owner-only" && runner === "host") {
-    throw new Error('Shared agents (respondTo != "owner-only") must use a sandboxed runner (docker)');
-  }
   return runner;
+}
+
+/** The NIP-AP respond_to fields of an agent's kind:30177 record, which its
+ *  owner's Buzz desktop (the Self-hosted Agents plugin, agent-records.js)
+ *  publishes: only the owner can sign it. An allowlist with no one but the
+ *  owner on it is owner-only. null when meta.json holds a value this server
+ *  cannot read, so nothing is published for it. */
+export function agentRecordFields(meta) {
+  try {
+    const respondTo = normalizeRespondTo(meta?.respondTo, "owner-only");
+    if (respondTo === "anyone") return { respond_to: "anyone" };
+    if (respondTo === "allowlist") {
+      const owner = String(meta?.owner ?? "").toLowerCase();
+      const list = normalizeAllowlist(meta?.respondToAllowlist, []).filter((pk) => pk !== owner);
+      if (list.length) return { respond_to: "allowlist", respond_to_allowlist: list };
+    }
+    return { respond_to: "owner-only" };
+  } catch {
+    return null;
+  }
 }
 
 export function isSandboxed(meta) {
@@ -184,9 +193,9 @@ export function createRunnerManager({
     return [
       {
         id: "host",
-        title: "Host (owner-only)",
+        title: "Host",
         available: true,
-        note: "Runs natively as a systemd service; restricted to owner-only.",
+        note: "Runs natively as a systemd service on this computer.",
       },
       docker,
       openshell,

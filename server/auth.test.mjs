@@ -272,7 +272,7 @@ test("buzz-host-tokens CLI creates, lists, and revokes tokens via --file", async
   assert.equal(created.record.allowHostDesktop, false);
 });
 
-test("trusted guest tokens allow host runner (owner-only) and desktop.* methods, while keeping admin-only and shared-agent invariants", async (t) => {
+test("trusted guest tokens allow the host runner (shared or not) and desktop.* methods, while keeping admin-only invariants", async (t) => {
   const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "buzz-auth-desktop-"));
   t.after(() => fs.rm(tmp, { recursive: true, force: true }));
   const store = createTokenStore({ filePath: path.join(tmp, "tokens.json") });
@@ -310,7 +310,7 @@ test("trusted guest tokens allow host runner (owner-only) and desktop.* methods,
     assert.throws(() => assertMethodAllowed(trustedSession, m), /not permitted for guest/);
   }
 
-  // Trusted guest: owner-only allows host or docker; shared forces docker; profile always cleared.
+  // Trusted guest: host or docker whoever the agent answers; profile always cleared.
   const hostOwnerOnly = enforceGuestSettings(trustedSession, {
     runtime: "claude",
     model: "",
@@ -335,16 +335,17 @@ test("trusted guest tokens allow host runner (owner-only) and desktop.* methods,
   });
   assert.equal(dockerOwnerOnly.runner, "docker");
 
-  // Shared agent on host runner MUST still be rejected even for trusted guests.
-  assert.throws(
-    () =>
-      enforceGuestSettings(trustedSession, {
-        runtime: "claude",
-        runner: "host",
-        respondTo: "anyone",
-        concurrency: 2,
-      }),
-    /sandboxed runner/,
+  const sharedHost = enforceGuestSettings(trustedSession, {
+    runtime: "claude",
+    runner: "host",
+    respondTo: "anyone",
+    concurrency: 2,
+  });
+  assert.equal(sharedHost.runner, "host");
+  assert.equal(sharedHost.respondTo, "anyone");
+  assert.equal(
+    enforceGuestSettings(trustedSession, { runtime: "claude", runner: "", respondTo: "allowlist", concurrency: 1 }).runner,
+    "host",
   );
   const sharedDocker = enforceGuestSettings(trustedSession, {
     runtime: "claude",
