@@ -5,6 +5,8 @@ import os from "node:os";
 import path from "node:path";
 
 import { classify } from "./intake/admission.mjs";
+import { createSiblingResolver, ownerAttests } from "./intake/siblings.mjs";
+import { bytesToHex, hexToBytes, schnorr, sha256 } from "../noble.mjs";
 import { consumeFreshMarker, scopeFor, threadRoot, isValidConversation } from "./intake/scope.mjs";
 import { EventQueue } from "./intake/queue.mjs";
 import { ChannelDirectory } from "./relay/channels.mjs";
@@ -186,4 +188,45 @@ test("channel directory: buzz.solo labels update dynamically and kind:39002 repl
   assert.equal(subs.length, 1);
   assert.equal(subs[0].channelId, CHANNEL);
   assert.equal(subs[0].since, 1_700_000_040);
+});
+
+test("admission: same-owner sibling agents count as the owner; DMs admit only the owner side (buzz-acp author gate)", () => {
+  const SIBLING = "5".repeat(64);
+  const base = { agentPubkey: AGENT, ownerPubkey: OWNER, respondTo: "owner-only" };
+  assert.equal(classify(ev({ pubkey: SIBLING }), base).reason, "owner-only");
+  assert.equal(classify(ev({ pubkey: SIBLING }), { ...base, senderIsOwnerSibling: true }).type, "answer");
+  assert.equal(classify(ev({ pubkey: SIBLING }), { ...base, respondTo: "allowlist", respondToAllowlist: [GUEST], senderIsOwnerSibling: true }).type, "answer");
+  const dm = { channelInfo: { type: "dm" } };
+  assert.equal(classify(ev({ pubkey: STRANGER }), { ...base, ...dm, respondTo: "anyone" }).reason, "dm-not-owner");
+  assert.equal(classify(ev({ pubkey: GUEST }), { ...base, ...dm, respondTo: "allowlist", respondToAllowlist: [GUEST] }).reason, "dm-not-owner");
+  assert.equal(classify(ev({ pubkey: SIBLING }), { ...base, ...dm, respondTo: "anyone", senderIsOwnerSibling: true }).type, "answer");
+  assert.equal(classify(ev(), { ...base, ...dm, respondTo: "anyone" }).type, "answer");
+  assert.equal(classify(ev({ pubkey: STRANGER }), { ...base, respondTo: "anyone" }).type, "answer", "anyone still applies outside DMs");
+});
+
+test("sibling resolver: verifies the owner's NIP-OA tag on the author's kind:0, caches, fails closed", async () => {
+  const ownerKey = schnorr.utils.randomSecretKey();
+  const owner = bytesToHex(schnorr.getPublicKey(ownerKey));
+  const sibling = bytesToHex(schnorr.getPublicKey(schnorr.utils.randomSecretKey()));
+  const other = bytesToHex(schnorr.getPublicKey(schnorr.utils.randomSecretKey()));
+  const attest = (agent) => ["auth", owner, "", bytesToHex(schnorr.sign(sha256(new TextEncoder().encode(`nostr:agent-auth:${agent}:`)), ownerKey))];
+  assert.equal(ownerAttests(sibling, attest(sibling), owner), true);
+  assert.equal(ownerAttests(other, attest(sibling), owner), false, "an attestation is bound to its agent");
+  assert.equal(ownerAttests(sibling, attest(sibling), STRANGER), false, "and to our owner");
+  const profiles = { [sibling]: [{ pubkey: sibling, kind: 0, tags: [attest(sibling)] }], [other]: [{ pubkey: other, kind: 0, tags: [attest(sibling)] }] };
+  let queries = 0;
+  let failing = false;
+  const relay = { async query(filter) { queries += 1; if (failing) throw new Error("relay read timed out"); return profiles[filter.authors[0]] ?? []; } };
+  const isSibling = createSiblingResolver({ relay, ownerPubkey: owner, log: {} });
+  assert.equal(await isSibling(sibling), true);
+  assert.equal(await isSibling(sibling), true);
+  assert.equal(queries, 1, "cached per author");
+  assert.equal(await isSibling(other), false, "a copied tag doesn't make another key a sibling");
+  failing = true;
+  const fresh = bytesToHex(schnorr.getPublicKey(schnorr.utils.randomSecretKey()));
+  assert.equal(await isSibling(fresh), false, "fails closed");
+  failing = false;
+  profiles[fresh] = [{ pubkey: fresh, kind: 0, tags: [attest(fresh)] }];
+  assert.equal(await isSibling(fresh), true, "a failed lookup isn't cached");
+  assert.equal(await createSiblingResolver({ relay, ownerPubkey: "" })(sibling), false, "no owner, no siblings");
 });
