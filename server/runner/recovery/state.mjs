@@ -95,7 +95,6 @@ export function normalizeState(raw, now = Date.now()) {
       target: cleanTarget(entry.target),
       replayEvents: replayEvents ?? [],
       sourceAuthor: String(entry.sourceAuthor ?? ""),
-      noticeSentAtMs: finite(entry.noticeSentAtMs),
     };
   }
   for (const [key, entry] of Object.entries(isObject(raw.failovers) ? raw.failovers : {})) {
@@ -113,7 +112,6 @@ export function normalizeState(raw, now = Date.now()) {
       resetsAtMs: finite(entry.resetsAtMs),
       startedAtMs: finite(entry.startedAtMs) ?? now,
       switchbackAttempts: Math.max(0, Math.floor(finite(entry.switchbackAttempts) ?? 0)),
-      lastNoticeAtMs: finite(entry.lastNoticeAtMs),
     };
   }
   return capState(state);

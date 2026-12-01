@@ -4,7 +4,7 @@
 // agent's settings turn them on (BUZZ_HOST_QUOTA_*), and both give way to
 // the owner: any message, /stop, /new, /runtime, /model, /profile, /effort,
 // composer pick or Stop click cancels a pending resume, and an explicit
-// runtime/model choice ends a failover. Recovery never writes
+// runtime/model/effort choice ends a failover. Recovery never writes
 // chat-settings.json; its state lives in recovery-state.json (state.mjs).
 //
 // The hold ledger per engine/meter, failover that keeps the original primary
@@ -34,9 +34,16 @@ const MAX_TIMER_MS = 2 ** 31 - 1;
 
 export const CONTINUE_PROMPT = "Your previous turn in this conversation stopped because the runtime hit its usage limit. Continue where you left off: check what you already did (messages you posted, files you changed) and finish the request without repeating completed steps.";
 
+/**
+ * Runtimes the native runner can fail over to: those with a native driver
+ * (createDriverSet). Codex, Pi and Goose are deferred, so a backup naming one
+ * is ignored here even though buzz-host may store it for an ACP agent.
+ */
+export const BACKUP_RUNTIMES = Object.freeze(["claude", "hermes", "antigravity"]);
+
 /** Normalized quota-recovery settings (both features default off). */
 export function normalizeRecoverySettings(raw = {}) {
-  const backupRuntime = ["claude", "hermes", "antigravity", "codex"].includes(raw?.backupRuntime) ? raw.backupRuntime : "";
+  const backupRuntime = BACKUP_RUNTIMES.includes(raw?.backupRuntime) ? raw.backupRuntime : "";
   const graceSecs = Number(raw?.graceSecs ?? raw?.graceMs / 1000);
   return {
     autoResume: raw?.autoResume === true,
@@ -53,6 +60,9 @@ export function targetSpec(target, { model = "", effort = "" } = {}) {
   if (!parsed) return null;
   return { target: parsed.target, runtime: parsed.runtime, profile: parsed.profile ?? "", model: String(model ?? ""), effort: String(effort ?? "") };
 }
+
+/** The newest event id in a batch ("" for a continuation): per-message notice tags. */
+const messageIdOf = (batch) => String(batch?.events?.at?.(-1)?.id ?? "");
 
 const inScope = (entryKey, key) => entryKey === key || entryKey.startsWith(`${key}_`) || (!key.includes("_") && entryKey.split("_")[0] === key);
 
@@ -168,10 +178,14 @@ export class RecoveryCoordinator {
 
   // ---------- owner intervention ----------
 
-  /** An admitted message reached `key`: cancel its pending resume; an explicit pick also ends a failover. */
+  /**
+   * An admitted message reached `key`: cancel its pending resume. A composer
+   * pick (runtime, model or effort) also ends a failover, the same as the
+   * matching slash command (`onOwnerOverride`).
+   */
   async onOwnerMessage(key, { picked = {} } = {}) {
     if (!this.enabled || !key) return { cancelled: 0 };
-    const explicit = Boolean(picked?.runtime || picked?.model);
+    const explicit = Boolean(picked?.runtime || picked?.model || picked?.effort);
     return this.cancelFor(key, { forgetFailover: explicit });
   }
 
@@ -275,11 +289,17 @@ export class RecoveryCoordinator {
       plan = { mode: "primary", target: primary };
     }
     if (plan.mode === "blocked") {
-      const confirmed = [primaryHold, backup ? backupHold : null].filter(Boolean).every((hold) => !hold.guessed && !hold.exhausted);
+      const holds = [primaryHold, backup ? backupHold : null].filter(Boolean);
+      const confirmed = holds.every((hold) => !hold.guessed && !hold.exhausted);
       if (this.settings.autoResume && kind !== "wake" && confirmed) {
         const deferred = await this.defer({ scope, batch, primary, backup, kind, resumeEntry });
         if (deferred) return deferred;
       }
+      // No resume to queue (auto-resume off) and the provider named a reset that hasn't come
+      // yet: the call would only be refused again, so answer with the reset time instead.
+      // Past a reset (boundary backoff) the owner's message still goes through.
+      const beforeReset = holds.every((hold) => hold.boundaryAttempts === 0);
+      if (!this.settings.autoResume && kind === "message" && confirmed && beforeReset) return this.heldReply(scope, batch, holds);
       plan = failover ? { mode: "backup", target: backup } : { mode: "primary", target: primary };
     }
     if (plan.mode === "failover") {
@@ -349,7 +369,7 @@ export class RecoveryCoordinator {
     let wait = primaryHold ?? hold;
     if (backupHold && wait && backupHold.nextProbeAtMs < wait.nextProbeAtMs) wait = backupHold;
     if (!this.settings.autoResume || kind === "wake") {
-      if (kind !== "wake") await this.say(scope, `limit:${hold.holdKey}:${hold.resetsAtMs}:${hold.boundaryAttempts}`, `${runtimeTitle(hold.target)} hit its usage limit${this.resetPhrase(hold)}. Send a message to try again${hold.resetsAtMs ? " after that" : ""}.`);
+      if (kind !== "wake") await this.say(scope, `limit:${hold.holdKey}:${hold.resetsAtMs}:${hold.boundaryAttempts}:${messageIdOf(batch)}`, `${runtimeTitle(hold.target)} hit its usage limit${this.resetPhrase(hold)}. Send a message to try again${hold.resetsAtMs ? " after that" : ""}.`);
       return result;
     }
     if (!wait || wait.guessed || wait.exhausted) {
@@ -380,6 +400,17 @@ export class RecoveryCoordinator {
     return { stopReason: "deferred", deferred: true, recovery: { armed: true, resumeAtMs: entry.resumeAtMs, holdKey: entry.holdKey } };
   }
 
+  /** A message that arrived while every usable target is held (auto-resume off): reply, don't run. */
+  async heldReply(scope, batch, holds) {
+    const wait = [...holds].sort((x, y) => x.nextProbeAtMs - y.nextProbeAtMs)[0];
+    const names = [...new Set(holds.map((hold) => runtimeTitle(hold.target)))];
+    const who = names.length > 1 ? `${names.join(" and ")} are at their usage limits` : `${names[0]} is at its usage limit`;
+    const reset = holds.length > 1 ? ` (the first resets ${this.formatTime(wait.resetsAtMs)})` : this.resetPhrase(wait);
+    // One reply per message: the owner asked something and is owed an answer each time.
+    await this.say(scope, `held:${wait.holdKey}:${wait.resetsAtMs}:${messageIdOf(batch)}`, `${who}${reset}, so this message wasn't sent. Send it again after that, or use "Try primary now" in the agent's settings if the limit is already lifted.`);
+    return { stopReason: "held", recovery: { held: true, holdKey: wait.holdKey, resetsAtMs: wait.resetsAtMs } };
+  }
+
   async upsertResume({ scope, batch, result, hold, resumeEntry }) {
     let saved;
     await this.mutate((state, now) => {
@@ -406,7 +437,6 @@ export class RecoveryCoordinator {
         target: { ...hold.target ? targetSpec(hold.target) : {} },
         replayEvents: keepPrevious ? previous.replayEvents ?? [] : (mode === "replay" ? replayEvents : []),
         sourceAuthor: String(batch?.events?.at?.(-1)?.pubkey ?? previous?.sourceAuthor ?? ""),
-        noticeSentAtMs: previous?.noticeSentAtMs ?? now,
       };
       entry.deliveryId = deliveryIdFor(entry);
       state.pendingResumes[scope.key] = entry;
@@ -431,7 +461,6 @@ export class RecoveryCoordinator {
         resetsAtMs: hold?.resetsAtMs ?? null,
         startedAtMs: earlier?.startedAtMs ?? now,
         switchbackAttempts: earlier ? earlier.switchbackAttempts + 1 : 0,
-        lastNoticeAtMs: now,
       };
       return state;
     });
@@ -526,7 +555,12 @@ export class RecoveryCoordinator {
     }
   }
 
-  /** One notice per scope per transition (`tag`). Never throws. */
+  /**
+   * One notice per scope per transition (`tag`). Never throws. The dedup is
+   * in memory on purpose: after a runner restart a chat can get one repeat
+   * of a notice it already saw, which is harmless, and every tag already
+   * names its hold and reset, so a new transition always gets through.
+   */
   async say(scope, tag, text) {
     const id = `${scope.key}|${tag}`;
     if (this.noticed.has(id)) return;

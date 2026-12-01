@@ -1,3 +1,5 @@
+import { BACKUP_RUNTIMES } from "./recovery/coordinator.mjs";
+
 const TRUE = new Set(["1", "true", "yes", "on"]);
 const FALSE = new Set(["0", "false", "no", "off"]);
 
@@ -60,12 +62,13 @@ export function loadConfig(env = process.env) {
   });
 }
 
-const BACKUP_RUNTIMES = new Set(["claude", "hermes", "antigravity", "codex"]);
-
-/** BUZZ_HOST_QUOTA_*: { autoResume, backupRuntime, backupModel, backupProfile, graceSecs }. A backup equal to the primary is dropped. */
+/**
+ * BUZZ_HOST_QUOTA_*: { autoResume, backupRuntime, backupModel, backupProfile, graceSecs }.
+ * A backup equal to the primary, or one with no native driver (codex, pi, goose), is dropped.
+ */
 export function quotaRecoveryFrom(env = process.env, runtime = "") {
   const raw = String(env.BUZZ_HOST_QUOTA_BACKUP_RUNTIME ?? "").trim().toLowerCase();
-  const backupRuntime = BACKUP_RUNTIMES.has(raw) && raw !== runtime ? raw : "";
+  const backupRuntime = BACKUP_RUNTIMES.includes(raw) && raw !== runtime ? raw : "";
   return {
     autoResume: bool(env.BUZZ_HOST_QUOTA_AUTO_RESUME, false),
     backupRuntime,
