@@ -13,6 +13,8 @@ import {
   applyRunnerChange,
   asConfig,
   formatAllowlistText,
+  machineById,
+  machineForAgent,
   parseAllowlistText,
 } from "./config.js";
 import {
@@ -1033,6 +1035,18 @@ export function createType({
     );
   }
 
+  // "Runs on <machine>" for the agent card: the machine the agent was created on
+  // (config.machineId) or, failing that, the one whose list returned it. A
+  // name that is still a bare host ("omarchy.tail…ts.net:8446") shows its first
+  // label; an unnamed legacy machine keeps the generic wording.
+  function machineLabel(agent) {
+    const machine = machineById(agent?.config?.machineId) ?? machineForAgent(agent?.pubkey);
+    const name = typeof machine?.name === "string" ? machine.name.trim() : "";
+    if (!name || name === "Remote machine") return "";
+    if (/^[\w-]+(\.[\w-]+)+(:\d+)?$|^[\w-]+:\d+$/.test(name)) return name.split(/[.:]/)[0];
+    return name;
+  }
+
   const omarchyType = {
     id: "omarchy",
     title: "Self-hosted",
@@ -1040,7 +1054,10 @@ export function createType({
     defaults: () => ({ config: { ...EMPTY } }),
     adopt: (carry, saved) => ({ ...asConfig(saved), instructions: carry.instructions ?? asConfig(saved).instructions }),
     carry: (config) => ({ instructions: asConfig(config).instructions }),
-    summary: () => "Runs on your server",
+    summary: (agent) => {
+      const name = machineLabel(agent);
+      return name ? `Runs on ${name}` : "Runs on your server";
+    },
     Create,
     CreateConfiguration,
     tabs: [
