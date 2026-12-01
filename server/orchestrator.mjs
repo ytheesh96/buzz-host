@@ -54,6 +54,11 @@ const MAX_TASK_TIMEOUT_MS = 2 * 3600_000;
 const DEFAULT_WAIT_MS = 120_000;
 const MAX_WAIT_MS = 600_000;
 const DEFAULT_CANCEL_GRACE_MS = 5_000;
+// A sleeping (lazy-pool) worker never reads its wake dir: buzz-acp only
+// dispatches wake files while its pool is up, and only a relay event wakes
+// the pool. If another agent's wake file is still unclaimed after this long,
+// orch takes it back and mentions the worker instead, so it runs exactly once.
+const DEFAULT_WAKE_NUDGE_MS = 15_000;
 const DEFAULT_AUTH_FAIL_TTL_MS = 15 * 60_000;
 const DEFAULT_CATALOG_BUDGET_MS = 2_500;
 const DEFAULT_SOLO_TTL_SECS = 24 * 3600;
@@ -91,7 +96,7 @@ export const ORCHESTRATOR_TOOLS = [
   ),
   tool(
     "orch_delegate",
-    "Delegate work to a real Solo-chat worker on another runtime (claude, codex, hermes, antigravity). Runs on yourself by default, on any other local Omarchy agent named by `agent`, or on a paired remote machine named by `host` (name, machineId, or linkId from orch_capabilities.hosts). The worker sees no parent chat history: `prompt` must be a self-contained brief, and `context` (optional) carries background such as decisions, constraints, or findings so far. The worker chat links back to the owner's message here. Returns workerChannelId and a buzz://message link you can share in chat, then call orch_wait for the answer.",
+    "Delegate work to a real Solo-chat worker on another runtime (claude, codex, hermes, antigravity). Runs on yourself by default, on any other local Omarchy agent named by `agent`, or on a paired remote machine named by `host` (name, machineId, or linkId from orch_capabilities.hosts). The worker sees no parent chat history: `prompt` must be a self-contained brief, and `context` (optional) carries background such as decisions, constraints, or findings so far. The worker chat links back to the owner's message here. Returns workerChannelId and a buzz://message link you can share in chat, then call orch_wait for the answer. The worker is already started: don't post in or @mention it in its Solo chat yourself (that runs a duplicate turn); use orch_steer for follow-ups.",
     {
       runtime: str,
       prompt: str,
@@ -703,6 +708,7 @@ export function createOrchestrator({
   const minTimeoutMs = limits.minTimeoutMs ?? MIN_TASK_TIMEOUT_MS;
   const maxTimeoutMs = limits.maxTimeoutMs ?? MAX_TASK_TIMEOUT_MS;
   const cancelGraceMs = limits.cancelGraceMs ?? DEFAULT_CANCEL_GRACE_MS;
+  const wakeNudgeMs = limits.wakeNudgeMs ?? DEFAULT_WAKE_NUDGE_MS;
   const authFailTtlMs = limits.authFailTtlMs ?? DEFAULT_AUTH_FAIL_TTL_MS;
   const catalogBudgetMs = limits.catalogBudgetMs ?? DEFAULT_CATALOG_BUDGET_MS;
   const soloTtlSecs = limits.soloTtlSecs ?? DEFAULT_SOLO_TTL_SECS;
@@ -1228,8 +1234,13 @@ export function createOrchestrator({
     let unwatch = () => {};
     let pendingWakePath = "";
     let wakeSeq = 0;
+    let nudgeTimer = null;
 
     const clearPendingWake = () => {
+      if (nudgeTimer) {
+        clearTimeout(nudgeTimer);
+        nudgeTimer = null;
+      }
       if (!pendingWakePath) return;
       const p = pendingWakePath;
       pendingWakePath = "";
@@ -1240,11 +1251,11 @@ export function createOrchestrator({
       const header = isFollowUp
         ? `<delegated-worker-followup channel="${channelId}" runtime="${task.runtime}">\n` +
           `Follow-up instruction for your active delegated worker task in Solo chat #${channelId}.\n` +
-          `Complete the follow-up and post your reply directly in channel ${channelId} (use \`buzz messages send --channel ${channelId} --content -\` or a plain final answer). Do not delegate further tasks.\n` +
+          `Complete the follow-up and post your reply directly in channel ${channelId} (use \`buzz messages send --channel ${channelId} --content -\` or a plain final answer). Do not delegate further tasks. Do not @mention anyone (not even the agent that delegated this) — the orchestrator returns your reply to it, and a mention only wakes it for nothing.\n` +
           `</delegated-worker-followup>`
         : `<delegated-worker-task channel="${channelId}" runtime="${task.runtime}">\n` +
           `You are running as a Solo-chat worker for "${task.label}" in channel #${channelId} (workspace: ${task.workspace}).\n` +
-          `Complete the task below and post your final answer directly in channel ${channelId} (use \`buzz messages send --channel ${channelId} --content -\` or a plain final answer). Do not delegate further tasks.\n` +
+          `Complete the task below and post your final answer directly in channel ${channelId} (use \`buzz messages send --channel ${channelId} --content -\` or a plain final answer). Do not delegate further tasks. Do not @mention anyone (not even the agent that delegated this) — the orchestrator returns your reply to it, and a mention only wakes it for nothing.\n` +
           `The brief below is self-contained. The "Delegated from" link is for the owner; do not read the parent chat unless the brief is missing something essential.\n` +
           `</delegated-worker-task>`;
       return `${header}\n\n${promptText}`;
@@ -1259,7 +1270,51 @@ export function createOrchestrator({
       });
       pendingWakePath = wake?.path || "";
       if (finished || cancelling || timedOut) clearPendingWake();
+      else scheduleWakeNudge(pendingWakePath, isFollowUp);
       return wake;
+    };
+
+    // Fallback for a worker whose pool is asleep (see DEFAULT_WAKE_NUDGE_MS).
+    // Unlinking is the claim: buzz-acp claims a wake by deleting the file, so
+    // whichever side deletes it first owns the turn and the worker runs once.
+    const scheduleWakeNudge = (wakePath, isFollowUp) => {
+      if (nudgeTimer) clearTimeout(nudgeTimer);
+      nudgeTimer = null;
+      if (!wakePath || !(wakeNudgeMs > 0) || worker.pubkey === pubkey) return;
+      nudgeTimer = setTimeout(() => {
+        nudgeTimer = null;
+        void nudgeSleepingWorker(wakePath, isFollowUp);
+      }, wakeNudgeMs);
+      nudgeTimer.unref?.();
+    };
+
+    const nudgeSleepingWorker = async (wakePath, isFollowUp) => {
+      if (finished || cancelling || timedOut || closed || pendingWakePath !== wakePath) return;
+      try {
+        await fs.unlink(wakePath);
+      } catch {
+        return; // already claimed (or cleared): the worker has it
+      }
+      if (pendingWakePath === wakePath) pendingWakePath = "";
+      if (finished || cancelling || timedOut || closed) return;
+      const what = isFollowUp ? "the follow-up above" : "the task above";
+      const content =
+        `@${worker.name} please do ${what}. ` +
+        `Post your answer in this chat. Don't delegate it, and don't @mention anyone: the orchestrator returns your reply.`;
+      try {
+        const sent = await relay.postMessage({
+          pubkey,
+          channelId,
+          mentionPubkey: worker.pubkey,
+          content,
+          extraTags: [["t", "buzz.orch.nudge"]],
+        });
+        if (sent?.eventId) seenMessageIds.add(sent.eventId);
+        appendTranscript(task, "status", `${worker.name} was asleep and hadn't picked up the wake; mentioned it.`);
+        persistSoon(pubkey, state);
+      } catch (error) {
+        log.warn?.(`orchestrator: wake nudge for ${task.taskId} failed: ${error?.message || error}`);
+      }
     };
 
     const clearTimers = () => {
