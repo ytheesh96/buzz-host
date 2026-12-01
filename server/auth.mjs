@@ -28,6 +28,7 @@ import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { withFileLock } from "./file-lock.mjs";
+import { enforceGuestQuotaRecovery } from "./quota-recovery.mjs";
 
 const HEX64 = /^[0-9a-f]{64}$/;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
@@ -609,6 +610,8 @@ export function enforceGuestSettings(session, settings) {
     runner,
     profile: "",
     concurrency,
+    // Quota recovery: a backup only among the token's runtimes, never a host Hermes profile.
+    ...(settings.quotaRecovery !== undefined ? { quotaRecovery: enforceGuestQuotaRecovery(settings.quotaRecovery, limits) } : {}),
   };
 }
 

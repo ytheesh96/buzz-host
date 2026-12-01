@@ -14,7 +14,7 @@ function normalizeStopReason(result) {
 const SHUTTING_DOWN = "The runner is shutting down";
 
 export class SessionPool {
-  constructor({ maxConcurrent = 4, idlePoolSleepMs = 0, agentDir = "", agentPubkey = "", ownerPubkey = "", driverFactory, promptBuilder, activity, usagePublisher, relay, freshDir = "", notifyHost = async () => {}, replyFallback = async () => false, settingsProvider = async () => ({}), sessionOptions = async () => ({}), workspace = async () => ({}), targetOf = null, onOpenFailed = null, onPicksApplied = null, clock = Date.now, log = console } = {}) {
+  constructor({ maxConcurrent = 4, idlePoolSleepMs = 0, agentDir = "", agentPubkey = "", ownerPubkey = "", driverFactory, promptBuilder, activity, usagePublisher, relay, freshDir = "", notifyHost = async () => {}, replyFallback = async () => false, settingsProvider = async () => ({}), sessionOptions = async () => ({}), workspace = async () => ({}), targetOf = null, onOpenFailed = null, onPicksApplied = null, classifyLimit = null, clock = Date.now, log = console } = {}) {
     this.maxConcurrent = Math.max(1, Math.min(16, Number(maxConcurrent) || 4));
     this.idlePoolSleepMs = Math.max(0, Number(idlePoolSleepMs) || 0);
     this.agentDir = agentDir;
@@ -37,6 +37,9 @@ export class SessionPool {
     this.targetOf = targetOf;
     this.onOpenFailed = onOpenFailed;
     this.onPicksApplied = onPicksApplied;
+    // Quota recovery (set only while it is on): names the limit a finished turn hit, including a
+    // runtime's short quota banner, so it is never posted as a normal reply.
+    this.classifyLimit = classifyLimit;
     this.clock = clock;
     this.log = log;
     this.scopes = new Map();
@@ -113,17 +116,23 @@ export class SessionPool {
     });
   }
 
-  async ensureSession(state, scope, { fresh = false, consumeForceFresh = true, retried = false } = {}) {
+  async ensureSession(state, scope, { fresh = false, consumeForceFresh = true, retried = false, target: override = "", model: modelOverride } = {}) {
     // `/new` (newSession) asks for a fresh session too: never resume the old one.
     // A chat wake leaves that request pending for the next conversational turn.
     fresh = fresh || (consumeForceFresh && state.forceFresh === true);
     if (consumeForceFresh) state.forceFresh = false;
+    let switchTarget = false;
     // The chat moved to another runtime (settings changed under a live session): start there.
-    if (!fresh && state.session && typeof this.targetOf === "function") {
-      const wanted = await this.targetOf(scope, state);
-      if (wanted && state.target && wanted !== state.target) fresh = true;
+    // A quota-recovery move (an explicit per-turn target, or leaving one) closes the session
+    // and resumes the other runtime's own saved session for this chat instead.
+    if (!fresh && state.session && (override || typeof this.targetOf === "function")) {
+      const wanted = override || await this.targetOf(scope, state);
+      if (wanted && state.target && wanted !== state.target) {
+        if (override || state.recoveryTarget) switchTarget = true;
+        else fresh = true;
+      }
     }
-    if (fresh && state.session) {
+    if ((fresh || switchTarget) && state.session) {
       await state.driver?.close?.(state.session).catch?.(() => {});
       state.driver = null;
       state.session = null;
@@ -141,15 +150,15 @@ export class SessionPool {
     let options;
     let session;
     try {
-      selected = await this.driverFactory(scope, state);
+      selected = await this.driverFactory(scope, state, override ? { target: override } : {});
       driver = selected?.driver ?? selected;
       target = selected?.target ?? driver?.id ?? "";
-      options = { ...(await this.sessionOptions(scope, state, { fresh, target, driver })), ...(selected?.options ?? {}), scopeKey: state.key };
+      options = { ...(await this.sessionOptions(scope, state, { fresh, target, driver, ...(modelOverride !== undefined ? { model: modelOverride } : {}) })), ...(selected?.options ?? {}), scopeKey: state.key };
       session = await driver.open(options);
     } catch (error) {
       // A chat that just moved to a runtime that can't start (not signed in) goes back and retries once.
       if (!retried && !this.closed && typeof this.onOpenFailed === "function" && await this.onOpenFailed(scope, error, { target, state }).catch(() => false)) {
-        return this.ensureSession(state, scope, { fresh: true, consumeForceFresh: false, retried: true });
+        return this.ensureSession(state, scope, { fresh: true, consumeForceFresh: false, retried: true, target: override, model: modelOverride });
       }
       throw error;
     }
@@ -166,6 +175,7 @@ export class SessionPool {
     state.effort = options.effort ?? "";
     state.hasSession = true;
     state.firstTurn = true;
+    state.recoveryTarget = Boolean(override);
     // The driver could not resume the saved session and started a new one: keep its restore point.
     if (this.agentDir && options.resumeSessionId && options.resumeSessionId !== state.sessionId) {
       await this.bestEffort("model restore", () => moveModelRestore(this.agentDir, options.resumeSessionId, state.sessionId));
@@ -205,7 +215,12 @@ export class SessionPool {
         catch (markerError) { this.log.warn?.(`fresh marker: ${markerError.message}`); }
       }
       const fresh = markerFresh || scope?.fresh === true || batch?.fresh === true || options.fresh === true;
-      session = await this.ensureSession(state, scope, { fresh, consumeForceFresh: options.wake !== true });
+      try {
+        session = await this.ensureSession(state, scope, { fresh, consumeForceFresh: options.wake !== true, ...(options.target ? { target: options.target } : {}), ...(options.targetModel !== undefined ? { model: options.targetModel } : {}) });
+      } catch (openError) {
+        openError.openFailed = true;
+        throw openError;
+      }
       context.sessionId = state.sessionId;
       if (options.picks) {
         const applied = await applyModelEffortToSession({
@@ -250,8 +265,34 @@ export class SessionPool {
         state.driver?.onEvent?.(session, event);
       };
       result = await state.driver.prompt(session, [text], { turnId, steerOf: options.steerOf, signal: options.signal, onEvent: emit });
-      const stopReason = normalizeStopReason(result);
+      let stopReason = normalizeStopReason(result);
       result = { ...result, stopReason };
+      if (this.classifyLimit && stopReason !== "cancelled") {
+        const detected = await this.bestEffort("limit classify", () => this.classifyLimit({
+          target: state.target,
+          model: result.model || state.model,
+          requestedModel: options.picks?.model || state.model || "",
+          result,
+          now: this.clock(),
+        }));
+        if (detected) {
+          result.recoveryLimit = detected;
+          if (!result.limit) {
+            // A quota banner the driver let through as a reply: a limit, never posted as an answer.
+            const resetsAt = detected.resetsAtIso;
+            result = {
+              ...result,
+              stopReason: "error",
+              text: "",
+              usageLimited: true,
+              errorCode: -32001,
+              error: detected.message || "usage limit reached",
+              limit: { errorKind: detected.errorKind, window: detected.window, resetsAt, resetsAtEpoch: resetsAt ? Math.floor(detected.resetsAtMs / 1000) : null, resetsAtText: detected.resetsAtText, message: detected.message },
+            };
+            stopReason = "error";
+          }
+        }
+      }
       // A driver may replace its session mid-turn (Claude resume-miss → new session): follow it.
       if (result.sessionId && result.sessionId !== state.sessionId) {
         const previousSessionId = state.sessionId;
@@ -284,12 +325,12 @@ export class SessionPool {
       state.firstTurn = false;
       state.lastUsed = this.clock();
       await this.bestEffort("host turn done", () => this.notifyHost("_acp_turn_done", { channel: scope?.channelId, root: scope?.root, runtime: state.runtime, model: state.model, effort: state.effort, turnId, stopReason, error: result.error, ...(result.errorCode !== undefined ? { errorCode: result.errorCode } : {}), ...(result.limit ? { usageLimited: true, limit: result.limit } : {}), finalText: result.text, fallbackPosted: Boolean(fallbackPosted) }));
-      return { ...result, turnId, fallbackPosted: Boolean(fallbackPosted) };
+      return { ...result, turnId, fallbackPosted: Boolean(fallbackPosted), hadTool: Boolean(result.hadTool) };
     } catch (cause) {
       error = cause;
       await this.bestEffort("activity result", () => this.activity?.result?.({ error: cause.message }, context));
       await this.bestEffort("host turn done", () => this.notifyHost("_acp_turn_done", { channel: scope?.channelId, root: scope?.root, runtime: state.runtime, turnId, stopReason: "error", error: cause.message }));
-      return { stopReason: "error", error: cause.message, turnId };
+      return { stopReason: "error", error: cause.message, turnId, ...(cause?.openFailed ? { openFailed: true } : {}) };
     } finally {
       if (state.active?.turnId === turnId) state.active = null;
       state.lastUsed = this.clock();

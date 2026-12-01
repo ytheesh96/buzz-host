@@ -13,12 +13,32 @@ function replyLine(socket, value) {
   try { socket.write(`${JSON.stringify(value)}\n`); } catch {}
 }
 
-export function createControlHandler({ pool, drivers = {}, build = "native", pid = process.pid, freshDir = "" } = {}) {
+const HOLD_KEY_RE = /^[A-Za-z0-9:._@/+-]{1,200}$/;
+
+export function createControlHandler({ pool, recovery = null, drivers = {}, build = "native", pid = process.pid, freshDir = "" } = {}) {
   return async function handle(request) {
     if (!request || typeof request !== "object" || Array.isArray(request)) return { error: "invalid request" };
     const op = request.op;
     if (op === "info") {
       return { drivers, slots: pool?.maxConcurrent ?? pool?.max ?? 1, build, pid };
+    }
+    // Quota recovery: its live state, cancelling armed auto-resumes, and "Try primary now".
+    if (op === "recovery_status") {
+      return recovery ? { live: true, ...recovery.snapshot() } : { live: true, enabled: false, holds: [], pendingResumes: [], failovers: [] };
+    }
+    if (op === "recovery_cancel") {
+      if (!recovery) return { cancelledCount: 0 };
+      if (request.all === true) return { cancelledCount: (await recovery.onOwnerCancel("", { all: true })).cancelled };
+      if (!isValidConversation(request.channel, request.root)) return { error: "invalid conversation" };
+      const key = request.root ? `${request.channel}_${request.root}` : request.channel;
+      return { cancelledCount: (await recovery.onOwnerCancel(key)).cancelled };
+    }
+    if (op === "recovery_release_hold") {
+      if (!recovery) return { releasedKeys: [] };
+      if (request.holdKey != null && (typeof request.holdKey !== "string" || !HOLD_KEY_RE.test(request.holdKey))) return { error: "invalid hold key" };
+      if (request.runtime != null && (typeof request.runtime !== "string" || !/^[a-z]{1,32}$/.test(request.runtime))) return { error: "invalid runtime" };
+      if (request.all !== true && !request.holdKey && !request.runtime) return { error: "name a holdKey, a runtime, or all" };
+      return recovery.releaseHolds({ holdKey: request.holdKey ?? "", runtime: request.runtime ?? "", all: request.all === true });
     }
     if (!["state", "cancel", "new", "compact"].includes(op)) return { error: "unknown op" };
     const channel = request.channel;
@@ -29,12 +49,17 @@ export function createControlHandler({ pool, drivers = {}, build = "native", pid
       const state = await pool?.getState?.(key) ?? { state: "idle", hasSession: false, lastUsed: 0 };
       return request.detail === true ? { state: state.state ?? "idle", hasSession: state.hasSession === true, lastUsed: Number(state.lastUsed ?? 0) } : { state: state.state ?? "idle" };
     }
-    if (op === "cancel") return pool?.cancel?.(key, { all: request.all === true }) ?? { cancelled: false };
+    if (op === "cancel") {
+      const result = (await pool?.cancel?.(key, { all: request.all === true })) ?? { cancelled: false };
+      const resumes = recovery ? (await recovery.onOwnerCancel(key, { all: request.all === true }).catch(() => ({ cancelled: 0 }))).cancelled : 0;
+      return resumes ? { ...result, cancelled: true, cancelledResumes: resumes } : result;
+    }
     if (op === "new") {
       const state = await pool?.getState?.(key);
       if (["active", "compacting"].includes(state?.state)) return { error: "Wait for the turn to finish before starting a new session." };
       const result = await pool?.newSession?.(key);
       if (result?.error) return { error: result.error };
+      await recovery?.onOwnerNewSession?.(key).catch?.(() => {});
       if (freshDir) {
         await fs.mkdir(freshDir, { recursive: true, mode: 0o700 });
         const marker = path.join(freshDir, key);

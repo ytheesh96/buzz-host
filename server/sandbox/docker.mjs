@@ -22,6 +22,7 @@ import { randomBytes } from "node:crypto";
 import { promisify } from "node:util";
 import fs from "node:fs/promises";
 import path from "node:path";
+import { quotaRecoveryEnv, storedQuotaRecovery } from "../quota-recovery.mjs";
 
 const run = promisify(execFile);
 
@@ -227,6 +228,8 @@ export async function writeSandboxEnv({
     // Native runner: it drives the runtime itself (Claude CLI, or hermes-acp / agy acp resolved
     // from BUZZ_HOST_ADAPTERS_JSON below); its agent workspace is the /workspace mount.
     ...(meta.harness === "native" ? { BUZZ_HOST_HARNESS: "native", BUZZ_HOST_RUNTIME: meta.runtime || "", BUZZ_HOST_WORKSPACE: "/workspace" } : {}),
+    // Quota recovery for the native runner in the container (no host Hermes profile in a sandbox).
+    ...(meta.harness === "native" ? quotaRecoveryEnv({ ...storedQuotaRecovery(meta.quotaRecovery), backupProfile: "" }) : {}),
     BUZZ_HOST_AGENT: pubkey,
     BUZZHOST_AGENT: pubkey,
     BUZZ_MANAGED_AGENT: pubkey,

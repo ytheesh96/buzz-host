@@ -84,6 +84,7 @@ import {
 import { createServiceManager, ensurePrivateDir, runDir, runtimeBase } from "./service-manager.mjs";
 import { createIrohSupervisor } from "./iroh-supervisor.mjs";
 import { assertHarnessRunnable as checkHarnessRunnable, nativeDriverMode } from "./runner/drivers/registry.mjs";
+import { createRecoveryRpc, hostRecoveryDir, normalizeQuotaRecovery, quotaRecoveryEnv, storedQuotaRecovery } from "./quota-recovery.mjs";
 import { nativeRuntimeStatus, resolveTarget, targetEnv } from "./runner/drivers/acp/targets.mjs";
 import {
   clientIpFromForwardedFor,
@@ -124,6 +125,14 @@ const MAX_CONCURRENCY = 16;
 // Route one control request across all live acp-proxy workers for `pubkey`.
 function proxyControl(pubkey, request, timeoutMs = 10_000, notRunning = { cancelled: false }) {
   return routeControl(RUN_DIR, pubkey, request, timeoutMs, notRunning);
+}
+
+/** The recovery.* RPCs for one agent (live runner over its control socket, else its state file). */
+function recoveryRpc(pubkey, m) {
+  return createRecoveryRpc({
+    proxy: (request, notRunning) => proxyControl(pubkey, request, 10_000, notRunning),
+    agentDir: hostRecoveryDir(dir(pubkey), m),
+  });
 }
 
 // Shims keep the adapters' names (buzz-acp keys runtime defaults on the
@@ -386,7 +395,9 @@ function settingsFrom(input, previous = {}) {
   if (profile === "default") profile = "";
   if (profile && !PROFILE.test(profile)) throw new Error("Invalid Hermes profile name");
   const concurrency = checkConcurrency(input?.concurrency, previous.concurrency ?? DEFAULT_CONCURRENCY);
-  return { runtime, model, profile, concurrency, runner, harness, respondTo, respondToAllowlist };
+  // Quota recovery (auto-resume, backup runtime): off unless set; never the primary as backup.
+  const quotaRecovery = normalizeQuotaRecovery(input?.quotaRecovery, previous.quotaRecovery, { runtime, runner, harness });
+  return { runtime, model, profile, concurrency, runner, harness, respondTo, respondToAllowlist, quotaRecovery };
 }
 function checkInstructions(text) {
   if (typeof text !== "string") throw new Error("Instructions must be text");
@@ -442,6 +453,8 @@ async function writeRuntimeEnv(pubkey, m) {
     // The Hermes profile: hermes-acp and its gateway session use this home.
     HERMES_HOME: profile ? hermesHome(profile) : undefined,
     BUZZ_HOST_HERMES_PROFILE: profile || undefined,
+    // Quota recovery (read by the native runner only; nothing is written while it is off).
+    ...quotaRecoveryEnv(sandboxed ? { ...storedQuotaRecovery(m.quotaRecovery), backupProfile: "" } : m.quotaRecovery),
     BUZZ_ACP_SYSTEM_PROMPT_FILE: m.hasInstructions
       ? path.join(dir(pubkey), "instructions.md")
       : undefined,
@@ -986,6 +999,7 @@ const methods = {
       : settings;
     const s = enforceGuestSettings(session, settingsFrom(rawSettings));
     await checkProfile(s.profile);
+    await checkProfile(s.quotaRecovery.backupProfile);
     const { privateKey } = generateKeyPairSync("ec", { namedCurve: "secp256k1" });
     const jwk = privateKey.export({ format: "jwk" });
     const secret = Buffer.from(jwk.d, "base64url").toString("hex").padStart(64, "0");
@@ -1049,6 +1063,7 @@ const methods = {
     };
     assertSandboxRestrictions(next);
     await checkProfile(next.profile);
+    await checkProfile(next.quotaRecovery?.backupProfile);
     if (typeof settings?.instructions === "string") {
       checkInstructions(settings.instructions);
       await writePrivate(path.join(dir(pubkey), "instructions.md"), settings.instructions);
@@ -1140,13 +1155,14 @@ const methods = {
       harness: normalizeHarness(m.harness, "acp"),
       respondTo: normalizeRespondTo(m.respondTo, "owner-only"),
       respondToAllowlist: Array.isArray(m.respondToAllowlist) ? m.respondToAllowlist : [],
+      quotaRecovery: storedQuotaRecovery(m.quotaRecovery),
       status: await active(pubkey),
     };
   },
 
   async "settings.set"(
     config,
-    { pubkey, runtime, model, profile, concurrency, runner, harness, respondTo, respondToAllowlist },
+    { pubkey, runtime, model, profile, concurrency, runner, harness, respondTo, respondToAllowlist, quotaRecovery },
     session,
   ) {
     const m = await ownedMeta(pubkey, session);
@@ -1155,12 +1171,13 @@ const methods = {
     }
     const updated = enforceGuestSettings(
       session,
-      settingsFrom({ runtime, model, profile, concurrency, runner, harness, respondTo, respondToAllowlist }, m),
+      settingsFrom({ runtime, model, profile, concurrency, runner, harness, respondTo, respondToAllowlist, quotaRecovery }, m),
     );
     const next = { ...m, ...updated };
     assertHarnessRunnable(next, m);
     assertSandboxRestrictions(next);
     await checkProfile(next.profile);
+    await checkProfile(next.quotaRecovery?.backupProfile);
     await saveMeta(pubkey, next);
     if (m.activated) {
       await writeRuntimeEnv(pubkey, next);
@@ -1301,6 +1318,7 @@ const methods = {
         runner: m.runner || "host",
         harness: normalizeHarness(m.harness, "acp"),
         respondTo: normalizeRespondTo(m.respondTo, "owner-only"),
+        quotaRecovery: { autoResume: storedQuotaRecovery(m.quotaRecovery).autoResume, backupRuntime: storedQuotaRecovery(m.quotaRecovery).backupRuntime },
         activated: m.activated,
         desktop: m.desktop === true,
         desktopRunning: dst ? dst.running === true : false,
@@ -1310,6 +1328,22 @@ const methods = {
       });
     }
     return { agents };
+  },
+
+  // Quota recovery (native harness): holds, armed auto-resumes and failovers;
+  // cancel armed resumes; "Try primary now" releases a hold. Any owner of the
+  // agent (admin or its guest); the live runner answers, else its state file.
+  async "recovery.status"(config, { pubkey }, session) {
+    const m = await ownedMeta(pubkey, session);
+    return recoveryRpc(pubkey, m).status({ harness: normalizeHarness(m.harness, "acp"), settings: m.quotaRecovery });
+  },
+  async "recovery.cancel"(config, { pubkey, channelId, threadRootId, all }, session) {
+    const m = await ownedMeta(pubkey, session);
+    return recoveryRpc(pubkey, m).cancel({ channelId, threadRootId, all: all === true });
+  },
+  async "recovery.releaseHold"(config, { pubkey, holdKey, runtime, all }, session) {
+    const m = await ownedMeta(pubkey, session);
+    return recoveryRpc(pubkey, m).releaseHold({ holdKey, runtime, all: all === true });
   },
 
   // Buzz's Stop: cancel the turn running in one conversation (channel, and the
