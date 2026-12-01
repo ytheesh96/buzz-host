@@ -99,6 +99,7 @@ export async function runHarness(argv, host, io) {
       name: a.name,
       runtime: a.runtime,
       harness: a.harness || defaultHarness(a.runtime),
+      rolledBack: a.rolledBack === true,
       activated: a.activated,
     }));
     if (opts.json) {
@@ -112,7 +113,9 @@ export async function runHarness(argv, host, io) {
     const nameW = Math.max(5, ...agents.map((a) => a.name.length));
     const rtW = Math.max(7, ...agents.map((a) => a.runtime.length));
     for (const a of agents) {
-      const note = isLegacyRollback(a.runtime, a.harness) ? "  (rolled back; acp for this runtime goes away next release)" : "";
+      // On acp with no rollback record: pinned by the migration opt-out, never migrated.
+      const note = !isLegacyRollback(a.runtime, a.harness) ? ""
+        : `  (${a.rolledBack ? "rolled back" : "pinned to acp, not migrated"}; acp for this runtime goes away next release)`;
       io.out(`${a.name.padEnd(nameW)}  ${a.runtime.padEnd(rtW)}  ${a.harness.padEnd(6)}  ${a.pubkey.slice(0, 12)}${note}`);
     }
     return 0;

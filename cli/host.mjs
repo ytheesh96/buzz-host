@@ -131,6 +131,8 @@ export function createHost(deps = {}) {
             runtime: typeof meta.runtime === "string" ? meta.runtime : "",
             runner: typeof meta.runner === "string" ? meta.runner : "host",
             harness: meta.harness === "native" || meta.harness === "acp" ? meta.harness : defaultHarness(meta.runtime),
+            // Rolled back from native (vs. only pinned to acp by the migration opt-out).
+            rolledBack: Boolean(meta.harnessMigration?.rolledBackAt),
             activated: meta.activated === true,
           });
         } catch {}
