@@ -63,3 +63,41 @@ bytes, skipping `/runtime` noise. If the new runtime cannot open a session
 (for example, it isn't signed in), the move is rolled back, the chat is
 told, and the turn runs on the previous runtime. Worker chats
 (`noOrchestrate`) refuse moves.
+
+## Quota recovery (opt-in)
+
+Two per-agent settings in Self-hosted Agents → Settings (meta.json
+`quotaRecovery`, passed to the runner as `BUZZ_HOST_QUOTA_*`). Both are off
+by default, and both apply only under the native harness.
+
+- **Auto-resume after quota reset.** When a turn hits a usage limit that
+  names its reset time, the runner arms a resume at the reset plus 30 s.
+  When it fires, the runner replays the unanswered message, or sends a
+  continuation prompt if the turn had already run tools or posted something.
+  When several chats wait on the same quota, one probes first. If the
+  provider refuses again at the boundary, the runner retries after 1, 3, 5
+  and 10 minutes, then stops and says so. A limit with no reset time is
+  never retried blindly.
+- **Backup runtime.** While the primary is held, turns run on the backup
+  runtime (its own model and Hermes profile) with a short
+  `<conversation-history>` note. After the reset the next turn switches back
+  and posts one notice. If the backup is limited too, the runner arms one
+  auto-resume for the earlier of the two resets.
+
+Holds are per quota meter: Claude's account vs. its per-model weekly
+windows, Antigravity's quota families (Gemini, argon, carbon, and the shared
+Claude/GPT allowance), and Hermes per profile and provider. Claude overage
+is not treated as a limit.
+
+The owner always wins. Any message to the chat, `/stop`, `/new`, Stop in
+Buzz, or a control-socket `cancel` cancels the chat's armed resume. `/model`,
+`/effort`, `/runtime`, `/profile` and a composer pick also end a failover.
+Worker chats (`noOrchestrate`) and heartbeat wakes are never failed over or
+resumed.
+
+State lives in `<agentDir>/recovery-state.json` (0600), never in
+`chat-settings.json`. On restart, a resume due while the runner was down
+fires 5 s after start. Resumes more than 24 h overdue are dropped, as is
+anything for a feature that was turned off. Control ops:
+`recovery_status`, `recovery_cancel` and `recovery_release_hold` (the
+Settings card's "Cancel auto-resume" and "Try primary now").

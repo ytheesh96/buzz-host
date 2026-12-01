@@ -24,6 +24,16 @@ import {
   useProfiles,
   useServerInfo,
 } from "./ui.js";
+import {
+  OwnQuotaRecoveryRows,
+  QuotaRecoveryRows,
+  RecoveryStatusCard,
+  normalizeRecoveryDraft,
+  plainUi,
+  recoveryActions,
+  recoveryChanged,
+  useRecoveryStatus,
+} from "./recovery.js";
 
 export function createType({
   React,
@@ -476,6 +486,8 @@ export function createType({
             respondTo: s.respondTo || "owner-only",
             respondToAllowlist: parseAllowlistText(s.respondToAllowlist),
             allowlistText: formatAllowlistText(s.respondToAllowlist),
+            harness: s.harness || "acp",
+            quotaRecovery: normalizeRecoveryDraft(s.quotaRecovery, s.runtime),
             instructions: i.instructions,
             status: s.status,
           }),
@@ -496,8 +508,21 @@ export function createType({
     const [error, setError] = React.useState("");
     const [notice, setNotice] = React.useState("");
     const [logs, setLogs] = React.useState();
+    const recovery = useRecoveryStatus(React, client, pubkey, true);
+    const [recoveryBusy, setRecoveryBusy] = React.useState("");
+    const [recoveryError, setRecoveryError] = React.useState("");
     React.useEffect(() => setDraft(loaded), [loaded]);
     const runtimeSide = settingsSection === "runtime";
+    const recoveryCard = (compact) =>
+      h(RecoveryStatusCard, {
+        React,
+        ui,
+        status: recovery.status,
+        error: recoveryError || recovery.error,
+        busy: recoveryBusy,
+        compact,
+        ...recoveryActions({ client, pubkey, recovery, setBusy: setRecoveryBusy, setError: setRecoveryError }),
+      });
     const act = async (label, task) => {
       setBusy(label);
       setError("");
@@ -582,6 +607,7 @@ export function createType({
             ),
           }),
         ),
+        recoveryCard(false),
         logs !== undefined &&
           h(
             "pre",
@@ -612,9 +638,16 @@ export function createType({
       (draft.concurrency ?? DEFAULT_CONCURRENCY) !== loaded.concurrency ||
       (draft.runner || "host") !== (loaded.runner || "host") ||
       (draft.respondTo || "owner-only") !== (loaded.respondTo || "owner-only") ||
-      draftAllowlist.join(",") !== loadedAllowlist.join(",");
+      draftAllowlist.join(",") !== loadedAllowlist.join(",") ||
+      recoveryChanged(draft.quotaRecovery, loaded.quotaRecovery);
     const instructionsChanged = draft.instructions !== loaded.instructions;
     const dirty = runtimeChanged || instructionsChanged;
+    const savedRecovery = (() => {
+      const qr = normalizeRecoveryDraft(draft.quotaRecovery, draft.runtime);
+      return { ...qr, backupModel: qr.backupModel.trim(), backupProfile: (draft.runner || "host") === "host" ? qr.backupProfile : "" };
+    })();
+    // A primary runtime change drops a backup that is now the primary.
+    const withRecovery = (next) => ({ ...next, quotaRecovery: normalizeRecoveryDraft(next.quotaRecovery, next.runtime) });
     const save = () =>
       act("save", async () => {
         if (instructionsChanged)
@@ -631,6 +664,7 @@ export function createType({
               runner: draft.runner || "host",
               respondTo: draft.respondTo || "owner-only",
               respondToAllowlist: draftAllowlist,
+              quotaRecovery: savedRecovery,
             })
           ).status;
           invalidateCatalog(pubkey);
@@ -640,8 +674,10 @@ export function createType({
           model: draft.model.trim(),
           respondToAllowlist: draftAllowlist,
           allowlistText: formatAllowlistText(draftAllowlist),
+          quotaRecovery: savedRecovery,
           status,
         });
+        recovery.refresh();
         setNotice("Saved. The agent restarted with the new settings.");
       });
     return h(
@@ -655,11 +691,26 @@ export function createType({
         },
       },
       messages,
+      recoveryCard(true),
       h(
         ui.SettingsGroup,
         null,
         settingsHost?.typeControl?.(dirty),
-        h(RuntimeRows, { ui, draft, disabled: !!busy, onChange: setDraft, serverInfo }),
+        h(RuntimeRows, { ui, draft, disabled: !!busy, onChange: (next) => setDraft(withRecovery(next)), serverInfo }),
+      ),
+      h(
+        ui.SettingsGroup,
+        null,
+        h(QuotaRecoveryRows, {
+          React,
+          ui,
+          client,
+          draft,
+          disabled: !!busy,
+          serverInfo,
+          harness: loaded.harness,
+          onChange: (quotaRecovery) => setDraft({ ...draft, quotaRecovery }),
+        }),
       ),
       h(AllowlistField, { draft, disabled: !!busy, onChange: setDraft }),
       h(ui.AgentInstructions, {
@@ -670,6 +721,21 @@ export function createType({
       }),
       h(ui.AgentSaveButton, { form, saving: busy === "save", dirty, disabled: !dirty || !!busy }),
     );
+  }
+
+  /** Quota recovery status on this plugin's own controls (a Buzz without agentUi). */
+  function OwnRecoveryCard({ pubkey }) {
+    const recovery = useRecoveryStatus(React, client, pubkey, true);
+    const [busy, setBusy] = React.useState("");
+    const [error, setError] = React.useState("");
+    return h(RecoveryStatusCard, {
+      React,
+      ui: plainUi(React, uiKit),
+      status: recovery.status,
+      error: error || recovery.error,
+      busy,
+      ...recoveryActions({ client, pubkey, recovery, setBusy, setError }),
+    });
   }
 
   /** This plugin's own settings form, for a Buzz without agentUi. */
@@ -704,6 +770,8 @@ export function createType({
             respondTo: s.respondTo || "owner-only",
             respondToAllowlist: parseAllowlistText(s.respondToAllowlist),
             allowlistText: formatAllowlistText(s.respondToAllowlist),
+            harness: s.harness || "acp",
+            quotaRecovery: normalizeRecoveryDraft(s.quotaRecovery, s.runtime),
             instructions: i.instructions,
             status: s.status,
           };
@@ -743,9 +811,16 @@ export function createType({
       (draft.concurrency ?? DEFAULT_CONCURRENCY) !== loaded.concurrency ||
       (draft.runner || "host") !== (loaded.runner || "host") ||
       (draft.respondTo || "owner-only") !== (loaded.respondTo || "owner-only") ||
-      draftAllowlist.join(",") !== loadedAllowlist.join(",");
+      draftAllowlist.join(",") !== loadedAllowlist.join(",") ||
+      recoveryChanged(draft.quotaRecovery, loaded.quotaRecovery);
     const instructionsChanged = draft.instructions !== loaded.instructions;
     const dirty = runtimeChanged || instructionsChanged;
+    const savedRecovery = (() => {
+      const qr = normalizeRecoveryDraft(draft.quotaRecovery, draft.runtime);
+      return { ...qr, backupModel: qr.backupModel.trim(), backupProfile: (draft.runner || "host") === "host" ? qr.backupProfile : "" };
+    })();
+    // A primary runtime change drops a backup that is now the primary.
+    const withRecovery = (next) => ({ ...next, quotaRecovery: normalizeRecoveryDraft(next.quotaRecovery, next.runtime) });
     const save = () =>
       act("save", async () => {
         if (instructionsChanged)
@@ -766,6 +841,7 @@ export function createType({
               runner: draft.runner || "host",
               respondTo: draft.respondTo || "owner-only",
               respondToAllowlist: draftAllowlist,
+              quotaRecovery: savedRecovery,
             })
           ).status;
           invalidateCatalog(pubkey);
@@ -775,6 +851,7 @@ export function createType({
           model: draft.model.trim(),
           respondToAllowlist: draftAllowlist,
           allowlistText: formatAllowlistText(draftAllowlist),
+          quotaRecovery: savedRecovery,
           status,
         };
         setLoaded(value);
@@ -801,7 +878,7 @@ export function createType({
           value: draft.runtime,
           disabled: !!busy,
           options: runtimeOptionsFor(serverInfo),
-          onChange: (runtime) => setDraft({ ...draft, runtime, model: "", profile: "" }),
+          onChange: (runtime) => setDraft(withRecovery({ ...draft, runtime, model: "", profile: "" })),
         }),
       ),
       !isGuest &&
@@ -857,6 +934,17 @@ export function createType({
         }),
       ),
       h(AllowlistField, { draft, disabled: !!busy, onChange: setDraft }),
+      h(OwnQuotaRecoveryRows, {
+        React,
+        uiKit,
+        client,
+        draft,
+        disabled: !!busy,
+        serverInfo,
+        harness: loaded.harness,
+        onChange: (quotaRecovery) => setDraft({ ...draft, quotaRecovery }),
+      }),
+      h(OwnRecoveryCard, { pubkey }),
       h(
         Row,
         {

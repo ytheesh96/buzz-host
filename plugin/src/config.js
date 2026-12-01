@@ -29,6 +29,21 @@ export const CONCURRENCY_OPTIONS = CONCURRENCY_VALUES.map((n) => ({
   value: String(n),
   label: n === 1 ? "1 (sequential)" : n === DEFAULT_CONCURRENCY ? `${n} (default)` : `${n} parallel`,
 }));
+export const EMPTY_RECOVERY = { autoResume: false, backupRuntime: "", backupModel: "", backupProfile: "" };
+
+/** A draft's quota-recovery settings: off by default; a backup equal to the primary is cleared. */
+export function normalizeRecoveryDraft(raw, primaryRuntime = "") {
+  const value = raw && typeof raw === "object" ? raw : {};
+  let backupRuntime = typeof value.backupRuntime === "string" ? value.backupRuntime : "";
+  if (backupRuntime && backupRuntime === primaryRuntime) backupRuntime = "";
+  return {
+    autoResume: value.autoResume === true,
+    backupRuntime,
+    backupModel: backupRuntime && typeof value.backupModel === "string" ? value.backupModel : "",
+    backupProfile: backupRuntime === "hermes" && typeof value.backupProfile === "string" ? value.backupProfile : "",
+  };
+}
+
 export const EMPTY = {
   runtime: "claude",
   model: "",
@@ -38,6 +53,8 @@ export const EMPTY = {
   runner: "host",
   respondTo: "owner-only",
   respondToAllowlist: [],
+  // Quota recovery (native harness): opt-in auto-resume and an optional backup runtime.
+  quotaRecovery: EMPTY_RECOVERY,
 };
 export const PROFILE_HINT = "Which Hermes home runs this agent: its config, memory, skills and provider.";
 
@@ -135,6 +152,11 @@ export function applyGuestConstraints(draft, serverInfo) {
   }
   const currentConc = Number(next.concurrency) || maxConcurrency;
   next.concurrency = Math.min(currentConc, maxConcurrency);
+  if (next.quotaRecovery) {
+    // A guest's backup must be one of the token's runtimes; never a host Hermes profile.
+    const qr = normalizeRecoveryDraft(next.quotaRecovery, next.runtime);
+    next.quotaRecovery = allowedRuntimes.includes(qr.backupRuntime) ? { ...qr, backupProfile: "" } : { ...qr, backupRuntime: "", backupModel: "", backupProfile: "" };
+  }
   return next;
 }
 
@@ -143,6 +165,7 @@ export const asConfig = (value) => {
   merged.runner = merged.runner || (merged.respondTo && merged.respondTo !== "owner-only" ? "docker" : "host");
   merged.respondTo = merged.respondTo || "owner-only";
   merged.respondToAllowlist = parseAllowlistText(merged.respondToAllowlist);
+  merged.quotaRecovery = normalizeRecoveryDraft(merged.quotaRecovery, merged.runtime);
   return merged;
 };
 
