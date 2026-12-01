@@ -6,7 +6,7 @@ import { EMPTY_RECOVERY, RUNTIMES, normalizeRecoveryDraft } from "./config.js";
 import { modelChoices, ModelField, ProfileField, profileOptions, useModels, useProfiles } from "./ui.js";
 
 export { EMPTY_RECOVERY, normalizeRecoveryDraft };
-/** Runtimes the native runner drives (a backup must be one of these under the native harness). */
+/** Runtimes the native runner drives: a backup must be one of these (whatever the harness). */
 export const NATIVE_RUNTIMES = Object.freeze(["claude", "hermes", "antigravity"]);
 const POLL_MS = 15_000;
 const runtimeTitle = (id) => RUNTIMES.find((r) => r.id === id)?.title ?? id;
@@ -17,12 +17,12 @@ export function recoveryChanged(a, b) {
   return x.autoResume !== y.autoResume || x.backupRuntime !== y.backupRuntime || x.backupModel.trim() !== y.backupModel.trim() || x.backupProfile !== y.backupProfile;
 }
 
-/** Backup choices: "None" plus the allowed runtimes other than the primary (native ones under the native harness). */
-export function backupOptions({ primary, harness = "acp", serverInfo } = {}) {
+/** Backup choices: "None" plus the allowed native runtimes other than the primary. */
+export function backupOptions({ primary, serverInfo } = {}) {
   const allowed = serverInfo?.role === "guest" && Array.isArray(serverInfo.limits?.allowedRuntimes) && serverInfo.limits.allowedRuntimes.length
     ? new Set(serverInfo.limits.allowedRuntimes)
     : null;
-  const runtimes = RUNTIMES.filter((r) => r.id !== primary && (!allowed || allowed.has(r.id)) && (harness !== "native" || NATIVE_RUNTIMES.includes(r.id)));
+  const runtimes = RUNTIMES.filter((r) => r.id !== primary && (!allowed || allowed.has(r.id)) && NATIVE_RUNTIMES.includes(r.id));
   return [{ value: "", label: "None (wait for reset)" }, ...runtimes.map((r) => ({ value: r.id, label: r.title }))];
 }
 
@@ -179,7 +179,7 @@ export function QuotaRecoveryRows({ React, ui, client, draft, onChange, disabled
       value: value.backupRuntime,
       disabled,
       description: BACKUP_SUBTITLE,
-      groups: one(backupOptions({ primary: draft.runtime, harness, serverInfo })),
+      groups: one(backupOptions({ primary: draft.runtime, serverInfo })),
       onValueChange: (backupRuntime) => set({ backupRuntime, backupModel: "", backupProfile: "" }),
     }),
     hermesBackup &&
@@ -262,7 +262,7 @@ export function OwnQuotaRecoveryRows({ React, uiKit, client, draft, onChange, di
     h(
       Row,
       { label: "Backup runtime on quota hold", hint: BACKUP_SUBTITLE },
-      h(Select, { value: value.backupRuntime, disabled, options: backupOptions({ primary: draft.runtime, harness, serverInfo }), onChange: (backupRuntime) => set({ backupRuntime, backupModel: "", backupProfile: "" }) }),
+      h(Select, { value: value.backupRuntime, disabled, options: backupOptions({ primary: draft.runtime, serverInfo }), onChange: (backupRuntime) => set({ backupRuntime, backupModel: "", backupProfile: "" }) }),
     ),
     hermesBackup &&
       h(Row, { label: "Backup Hermes profile" }, h(ProfileField, { React, client, value: value.backupProfile, disabled, onChange: (backupProfile) => set({ backupProfile, backupModel: "" }) })),
