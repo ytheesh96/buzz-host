@@ -208,7 +208,7 @@ test("rendered: status card shows the hold and runs Try primary now / Cancel aut
   assert.match(r.text(), /Try primary now/);
 });
 
-test("rendered: Settings tab (agentUi) shows the hold banner, the Quota recovery rows, the status card, and saves quotaRecovery", { skip: !hasReact && "no buzz-app react/jsdom" }, async (t) => {
+test("rendered: Identity (agentUi) keeps Harness/Model/Instructions + hold banner; Settings owns access, sessions and quota recovery, each saving only its own fields", { skip: !hasReact && "no buzz-app react/jsdom" }, async (t) => {
   const { createType } = await import("./src/type.js");
   const r = await renderer(t);
   const h = r.React.createElement;
@@ -240,19 +240,38 @@ test("rendered: Settings tab (agentUi) shows the hold banner, the Quota recovery
   };
   const ctx = { reflect: { get: (key) => (key === "agentUi" ? agentUi : undefined) }, agents: { register() {} } };
   const { SettingsTab } = createType({ React: r.React, client, ctx, uiKit: uiKitOf(r.React), invalidateCatalog() {}, ActivityTab: () => null, hostedModels: {}, hostedSessions: {} });
+  const submit = async () => {
+    const form = r.container.querySelector("form");
+    await r.React.act(async () => form.dispatchEvent(new window.Event("submit", { bubbles: true, cancelable: true })));
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  };
+  // Identity: who the agent is, plus the hold banner while a hold is active.
   await r.render(h(SettingsTab, { agent: { pubkey: "d".repeat(64), name: "Po" } }));
   assert.match(r.text(), /On hold · resets/, "the Identity banner while a hold is active");
-  assert.match(r.text(), /Auto-resume after quota reset/);
-  assert.match(r.text(), /Backup runtime on quota hold/);
-  await r.click("Auto-resume after quota reset");
-  await r.select("Backup runtime on quota hold", "hermes");
-  const form = r.container.querySelector("form");
-  await r.React.act(async () => form.dispatchEvent(new window.Event("submit", { bubbles: true, cancelable: true })));
-  await new Promise((resolve) => setTimeout(resolve, 10));
-  assert.deepEqual(saved?.quotaRecovery, { autoResume: true, backupRuntime: "hermes", backupModel: "", backupProfile: "" });
-  assert.equal(saved.runtime, "claude");
+  assert.match(r.text(), /Harness/);
+  assert.match(r.text(), /Model: default/);
+  for (const moved of [/Auto-resume after quota reset/, /Backup runtime on quota hold/, /Parallel conversations/, /Who can talk to this agent/, /Sandbox runner/])
+    assert.doesNotMatch(r.text(), moved, `${moved} moved to the Settings tab`);
+  await r.select("Harness", "hermes");
+  await submit();
+  assert.deepEqual(saved, { pubkey: "d".repeat(64), runtime: "hermes", model: "", profile: "" }, "Identity saves only harness/model/profile");
 
-  await r.render(h(SettingsTab, { agent: { pubkey: "d".repeat(64), name: "Po" }, settingsSection: "runtime" }));
+  // Settings: access, sessions, the full recovery card and its rows.
+  saved = undefined;
+  await r.render(h(SettingsTab, { key: "runtime", agent: { pubkey: "d".repeat(64), name: "Po" }, settingsSection: "runtime" }));
   assert.match(r.text(), /Quota recovery/);
   assert.match(r.text(), /Try primary now/);
+  assert.match(r.text(), /Parallel conversations/);
+  assert.match(r.text(), /Who can talk to this agent/);
+  assert.match(r.text(), /Sandbox runner/);
+  assert.doesNotMatch(r.text(), /Isolation & access/, "no read-only duplicate of the editable rows");
+  assert.equal(r.container.querySelector('select[aria-label="Harness"]'), null, "Harness stays on Identity");
+  await r.click("Auto-resume after quota reset");
+  await r.select("Backup runtime on quota hold", "hermes");
+  await r.select("Parallel conversations", "2");
+  await submit();
+  assert.deepEqual(saved?.quotaRecovery, { autoResume: true, backupRuntime: "hermes", backupModel: "", backupProfile: "" });
+  assert.equal(saved.concurrency, 2);
+  assert.equal(saved.respondTo, "owner-only");
+  for (const key of ["runtime", "model", "profile"]) assert.equal(key in saved, false, `Settings never sends ${key}`);
 });
