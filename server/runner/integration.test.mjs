@@ -474,6 +474,15 @@ test("host plumbing: buzz-host harness migrate / rollback move agents, rewrite r
   assert.equal((await meta(AGENT_PK)).harness, "acp");
   assert.ok((await meta(AGENT_PK)).harnessMigration.rolledBackAt);
   assert.ok(!(await env(AGENT_PK)).includes("BUZZ_HOST_HARNESS="));
+  // The text list tells a rollback from an agent only pinned to acp by the migration opt-out.
+  const pinnedPk = "c".repeat(64);
+  await add(pinnedPk, { name: "Pinny", runtime: "hermes", harness: "acp", activated: false });
+  io.lines.length = 0;
+  assert.equal(await runHarness(["list"], host, io), 0);
+  assert.match(io.lines.find((l) => l.startsWith("Claudia")), /\(rolled back; /);
+  assert.match(io.lines.find((l) => l.startsWith("Pinny")), /\(pinned to acp, not migrated; /);
+  assert.doesNotMatch(io.lines.find((l) => l.startsWith("Cody")), /\(/, "Codex on acp is just its default");
+  await fs.rm(path.join(agents, pinnedPk), { recursive: true, force: true });
   io.lines.length = 0;
   assert.equal(await runHarness(["migrate", "--json"], host, io), 0);
   assert.deepEqual(JSON.parse(io.lines.join("\n")).migrated, [], "a rolled-back agent stays on acp");
