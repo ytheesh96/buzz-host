@@ -91,7 +91,7 @@ export const ORCHESTRATOR_TOOLS = [
   ),
   tool(
     "orch_delegate",
-    "Delegate work to a real Solo-chat worker on another runtime (claude, codex, hermes, antigravity). Runs on yourself by default, on any other local Omarchy agent named by `agent`, or on a paired remote machine named by `host` (name, machineId, or linkId from orch_capabilities.hosts). The worker sees no parent chat history: `prompt` must be a self-contained brief, and `context` (optional) carries background such as decisions, constraints, or findings so far. The worker chat links back to the owner's message here. Returns workerChannelId and a buzz://message link you can share in chat, then call orch_wait for the answer.",
+    "Delegate work to a real Solo-chat worker on another runtime (claude, codex, hermes, antigravity). Runs on yourself by default, on any other local Omarchy agent named by `agent`, or on a paired remote machine named by `host` (name, machineId, or linkId from orch_capabilities.hosts). The worker sees no parent chat history: `prompt` must be a self-contained brief, and `context` (optional) carries background such as decisions, constraints, or findings so far. The worker chat links back to the owner's message here. Returns workerChannelId and a buzz://message link you can share in chat, then call orch_wait for the answer. The worker is already started: don't post in or @mention it in its Solo chat yourself (that runs a duplicate turn); use orch_steer for follow-ups.",
     {
       runtime: str,
       prompt: str,
@@ -1240,11 +1240,11 @@ export function createOrchestrator({
       const header = isFollowUp
         ? `<delegated-worker-followup channel="${channelId}" runtime="${task.runtime}">\n` +
           `Follow-up instruction for your active delegated worker task in Solo chat #${channelId}.\n` +
-          `Complete the follow-up and post your reply directly in channel ${channelId} (use \`buzz messages send --channel ${channelId} --content -\` or a plain final answer). Do not delegate further tasks.\n` +
+          `Complete the follow-up and post your reply directly in channel ${channelId} (use \`buzz messages send --channel ${channelId} --content -\` or a plain final answer). Do not delegate further tasks. Do not @mention anyone (not even the agent that delegated this) — the orchestrator returns your reply to it, and a mention only wakes it for nothing.\n` +
           `</delegated-worker-followup>`
         : `<delegated-worker-task channel="${channelId}" runtime="${task.runtime}">\n` +
           `You are running as a Solo-chat worker for "${task.label}" in channel #${channelId} (workspace: ${task.workspace}).\n` +
-          `Complete the task below and post your final answer directly in channel ${channelId} (use \`buzz messages send --channel ${channelId} --content -\` or a plain final answer). Do not delegate further tasks.\n` +
+          `Complete the task below and post your final answer directly in channel ${channelId} (use \`buzz messages send --channel ${channelId} --content -\` or a plain final answer). Do not delegate further tasks. Do not @mention anyone (not even the agent that delegated this) — the orchestrator returns your reply to it, and a mention only wakes it for nothing.\n` +
           `The brief below is self-contained. The "Delegated from" link is for the owner; do not read the parent chat unless the brief is missing something essential.\n` +
           `</delegated-worker-task>`;
       return `${header}\n\n${promptText}`;

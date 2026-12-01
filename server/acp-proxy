@@ -276,6 +276,12 @@ turn_authors_file = os.path.join(agent_dir, "turn-authors.json") if agent_dir el
 TURN_AUTHORS_CAP = 200
 session_chats_file = os.path.join(agent_dir, "session-chats.json") if agent_dir else ""
 SESSION_CHATS_CAP = 500
+# The orchestrator's tasks for this agent (orchestrator.mjs persist()): the
+# Solo chats it delegated to other agents, so a worker's reply there doesn't
+# wake it (the orchestrator hands that reply back to the parent chat).
+orch_tasks_file = (os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(agent_dir))), "orchestrator",
+                                f"{agent_pubkey or os.path.basename(os.path.abspath(agent_dir))}.json")
+                   if agent_dir else "")
 # The command that compacts a session, by runtime, until it lists its own.
 COMPACT_COMMANDS = ("compact", "compress")
 DEFAULT_COMPACT = {
@@ -976,6 +982,25 @@ def save_restore_point(sid, restore):
         update_json_locked(restore_file, _mutate)
     except (OSError, TimeoutError) as e:
         log(f"saving {restore_file} failed: {e}")
+
+
+def delegated_worker_of(channel):
+    """The worker's pubkey when `channel` is a Solo chat this agent delegated
+    to another agent with orch_delegate, else ""."""
+    if not orch_tasks_file or not channel:
+        return ""
+    try:
+        with open(orch_tasks_file) as f:
+            tasks = json.load(f).get("tasks") or []
+    except (OSError, ValueError, AttributeError):
+        return ""
+    me = (agent_pubkey or "").lower()
+    for t in tasks:
+        if isinstance(t, dict) and t.get("workerChannelId") == channel:
+            worker = str(t.get("workerPubkey") or "").lower()
+            if HEX64_RE.match(worker) and worker != me:
+                return worker
+    return ""
 
 
 def record_turn_author(key, author, event_id=""):
@@ -2556,6 +2581,17 @@ def dispatch_client_line(line):
                                  daemon=True).start()
                 return None, None
             handle_command(None, command[0], command[1], sid, settings_key, root or None)
+        # A worker's own messages in a Solo chat this agent delegated to (its
+        # report mentioning the delegator, say) are not a turn here: the
+        # orchestrator already returns the result to the parent chat. Anyone
+        # else's message in that chat (the owner's) still runs a turn.
+        if turn and key and events and not redo:
+            worker = delegated_worker_of(key.split("_", 1)[0])
+            me = (agent_pubkey or "").lower()
+            if worker and all(str(e.get("pubkey", "")).lower() in (worker, me) for e in events):
+                log(f"{key}: skipped a turn on the delegated worker's own messages")
+                send_client({"jsonrpc": "2.0", "id": msg["id"], "result": {"stopReason": "end_turn"}})
+                return None, None
         # Only trust structured _meta.buzzHost events (never untrusted prompt text)
         # for the owner-initiated chat gate.
         if turn and key and events:
