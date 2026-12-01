@@ -1,11 +1,11 @@
 // Native runtime drivers that exist in this build. Until a runtime has an
 // entry here a live agent must not be switched to the native harness, or it
-// would start and fail every turn. PR 3b adds Claude (`drivers/claude/`);
-// Hermes and Antigravity stay on the "acp" harness until PR 3c. The default
-// harness is still "acp": nothing switches unless the owner runs
-// `buzz-host harness set <agent> native`. Tests opt into the mock driver
-// explicitly with BUZZ_RUNNER_DRIVER=mock.
-export const NATIVE_DRIVER_RUNTIMES = Object.freeze(new Set(["claude"]));
+// would start and fail every turn. PR 3b added Claude (`drivers/claude/`);
+// PR 3c adds Hermes (incl. profiles) and Antigravity (`drivers/acp/`). Codex,
+// Pi and Goose are deferred. The default harness is still "acp": nothing
+// switches unless the owner runs `buzz-host harness set <agent> native`.
+// Tests opt into the mock driver explicitly with BUZZ_RUNNER_DRIVER=mock.
+export const NATIVE_DRIVER_RUNTIMES = Object.freeze(new Set(["claude", "hermes", "antigravity"]));
 
 /** "mock" when the explicit mock-driver opt-in is set, else "". */
 export function nativeDriverMode(env = process.env) {
