@@ -462,7 +462,12 @@ export class AcpSession {
     this.turn?.settle?.({ rpcError: error });
   }
 
-  /** The compact command: advertised `compact`/`compress`, else the runtime default; null when it advertises neither. */
+  /**
+   * The compact command: advertised `compact`/`compress`, else the runtime default; null when it advertises neither.
+   * No default once a list arrives: hermes-acp always lists `compress` and agy `acp` (1.5.20) lists `compact`, so a
+   * list without either means this build dropped it, and both pass an unknown `/word` to the model as a plain prompt
+   * (a full turn whose hidden output would read as a successful compaction).
+   */
   compactCommand(fallback = "") {
     if (Array.isArray(this.availableCommands) && this.availableCommands.length) {
       return COMPACT_COMMANDS.find((name) => this.availableCommands.includes(name)) ?? null;

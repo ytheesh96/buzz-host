@@ -283,6 +283,7 @@ test("ACP driver: compaction uses /compress for Hermes, the advertised command w
   assert.ok(await until(() => Array.isArray(h2.availableCommands)), "available_commands_update tracked");
   assert.deepEqual(await hermes2.compact(h2), { compacted: true, stopReason: "end_turn", command: "compact" });
 
+  // A list without compact/compress: no default, since an unadvertised `/compact` would run as a model prompt.
   const neither = fakeEnv(path.join(dir, "c"), { script: { commands: ["steer"] } });
   const agy = driverFor(t, "antigravity", neither.env);
   const a = await agy.open({ cwd: dir });
