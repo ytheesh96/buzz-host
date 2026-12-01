@@ -7,7 +7,7 @@
 //   npm pack @novnc/novnc@1.7.0 && tar xzf novnc-novnc-1.7.0.tgz && mv package ~/Work/novnc
 //   node plugin/build-novnc.mjs [path-to-novnc] [path-to-buzz-app]   defaults ~/Work/novnc, ~/Work/buzz-app
 //
-// Uses buzz-app's Rolldown, as build-markdown.mjs does.
+// Uses buzz-app's Rolldown, as plugin/build.mjs does.
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";

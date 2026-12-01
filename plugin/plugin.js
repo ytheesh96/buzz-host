@@ -73,6 +73,13 @@ const EMPTY = {
 	respondToAllowlist: []
 };
 const PROFILE_HINT = "Which Hermes home runs this agent: its config, memory, skills and provider.";
+const AGENT_TYPE_ID = "omarchy";
+const CORE_PLUGIN_ID = "local.buzz-host";
+/** Matches self-hosted agents created via Self-hosted Agents (omarchy / local.buzz-host/omarchy). */
+function isSelfHostedAgent(agent) {
+	const type = agent?.type;
+	return type === "omarchy" || type === `${"local.buzz-host"}/${"omarchy"}` || typeof type === "string" && type.endsWith(`/${"omarchy"}`);
+}
 function parseAllowlistText(value) {
 	const items = Array.isArray(value) ? value : String(value ?? "").split(/[\s,]+/);
 	const seen = /* @__PURE__ */ new Set();
@@ -1658,6 +1665,204 @@ function createActivity({ React, ctx, uiKit, relay = ctx.reflect?.get?.("relay")
 }
 
 //#endregion
+//#region plugin/src/attention.js
+const relative = (at) => {
+	if (!at) return "";
+	const secs = Math.round(Date.now() / 1e3 - at);
+	if (secs < 60) return "just now";
+	if (secs < 3600) return `${Math.floor(secs / 60)}m ago`;
+	if (secs < 86400) return `${Math.floor(secs / 3600)}h ago`;
+	return (/* @__PURE__ */ new Date(at * 1e3)).toLocaleDateString([], {
+		month: "short",
+		day: "numeric"
+	});
+};
+const WAKE_OUTCOME = {
+	ok: "done",
+	error: "failed",
+	cancelled: "stopped",
+	timeout: "timed out",
+	lost: "lost",
+	dropped: "dropped (busy)"
+};
+/** Buzz's Attention tab factory, when this Buzz offers one. */
+function attentionTabFactory(ctx) {
+	try {
+		const provided = ctx.reflect?.get?.("attentionTab");
+		return provided?.version === 1 ? provided : void 0;
+	} catch {
+		return;
+	}
+}
+function createAttention({ React, client, ctx, Icon }) {
+	const h = React.createElement;
+	function AttentionTab(props) {
+		const factory = attentionTabFactory(ctx);
+		return factory ? h(NativeAttention, {
+			...props,
+			factory
+		}) : null;
+	}
+	/** buzz-host's view of one agent's Attention, as the source Buzz's tab
+	* reads: snapshot (the agent in `running`, with its attention fields),
+	* subscribe (polls while shown) and save (Buzz's AgentChange edits); and
+	* `setting`, Buzz's Attention row for it: where it runs, and its switch. */
+	function hostedAttention(pubkey) {
+		let view;
+		let agent;
+		let error = "";
+		let busy = false;
+		let snapshot = Object.freeze({
+			status: "loading",
+			classifier: "unavailable",
+			running: [],
+			agents: []
+		});
+		let state = Object.freeze({
+			view,
+			error
+		});
+		const listeners = /* @__PURE__ */ new Set();
+		let timer;
+		const emit = () => {
+			for (const listener of [...listeners]) listener();
+		};
+		const build = () => {
+			state = Object.freeze({
+				view,
+				error,
+				busy
+			});
+			if (!view || !agent) return;
+			const r = view.record;
+			const shown = Object.freeze({
+				...agent,
+				attention: r.attention,
+				skipped: r.skipped ?? {},
+				timers: r.timers ?? {},
+				...r.attentionHistory ? { attentionHistory: r.attentionHistory } : {},
+				...r.sourceRuns ? { sourceRuns: r.sourceRuns } : {}
+			});
+			snapshot = Object.freeze({
+				status: "ready",
+				classifier: "unavailable",
+				running: [shown],
+				agents: [shown]
+			});
+		};
+		const changed = () => {
+			build();
+			emit();
+		};
+		const refresh = async () => {
+			try {
+				view = await client.call("attention.view", { pubkey }, { timeoutMs: 3e4 });
+				error = "";
+			} catch (e) {
+				error = String(e.message ?? e);
+			}
+			changed();
+		};
+		const subscribe = (listener) => {
+			listeners.add(listener);
+			if (listeners.size === 1) {
+				refresh();
+				timer = setInterval(refresh, 1e4);
+			}
+			return () => {
+				listeners.delete(listener);
+				if (!listeners.size) clearInterval(timer);
+			};
+		};
+		const toggle = async () => {
+			if (busy || !view) return;
+			busy = true;
+			error = "";
+			changed();
+			try {
+				await client.call("attention.set", {
+					pubkey,
+					enabled: !view.enabled
+				}, { timeoutMs: 9e4 });
+			} catch (e) {
+				error = String(e.message ?? e);
+			}
+			busy = false;
+			await refresh();
+		};
+		const setting = (shown) => {
+			const name = shown.name || "the agent";
+			const on = view?.enabled === true;
+			const work = on && view && (view.queued > 0 || view.inFlight.length > 0) ? ` ${view.inFlight.length} running · ${view.queued} waiting.` : "";
+			return {
+				subtitle: error ? error : busy ? `Restarting ${name}…` : on ? `Let ${name} watch for updates and check in on a schedule. Runs on your server, also while this computer is off.${work}` : `Off: ${name} has no Attention tools, and its saved watches and timers wake nothing. Turning it on restarts ${name}.`,
+				trailing: h("button", {
+					type: "button",
+					role: "switch",
+					"aria-checked": on,
+					"aria-label": `Attention for ${name}`,
+					"data-buzz-ui": "",
+					className: "buzz-switch-control",
+					"data-checked": on ? "" : void 0,
+					"data-unchecked": on ? void 0 : "",
+					"data-disabled": busy ? "" : void 0,
+					disabled: busy,
+					onClick: () => void toggle()
+				}, h("span", {
+					className: "buzz-switch-thumb",
+					"data-checked": on ? "" : void 0
+				}))
+			};
+		};
+		return {
+			source: {
+				snapshot: () => snapshot,
+				subscribe,
+				async save(_key, change) {
+					view = await client.call("attention.change", {
+						pubkey,
+						change
+					}, { timeoutMs: 6e4 });
+					changed();
+				}
+			},
+			setting,
+			state: () => state,
+			subscribe,
+			setAgent(next) {
+				if (next === agent) return;
+				agent = next;
+				changed();
+			}
+		};
+	}
+	function NativeAttention({ agent, factory }) {
+		const pubkey = agent.pubkey;
+		const store = React.useMemo(() => hostedAttention(pubkey), [pubkey]);
+		const Tab = React.useMemo(() => factory.create(store.source, store.setting), [factory, store]);
+		React.useEffect(() => store.setAgent(agent), [store, agent]);
+		const { view, error } = React.useSyncExternalStore(store.subscribe, store.state, store.state);
+		const page = (children) => h("section", {
+			"data-buzz-ui": "",
+			className: "attention-page",
+			"aria-label": "Attention on your server"
+		}, h("div", { className: "attention-content" }, children));
+		return h(React.Fragment, null, !view && error && page(h("p", {
+			role: "alert",
+			className: "text-body-sm text-danger"
+		}, error)), h(Tab, { agent: { key: agent.key } }), view?.history.length > 0 && page(h("details", { className: "attention-watch-activity" }, h("summary", { className: "attention-disclosure text-body-sm text-subtle" }, h("span", { className: "attention-disclosure-icon" }, h(Icon, { name: "clock" })), "Recent wakes on your server", h("span", { className: "attention-detail-preview" }, `${view.history.length}`), h(Icon, { name: "caret" })), h("ol", { className: "attention-timeline" }, ...view.history.slice(0, 30).map((wake, i) => h("li", {
+			key: wake.id ?? i,
+			className: "attention-timeline-event"
+		}, h("div", { className: "attention-activity-row" }, h(Icon, { name: wake.type === "timer" ? "clock" : "chat" }), h("span", { className: "attention-activity-summary text-body-sm text-secondary" }, `${wake.type === "timer" ? "Timer" : wake.type === "catch-up" ? `Catch-up (${wake.count} missed)` : "Watch"} ${String(wake.slug).replace(/^watch\//, "")} · ${wake.outcome ? WAKE_OUTCOME[wake.outcome] ?? wake.outcome : "running…"}${wake.text ? ` · ${wake.text}` : ""}`), h("span", { className: "attention-activity-time text-caption text-subtle" }, relative(wake.at)))))))));
+	}
+	return {
+		AttentionTab,
+		available: () => !!attentionTabFactory(ctx),
+		hostedAttention
+	};
+}
+
+//#endregion
 //#region plugin/src/type.js
 function createType({ React, client, ctx, uiKit, invalidateCatalog, ActivityTab, hostedModels, hostedSessions }) {
 	const { h, Row, Select, Area, Note, control } = uiKit;
@@ -3216,7 +3421,7 @@ const inject = [
 function apply(ctx) {
 	const React = ctx.react;
 	const uiKit = ui(React);
-	const { Btn } = createBuzzPrimitives(React);
+	const { Btn, Icon } = createBuzzPrimitives(React);
 	const owner = createClientService(createClient());
 	const client = owner.service;
 	ctx.effect(() => () => owner.close());
@@ -3248,6 +3453,18 @@ function apply(ctx) {
 		ActivityTab,
 		hostedModels,
 		hostedSessions
+	});
+	const attention = createAttention({
+		React,
+		client,
+		ctx,
+		Icon
+	});
+	if (typeof ctx.agents.registerTab === "function") ctx.agents.registerTab({
+		id: "attention",
+		title: "Attention",
+		when: (agent) => isSelfHostedAgent(agent) && attention.available(),
+		component: attention.AttentionTab
 	});
 	ctx.settingsCards.register({
 		id: "server",

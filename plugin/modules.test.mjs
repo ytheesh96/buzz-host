@@ -34,7 +34,7 @@ import {
   validateViewportRoute,
   viewportPageTarget,
 } from "./src/desktop.js";
-import { plain, schedule, titleOf, words } from "./src/attention.js";
+import { attentionTabFactory } from "./src/attention.js";
 import {
   INVITE_STATE_KEY,
   acceptInvite,
@@ -56,8 +56,6 @@ import * as orchestratorSrc from "../plugins/orchestrator/src/index.js";
 import * as orchestratorBuilt from "../plugins/orchestrator/plugin.js";
 import * as viewportSrc from "../plugins/viewport/src/index.js";
 import * as viewportBuilt from "../plugins/viewport/plugin.js";
-import * as hiveWatchSrc from "../plugins/hive-watch/src/index.js";
-import * as hiveWatchBuilt from "../plugins/hive-watch/plugin.js";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const app = process.env.BUZZ_APP ?? path.join(os.homedir(), "Work/buzz-app");
@@ -301,13 +299,22 @@ test("desktop previewKeys picks latest turn per desktop agent for the triggering
   assert.equal(previewKeys(snap, "c1", "m2", agents), "");
 });
 
-test("attention formatting helpers format ids, headings, and schedules", () => {
-  assert.equal(titleOf("ci-watch_pr"), "Ci watch pr");
-  assert.equal(words("daily-check-a1b2c3d4-1111-2222-3333-444455556666"), "daily check");
-  assert.equal(plain("## Watch [haiku](nostr:npub1abc) **now**"), "Watch haiku now");
-  assert.equal(schedule({ interval: 3600, maxOccurrences: 3 }), "Every 1h · 3 runs");
-  assert.equal(schedule({ interval: 300 }), "Every 5m");
-  assert.equal(schedule({ interval: 45 }), "Every 45s");
+test("attentionTabFactory takes only Buzz's version-1 attentionTab provider", () => {
+  const factory = { version: 1, create: () => () => null };
+  assert.equal(attentionTabFactory({ reflect: { get: (name) => (name === "attentionTab" ? factory : undefined) } }), factory);
+  assert.equal(attentionTabFactory({ reflect: { get: () => ({ version: 2, create: () => null }) } }), undefined);
+  assert.equal(attentionTabFactory({ reflect: { get: () => undefined } }), undefined);
+  assert.equal(attentionTabFactory({}), undefined);
+  assert.equal(
+    attentionTabFactory({
+      reflect: {
+        get: () => {
+          throw new Error("no such service");
+        },
+      },
+    }),
+    undefined,
+  );
 });
 
 test("Self-hosted Agents: src and bundled plugin.js expose the same API surface", () => {
@@ -357,7 +364,12 @@ test("Self-hosted Agents: src and bundled plugin.js expose the same API surface"
       assert.deepEqual(registered.types.map((t) => t.id), ["omarchy"]);
       assert.equal(registered.types[0].title, "Self-hosted");
       assert.deepEqual(registered.types[0].tabs.map((t) => t.id), ["activity", "settings"]);
-      assert.deepEqual(registered.tabs.map((t) => t.id), ["catalog-sync"]);
+      assert.deepEqual(registered.tabs.map((t) => t.id), ["catalog-sync", "attention"]);
+      // Buzz's own Attention tab, only for self-hosted agents and only where
+      // Buzz's Attention plugin offers it (patch 0005); this ctx has none.
+      const attentionTab = registered.tabs[1];
+      assert.equal(attentionTab.title, "Attention");
+      assert.equal(attentionTab.when({ type: "omarchy" }), false);
       assert.deepEqual(registered.cards.map((c) => c.id), ["server"]);
       assert.equal(registered.cards[0].title, "Self-hosted Agents");
       assert.deepEqual(registered.provided.map((p) => p.name), ["buzzHostClient"]);
@@ -613,31 +625,30 @@ test("Viewport: src and bundled plugin.js expose the same API surface", () => {
   }
 });
 
-test("Hive Watch: src and bundled plugin.js expose the same API surface", () => {
-  assert.deepEqual(hiveWatchBuilt.inject, hiveWatchSrc.inject);
-  assert.deepEqual(hiveWatchBuilt.inject, ["react", "agents"]);
-  assert.equal(typeof hiveWatchBuilt.apply, "function");
-  assert.equal(typeof hiveWatchBuilt.plain, "function");
-  assert.equal(typeof hiveWatchBuilt.schedule, "function");
-  assert.equal(typeof hiveWatchBuilt.titleOf, "function");
-  assert.equal(typeof hiveWatchBuilt.words, "function");
-
-  for (const mod of [hiveWatchSrc, hiveWatchBuilt]) {
+test("Self-hosted Agents: Attention tab follows Buzz's attentionTab provider", () => {
+  for (const mod of [remoteAgentsSrc, remoteAgentsBuilt]) {
     const cleanups = [];
-    const registered = { tabs: [] };
+    const tabs = [];
+    let provider = { version: 1, create: () => () => null };
     try {
-      applyWithSharedClient(mod, {
+      mod.apply({
         react: { createElement: () => null },
         effect: (fn) => cleanups.push(fn()),
-        agents: {
-          registerTab: (t) => registered.tabs.push(t),
-        },
+        provide: () => {},
+        reflect: { get: (name) => (name === "attentionTab" ? provider : undefined) },
+        agents: { register: () => {}, registerTab: (t) => tabs.push(t) },
+        settingsCards: { register: () => {} },
+        navigation: { open: async () => ({ status: "opened" }) },
       });
-      assert.deepEqual(registered.tabs.map((t) => t.id), ["attention"]);
-      assert.equal(registered.tabs[0].title, "Attention");
-      assert.equal(registered.tabs[0].when({ type: "omarchy" }), true);
-      assert.equal(registered.tabs[0].when({ type: "local.buzz-host/omarchy" }), true);
-      assert.equal(registered.tabs[0].when({ type: "claude-code" }), false);
+      const tab = tabs.find((t) => t.id === "attention");
+      assert.ok(tab, "registers the Attention tab");
+      assert.equal(tab.title, "Attention");
+      assert.equal(tab.when({ type: "omarchy" }), true);
+      assert.equal(tab.when({ type: "local.buzz-host/omarchy" }), true);
+      assert.equal(tab.when({ type: "claude-code" }), false);
+      // Buzz's Attention plugin turned off (or stock Buzz): no tab.
+      provider = undefined;
+      assert.equal(tab.when({ type: "omarchy" }), false);
     } finally {
       for (const fn of cleanups) fn?.();
     }
@@ -652,7 +663,7 @@ test("public build emits Self-hosted Agents, Host Sharing, Orchestrator and View
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "buzz-public-plugins-"));
   t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
   execFileSync(process.execPath, [path.join(here, "build.mjs"), "--public", "--out-public", tmp, app], { stdio: "pipe" });
-  assert.deepEqual(fs.readdirSync(tmp).sort(), ["orchestrator", "remote-agents", "sharing", "viewport"], "Hive Watch is never public");
+  assert.deepEqual(fs.readdirSync(tmp).sort(), ["orchestrator", "remote-agents", "sharing", "viewport"]);
   const local = {
     "remote-agents": path.join(here, "plugin.js"),
     sharing: path.join(here, "..", "plugins", "sharing", "plugin.js"),
@@ -680,7 +691,6 @@ test("manifests: stable IDs, display names, categories and tags for every split 
     ["plugins/sharing/manifest.json", "local.buzz-host.sharing", "Host Sharing", "agent-tools", ["sharing", "guests", "self-hosted"]],
     ["plugins/orchestrator/manifest.json", "local.buzz-host.orchestrator", "Orchestrator", "agent-tools", ["orchestration", "workers", "self-hosted"]],
     ["plugins/viewport/manifest.json", "local.buzz-host.viewport", "Viewport", "agent-tools", ["desktop", "vnc", "self-hosted"]],
-    ["plugins/hive-watch/manifest.json", "local.buzz-host.hive-watch", "Hive Watch", "agent-tools", ["attention", "watches", "self-hosted"]],
   ];
   for (const [file, id, name, category, tags] of expected) {
     const m = read(file);
@@ -696,13 +706,10 @@ test("manifests: stable IDs, display names, categories and tags for every split 
     assert.ok(readme.startsWith(`# ${name}\n`), `${file} README heading`);
     assert.doesNotMatch(readme, /Remote Agents/, `${file} README uses the new name`);
   }
-  const build = fs.readFileSync(path.join(here, "build.mjs"), "utf8");
-  assert.match(build, /name: "Hive Watch",\s*publicDir: null,/);
   const sync = fs.readFileSync(path.join(here, "..", "tools", "sync-public-plugin.sh"), "utf8");
   for (const folder of ["remote-agents|plugin|", "sharing|plugins/sharing|", "orchestrator|plugins/orchestrator|", "viewport|plugins/viewport|"]) {
     assert.ok(sync.includes(`"${folder}`), `sync covers ${folder}`);
   }
-  assert.equal(sync.includes("hive-watch"), false, "sync never copies Hive Watch");
 });
 
 test("multi-machine client routes RPCs by machineId and agent pubkey, and fans out allMachines list", async () => {
