@@ -432,7 +432,11 @@ export function createAttention({ React, client, ctx, Btn, Icon, relay = ctx.ref
                       {
                         variant: "outline",
                         size: "xs",
-                        style: { paddingInlineStart: "var(--space-2)" },
+                        // Popover's wrapper span sits between this button and
+                        // `.attention-reference-item`, so Buzz's `> button`
+                        // rule that fits the chip to the Sources column never
+                        // matches, and `.buzz-button` won't shrink by itself.
+                        style: { paddingInlineStart: "var(--space-2)", flexShrink: 1, maxWidth: "100%" },
                         "aria-label": `Source details for ${label}`,
                         ...props,
                       },

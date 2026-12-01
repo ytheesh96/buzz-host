@@ -4360,7 +4360,11 @@ function createAttention({ React, client, ctx, Btn, Icon, relay = ctx.reflect?.g
 			trigger: (props) => h(Btn, {
 				variant: "outline",
 				size: "xs",
-				style: { paddingInlineStart: "var(--space-2)" },
+				style: {
+					paddingInlineStart: "var(--space-2)",
+					flexShrink: 1,
+					maxWidth: "100%"
+				},
 				"aria-label": `Source details for ${label}`,
 				...props
 			}, h("span", { className: "attention-pill-icon" }, h(Icon, {
