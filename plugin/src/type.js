@@ -45,7 +45,7 @@ export function createType({
   uiKit,
   invalidateCatalog,
   ActivityTab,
-  ShareAccessTab,
+  ShareAccess,
   hostedModels,
   hostedSessions,
 }) {
@@ -427,7 +427,7 @@ export function createType({
       ),
       h(
         Row,
-        { label: "Who can talk to this agent", hint: "Also on this agent's Share access tab." },
+        { label: "Who can talk to this agent", hint: "Also on the Agents page's Shared tab." },
         h(Select, {
           value: draft.respondTo || "owner-only",
           disabled,
@@ -960,7 +960,7 @@ export function createType({
       ),
       h(
         Row,
-        { label: "Who can talk to this agent", hint: "Also on this agent's Share access tab." },
+        { label: "Who can talk to this agent", hint: "Also on the Agents page's Shared tab." },
         h(Select, {
           value: draft.respondTo || "owner-only",
           disabled: !!busy,
@@ -1101,8 +1101,9 @@ export function createType({
     tabs: [
       { id: "activity", title: "Activity", role: "activity", component: ActivityTab },
       { id: "settings", title: "Settings", role: "settings", splitSettings: true, component: SettingsTab },
-      ...(ShareAccessTab ? [{ id: "share-access", title: "Share access", component: ShareAccessTab }] : []),
     ],
+    // Buzz lists the agent on the Agents page's Shared tab with this view.
+    ...(ShareAccess ? { ShareAccess } : {}),
     remote: {
       async provision({ name, picture, community, config, signal }) {
         const machineId = typeof config?.machineId === "string" ? config.machineId : "";

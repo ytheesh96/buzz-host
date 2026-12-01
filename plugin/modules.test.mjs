@@ -371,7 +371,8 @@ test("Self-hosted Agents: src and bundled plugin.js expose the same API surface"
       });
       assert.deepEqual(registered.types.map((t) => t.id), ["omarchy"]);
       assert.equal(registered.types[0].title, "Self-hosted");
-      assert.deepEqual(registered.types[0].tabs.map((t) => t.id), ["activity", "settings", "share-access"]);
+      assert.deepEqual(registered.types[0].tabs.map((t) => t.id), ["activity", "settings"]);
+      assert.equal(typeof registered.types[0].ShareAccess, "function");
       assert.deepEqual(registered.tabs.map((t) => t.id), ["catalog-sync", "attention"]);
       // Buzz's own Attention tab, only for self-hosted agents and only where
       // Buzz's Attention plugin offers it (patch 0005); this ctx has none.
