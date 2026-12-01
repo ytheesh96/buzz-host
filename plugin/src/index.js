@@ -60,7 +60,7 @@ export function apply(ctx) {
     Btn,
   });
 
-  const { ShareAccess } = createShareAccess({ React, client, relay, ctx });
+  const { shareAccess } = createShareAccess({ client });
 
   createType({
     React,
@@ -69,7 +69,7 @@ export function apply(ctx) {
     uiKit,
     invalidateCatalog,
     ActivityTab,
-    ShareAccess,
+    shareAccess,
     hostedModels,
     hostedSessions,
   });
