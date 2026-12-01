@@ -456,6 +456,39 @@ class Commands(Base):
         self.assertIsNotNone(out, "someone else's goes to the model")
 
 
+class DelegatedWorkerReplies(Base):
+    def setUp(self):
+        super().setUp()
+        self.sent = []
+        self.p.send_client = lambda obj: self.sent.append(obj)
+        self.p.agent_pubkey = AGENT
+        self.p.orch_tasks_file = os.path.join(self.home, "orch.json")
+        self.new()
+
+    def tasks(self, worker):
+        with open(self.p.orch_tasks_file, "w") as f:
+            json.dump({"version": 1, "tasks": [{"workerChannelId": CHANNEL, "workerPubkey": worker}]}, f)
+
+    def test_worker_report_in_a_delegated_chat_runs_no_turn(self):
+        self.tasks(OTHER)
+        out = self.p.handle_client_line(prompt_meta("p1", "s1", [ev("@Octopus done", OTHER)]))
+        self.assertIsNone(out)
+        self.assertEqual(self.sent, [{"jsonrpc": "2.0", "id": "p1", "result": {"stopReason": "end_turn"}}])
+
+    def test_owner_message_there_still_runs(self):
+        self.tasks(OTHER)
+        out = self.p.handle_client_line(prompt_meta("p1", "s1", [ev("done", OTHER), ev("check it", OWNER)]))
+        self.assertIsNotNone(out)
+        self.assertEqual(self.sent, [])
+
+    def test_self_delegation_and_other_chats_still_run(self):
+        self.tasks(AGENT)  # worker === self: this agent is the worker there
+        self.assertIsNotNone(self.p.handle_client_line(prompt_meta("p1", "s1", [ev("hi", OTHER)])))
+        os.remove(self.p.orch_tasks_file)  # no orchestrator tasks at all
+        self.assertIsNotNone(self.p.handle_client_line(prompt_meta("p2", "s1", [ev("hi", OTHER)])))
+        self.assertEqual(self.sent, [])
+
+
 class Controls(Base):
     def setUp(self):
         super().setUp()

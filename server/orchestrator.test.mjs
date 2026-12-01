@@ -330,6 +330,47 @@ test("cross-agent delegation by name, @name, or pubkey routes settings and wake 
   }
 });
 
+test("sleeping worker: unclaimed wake file is taken back and replaced by one mention; a claimed or started wake is left alone", async () => {
+  const h = await setupHarness({ limits: { wakeNudgeMs: 40 } });
+  try {
+    // 1. Giraffe's pool is asleep: nobody claims the wake file.
+    const t1 = await h.call("orch_delegate", { runtime: "claude", agent: "Giraffe", prompt: "date -u", chat: CHAT, cwd: h.workDir });
+    assert.equal((await listWakes(h.dataDir, GIRAFFE)).length, 1);
+    await new Promise((r) => setTimeout(r, 120));
+    assert.equal((await listWakes(h.dataDir, GIRAFFE)).length, 0, "orch took the wake file back");
+    const nudges = h.relay.posted.filter((m) => m.channelId === t1.workerChannelId && m.mentionPubkey === GIRAFFE);
+    assert.equal(nudges.length, 1);
+    assert.match(nudges[0].content, /^@Giraffe please do the task above\./);
+    assert.match(nudges[0].content, /don't @mention anyone/);
+    // The brief itself still carries no p-tag.
+    assert.equal(h.relay.posted.find((m) => m.channelId === t1.workerChannelId).mentionPubkey, undefined);
+    h.relay.deliver(t1.workerChannelId, GIRAFFE, "Tue Dec  1 04:00:00 UTC 2026");
+    await h.call("_acp_turn_done", { channel: t1.workerChannelId, stopReason: "end_turn" }, GIRAFFE);
+    assert.equal((await h.call("orch_wait", { taskId: t1.taskId, timeoutMs: 2000 })).task.status, "completed");
+
+    // 2. Giraffe is awake and claims (deletes) the wake file itself: no mention.
+    const t2 = await h.call("orch_delegate", { runtime: "claude", agent: "Giraffe", prompt: "again", chat: CHAT, cwd: h.workDir });
+    for (const w of await listWakes(h.dataDir, GIRAFFE)) await fs.unlink(w.path);
+    await new Promise((r) => setTimeout(r, 120));
+    assert.equal(h.relay.posted.filter((m) => m.channelId === t2.workerChannelId && m.mentionPubkey).length, 0);
+    await h.call("orch_cancel", { taskId: t2.taskId, chat: CHAT });
+
+    // 3. Turn already started before the delay: no mention, wake file untouched by the nudge.
+    const t3 = await h.call("orch_delegate", { runtime: "claude", agent: "Giraffe", prompt: "third", chat: CHAT, cwd: h.workDir });
+    await h.call("_acp_turn_start", { channel: t3.workerChannelId, runtime: "claude" }, GIRAFFE);
+    await new Promise((r) => setTimeout(r, 120));
+    assert.equal(h.relay.posted.filter((m) => m.channelId === t3.workerChannelId && m.mentionPubkey).length, 0);
+
+    // 4. Self-delegation never nudges (this agent's own pool is awake).
+    const t4 = await h.call("orch_delegate", { runtime: "claude", prompt: "self", chat: CHAT, cwd: h.workDir });
+    await new Promise((r) => setTimeout(r, 120));
+    assert.equal(h.relay.posted.filter((m) => m.channelId === t4.workerChannelId && m.mentionPubkey).length, 0);
+    assert.equal((await listWakes(h.dataDir, CONDUCTOR)).length, 1);
+  } finally {
+    await h.cleanup();
+  }
+});
+
 test("worker brief: optional context section, parent backlink in visible message + wake prompt, size cap, context hidden from list", async () => {
   const h = await setupHarness();
   try {
