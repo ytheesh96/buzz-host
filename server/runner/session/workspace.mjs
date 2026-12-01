@@ -30,7 +30,7 @@ export function localPath(given, home = os.homedir()) {
   const laptop = value.match(/^\/(?:home|Users)\/[^/]+\/(.+)$/);
   if (laptop) {
     const mapped = path.normalize(path.join(home, laptop[1]));
-    if (mapped.startsWith(home) && isDir(mapped)) return mapped;
+    if ((mapped === home || mapped.startsWith(home + path.sep)) && isDir(mapped)) return mapped;
   }
   return "";
 }
@@ -69,7 +69,11 @@ export function createWorkspaceProvider({
     return value ?? {};
   }
 
-  return async function workspaceProvider({ scope, key } = {}) {
+  /**
+   * `peek: true` reads without consuming the one-turn `disappeared` signal
+   * (session setup peeks; the per-turn workspace note reports it).
+   */
+  return async function workspaceProvider({ scope, key, peek = false } = {}) {
     const chatKey = key || scope?.key || "";
     const channelId = scope?.channelId || chatKey.split("_")[0];
     if (!chatKey) return {};
@@ -96,7 +100,7 @@ export function createWorkspaceProvider({
     const folders = [...new Set([...resolved.map(([, dir]) => dir), worktreeDir].filter(Boolean))];
     const missing = resolved.filter(([, dir]) => !dir).map(([folder]) => folder);
     const disappeared = !given.length && had.get(chatKey) === true;
-    had.set(chatKey, given.length > 0);
+    if (!peek) had.set(chatKey, given.length > 0);
     return { source, folders, missing, canvasText, disappeared };
   };
 }

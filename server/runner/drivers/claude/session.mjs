@@ -417,7 +417,8 @@ export class ClaudeSession {
         this.emitEvents(message, work);
         return;
       case "assistant":
-        if (work && typeof message.message?.model === "string") work.model = message.message.model;
+        // Background work's output before this turn started is not this turn's model either.
+        if (work && this.ownsTurnEdge(work) && typeof message.message?.model === "string") work.model = message.message.model;
         if (typeof message.message?.model === "string" && !message.parent_tool_use_id) this.reportedModel = message.message.model;
         this.emitEvents(message, work);
         return;
@@ -482,6 +483,8 @@ export class ClaudeSession {
         work.assistantText += (work.assistantText ? "\n\n" : "") + event.text;
         work.textAfterTool += (work.textAfterTool ? "\n\n" : "") + event.text;
       }
+      // Background output from before this turn started is not this turn's activity.
+      if (!ours) continue;
       try { work.onEvent(event); } catch (error) { this.log.warn?.(`claude: activity handler: ${error.message}`); }
     }
   }

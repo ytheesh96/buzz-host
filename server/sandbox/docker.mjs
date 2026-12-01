@@ -224,7 +224,9 @@ export async function writeSandboxEnv({
     USER: "agent",
     PATH: "/opt/buzz-host/sandbox/container-bin:/opt/buzz-host/bin:/usr/local/bin:/usr/bin:/bin",
     BUZZ_HOST_SANDBOX: "1",
-    ...(meta.harness === "native" ? { BUZZ_HOST_HARNESS: "native", BUZZ_HOST_RUNTIME: meta.runtime || "" } : {}),
+    // Native runner: it drives the runtime itself (Claude CLI, or hermes-acp / agy acp resolved
+    // from BUZZ_HOST_ADAPTERS_JSON below); its agent workspace is the /workspace mount.
+    ...(meta.harness === "native" ? { BUZZ_HOST_HARNESS: "native", BUZZ_HOST_RUNTIME: meta.runtime || "", BUZZ_HOST_WORKSPACE: "/workspace" } : {}),
     BUZZ_HOST_AGENT: pubkey,
     BUZZHOST_AGENT: pubkey,
     BUZZ_MANAGED_AGENT: pubkey,

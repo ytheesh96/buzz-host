@@ -84,6 +84,7 @@ import {
 import { createServiceManager, ensurePrivateDir, runDir, runtimeBase } from "./service-manager.mjs";
 import { createIrohSupervisor } from "./iroh-supervisor.mjs";
 import { assertHarnessRunnable as checkHarnessRunnable, nativeDriverMode } from "./runner/drivers/registry.mjs";
+import { nativeRuntimeStatus, resolveTarget, targetEnv } from "./runner/drivers/acp/targets.mjs";
 import {
   clientIpFromForwardedFor,
   createFragmentBuffer,
@@ -545,15 +546,33 @@ function checkName(name) {
 const PROBE_DIR = path.join(LIB, "probe");
 const catalog = catalogs({ dir: path.join(HOME, ".local/share/buzz-host/catalog") });
 
+/**
+ * How to start a runtime for the catalog probe. Hermes (each profile) and
+ * Antigravity run their ACP adapter directly through the native runner's
+ * target resolution (same binary, flags and env the shim + acp-proxy gave
+ * them: HERMES_HOME, HERMES_ACP_SKIP_CONFIGURED_MCP=1, `agy acp
+ * --dangerously-skip-permissions`); without one installed, and for the
+ * other runtimes, the legacy shim.
+ */
+function probeSpecFor(runtime, profile = "", env = process.env) {
+  if (runtime === "hermes" || runtime === "antigravity") {
+    const spec = resolveTarget(formatTarget(runtime, profile), { env });
+    if (spec.available && spec.command) return { command: spec.command, args: spec.args ?? [], env: targetEnv(env, spec.env) };
+  }
+  const home = runtime === "hermes" && profile ? hermesHome(profile) : "";
+  return { command: RUNTIMES[runtime].command, args: [], env: { ...env, ...(home ? { HERMES_HOME: home } : {}) } };
+}
+
 async function probeRuntime(runtime, profile = "", { wait = true } = {}) {
   if (!Object.hasOwn(RUNTIMES, runtime)) throw new Error("Unknown runtime");
-  const home = runtime === "hermes" && profile ? hermesHome(profile) : "";
   await fs.mkdir(PROBE_DIR, { recursive: true });
+  const spec = probeSpecFor(runtime, profile);
   return catalog(
     `${runtime}:${profile}`,
     {
-      command: RUNTIMES[runtime].command,
-      env: { ...process.env, ...(home ? { HERMES_HOME: home } : {}) },
+      command: spec.command,
+      args: spec.args,
+      env: spec.env,
       cwd: PROBE_DIR,
       // hermes-acp lists one set of levels (reasoning_effort) for every model.
       perModel: runtime !== "hermes",
@@ -890,11 +909,16 @@ const methods = {
     const allowedSet = isGuest ? new Set(session.limits?.allowedRuntimes ?? []) : null;
     const [allRuntimes, allRunners] = await Promise.all([
       Promise.all(
-        Object.entries(RUNTIMES).map(async ([id, r]) => ({
-          id,
-          title: r.title,
-          available: await installed(r.command),
-        })),
+        Object.entries(RUNTIMES).map(async ([id, r]) => {
+          // `native`: whether the native runner drives it here (codex: deferred, with the reason).
+          const native = nativeRuntimeStatus(id);
+          return {
+            id,
+            title: r.title,
+            available: await installed(r.command),
+            native: { available: native.available, ...(native.reason ? { reason: native.reason } : {}) },
+          };
+        }),
       ),
       runnerManager.availableRunners(),
     ]);
