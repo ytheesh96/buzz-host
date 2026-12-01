@@ -129,7 +129,7 @@ function createFakeSharedRelay() {
       chats.set(channelId, { createEvent, messages: [] });
       return { channelId, eventId: createEvent.id };
     },
-    async postMessage({ pubkey, channelId, content, extraTags = [] }) {
+    async postMessage({ pubkey, channelId, mentionPubkey, content, extraTags = [] }) {
       const chat = chats.get(channelId);
       if (!chat) throw new Error(`Unknown channel ${channelId}`);
       const ev = {
@@ -137,7 +137,7 @@ function createFakeSharedRelay() {
         pubkey,
         kind: 9,
         created_at: Math.floor(Date.now() / 1000),
-        tags: [["h", channelId], ...extraTags],
+        tags: [["h", channelId], ...(mentionPubkey ? [["p", mentionPubkey]] : []), ...extraTags],
         content,
       };
       chat.messages.push(ev);
@@ -201,7 +201,10 @@ async function writeAgent(dataDir, { keypair, owner, ownerSecret, name, runner =
   return { pubkey: keypair.pubkey, authTag };
 }
 
-async function setupTwoHosts(t, { access = "host", maxConcurrency = 2, leaseMs = 60_000, workspaces = [] } = {}) {
+async function setupTwoHosts(
+  t,
+  { access = "host", maxConcurrency = 2, leaseMs = 60_000, workspaces = [], wakeFiles = false, wakeNudgeMs } = {},
+) {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "buzz-xdelegate-"));
 
   const owner = genKeypair();
@@ -286,8 +289,15 @@ async function setupTwoHosts(t, { access = "host", maxConcurrency = 2, leaseMs =
       verifySoloChat: (p) => relay.verifySoloChat(p),
       wakeWorker: async (req) => {
         wakesB.push(req);
-        return { id: req.wakeId, path: "" };
+        if (!wakeFiles) return { id: req.wakeId, path: "" };
+        const wakeDir = path.join(dirB, "wake");
+        await fs.mkdir(wakeDir, { recursive: true });
+        const wakePath = path.join(wakeDir, `${req.wakeId}.json`);
+        await fs.writeFile(wakePath, JSON.stringify({ id: req.wakeId, channel: req.channelId }));
+        req.path = wakePath;
+        return { id: req.wakeId, path: wakePath };
       },
+      ...(wakeNudgeMs !== undefined ? { wakeNudgeMs } : {}),
       cancelWorker: async (pk, ch) => {
         cancelsB.push({ workerPubkey: pk, channelId: ch });
         return { cancelled: true };
@@ -940,4 +950,80 @@ test("security: cross-token isolation on B and fail-fast when remote host is off
   );
   const listed = await h.callA("orch_list", { status: "queued" });
   assert.equal(listed.tasks.length, 0, "offline host must fail fast, not queue");
+});
+
+// ---------- sleeping remote workers (lazy pool never read the wake file) ----------
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const exists = (p) => fs.access(p).then(() => true, () => false);
+const nudgesIn = (h, channelId) =>
+  (h.relay.chats.get(channelId)?.messages ?? []).filter((m) =>
+    m.tags.some((tg) => tg[0] === "t" && tg[1] === "buzz.orch.nudge"),
+  );
+async function waitFor(pred, ms = 2_000) {
+  for (let waited = 0; waited < ms; waited += 20) {
+    if (await pred()) return true;
+    await sleep(20);
+  }
+  return Boolean(await pred());
+}
+
+test("remote wake: an unclaimed wake on B gets claimed back and A mentions the sleeping worker once", async (t) => {
+  const h = await setupTwoHosts(t, { wakeFiles: true, wakeNudgeMs: 60 });
+  const task = await h.callA("orch_delegate", { host: "m1", agent: "M1Host", runtime: "claude", prompt: "Say hi" });
+  const wakePath = h.wakesB[0].path;
+  assert.ok(wakePath);
+
+  assert.ok(await waitFor(() => nudgesIn(h, task.workerChannelId).length === 1), "A posts one nudge");
+  assert.equal(await exists(wakePath), false, "B claimed the wake file back");
+  const [nudge] = nudgesIn(h, task.workerChannelId);
+  assert.equal(nudge.pubkey, h.orchAgent.pubkey);
+  assert.ok(nudge.tags.some((tg) => tg[0] === "p" && tg[1] === h.workerHost.pubkey), "nudge p-tags the worker");
+  assert.match(nudge.content, /^@M1Host please do the task above\./);
+
+  // The mention woke the worker; it runs once and replies.
+  const exB = h.getExecutorB();
+  const waitP = h.callA("orch_wait", { taskId: task.taskId, timeoutMs: 3_000 });
+  exB.onProxyTurnEvent(h.workerHost.pubkey, "_acp_turn_start", { channel: task.workerChannelId, runtime: "claude" });
+  await h.relay.postMessage({ pubkey: h.workerHost.pubkey, channelId: task.workerChannelId, content: "hi" });
+  exB.onProxyTurnEvent(h.workerHost.pubkey, "_acp_turn_done", {
+    channel: task.workerChannelId,
+    runtime: "claude",
+    stopReason: "end_turn",
+  });
+  const waited = await waitP;
+  assert.equal(waited.task.status, "completed");
+  assert.equal(waited.task.result.text, "hi", "the nudge is not counted as worker output");
+  assert.equal(nudgesIn(h, task.workerChannelId).length, 1);
+});
+
+test("remote wake: no nudge when the worker already claimed the wake file", async (t) => {
+  const h = await setupTwoHosts(t, { wakeFiles: true, wakeNudgeMs: 60 });
+  const task = await h.callA("orch_delegate", { host: "m1", agent: "M1Host", runtime: "claude", prompt: "Say hi" });
+  await fs.unlink(h.wakesB[0].path); // buzz-acp's claim
+  await sleep(250);
+  assert.equal(nudgesIn(h, task.workerChannelId).length, 0);
+});
+
+test("remote wake: no nudge once the worker's turn has started", async (t) => {
+  const h = await setupTwoHosts(t, { wakeFiles: true, wakeNudgeMs: 60 });
+  const task = await h.callA("orch_delegate", { host: "m1", agent: "M1Host", runtime: "claude", prompt: "Say hi" });
+  h.getExecutorB().onProxyTurnEvent(h.workerHost.pubkey, "_acp_turn_start", { channel: task.workerChannelId });
+  await sleep(250);
+  assert.equal(nudgesIn(h, task.workerChannelId).length, 0);
+});
+
+test("remote wake: a follow-up the sleeping worker missed gets its own follow-up nudge", async (t) => {
+  const h = await setupTwoHosts(t, { wakeFiles: true, wakeNudgeMs: 60 });
+  const task = await h.callA("orch_delegate", { host: "m1", agent: "M1Host", runtime: "claude", prompt: "First" });
+  const exB = h.getExecutorB();
+  exB.onProxyTurnEvent(h.workerHost.pubkey, "_acp_turn_start", { channel: task.workerChannelId });
+  await h.callA("orch_steer", { taskId: task.taskId, prompt: "Second" });
+  await h.relay.postMessage({ pubkey: h.workerHost.pubkey, channelId: task.workerChannelId, content: "one" });
+  exB.onProxyTurnEvent(h.workerHost.pubkey, "_acp_turn_done", { channel: task.workerChannelId, stopReason: "end_turn" });
+
+  assert.ok(await waitFor(() => h.wakesB.length === 2), "follow-up wake dropped on B");
+  assert.ok(await waitFor(() => nudgesIn(h, task.workerChannelId).length === 1), "follow-up nudge posted");
+  assert.equal(await exists(h.wakesB[1].path), false);
+  assert.match(nudgesIn(h, task.workerChannelId)[0].content, /please do the follow-up above/);
 });

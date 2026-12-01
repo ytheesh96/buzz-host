@@ -28,6 +28,11 @@ const MAX_PROMPT_BYTES = 60 * 1024;
 const MAX_EVENTS_PER_TASK = 200;
 const RELAY_QUERY_TIMEOUT_MS = 15_000;
 const RELAY_AUTH_WAIT_MS = 5_000;
+// A worker agent on BUZZ_ACP_LAZY_POOL only reads wake files while its pool is
+// up, and a sleeping pool only wakes on a relay event. If a wake file is still
+// unclaimed after this long, B claims it back and tells A (`wake_unclaimed`),
+// and A, which holds the delegator's key, mentions the worker in its chat.
+const DEFAULT_WAKE_NUDGE_MS = 15_000;
 
 const HEX64 = /^[0-9a-f]{64}$/;
 const SIG128 = /^[0-9a-f]{128}$/;
@@ -391,6 +396,7 @@ export function createDelegateExecutor({
   cancelWorker: customCancelWorker,
   leaseMs = DEFAULT_LEASE_MS,
   soloTtlSecs = DEFAULT_SOLO_TTL_SECS,
+  wakeNudgeMs = DEFAULT_WAKE_NUDGE_MS,
   checkShimAccess = !verifySoloChat,
   now = () => Date.now(),
   log = console,
@@ -417,6 +423,8 @@ export function createDelegateExecutor({
   const leaseTimers = new Map();
   // `${tokenId}:${ref}` -> timeout handle (per-prompt maxTaskMs ceiling)
   const promptTimers = new Map();
+  // `${tokenId}:${ref}` -> timeout handle (unclaimed-wake check)
+  const wakeTimers = new Map();
   // Per-token serialized disk persistence chains
   const saveChains = new Map();
   // Replay cache for delegate.start auth event ids
@@ -587,7 +595,46 @@ export function createDelegateExecutor({
     }).catch(() => {});
   }
 
+  function clearWakeTimer(tokenId, ref) {
+    const k = taskKey(tokenId, ref);
+    const t = wakeTimers.get(k);
+    if (t) {
+      clearTimeout(t);
+      wakeTimers.delete(k);
+    }
+  }
+
+  // Unlinking is the claim: buzz-acp claims a wake by deleting the file, so
+  // whichever side deletes it first owns it and the worker runs once.
+  function scheduleWakeCheck(tokenId, rec) {
+    clearWakeTimer(tokenId, rec.ref);
+    const wakePath = rec.pendingWakePath;
+    if (!wakePath || !(wakeNudgeMs > 0) || closed) return;
+    const k = taskKey(tokenId, rec.ref);
+    const wakeSeq = rec.wakeSeq || 1;
+    const t = setTimeout(() => {
+      wakeTimers.delete(k);
+      void claimUnpickedWake(tokenId, rec, wakePath, wakeSeq);
+    }, wakeNudgeMs);
+    t.unref?.();
+    wakeTimers.set(k, t);
+  }
+
+  async function claimUnpickedWake(tokenId, rec, wakePath, wakeSeq) {
+    if (closed || rec.phase !== "starting" || rec.pendingWakePath !== wakePath) return;
+    try {
+      await fs.unlink(wakePath);
+    } catch {
+      return; // already claimed (or cleared): the worker has it
+    }
+    if (rec.pendingWakePath === wakePath) rec.pendingWakePath = "";
+    if (closed || rec.phase !== "starting") return;
+    pushEvent(tokenId, rec, "wake_unclaimed", { wakeSeq, followUp: wakeSeq > 1 });
+    await persistToken(tokenId);
+  }
+
   async function unlinkPendingWake(rec) {
+    clearWakeTimer(rec.tokenId, rec.ref);
     if (!rec.pendingWakePath) return;
     const p = rec.pendingWakePath;
     rec.pendingWakePath = "";
@@ -881,6 +928,7 @@ export function createDelegateExecutor({
         prompt: buildWorkerWakePrompt({ channelId, runtime, label, workspace: resolvedWs, prompt, isFollowUp: false }),
       });
       rec.pendingWakePath = wake?.path || "";
+      scheduleWakeCheck(token.id, rec);
     } catch (err) {
       byChannel.delete(channelId);
       tokenMap.delete(ref);
@@ -922,6 +970,7 @@ export function createDelegateExecutor({
       }),
     });
     rec.pendingWakePath = wake?.path || "";
+    scheduleWakeCheck(token.id, rec);
     rec.updatedAt = now();
     armPromptTimer(token.id, rec, token.maxTaskMs);
     await persistToken(token.id);
@@ -1005,6 +1054,7 @@ export function createDelegateExecutor({
     if (!rec || rec.workerPubkey !== workerPubkey) return null;
 
     if (name === "_acp_turn_start") {
+      clearWakeTimer(rec.tokenId, rec.ref);
       rec.pendingWakePath = "";
       rec.phase = "running";
       pushEvent(rec.tokenId, rec, "turn_start", {
@@ -1017,6 +1067,7 @@ export function createDelegateExecutor({
     }
 
     if (name === "_acp_turn_done") {
+      clearWakeTimer(rec.tokenId, rec.ref);
       rec.pendingWakePath = "";
       clearPromptTimer(rec.tokenId, rec.ref);
       const wasCancelling = rec.phase === "cancelling";
@@ -1098,6 +1149,8 @@ export function createDelegateExecutor({
     leaseTimers.clear();
     for (const t of promptTimers.values()) clearTimeout(t);
     promptTimers.clear();
+    for (const t of wakeTimers.values()) clearTimeout(t);
+    wakeTimers.clear();
     tokenSockets.clear();
     await Promise.all([...saveChains.values()].map((p) => p.catch(() => {})));
   }
