@@ -39,11 +39,17 @@ export function classify(event, context = {}) {
   // Fail closed: an unknown owner must never widen owner-only/allowlist admission.
   if (!HEX64.test(owner)) return { type: "ignore", reason: "no-owner" };
   const allowlist = new Set((context.respondToAllowlist ?? []).map((item) => String(item).toLowerCase()));
-  if (respondTo === "owner-only" && sender !== owner) return { type: "ignore", reason: "owner-only" };
-  if (respondTo === "allowlist" && !allowlist.has(sender) && sender !== owner) return { type: "ignore", reason: "not-allowlisted" };
+  // buzz-acp's author gate: the owner and same-owner sibling agents (an owner-signed
+  // NIP-OA auth tag on their profile, resolved by the caller) count as the owner.
+  const ownerSide = sender === owner || context.senderIsOwnerSibling === true;
   if (respondTo !== "owner-only" && respondTo !== "allowlist" && respondTo !== "anyone") {
     return { type: "ignore", reason: "invalid-policy" };
   }
+  // DM hardening (buzz-acp author_allowed): clients p-tag every DM participant, so in a
+  // DM only the owner side may fire a turn; the allowlist and "anyone" don't apply.
+  if (isDm && !ownerSide) return { type: "ignore", reason: "dm-not-owner" };
+  if (respondTo === "owner-only" && !ownerSide) return { type: "ignore", reason: "owner-only" };
+  if (respondTo === "allowlist" && !allowlist.has(sender) && !ownerSide) return { type: "ignore", reason: "not-allowlisted" };
 
   const directMention = Boolean(agent) && (hasPubkeyMention(event, agent) || hasTextMention(event, agent, context.agentNpub));
   const mentioned = context.noMentionFilter === true || isDm || isSolo || directMention;

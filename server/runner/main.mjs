@@ -8,7 +8,8 @@ import { loadConfig } from "./config.mjs";
 import { gitEnv, loadIdentity } from "./identity.mjs";
 import { RelayClient } from "./relay/client.mjs";
 import { ChannelDirectory } from "./relay/channels.mjs";
-import { classify, KIND_EDIT } from "./intake/admission.mjs";
+import { classify, KIND_EDIT, MENTION_KINDS } from "./intake/admission.mjs";
+import { createSiblingResolver } from "./intake/siblings.mjs";
 import { scopeFor, threadRoot } from "./intake/scope.mjs";
 import { EventQueue } from "./intake/queue.mjs";
 import { formatPrompt, formatSteerMessage, formatTimestamp, bech32Npub } from "./prompt/format.mjs";
@@ -262,6 +263,8 @@ export async function createRunner(options = {}) {
     maxConcurrent: config.concurrency,
     onError: (error) => (options.log ?? console).warn?.(`queue: ${error.message}`),
   });
+  // Same-owner agents count as the owner for admission, as in buzz-acp.
+  const isOwnerSibling = options.isOwnerSibling ?? createSiblingResolver({ relay, ownerPubkey: identity.ownerPubkey, log: options.log ?? console });
   const settingsProvider = options.settingsProvider ?? (async () => (config.agentDir ? readChatSettings(config.agentDir) : {}));
   const log = options.log ?? console;
   // The chat's folders: `/workspace` setting, else the owner-approved Canvas (read as this agent).
@@ -495,7 +498,13 @@ export async function createRunner(options = {}) {
     const scope = await scopeFor(event, { sessionPolicy: config.sessionPolicy, channelInfo, channelId });
     const qState = handlers.scopes.get(scope.key);
     const wakeInFlight = Boolean(qState?.active?.wake || wakeScanner?.isWakeScope(scope.key));
+    const sender = String(event.pubkey ?? "").toLowerCase();
+    const senderIsOwnerSibling = MENTION_KINDS.includes(Number(event.kind))
+      && sender !== String(identity.ownerPubkey ?? "").toLowerCase()
+      && sender !== String(identity.agentPubkey ?? "").toLowerCase()
+      && await isOwnerSibling(sender);
     const decision = classify(event, {
+      senderIsOwnerSibling,
       agentPubkey: identity.agentPubkey,
       ownerPubkey: identity.ownerPubkey,
       respondTo: config.respondTo,
