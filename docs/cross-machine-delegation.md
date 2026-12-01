@@ -182,11 +182,19 @@ with the prefix checked against the role, exactly like today.
 | `delegate.sync` | `{ refs: [ref…], after?: { [ref]: seq } }` | `{ tasks: [{ ref, phase, events: [...] }] }`; replay after reconnect |
 
 There is also a server push on the same socket:
-`{ method: "delegate.event", params: { ref, seq, type: "turn_start" | "turn_done" | "ended", ...payload } }`.
+`{ method: "delegate.event", params: { ref, seq, type: "turn_start" | "turn_done" | "ended" | "wake_unclaimed", ...payload } }`.
 The `turn_*` payloads are the existing `_acp_turn_start` / `_acp_turn_done`
 fields (`runtime, model, effort, stopReason, error, finalText, fallbackPosted`).
 `ended` reports a B-side stop (lease expiry, revocation, B restart →
 `interrupted`).
+`wake_unclaimed` (`{ wakeSeq, followUp }`) means the worker never picked up
+its wake file: an agent on `BUZZ_ACP_LAZY_POOL` only reads wake files while
+its pool is up, and a sleeping pool only wakes on a relay event. After 15 s B
+deletes the file (deleting is the claim, so only one side gets it) and sends
+this event. A holds the delegator's key, so A posts one
+`@<worker> please do the task above…` mention (`t=buzz.orch.nudge`, p-tag the
+worker) in the worker chat, once per `wakeSeq`. Same fallback as the local
+path in `orchestrator.mjs`.
 
 - `ref` is `<A machineId>:<taskId>`. B scopes every lookup to
   `(tokenId, ref)`, so one token can never see or touch another token's tasks.

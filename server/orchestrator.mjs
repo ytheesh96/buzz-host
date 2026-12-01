@@ -59,6 +59,15 @@ const DEFAULT_CANCEL_GRACE_MS = 5_000;
 // the pool. If another agent's wake file is still unclaimed after this long,
 // orch takes it back and mentions the worker instead, so it runs exactly once.
 const DEFAULT_WAKE_NUDGE_MS = 15_000;
+
+/** The one mention that wakes a worker whose pool slept through its wake file. */
+function wakeNudgeContent(workerName, isFollowUp = false) {
+  const what = isFollowUp ? "the follow-up above" : "the task above";
+  return (
+    `@${workerName} please do ${what}. ` +
+    `Post your answer in this chat. Don't delegate it, and don't @mention anyone: the orchestrator returns your reply.`
+  );
+}
 const DEFAULT_AUTH_FAIL_TTL_MS = 15 * 60_000;
 const DEFAULT_CATALOG_BUDGET_MS = 2_500;
 const DEFAULT_SOLO_TTL_SECS = 24 * 3600;
@@ -1297,10 +1306,7 @@ export function createOrchestrator({
       }
       if (pendingWakePath === wakePath) pendingWakePath = "";
       if (finished || cancelling || timedOut || closed) return;
-      const what = isFollowUp ? "the follow-up above" : "the task above";
-      const content =
-        `@${worker.name} please do ${what}. ` +
-        `Post your answer in this chat. Don't delegate it, and don't @mention anyone: the orchestrator returns your reply.`;
+      const content = wakeNudgeContent(worker.name, isFollowUp);
       try {
         const sent = await relay.postMessage({
           pubkey,
@@ -1743,6 +1749,7 @@ export function createOrchestrator({
     let allOutputs = [];
     let unwatch = () => {};
     let followSeq = 0;
+    const nudgedWakes = new Set();
 
     const clearTimers = () => {
       if (turnTimer) {
@@ -2021,6 +2028,30 @@ export function createOrchestrator({
           error: error || `Remote host ${link.name} ended task (${reason})`,
           skipRelease: true,
         });
+      },
+
+      // B claimed back a wake file the worker's sleeping pool never picked up;
+      // mention the worker once (per wake) so the relay event wakes it.
+      async onWakeUnclaimed({ wakeSeq = 0, followUp = false } = {}) {
+        if (finished || cancelling || timedOut || closed) return;
+        const key = Number(wakeSeq) || 0;
+        if (nudgedWakes.has(key)) return;
+        nudgedWakes.add(key);
+        try {
+          const sent = await relay.postMessage({
+            pubkey,
+            channelId,
+            mentionPubkey: worker.pubkey,
+            content: wakeNudgeContent(worker.name, followUp === true),
+            extraTags: [["t", "buzz.orch.nudge"]],
+          });
+          if (sent?.eventId) seenMessageIds.add(sent.eventId);
+          appendTranscript(task, "status", `${worker.name} on ${link.name} was asleep and hadn't picked up the wake; mentioned it.`);
+          task.updatedAt = Date.now();
+          persistSoon(pubkey, state);
+        } catch (error) {
+          log.warn?.(`orchestrator: remote wake nudge for ${task.taskId} failed: ${error?.message || error}`);
+        }
       },
 
       onLinkDisconnect() {
@@ -2877,6 +2908,8 @@ export function createOrchestrator({
       void driver.onTurnDone(evt).finally(() => pumpAllLoaded());
     } else if (evt.type === "ended") {
       void driver.onRemoteEnded(evt).finally(() => pumpAllLoaded());
+    } else if (evt.type === "wake_unclaimed") {
+      void driver.onWakeUnclaimed?.(evt);
     }
   }
 
