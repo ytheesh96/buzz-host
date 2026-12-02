@@ -317,6 +317,46 @@ function killGroup(pid) {
   }
 }
 
+/** Main browser processes using this desktop's profile (`dir/browser`). Only
+ *  the top process: it takes its renderer/GPU children down with it. Matches
+ *  the profile flag, not a process group, because the browser can be started by
+ *  cua-driver or by the launcher. Chromium rewrites its /proc cmdline into one
+ *  space-separated string, so this matches on the joined text, not on argv.
+ *  `procRoot` is for tests. */
+export function browserPids(dir, procRoot = "/proc") {
+  const profile = path.join(dir, "browser");
+  const flags = [`--user-data-dir=${profile}`, `--profile ${profile}`];
+  const pids = [];
+  let ents;
+  try {
+    ents = fs.readdirSync(procRoot);
+  } catch {
+    return pids;
+  }
+  for (const ent of ents) {
+    if (!/^\d+$/.test(ent)) continue;
+    const cmd = ` ${(read(path.join(procRoot, ent, "cmdline")) ?? "").replaceAll("\0", " ")} `;
+    if (cmd.includes(" --type=")) continue;
+    if (flags.some((f) => cmd.includes(` ${f} `))) pids.push(Number(ent));
+  }
+  return pids;
+}
+
+/** The browser is on the desktop's private session bus, and Chromium aborts
+ *  (SIGTRAP + core dump) if that bus goes away while it runs. Close it, and wait
+ *  for it to exit, before the bus is torn down. A browser that hangs is left to
+ *  the group SIGTERM/SIGKILL that follows. */
+async function stopBrowser(dir) {
+  const pids = browserPids(dir);
+  for (const pid of pids) {
+    try {
+      process.kill(pid, "SIGTERM");
+    } catch {}
+  }
+  const deadline = Date.now() + 3000;
+  while (pids.some(alive) && Date.now() < deadline) await sleep(100);
+}
+
 async function startDriver(pubkey) {
   const dir = desktopDir(pubkey);
   const sock = cuaSock(pubkey);
@@ -493,6 +533,7 @@ export async function stop(pubkey) {
   // (the launcher's EXIT trap kills it): wait for it too.
   const xvnc = Number(read(`/tmp/.X${Number(read(path.join(dir, "display")))}-lock`));
   if (pids.length && alive(xvnc) && (read(`/proc/${xvnc}/cmdline`) ?? "").includes(rfbSock(pubkey))) pids.push(xvnc);
+  await stopBrowser(dir);
   for (const pid of pids) killGroup(pid);
   const deadline = Date.now() + 5000;
   while (pids.some(alive) && Date.now() < deadline) await sleep(100);
