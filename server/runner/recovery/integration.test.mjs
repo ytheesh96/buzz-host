@@ -154,7 +154,8 @@ test("restart persistence: runner 1 arms an auto-resume; runner 2 on the same ag
   await first.runner.handleEvent(ownerMessage("write the report"), { channelId: SOLO, channelInfo: SOLO_INFO });
   assert.ok(await until(() => first.done.length === 1));
   assert.ok(await until(async () => Boolean((await readRecoveryState(dir)).pendingResumes[SOLO])));
-  assert.ok(first.replies.some((text) => /Auto-resume is armed/.test(text)), first.replies.join(" | "));
+  // The "armed" reply is published after the state write, so wait for it rather than checking once.
+  assert.ok(await until(() => first.replies.some((text) => /Auto-resume is armed/.test(text))), first.replies.join(" | "));
   await first.runner.stop();
 
   // Down through the reset: the new runner fires it (after the boot jitter).
