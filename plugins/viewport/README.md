@@ -29,8 +29,14 @@ nothing.
   or stop it.
 - **In-chat preview:** while the agent works on its desktop, a live still
   appears under its reply, with **Take over** and **Stop**. Click it to open
-  the popup.
+  the popup. The popup's own side pane leaves it out.
+- **On the Agents page:** **Open desktop** in an agent card's **…** menu for
+  agents with a desktop, and a red dot beside the name while its desktop is
+  running.
 
 The popup needs a Buzz build with `conversation.ui.ReviewViewer` and
 `conversation.ui.Chat`; older builds get a plain popup with the same controls.
-There is no separate Viewport page any more: links to it no longer open.
+There is no separate Viewport page any more. Old links to it open the popup
+for the agent they name. The **…** menu entry and the dot need a Buzz build
+with `agents.registerAction` and `agents.registerCardStatus`; on older builds
+they are left out, and the old-link page may show in search.
