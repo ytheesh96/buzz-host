@@ -124,11 +124,45 @@ export async function writeSessionChat(agentDirOrFile, sessionId, { chatSettings
   const file = agentDirOrFile.endsWith(".json") ? agentDirOrFile : path.join(agentDirOrFile, "session-chats.json");
   return updateJsonLocked(file, (sessions) => {
     gcSessionChatsInPlace(sessions, chatSettings, now);
-    sessions[sessionId] = { ...entry, at: entry.at ?? now };
+    // Reopening (resuming) a session keeps when its last turn ended: a runtime switch back reads it.
+    const lastTurnAt = entry.lastTurnAt ?? sessions[sessionId]?.lastTurnAt;
+    sessions[sessionId] = { ...entry, at: entry.at ?? now, ...(lastTurnAt ? { lastTurnAt } : {}) };
     const keys = Object.keys(sessions).sort((a, b) => Number(sessions[b]?.at ?? 0) - Number(sessions[a]?.at ?? 0));
     for (const stale of keys.slice(MAX_SESSION_CHATS)) delete sessions[stale];
     return sessions;
   });
+}
+
+/** Record when a saved session's last turn ended (ms), so a resume can be given only what it missed. */
+export async function touchSessionChat(agentDirOrFile, sessionId, lastTurnAt = Date.now()) {
+  const file = agentDirOrFile.endsWith(".json") ? agentDirOrFile : path.join(agentDirOrFile, "session-chats.json");
+  return updateJsonLocked(file, (sessions) => {
+    if (sessions[sessionId] && typeof sessions[sessionId] === "object") sessions[sessionId].lastTurnAt = lastTurnAt;
+    return sessions;
+  });
+}
+
+/** `/new`: forget every runtime's saved session for `key`, so a later switch back can't resume one either. */
+export async function forgetSessionChats(agentDirOrFile, key) {
+  const file = agentDirOrFile.endsWith(".json") ? agentDirOrFile : path.join(agentDirOrFile, "session-chats.json");
+  return updateJsonLocked(file, (sessions) => {
+    for (const [sid, entry] of Object.entries(sessions)) if (entry?.key === key) delete sessions[sid];
+    return sessions;
+  });
+}
+
+/** The newest saved session for a scope on `runtime` (session-chats.json), for a resume after a restart or a runtime switch back. */
+export async function latestSessionFor(agentDir, key, runtime) {
+  if (!agentDir || !key) return "";
+  const sessions = await readSessionChats(agentDir).catch(() => ({}));
+  let best = "";
+  let bestAt = -Infinity;
+  for (const [sid, entry] of Object.entries(sessions ?? {})) {
+    if (entry?.key !== key || (runtime && entry?.runtime !== runtime)) continue;
+    const at = Number(entry?.at ?? 0);
+    if (at > bestAt) { best = sid; bestAt = at; }
+  }
+  return best;
 }
 
 export function gcSessionChatsInPlace(sessions, chatSettings = {}, now = Date.now()) {

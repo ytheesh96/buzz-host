@@ -1,6 +1,6 @@
 import os from "node:os";
 import path from "node:path";
-import { readChatSettings, setChatSetting, requestFresh } from "./chat-settings.mjs";
+import { latestSessionFor, readChatSettings, setChatSetting, requestFresh } from "./chat-settings.mjs";
 import { chatTarget, switchChatRuntime } from "./runtimes.mjs";
 import { hermesProfiles, isDeferred, KNOWN_RUNTIMES, parseTarget, resolveTarget, runtimeTitle } from "../drivers/acp/targets.mjs";
 
@@ -129,7 +129,10 @@ async function runtimeCommand({ args, key, agentDir, freshDir, noOrchestrate, ru
   let text = `Runtime for ${place}: ${title}.`;
   if (model) text += ` Model: \`${model}\`.`;
   else if (Object.keys(dropped).length) text += ` Model and effort: ${title}'s default (${Object.values(dropped).map((value) => `\`${value}\``).join(", ")} stayed with ${runtimeTitle(current)}).`;
-  return `${text} The next message starts a fresh ${title} session, given this chat's recent messages.`;
+  const saved = await latestSessionFor(agentDir, key, target).catch(() => "");
+  return saved
+    ? `${text} The next message resumes this chat's earlier ${title} session, given only the messages it missed.`
+    : `${text} The next message starts a fresh ${title} session, given this chat's recent messages.`;
 }
 
 /** `/profile [<name>|default]`: move a chat to a Hermes profile. */
