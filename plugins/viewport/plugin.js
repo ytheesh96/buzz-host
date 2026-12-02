@@ -7230,9 +7230,9 @@ while (r === o[++i] && r === o[++i] && r === o[++i] && r === o[++i] && r === o[+
 //#endregion
 //#region plugin/src/desktop.js
 const HEX_PUBKEY = /^[0-9a-f]{64}$/i;
+/** The removed Viewport page's id. A hidden page under it forwards old links to the popup. */
 const VIEWPORT_PAGE_ID = "desktops";
-const VIEWPORT_PAGE_ICON = "data:image/svg+xml," + encodeURIComponent("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><rect x=\"3\" y=\"4\" width=\"18\" height=\"12\" rx=\"1\"/><path d=\"M7 20h10M9 16v4M15 16v4\"/></svg>");
-/** Parse route params for the Viewport page (`{ pubkey?, take? }`). Returns null if invalid. */
+/** Route params of an old Viewport link (`{ pubkey?, take? }`), or null if invalid. */
 function parseViewportRoute(params) {
 	if (!params || typeof params !== "object" || Array.isArray(params)) return null;
 	if (Object.keys(params).some((k) => k !== "pubkey" && k !== "take")) return null;
@@ -7249,31 +7249,6 @@ function parseViewportRoute(params) {
 function validateViewportRoute(params) {
 	return parseViewportRoute(params) !== null;
 }
-/** Target string for Buzz's native agent sidebar panel opened to its Activity tab. */
-function agentActivityPanelTarget(pubkey) {
-	return typeof pubkey === "string" && HEX_PUBKEY.test(pubkey) ? `buzz:profile?agent=${pubkey.toLowerCase()}&tab=activity` : "";
-}
-/** Build a Buzz navigation target that opens the Viewport page inside the app. */
-function viewportPageTarget(pluginId, pubkey, { take = false } = {}) {
-	const normalized = typeof pubkey === "string" && HEX_PUBKEY.test(pubkey) ? pubkey.toLowerCase() : "";
-	const base = {
-		version: 1,
-		kind: "page",
-		pluginId: pluginId || "local.buzz-host.viewport",
-		pageId: VIEWPORT_PAGE_ID
-	};
-	if (!normalized) return base;
-	return {
-		...base,
-		route: {
-			version: 1,
-			params: take ? {
-				pubkey: normalized,
-				take: true
-			} : { pubkey: normalized }
-		}
-	};
-}
 /** "<agent> <turn> <live|done> <threadRoot>" per desktop agent working on this request. */
 function previewKeys(snap, channelId, messageId, agents) {
 	if (!snap?.turns || !messageId || !agents.size) return "";
@@ -7285,23 +7260,8 @@ function previewKeys(snap, channelId, messageId, agents) {
 	}
 	return [...latest.values()].map((t) => `${t.agent} ${t.turnId} ${t.state === "working" ? "live" : "done"} ${t.threadRootId ?? ""}`).join("\n");
 }
-function sortDesktopAgents(agents) {
-	return [...agents].sort((a, b) => {
-		const rank = (x) => x.desktopRunning ? 0 : x.desktop ? 1 : 2;
-		const diff = rank(a) - rank(b);
-		if (diff !== 0) return diff;
-		return String(a.name || a.pubkey).localeCompare(String(b.name || b.pubkey), "en");
-	});
-}
-function createDesktop({ React, client, ctx, uiKit, Btn, Icon, navigation, panels, pluginId }) {
+function createDesktop({ React, client, ctx, uiKit, Btn, Icon }) {
 	const { h, Note } = uiKit;
-	const emptyPanels = () => [];
-	const useNoopSplit = () => ({
-		ref: React.useRef(null),
-		handle: null
-	});
-	const useSideSplit = panels?.ui?.useSplit ?? useNoopSplit;
-	const PanelWorkspace = panels?.ui?.Workspace;
 	const viewers = /* @__PURE__ */ new Map();
 	function desktopViewer(pubkey) {
 		let v = viewers.get(pubkey);
@@ -7315,10 +7275,6 @@ function createDesktop({ React, client, ctx, uiKit, Btn, Icon, navigation, panel
 		for (const v of viewers.values()) v.dispose();
 		viewers.clear();
 	});
-	function openDesktop(pubkey, { take = false } = {}) {
-		if (!navigation?.open) return;
-		navigation.open(viewportPageTarget(pluginId, pubkey, { take }));
-	}
 	function createViewer(pubkey) {
 		const screen = document.createElement("div");
 		screen.setAttribute("data-buzz-host-desktop-stage", "");
@@ -7529,436 +7485,147 @@ function createDesktop({ React, client, ctx, uiKit, Btn, Icon, navigation, panel
 			}
 		};
 	}
-	function ViewportPage({ navigation: pageNav }) {
-		const rawParams = pageNav?.target?.kind === "page" ? pageNav.target.route?.params : void 0;
-		const route = React.useMemo(() => parseViewportRoute(rawParams), [rawParams]);
-		const entryId = pageNav?.entryId ?? "";
-		const traversal = pageNav?.traversal === true;
-		const [agents, setAgents] = React.useState([]);
-		const [loading, setLoading] = React.useState(true);
-		const [loadError, setLoadError] = React.useState("");
-		const [selectedPubkey, setSelectedPubkey] = React.useState(() => route?.pubkey ?? "");
-		const [sidebarOpen, setSidebarOpen] = React.useState(true);
-		const [inspectorOpen, setInspectorOpen] = React.useState(false);
-		const [actionBusy, setActionBusy] = React.useState("");
-		const [actionError, setActionError] = React.useState("");
-		const [autoOpen, setAutoOpen] = React.useState(() => route?.pubkey ? {
-			key: entryId || `init:${route.pubkey}`,
-			pubkey: route.pubkey,
-			take: !traversal && route.take
-		} : null);
+	const popupStore = (() => {
+		let state = null;
+		const listeners = /* @__PURE__ */ new Set();
+		return {
+			subscribe(listener) {
+				listeners.add(listener);
+				return () => listeners.delete(listener);
+			},
+			snapshot: () => state,
+			set(next) {
+				state = next;
+				for (const l of listeners) l();
+			}
+		};
+	})();
+	let overlayHost = false;
+	let opened = 0;
+	function openDesktop(pubkey, { take = false, turn, owner } = {}) {
+		if (typeof pubkey !== "string" || !HEX_PUBKEY.test(pubkey)) return;
+		popupStore.set({
+			key: ++opened,
+			pubkey: pubkey.toLowerCase(),
+			take: take === true,
+			turn: turn?.channelId ? {
+				channelId: turn.channelId,
+				threadRootId: turn.threadRootId || ""
+			} : null,
+			owner
+		});
+	}
+	const closeDesktop = () => popupStore.set(null);
+	const usePopupOwner = () => React.useRef({}).current;
+	function relaySnapshot() {
+		try {
+			return ctx.reflect?.get?.("relay")?.snapshot?.();
+		} catch {
+			return;
+		}
+	}
+	/** The owner's DM with `pubkey`, if the session knows one. */
+	function directMessageWith(session, pubkey) {
+		try {
+			const viewer = session?.viewer;
+			const { channels } = session.channels.list();
+			return channels.find((c) => {
+				if (c.channelType !== "dm") return false;
+				if (c.participants?.length) return c.participants.length === 1 && c.participants[0] === pubkey;
+				const members = c.members ?? [];
+				return members.includes(pubkey) && members.every((m) => m === pubkey || m === viewer) && members.length <= 2;
+			});
+		} catch {
+			return;
+		}
+	}
+	function DesktopPopupHost({ owner } = {}) {
+		const popup = React.useSyncExternalStore(popupStore.subscribe, popupStore.snapshot);
+		if (!popup) return null;
+		if (owner !== void 0 ? popup.owner !== owner : !overlayHost) return null;
+		return h(DesktopPopup, {
+			key: popup.key,
+			...popup,
+			close: closeDesktop
+		});
+	}
+	function DesktopPopup({ pubkey, take, turn, close }) {
+		const ui = ctx.conversation?.ui;
+		const name = React.useSyncExternalStore(desktopAgents.subscribe, desktopAgents.snapshot).get(pubkey)?.name || pubkey.slice(0, 8);
+		const viewer = desktopViewer(pubkey);
+		const view = React.useSyncExternalStore(viewer.subscribe, viewer.snapshot);
 		const stageRef = React.useRef(null);
-		const initialSelectDone = React.useRef(Boolean(route?.pubkey));
-		React.useSyncExternalStore(panels?.subscribe ?? noSubscribe, panels?.snapshot ?? emptyPanels);
-		const relayScope = (() => {
-			try {
-				return ctx.reflect?.get?.("relay")?.snapshot?.()?.scope;
-			} catch {
-				return;
-			}
-		})();
-		const split = useSideSplit(relayScope, `${pluginId || "local.buzz-host.viewport"}:agent-sidebar`, 400, 300);
-		const loadAgents = React.useCallback(async (signal) => {
-			setLoading(true);
-			try {
-				const res = await client.call("list", {}, {
-					signal,
-					timeoutMs: 2e4,
-					allMachines: true
-				});
-				if (signal?.aborted) return [];
-				let list = (Array.isArray(res?.agents) ? res.agents : []).filter((a) => a.desktopSupported !== false);
-				const needsProbe = list.filter((a) => a.desktop && a.desktopRunning === void 0);
-				if (needsProbe.length) {
-					const statuses = await Promise.all(needsProbe.map((a) => client.call("desktop.status", { pubkey: a.pubkey }, {
-						signal,
-						timeoutMs: 15e3
-					}).then((st) => [a.pubkey, st]).catch(() => [a.pubkey, null])));
-					if (signal?.aborted) return [];
-					const byKey = new Map(statuses);
-					list = list.map((a) => {
-						const st = byKey.get(a.pubkey);
-						return st ? {
-							...a,
-							desktopRunning: st.running === true,
-							desktopLease: st.lease ?? null
-						} : a;
-					});
-				}
-				const sorted = sortDesktopAgents(list);
-				setAgents(sorted);
-				setLoadError("");
-				return sorted;
-			} catch (e) {
-				if (!signal?.aborted) setLoadError(String(e.message ?? e));
-				return [];
-			} finally {
-				if (!signal?.aborted) setLoading(false);
-			}
-		}, []);
-		React.useEffect(() => {
-			const controller = new AbortController();
-			loadAgents(controller.signal).then((sorted) => {
-				if (controller.signal.aborted || !sorted.length) return;
-				if (!initialSelectDone.current) {
-					initialSelectDone.current = true;
-					const first = sorted[0];
-					setSelectedPubkey(first.pubkey);
-					if (first.desktopRunning) setAutoOpen({
-						key: `running:${first.pubkey}`,
-						pubkey: first.pubkey,
-						take: false
-					});
-				}
-			});
-			return () => controller.abort();
-		}, [loadAgents]);
-		React.useEffect(() => {
-			if (!route?.pubkey) return;
-			initialSelectDone.current = true;
-			setSelectedPubkey(route.pubkey);
-			setActionError("");
-			setAutoOpen({
-				key: entryId || `route:${route.pubkey}:${route.take ? 1 : 0}`,
-				pubkey: route.pubkey,
-				take: !traversal && route.take
-			});
+		const [paneOpen, setPaneOpen] = React.useState(true);
+		const [stopping, setStopping] = React.useState(false);
+		const [stopError, setStopError] = React.useState("");
+		const relay = relaySnapshot();
+		const session = relay?.session;
+		const scope = relay?.scope ?? session?.scope;
+		const chat = React.useMemo(() => {
+			if (turn) return {
+				channelId: turn.channelId,
+				threadRootId: turn.threadRootId || void 0
+			};
+			const dm = session && directMessageWith(session, pubkey);
+			return dm ? {
+				channelId: dm.id,
+				channelName: dm.name || name
+			} : null;
 		}, [
-			entryId,
-			route?.pubkey,
-			route?.take,
-			traversal
-		]);
-		const selectedAgent = React.useMemo(() => agents.find((a) => a.pubkey === selectedPubkey) ?? null, [agents, selectedPubkey]);
-		const activePubkey = selectedPubkey || "";
-		const viewer = React.useMemo(() => activePubkey ? desktopViewer(activePubkey) : null, [activePubkey]);
-		const view = React.useSyncExternalStore(viewer ? viewer.subscribe : noSubscribe, viewer ? viewer.snapshot : () => OFF_VIEW);
-		React.useEffect(() => {
-			if (!viewer || !stageRef.current) return void 0;
-			return viewer.attach(stageRef.current);
-		}, [viewer]);
-		React.useEffect(() => {
-			if (!autoOpen || !viewer || autoOpen.pubkey !== activePubkey) return;
-			const intent = autoOpen;
-			setAutoOpen(null);
-			viewer.open({ take: intent.take }).then(() => {
-				setAgents((prev) => prev.map((a) => a.pubkey === intent.pubkey ? {
-					...a,
-					desktopRunning: true
-				} : a));
-			});
-		}, [
-			autoOpen,
-			viewer,
-			activePubkey
+			turn,
+			session,
+			pubkey,
+			name
 		]);
 		React.useEffect(() => {
-			if (!activePubkey) return;
-			if (view.status === "live") setAgents((prev) => prev.map((a) => a.pubkey === activePubkey ? {
-				...a,
-				desktop: true,
-				desktopRunning: true,
-				desktopLease: view.mine ? { holder: "human" } : null
-			} : a));
-		}, [
-			activePubkey,
-			view.status,
-			view.mine
-		]);
-		React.useEffect(() => {
-			viewer?.refit();
-		}, [
-			sidebarOpen,
-			inspectorOpen,
-			viewer
-		]);
-		const inspectorTarget = activePubkey ? agentActivityPanelTarget(activePubkey) : "";
-		const inspectorPanel = inspectorTarget ? panels?.resolve?.(inspectorTarget) : void 0;
-		const canInspect = Boolean(inspectorPanel && inspectorTarget);
-		const showInspector = Boolean(inspectorOpen && canInspect);
-		const selectAgent = (agent) => {
-			setActionError("");
-			setSelectedPubkey(agent.pubkey);
-			if (agent.desktopRunning) setAutoOpen({
-				key: `pick:${agent.pubkey}:${Date.now()}`,
-				pubkey: agent.pubkey,
-				take: false
-			});
-		};
-		const handleEnableDesktop = async () => {
-			if (!activePubkey) return;
-			setActionBusy("enable");
-			setActionError("");
-			try {
-				await client.call("desktop.set", {
-					pubkey: activePubkey,
-					enabled: true
-				}, { timeoutMs: 9e4 });
-				setAgents((prev) => sortDesktopAgents(prev.map((a) => a.pubkey === activePubkey ? {
-					...a,
-					desktop: true
-				} : a)));
-			} catch (e) {
-				setActionError(String(e.message ?? e));
-			} finally {
-				setActionBusy("");
-			}
-		};
-		const handleStopDesktop = async () => {
-			if (!activePubkey) return;
-			setActionBusy("stop");
-			setActionError("");
-			try {
-				viewer?.disconnect();
-				await client.call("desktop.stop", { pubkey: activePubkey }, { timeoutMs: 3e4 });
-				setAgents((prev) => sortDesktopAgents(prev.map((a) => a.pubkey === activePubkey ? {
-					...a,
-					desktopRunning: false,
-					desktopLease: null
-				} : a)));
-			} catch (e) {
-				setActionError(String(e.message ?? e));
-			} finally {
-				setActionBusy("");
-			}
-		};
-		const handleOpen = (take = false) => {
-			if (!viewer) return;
-			setActionError("");
+			const el = stageRef.current;
+			if (!el) return void 0;
+			const detach = viewer.attach(el);
 			viewer.open({ take });
+			return detach;
+		}, [viewer, take]);
+		React.useEffect(() => {
+			viewer.refit();
+		}, [paneOpen, viewer]);
+		const stop = async () => {
+			setStopping(true);
+			setStopError("");
+			try {
+				await client.call("interrupt", {
+					pubkey,
+					channelId: turn.channelId,
+					threadRootId: turn.threadRootId || void 0
+				}, { timeoutMs: 2e4 });
+			} catch (e) {
+				setStopError(String(e.message ?? e));
+			} finally {
+				setStopping(false);
+			}
 		};
-		const openSettings = () => {
-			navigation?.open?.({
-				version: 1,
-				kind: "settings",
-				section: "plugins"
-			});
-		};
-		const showStage = Boolean(viewer && (view.status === "live" || view.status === "connecting"));
-		const working = Boolean(actionBusy || view.busy);
-		const activeName = selectedAgent?.name || (activePubkey ? activePubkey.slice(0, 8) : "Viewport");
-		const desktopEnabled = selectedAgent ? selectedAgent.desktop === true : Boolean(activePubkey);
-		const desktopRunning = view.status === "live" || selectedAgent?.desktopRunning === true;
-		const statusText = view.status === "live" ? view.mine ? "You have control" : "Watching" : view.status === "connecting" ? "Connecting…" : !selectedAgent ? "" : !desktopEnabled ? "Desktop off" : desktopRunning ? "Running" : "Stopped";
-		const enabledAgents = agents.filter((a) => a.desktop);
-		const disabledAgents = agents.filter((a) => !a.desktop);
-		const renderAgentRow = (agent) => {
-			const selected = agent.pubkey === activePubkey;
-			const isLiveHere = selected && view.status === "live";
-			const isMine = isLiveHere ? view.mine : agent.desktopLease?.holder === "human";
-			const isRunning = isLiveHere || agent.desktopRunning === true;
-			const dotColor = !agent.desktop ? "var(--text-subtle)" : isMine ? "var(--accent, #22c55e)" : isRunning ? "#22c55e" : "var(--text-subtle)";
-			const sub = !agent.desktop ? "Desktop off" : isMine ? "You have control" : isRunning ? "Running" : "Stopped";
-			return h("button", {
-				key: agent.pubkey,
-				type: "button",
-				"data-buzz-ui": "",
-				"data-variant": "row",
-				"data-selected": selected ? "" : void 0,
-				"aria-current": selected ? "page" : void 0,
-				className: "navigation-item",
-				onClick: () => selectAgent(agent),
-				style: {
-					width: "100%",
-					textAlign: "left"
-				}
-			}, h("span", {
-				"aria-hidden": "true",
-				style: {
-					width: 8,
-					height: 8,
-					borderRadius: 999,
-					background: dotColor,
-					flexShrink: 0,
-					opacity: isRunning || isMine ? 1 : .45
-				}
-			}), h("span", {
-				className: "navigation-item-label",
-				style: {
-					display: "grid",
-					gap: 1,
-					minWidth: 0
-				}
-			}, h("span", { style: {
-				overflow: "hidden",
-				textOverflow: "ellipsis",
-				whiteSpace: "nowrap"
-			} }, agent.name || agent.pubkey.slice(0, 8)), h("span", { className: "text-caption text-secondary" }, sub)));
-		};
-		return h("div", {
-			"data-buzz-viewport-page": "",
-			style: {
-				display: "flex",
-				height: "100%",
-				width: "100%",
-				minHeight: 0,
-				minWidth: 0,
-				overflow: "hidden"
-			}
-		}, sidebarOpen && h("aside", {
-			"aria-label": "Agent desktops",
-			style: {
-				width: "16rem",
-				flexShrink: 0,
-				display: "flex",
-				flexDirection: "column",
-				minHeight: 0,
-				borderInlineEnd: "1px solid var(--border-standard)",
-				background: "var(--surface-panel, transparent)"
-			}
-		}, h("header", {
-			"data-buzz-ui": "",
-			className: "panel-header"
-		}, h("div", { className: "panel-header-title" }, h("div", { className: "panel-header-label" }, Icon && h("span", {
-			className: "panel-header-label-icon",
-			"aria-hidden": "true"
-		}, h(Icon, {
-			name: "monitor",
-			size: 16
-		})), h("h2", null, "Viewport"))), h("div", { className: "panel-header-actions" }, h(Btn, {
-			size: "sm",
-			variant: "ghost",
-			disabled: loading,
-			onClick: () => void loadAgents(),
-			title: "Refresh agent desktops",
-			"aria-label": "Refresh agent desktops"
-		}, Icon ? h(Icon, {
-			name: "refresh",
-			size: 14
-		}) : "Refresh"))), h("div", { style: {
-			flex: 1,
-			minHeight: 0,
-			overflowY: "auto",
-			padding: "var(--space-2)",
-			display: "flex",
-			flexDirection: "column",
-			gap: "var(--space-1)"
-		} }, loadError && h("div", { style: {
-			padding: "var(--space-2)",
-			display: "grid",
-			gap: "var(--space-2)"
-		} }, h(Note, { tone: "error" }, loadError), h("div", { style: {
-			display: "flex",
-			gap: "var(--space-2)",
-			flexWrap: "wrap"
-		} }, h(Btn, {
-			size: "sm",
-			onClick: () => void loadAgents()
-		}, "Retry"), navigation?.open && h(Btn, {
-			size: "sm",
-			variant: "ghost",
-			onClick: openSettings
-		}, "Plugin settings"))), !loadError && loading && !agents.length && h("div", { style: { padding: "var(--space-3)" } }, h(Note, null, "Loading agents…")), !loadError && !loading && !agents.length && h("div", { style: {
-			padding: "var(--space-3)",
-			display: "grid",
-			gap: "var(--space-2)"
-		} }, h(Note, null, "No self-hosted agents yet."), navigation?.open && h(Btn, {
-			size: "sm",
-			onClick: openSettings
-		}, "Configure Self-hosted Agents")), ...enabledAgents.map(renderAgentRow), disabledAgents.length > 0 && h("div", {
-			className: "text-caption text-secondary",
-			style: {
-				padding: "var(--space-3) var(--space-2) var(--space-1)",
-				fontWeight: 600,
-				letterSpacing: "0.02em"
-			}
-		}, "Desktop off"), ...disabledAgents.map(renderAgentRow))), h("div", {
-			ref: split.ref,
-			style: {
-				flex: 1,
-				minWidth: 0,
-				minHeight: 0,
-				display: "flex",
-				overflow: "hidden"
-			}
-		}, h("section", {
-			"aria-label": "Remote desktop",
-			style: {
-				flex: 1,
-				minWidth: 0,
-				minHeight: 0,
-				display: "flex",
-				flexDirection: "column",
-				overflow: "hidden"
-			}
-		}, h("header", {
-			"data-buzz-ui": "",
-			className: "panel-header",
-			style: {
-				flexWrap: "nowrap",
-				gap: "var(--space-2)"
-			}
-		}, h("div", {
-			className: "panel-header-title",
-			style: {
-				display: "flex",
-				alignItems: "center",
-				gap: "var(--space-2)",
-				minWidth: 0,
-				flex: "1 1 0",
-				overflow: "hidden"
-			}
-		}, h(Btn, {
-			size: "sm",
-			variant: "ghost",
-			onClick: () => setSidebarOpen((v) => !v),
-			title: sidebarOpen ? "Hide agent list" : "Show agent list",
-			"aria-label": sidebarOpen ? "Hide agent list" : "Show agent list",
-			"aria-pressed": sidebarOpen,
-			style: { flexShrink: 0 }
-		}, Icon ? h(Icon, {
-			name: "sidebar",
-			size: 16
-		}) : sidebarOpen ? "Hide list" : "Show list"), canInspect ? h("button", {
-			type: "button",
-			onClick: () => setInspectorOpen((v) => !v),
-			title: showInspector ? `Close ${activeName} sidebar` : `Open ${activeName} Activity sidebar`,
-			style: {
-				all: "unset",
-				cursor: "pointer",
-				minWidth: 0,
-				overflow: "hidden",
-				textOverflow: "ellipsis",
-				whiteSpace: "nowrap"
-			}
-		}, h("h2", {
-			className: "text-label text-primary",
-			style: {
-				margin: 0,
-				overflow: "hidden",
-				textOverflow: "ellipsis",
-				whiteSpace: "nowrap"
-			}
-		}, activeName)) : h("h2", {
-			className: "text-label text-primary",
-			style: {
-				margin: 0,
-				overflow: "hidden",
-				textOverflow: "ellipsis",
-				whiteSpace: "nowrap"
-			}
-		}, activeName), statusText && h("span", {
-			"data-buzz-viewport-status": view.mine ? "control" : view.status,
+		const live = view.status === "live";
+		const working = Boolean(view.busy);
+		const actions = h(React.Fragment, null, live && h("span", {
+			"data-buzz-host-popup-status": view.mine ? "control" : "live",
 			className: "text-caption",
 			style: {
-				padding: "2px 8px",
+				display: "inline-flex",
+				alignItems: "center",
+				gap: 4,
+				padding: "1px 8px",
 				borderRadius: 999,
 				whiteSpace: "nowrap",
-				flexShrink: 0,
-				fontWeight: 500,
-				background: view.mine ? "var(--accent-subtle, rgba(34,197,94,.16))" : "var(--surface-inset, rgba(128,128,128,.14))",
-				color: view.mine ? "var(--text-primary)" : "var(--text-secondary)"
+				background: "var(--surface-inset, rgba(128,128,128,.14))",
+				color: "var(--text-secondary)"
 			}
-		}, statusText)), h("div", {
-			className: "panel-header-actions",
+		}, h("span", {
+			"aria-hidden": "true",
 			style: {
-				display: "flex",
-				alignItems: "center",
-				gap: "var(--space-1)",
-				flexWrap: "nowrap",
-				flexShrink: 0
+				width: 6,
+				height: 6,
+				borderRadius: 999,
+				background: "#e5484d"
 			}
-		}, view.status === "live" && (view.mine ? h(Btn, {
+		}), view.mine ? "Live · You have control" : "Live"), live && (view.mine ? h(Btn, {
 			size: "sm",
 			variant: "outline",
 			disabled: working,
@@ -7968,121 +7635,203 @@ function createDesktop({ React, client, ctx, uiKit, Btn, Icon, navigation, panel
 			variant: "prominent",
 			disabled: working,
 			onClick: () => void viewer.takeOver()
-		}, view.busy === "take" ? "Taking over…" : "Take over")), view.status === "off" && activePubkey && desktopEnabled && h(Btn, {
-			size: "sm",
-			variant: "prominent",
-			disabled: working,
-			onClick: () => handleOpen(false)
-		}, view.busy === "watch" ? "Opening…" : "Open desktop"), activePubkey && desktopEnabled && desktopRunning && h(Btn, {
+		}, view.busy === "take" ? "Taking over…" : "Take over")), turn && h(Btn, {
 			size: "sm",
 			variant: "ghost",
-			disabled: working,
-			title: "Stop desktop",
-			onClick: () => void handleStopDesktop()
-		}, actionBusy === "stop" ? "Stopping…" : "Stop"), canInspect && h(Btn, {
-			size: "sm",
-			variant: showInspector ? "outline" : "ghost",
-			onClick: () => setInspectorOpen((v) => !v),
-			title: showInspector ? `Hide ${activeName} sidebar` : `Show ${activeName} sidebar`,
-			"aria-label": showInspector ? `Hide ${activeName} sidebar` : `Show ${activeName} sidebar`,
-			"aria-pressed": showInspector,
-			style: { flexShrink: 0 }
-		}, Icon ? h(Icon, {
-			name: "sidebarRight",
-			size: 16
-		}) : showInspector ? "Hide sidebar" : "Show sidebar"))), h("div", { style: {
-			flex: 1,
-			minWidth: 0,
-			minHeight: 0,
-			position: "relative",
-			display: "flex",
-			alignItems: "center",
-			justifyContent: "center",
-			background: showStage ? "#000" : "transparent",
-			overflow: "hidden"
-		} }, h("div", {
+			disabled: stopping,
+			onClick: stop,
+			"aria-label": "Stop the agent's turn"
+		}, stopping ? "Stopping…" : "Stop"));
+		const stage = h("div", {
+			"data-buzz-host-popup-stage": "",
+			style: {
+				position: "relative",
+				width: "100%",
+				height: "100%",
+				minWidth: 0,
+				minHeight: 0,
+				display: "grid",
+				placeItems: "center"
+			}
+		}, h("div", {
 			ref: stageRef,
 			style: {
 				position: "absolute",
 				inset: 0,
-				display: showStage ? "block" : "none"
+				display: live || view.status === "connecting" ? "block" : "none"
 			}
 		}), view.status === "connecting" && h("div", {
 			className: "ui-card",
 			style: {
 				position: "relative",
 				zIndex: 1,
-				padding: "var(--space-3) var(--space-4)",
+				padding: "var(--space-3) var(--space-4)"
+			}
+		}, h("span", { className: "text-body-sm text-secondary" }, `Connecting to ${name}’s desktop…`)), view.status === "off" && h("div", { style: {
+			position: "relative",
+			zIndex: 1,
+			display: "grid",
+			gap: "var(--space-3)",
+			justifyItems: "center",
+			textAlign: "center",
+			maxWidth: "28rem"
+		} }, view.error && h(Note, { tone: "error" }, view.error), h(Btn, {
+			variant: "prominent",
+			disabled: working,
+			onClick: () => void viewer.open()
+		}, view.busy === "watch" ? "Opening…" : "Open desktop")), stopError && h("div", { style: {
+			position: "absolute",
+			insetInline: 16,
+			bottom: 16,
+			zIndex: 2
+		} }, h(Note, { tone: "error" }, stopError)));
+		let pane = chat && session && scope ? ui?.Chat ? h(ui.Chat, {
+			session,
+			scope,
+			channelId: chat.channelId,
+			channelName: chat.channelName,
+			threadRootId: chat.threadRootId,
+			label: `Message ${name}`
+		}) : chat.threadRootId && ui?.Thread ? h(ui.Thread, {
+			session,
+			scope,
+			channelId: chat.channelId,
+			channelName: chat.channelName ?? "",
+			messageId: chat.threadRootId
+		}) : ui?.Conversation && ui?.Composer ? h(ui.Conversation, {
+			session,
+			scope,
+			channelId: chat.channelId,
+			channelName: chat.channelName
+		}, () => h(ui.Composer, {
+			session,
+			scope,
+			channelId: chat.channelId,
+			channelName: chat.channelName ?? "",
+			...chat.threadRootId ? { threadRootId: chat.threadRootId } : {},
+			label: `Message ${name}`
+		})) : null : null;
+		const title = `${name}’s desktop`;
+		if (pane && InPopupPane) pane = h(InPopupPane.Provider, { value: true }, pane);
+		if (ui?.ReviewViewer) return h(ui.ReviewViewer, {
+			title,
+			actions,
+			stage,
+			aside: pane ? {
+				title: turn ? "Conversation" : "Messages",
+				icon: Icon ? h(Icon, {
+					name: "chat",
+					size: 20
+				}) : void 0,
+				open: paneOpen,
+				onOpenChange: setPaneOpen,
+				content: pane
+			} : void 0,
+			onClose: close
+		});
+		return h(FallbackPopup, {
+			title,
+			actions,
+			stage,
+			pane,
+			paneOpen,
+			setPaneOpen,
+			close
+		});
+	}
+	function FallbackPopup({ title, actions, stage, pane, paneOpen, setPaneOpen, close }) {
+		const dialogRef = React.useRef(null);
+		React.useEffect(() => {
+			dialogRef.current?.focus({ preventScroll: true });
+		}, []);
+		return h("div", {
+			role: "presentation",
+			style: {
+				position: "fixed",
+				inset: 0,
+				zIndex: 1e3,
+				display: "grid",
+				placeItems: "center",
+				padding: "2rem",
+				background: "rgba(0,0,0,.6)"
+			},
+			onMouseDown: (e) => {
+				if (e.button === 0 && e.target === e.currentTarget) close();
+			}
+		}, h("section", {
+			ref: dialogRef,
+			role: "dialog",
+			"aria-modal": "true",
+			"aria-label": title,
+			tabIndex: -1,
+			onKeyDown: (e) => {
+				if (e.key === "Escape" && !e.defaultPrevented) {
+					e.stopPropagation();
+					close();
+				}
+			},
+			style: {
+				display: "grid",
+				gridTemplateRows: "auto minmax(0,1fr)",
+				gridTemplateColumns: pane && paneOpen ? "minmax(0,1fr) 24rem" : "minmax(0,1fr)",
+				width: "min(96rem,100%)",
+				height: "100%",
+				overflow: "hidden",
+				borderRadius: "var(--radius-card, 12px)",
+				background: "var(--surface-panel, #1b1b1b)",
+				boxShadow: "var(--elevation-popover)",
+				outline: "none"
+			}
+		}, h("header", {
+			"data-buzz-ui": "",
+			className: "panel-header",
+			style: {
+				gridColumn: "1 / -1",
 				display: "flex",
 				alignItems: "center",
 				gap: "var(--space-2)"
 			}
-		}, h("span", { className: "text-body-sm text-secondary" }, `Connecting to ${activeName}’s desktop…`)), !showStage && h("div", { style: {
-			maxWidth: "28rem",
-			padding: "var(--space-6)",
-			display: "grid",
-			gap: "var(--space-3)",
-			textAlign: "center",
-			justifyItems: "center"
-		} }, Icon && h(Icon, {
-			name: "monitor",
-			size: 36,
-			style: { color: "var(--text-subtle)" }
-		}), !activePubkey ? h(React.Fragment, null, h("h3", { style: { margin: 0 } }, "No agent desktop selected"), h(Note, null, "Select a self-hosted agent from the list to watch or take over its remote desktop inside Buzz.")) : !desktopEnabled ? h(React.Fragment, null, h("h3", { style: { margin: 0 } }, `Desktop is off for ${activeName}`), h(Note, null, `Turn on Desktop to give ${activeName} its own Linux desktop (Xfce and a browser) on your server. Turning it on restarts ${activeName}.`), h(Btn, {
-			variant: "prominent",
-			disabled: working,
-			onClick: () => void handleEnableDesktop()
-		}, actionBusy === "enable" ? `Enabling for ${activeName}…` : "Turn on Desktop")) : h(React.Fragment, null, h("h3", { style: { margin: 0 } }, `${activeName}’s desktop`), h(Note, null, desktopRunning ? "Running on your server. Connect to watch or take over directly inside Buzz." : "Stopped. Opening it starts the desktop on your server."), h("div", { style: {
-			display: "flex",
-			gap: "var(--space-2)",
-			flexWrap: "wrap",
-			justifyContent: "center"
-		} }, h(Btn, {
-			variant: "prominent",
-			disabled: working,
-			onClick: () => handleOpen(false)
-		}, view.busy === "watch" ? "Opening…" : "Open desktop"), h(Btn, {
-			variant: "outline",
-			disabled: working,
-			onClick: () => handleOpen(true)
-		}, view.busy === "take" ? "Taking over…" : "Take over"))), (actionError || view.error) && h(Note, { tone: "error" }, actionError || view.error)))), showInspector && h("aside", {
-			"aria-label": `${activeName} details`,
-			"data-buzz-viewport-inspector": "",
+		}, h("h2", {
+			className: "text-label text-primary",
 			style: {
-				position: "relative",
-				width: "var(--secondary-panel-width, 25rem)",
-				minWidth: "18rem",
-				maxWidth: "55%",
-				flexShrink: 0,
+				margin: 0,
+				flex: 1,
+				minWidth: 0,
+				overflow: "hidden",
+				textOverflow: "ellipsis",
+				whiteSpace: "nowrap"
+			}
+		}, title), actions, pane && h(Btn, {
+			size: "sm",
+			variant: "ghost",
+			"aria-pressed": paneOpen,
+			"aria-label": paneOpen ? "Hide conversation" : "Show conversation",
+			onClick: () => setPaneOpen(!paneOpen)
+		}, Icon ? h(Icon, {
+			name: "sidebarRight",
+			size: 16
+		}) : "Conversation"), h(Btn, {
+			size: "sm",
+			variant: "ghost",
+			"aria-label": "Close",
+			onClick: close
+		}, Icon ? h(Icon, {
+			name: "x",
+			size: 16
+		}) : "Close")), h("div", { style: {
+			minWidth: 0,
+			minHeight: 0,
+			background: "#000",
+			padding: "var(--space-4)"
+		} }, stage), pane && paneOpen && h("aside", {
+			"aria-label": "Conversation",
+			style: {
 				display: "flex",
 				flexDirection: "column",
 				minHeight: 0,
-				borderInlineStart: "1px solid var(--border-standard)",
-				overflow: "hidden"
+				borderInlineStart: "1px solid var(--border-standard)"
 			}
-		}, split.handle, PanelWorkspace ? h(PanelWorkspace, {
-			label: `${activeName} details`,
-			value: inspectorTarget,
-			select: () => {},
-			items: [{
-				id: inspectorTarget,
-				label: `${activeName} · Activity`,
-				close: () => setInspectorOpen(false),
-				content: h(inspectorPanel.component, {
-					key: inspectorTarget,
-					target: inspectorTarget,
-					close: () => setInspectorOpen(false)
-				})
-			}]
-		}) : h("div", { style: {
-			flex: 1,
-			minHeight: 0,
-			overflow: "auto"
-		} }, h(inspectorPanel.component, {
-			key: inspectorTarget,
-			target: inspectorTarget,
-			close: () => setInspectorOpen(false)
-		})))));
+		}, pane)));
 	}
 	function DesktopSettings({ ui, agent }) {
 		const pubkey = agent.pubkey;
@@ -8091,6 +7840,7 @@ function createDesktop({ React, client, ctx, uiKit, Btn, Icon, navigation, panel
 		const desktopUnsupported = machine?.capabilities?.desktop === false || machine?.platform === "darwin";
 		const viewer = desktopViewer(pubkey);
 		const view = React.useSyncExternalStore(viewer.subscribe, viewer.snapshot);
+		const popupOwner = usePopupOwner();
 		const [info, setInfo] = React.useState();
 		const [busy, setBusy] = React.useState("");
 		const [error, setError] = React.useState("");
@@ -8176,10 +7926,10 @@ function createDesktop({ React, client, ctx, uiKit, Btn, Icon, navigation, panel
 			on && {
 				key: "open",
 				title: "Open desktop",
-				subtitle: "Opens in the Viewport page inside Buzz. Take over there to use it yourself, for example to sign in to a site for the agent.",
+				subtitle: `Opens ${name}'s desktop in a popup, beside your messages with ${name}. Take over there to use it yourself, for example to sign in to a site for the agent.`,
 				action: {
 					label: "Open",
-					onClick: () => openDesktop(pubkey)
+					onClick: () => openDesktop(pubkey, { owner: popupOwner })
 				}
 			},
 			on && info.running && {
@@ -8192,7 +7942,8 @@ function createDesktop({ React, client, ctx, uiKit, Btn, Icon, navigation, panel
 				}
 			}
 		].filter(Boolean);
-		if (ui) return h(ui.SettingsGroup, null, ...rows.map((row) => h(ui.PreferenceRow, {
+		const popupHost = !overlayHost && h(DesktopPopupHost, { owner: popupOwner });
+		if (ui) return h(ui.SettingsGroup, null, popupHost, ...rows.map((row) => h(ui.PreferenceRow, {
 			key: row.key,
 			title: row.title,
 			subtitle: row.subtitle,
@@ -8205,7 +7956,7 @@ function createDesktop({ React, client, ctx, uiKit, Btn, Icon, navigation, panel
 		return h("div", { style: {
 			display: "grid",
 			gap: "var(--space-2)"
-		} }, ...rows.map((row) => h("div", {
+		} }, popupHost, ...rows.map((row) => h("div", {
 			key: row.key,
 			style: {
 				display: "flex",
@@ -8224,19 +7975,26 @@ function createDesktop({ React, client, ctx, uiKit, Btn, Icon, navigation, panel
 		}, row.action.label)))));
 	}
 	const desktopAgents = (() => {
-		let agents = /* @__PURE__ */ new Set();
+		let agents = /* @__PURE__ */ new Map();
 		let checkedAt = 0;
 		let loading = null;
 		const listeners = /* @__PURE__ */ new Set();
-		const load = () => {
-			if (loading || Date.now() - checkedAt < 6e4) return;
+		let watchers = 0;
+		let timer;
+		const same = (a, b) => a && b && a.name === b.name && a.running === b.running && a.human === b.human;
+		const load = (maxAge = 6e4) => {
+			if (loading || Date.now() - checkedAt < maxAge) return;
 			loading = client.call("list", {}, {
 				timeoutMs: 2e4,
 				allMachines: true
 			}).then((r) => {
-				const next = new Set((r.agents ?? []).filter((a) => a.desktop && a.desktopSupported !== false).map((a) => a.pubkey));
+				const next = new Map((r.agents ?? []).filter((a) => a.desktop && a.desktopSupported !== false && typeof a.pubkey === "string").map((a) => [a.pubkey.toLowerCase(), {
+					name: a.name || "",
+					running: a.desktopRunning === true,
+					human: a.desktopLease?.holder === "human"
+				}]));
 				checkedAt = Date.now();
-				if (next.size !== agents.size || [...next].some((p) => !agents.has(p))) {
+				if (next.size !== agents.size || [...next].some(([p, a]) => !same(agents.get(p), a))) {
 					agents = next;
 					for (const l of listeners) l();
 				}
@@ -8248,18 +8006,24 @@ function createDesktop({ React, client, ctx, uiKit, Btn, Icon, navigation, panel
 				load();
 				return () => listeners.delete(listener);
 			},
+			/** Like `subscribe`, and polls every 15 s while anyone watches. */
+			watch(listener) {
+				listeners.add(listener);
+				load(15e3);
+				if (watchers++ === 0) timer = setInterval(() => load(15e3), 15e3);
+				return () => {
+					listeners.delete(listener);
+					if (--watchers === 0) clearInterval(timer);
+				};
+			},
 			snapshot: () => agents
 		};
 	})();
+	const InPopupPane = React.createContext ? React.createContext(false) : null;
+	const useInPopupPane = () => InPopupPane && React.useContext ? React.useContext(InPopupPane) : false;
 	const stills = /* @__PURE__ */ new Map();
 	const turnStarts = /* @__PURE__ */ new Map();
 	const noSubscribe = () => () => {};
-	const OFF_VIEW = Object.freeze({
-		status: "off",
-		mine: false,
-		error: "",
-		busy: ""
-	});
 	let rowClasses;
 	let rowLookedAt = 0;
 	function messageRowClasses() {
@@ -8306,6 +8070,10 @@ function createDesktop({ React, client, ctx, uiKit, Btn, Icon, navigation, panel
 		}, children))));
 	}
 	function DesktopPreview(props) {
+		if (useInPopupPane()) return null;
+		return h(DesktopPreviewRows, props);
+	}
+	function DesktopPreviewRows(props) {
 		const { session, channelId, message } = props;
 		const agents = React.useSyncExternalStore(desktopAgents.subscribe, desktopAgents.snapshot);
 		const activity = session?.agentActivity;
@@ -8337,6 +8105,16 @@ function createDesktop({ React, client, ctx, uiKit, Btn, Icon, navigation, panel
 			session
 		]);
 		const [still, setStill] = React.useState(() => stills.get(turnId));
+		const popupOwner = usePopupOwner();
+		const turn = {
+			channelId,
+			threadRootId
+		};
+		const open = (take = false) => openDesktop(pubkey, {
+			take,
+			turn,
+			owner: popupOwner
+		});
 		const [stopping, setStopping] = React.useState(false);
 		const [error, setError] = React.useState("");
 		React.useEffect(() => {
@@ -8419,23 +8197,22 @@ function createDesktop({ React, client, ctx, uiKit, Btn, Icon, navigation, panel
 				display: "grid",
 				gap: "var(--space-2)",
 				padding: "var(--space-2)",
-				width: "fit-content",
-				maxWidth: "100%",
-				minWidth: 0
+				boxSizing: "border-box",
+				minWidth: 0,
+				width: `min(100%, calc(${live ? 320 : 200}px + 2 * var(--space-2)))`
 			}
 		}, h("button", {
 			type: "button",
-			onClick: () => openDesktop(pubkey),
-			title: "Open in Viewport",
-			"aria-label": live ? "Open the agent's live desktop in Viewport" : "Open the agent's desktop in Viewport",
+			onClick: () => open(),
+			title: "Open desktop",
+			"aria-label": live ? "Open the agent's live desktop" : "Open the agent's desktop",
 			style: {
 				all: "unset",
 				boxSizing: "border-box",
 				cursor: "pointer",
 				display: "block",
 				position: "relative",
-				width: live ? 320 : 200,
-				maxWidth: "100%",
+				width: "100%",
 				aspectRatio: `${still.width} / ${still.height}`,
 				borderRadius: "var(--radius-md, 8px)",
 				overflow: "hidden",
@@ -8485,25 +8262,91 @@ function createDesktop({ React, client, ctx, uiKit, Btn, Icon, navigation, panel
 		}, live ? humanHas ? "You have control" : "Using its computer" : `Last screen · ${time}`), live && !humanHas && h(Btn, {
 			size: "sm",
 			variant: "prominent",
-			onClick: () => openDesktop(pubkey, { take: true })
+			onClick: () => open(true)
 		}, "Take over"), live && humanHas && h(Btn, {
 			size: "sm",
 			variant: "outline",
-			onClick: () => openDesktop(pubkey)
+			onClick: () => open()
 		}, "Open"), live && h(Btn, {
 			size: "sm",
 			variant: "ghost",
 			disabled: stopping,
 			onClick: stop,
 			"aria-label": "Stop the agent's turn"
-		}, stopping ? "Stopping…" : "Stop")), error && h(Note, { tone: "error" }, error)));
+		}, stopping ? "Stopping…" : "Stop")), error && h(Note, { tone: "error" }, error), !overlayHost && h(DesktopPopupHost, { owner: popupOwner })));
+	}
+	/** A dot beside the agent's name while its desktop is running. */
+	function DesktopStatusDot({ agent }) {
+		const agents = React.useSyncExternalStore(desktopAgents.watch, desktopAgents.snapshot);
+		const pubkey = typeof agent?.pubkey === "string" ? agent.pubkey.toLowerCase() : "";
+		const entry = agents.get(pubkey);
+		if (!entry?.running) return null;
+		const label = entry.human ? "You have control of its desktop" : "Its desktop is running";
+		return h("span", {
+			role: "img",
+			"aria-label": label,
+			title: label,
+			"data-buzz-host-desktop-dot": entry.human ? "control" : "live",
+			style: {
+				display: "inline-block",
+				width: 8,
+				height: 8,
+				borderRadius: 999,
+				flex: "none",
+				background: "#e5484d"
+			}
+		});
+	}
+	/** Whether the "Open desktop" card action applies (the agent has a desktop). */
+	const hasDesktop = (agent) => typeof agent?.pubkey === "string" && desktopAgents.snapshot().has(agent.pubkey.toLowerCase());
+	function ForwardPage({ navigation: pageNav }) {
+		const params = pageNav?.target?.kind === "page" ? pageNav.target.route?.params : void 0;
+		const route = React.useMemo(() => parseViewportRoute(params), [params]);
+		const owner = usePopupOwner();
+		const popup = React.useSyncExternalStore(popupStore.subscribe, popupStore.snapshot);
+		const opened = React.useRef(false);
+		const back = React.useCallback(() => {
+			try {
+				ctx.navigation?.back?.();
+			} catch {}
+		}, []);
+		React.useEffect(() => {
+			if (pageNav?.traversal === true || !route?.pubkey) {
+				back();
+				return;
+			}
+			openDesktop(route.pubkey, {
+				take: route.take,
+				owner: overlayHost ? void 0 : owner
+			});
+			opened.current = true;
+			if (overlayHost) back();
+		}, [pageNav?.entryId]);
+		React.useEffect(() => {
+			if (opened.current && !overlayHost && !popup) back();
+		}, [popup, back]);
+		return h("div", { style: {
+			display: "grid",
+			placeItems: "center",
+			height: "100%",
+			padding: "var(--space-4)"
+		} }, h("span", { className: "text-body-sm text-secondary" }, route?.pubkey ? "Opening the agent’s desktop…" : "Desktops now open from the agent’s card or chat."), !overlayHost && h(DesktopPopupHost, { owner }));
 	}
 	return {
+		DesktopStatusDot,
+		ForwardPage,
+		hasDesktop,
+		subscribeDesktopAgents: desktopAgents.subscribe,
 		desktopViewer,
 		openDesktop,
-		ViewportPage,
+		closeDesktop,
 		DesktopSettings,
-		DesktopPreview
+		DesktopPreview,
+		DesktopPopupHost,
+		/** Call once the app mounts `DesktopPopupHost` as an overlay. */
+		setOverlayHost() {
+			overlayHost = true;
+		}
 	};
 }
 
@@ -8514,8 +8357,7 @@ const inject = [
 	"agents",
 	"conversation",
 	"pages",
-	"navigation",
-	"panels"
+	"navigation"
 ];
 function apply(ctx) {
 	const React = ctx.react;
@@ -8529,18 +8371,46 @@ function apply(ctx) {
 			return;
 		}
 	};
-	const pluginId = ctx.pluginOwner?.id ?? "local.buzz-host.viewport";
 	withBuzzHostClient(ctx, (scope, client) => {
-		const { ViewportPage, DesktopSettings, DesktopPreview } = createDesktop({
+		const { DesktopSettings, DesktopPreview, DesktopPopupHost, DesktopStatusDot, ForwardPage, hasDesktop, openDesktop, subscribeDesktopAgents, setOverlayHost } = createDesktop({
 			React,
 			client,
 			ctx: scope,
 			uiKit,
 			Btn,
-			Icon,
-			navigation: scope.navigation,
-			panels: scope.panels,
-			pluginId
+			Icon
+		});
+		let overlay = false;
+		try {
+			scope.pages.registerOverlay({
+				id: "desktop-popup",
+				component: DesktopPopupHost
+			});
+			setOverlayHost();
+			overlay = true;
+		} catch {}
+		try {
+			scope.pages.register({
+				id: VIEWPORT_PAGE_ID,
+				title: "Agent desktop",
+				hidden: true,
+				route: {
+					version: 1,
+					validate: validateViewportRoute
+				},
+				component: ForwardPage
+			});
+		} catch {}
+		if (overlay && typeof scope.agents.registerAction === "function") scope.agents.registerAction({
+			id: "open-desktop",
+			label: "Open desktop",
+			appliesTo: hasDesktop,
+			subscribe: subscribeDesktopAgents,
+			run: (agent) => openDesktop(agent.pubkey)
+		});
+		if (typeof scope.agents.registerCardStatus === "function") scope.agents.registerCardStatus({
+			id: "desktop-live",
+			component: DesktopStatusDot
 		});
 		function DesktopTab({ agent }) {
 			const ui = agentUi();
@@ -8549,19 +8419,6 @@ function apply(ctx) {
 				agent
 			}));
 		}
-		scope.pages.register({
-			id: VIEWPORT_PAGE_ID,
-			title: "Viewport",
-			layout: "workspace",
-			primary: true,
-			placement: "dock",
-			icon: VIEWPORT_PAGE_ICON,
-			route: {
-				version: 1,
-				validate: validateViewportRoute
-			},
-			component: ViewportPage
-		});
 		scope.agents.registerTab({
 			id: "desktop",
 			title: "Desktop",
@@ -8579,4 +8436,4 @@ function apply(ctx) {
 }
 
 //#endregion
-export { VIEWPORT_PAGE_ICON, VIEWPORT_PAGE_ID, agentActivityPanelTarget, apply, inject, parseViewportRoute, previewKeys, validateViewportRoute, viewportPageTarget };
+export { VIEWPORT_PAGE_ID, apply, inject, parseViewportRoute, previewKeys, validateViewportRoute };
