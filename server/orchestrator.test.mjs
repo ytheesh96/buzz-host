@@ -685,16 +685,21 @@ test("review regressions: concurrent delegate respects maxLive, expired chat-set
       }),
     );
 
-    // Fire 4 concurrent orch_delegate calls simultaneously -> at most 2 may become "starting", 2 must be "queued".
+    // Take one live slot with a Giraffe task first, so the race below can't decide whether Giraffe starts
+    // (which of several concurrent delegates wins a slot is nondeterministic).
+    const tGiraffe = await h.call("orch_delegate", { runtime: "claude", agent: "Giraffe", prompt: "c2", chat: CHAT, cwd: h.workDir });
+    assert.equal(tGiraffe.status, "starting");
+    assert.equal(tGiraffe.workerPubkey, GIRAFFE);
+
+    // Fire 3 concurrent orch_delegate calls for the 1 remaining slot -> exactly 1 "starting", 2 "queued".
     const results = await Promise.all([
       h.call("orch_delegate", { runtime: "claude", prompt: "c1", chat: CHAT, cwd: h.workDir }),
-      h.call("orch_delegate", { runtime: "claude", agent: "Giraffe", prompt: "c2", chat: CHAT, cwd: h.workDir }),
       h.call("orch_delegate", { runtime: "claude", prompt: "c3", chat: CHAT, cwd: h.workDir }),
       h.call("orch_delegate", { runtime: "claude", prompt: "c4", chat: CHAT, cwd: h.workDir }),
     ]);
     const starting = results.filter((t) => t.status === "starting");
     const queued = results.filter((t) => t.status === "queued");
-    assert.equal(starting.length, 2, "concurrent delegates never overshoot maxLive");
+    assert.equal(starting.length, 1, "concurrent delegates never overshoot maxLive");
     assert.equal(queued.length, 2);
 
     // Expired entry was pruned while user-owned entry survived.
@@ -703,9 +708,8 @@ test("review regressions: concurrent delegate respects maxLive, expired chat-set
     assert.deepEqual(cs["user-chat"], { runtime: "claude", model: "opus" });
 
     // Turn-2 relay query fallback must NOT re-ingest Turn 1's already-seen message ID.
-    const tSelf = starting.find((t) => t.workerPubkey === CONDUCTOR);
-    const tGiraffe = starting.find((t) => t.workerPubkey === GIRAFFE);
-    assert.ok(tSelf && tGiraffe);
+    const tSelf = starting[0];
+    assert.equal(tSelf.workerPubkey, CONDUCTOR);
     await h.call("orch_steer", { taskId: tSelf.taskId, prompt: "follow-up", chat: CHAT });
     h.relay.deliver(tSelf.workerChannelId, CONDUCTOR, "turn-1-reply");
     await h.call("_acp_turn_done", { channel: tSelf.workerChannelId, stopReason: "end_turn" }, CONDUCTOR);

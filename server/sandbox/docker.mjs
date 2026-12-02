@@ -35,6 +35,19 @@ export const DEFAULT_DOCKER_PIDS_LIMIT = 256;
 export const SANDBOX_NETWORK = "buzz-sandbox";
 export const SANDBOX_BRIDGE = "buzzsbx0";
 export const SANDBOX_FIREWALL_UNIT = "buzz-sandbox-firewall.service";
+/** Env var holding the per-agent proxy token for Codex's custom model provider. */
+export const CODEX_PROXY_KEY_ENV = "BUZZ_SANDBOX_OPENAI_KEY";
+/** Google endpoints Antigravity calls directly (not through --cloud_code_endpoint). The
+ *  container only holds a placeholder token, so they answer 401, and agy then tries a
+ *  Google token refresh that can't succeed and fails every later request. Pointing them at
+ *  a closed local port makes those side calls fail fast instead; agy carries on without
+ *  the user info / AI Code config they fetch. */
+export const AGY_BLOCKED_HOSTS = Object.freeze([
+  "www.googleapis.com",
+  "people.googleapis.com",
+  "oauth2.googleapis.com",
+  "aicode.googleapis.com",
+]);
 
 const CONTAINER_SHIMS = {
   claude: "/opt/buzz-host/sandbox/container-shims/claude-agent-acp",
@@ -60,7 +73,7 @@ async function writePrivate(file, text) {
   await fs.rename(tmp, file);
 }
 
-/** Write isolated container-side config files for Hermes, Claude Code, and Antigravity.
+/** Write isolated container-side config files for Hermes, Claude Code, Antigravity and Codex.
  *  Contains ONLY the synthetic proxy token and 127.0.0.1 proxy URLs — never host secrets. */
 export async function prepareSandboxHome({
   agentDir,
@@ -77,6 +90,7 @@ export async function prepareSandboxHome({
   const agyDir = path.join(sandboxHome, ".gemini", "antigravity-acp");
   const agyCliDir = path.join(sandboxHome, ".gemini", "antigravity-cli");
   const agyGuardPluginDir = path.join(sandboxHome, ".gemini", "config", "plugins", "buzz-host-guards");
+  const codexDir = path.join(sandboxHome, ".codex");
 
   await Promise.all([
     fs.mkdir(hermesDir, { recursive: true, mode: 0o700 }),
@@ -84,6 +98,7 @@ export async function prepareSandboxHome({
     fs.mkdir(agyDir, { recursive: true, mode: 0o700 }),
     fs.mkdir(agyCliDir, { recursive: true, mode: 0o700 }),
     fs.mkdir(agyGuardPluginDir, { recursive: true, mode: 0o700 }),
+    fs.mkdir(codexDir, { recursive: true, mode: 0o700 }),
   ]);
 
   const proxyBase = `http://127.0.0.1:${proxyPort}`;
@@ -156,6 +171,45 @@ export async function prepareSandboxHome({
       2,
     )}\n`,
   );
+
+  // Antigravity CLI >= 1.5.21 no longer reads acp_token.json: without a D-Bus keyring it
+  // signs in silently from this file (the keyring item's format). Both tokens are the proxy
+  // token, so every Cloud Code call carries it to the proxy, which swaps in the host's real
+  // Google token. The far expiry keeps agy from trying to refresh it against Google.
+  if (!useGeminiApiKey) {
+    await writePrivate(
+      path.join(agyCliDir, "antigravity-oauth-token"),
+      `${JSON.stringify({
+        token: {
+          access_token: proxyToken,
+          token_type: "Bearer",
+          refresh_token: proxyToken,
+          expiry: "2099-01-01T00:00:00Z",
+        },
+        auth_method: "consumer",
+      })}\n`,
+    );
+  } else {
+    await fs.rm(path.join(agyCliDir, "antigravity-oauth-token"), { force: true });
+  }
+
+  // Codex: a custom model provider pointing at the proxy (/openai), keyed by the proxy
+  // token in $BUZZ_SANDBOX_OPENAI_KEY. A custom provider needs no OpenAI login, so the
+  // container never holds an auth.json. The container is the sandbox, so Codex's own
+  // command sandbox (which needs privileges the container drops) is off.
+  const codexConfig = [
+    'model_provider = "buzz-host"',
+    'approval_policy = "never"',
+    'sandbox_mode = "danger-full-access"',
+    "",
+    "[model_providers.buzz-host]",
+    'name = "OpenAI via buzz-host"',
+    `base_url = "${proxyBase}/openai"`,
+    `env_key = "${CODEX_PROXY_KEY_ENV}"`,
+    'wire_api = "responses"',
+    "",
+  ].join("\n");
+  await writePrivate(path.join(codexDir, "config.toml"), codexConfig);
 
   // Antigravity PreToolUse guard plugin: denies built-in `schedule` so
   // background timers/crons go through Buzz Attention instead.
@@ -269,6 +323,8 @@ export async function writeSandboxEnv({
     OPENCODE_GO_BASE_URL: `${proxyBase}/opencode-go/v1`,
     HERMES_HOME: "/home/agent/.hermes",
     HERMES_ACP_SKIP_CONFIGURED_MCP: "1",
+    CODEX_HOME: "/home/agent/.codex",
+    [CODEX_PROXY_KEY_ENV]: proxyToken,
     ANTHROPIC_BASE_URL: `${proxyBase}/anthropic`,
     CLAUDE_CODE_OAUTH_TOKEN: proxyToken,
     CLAUDE_CODE_DISABLE_CRON: "1",
@@ -299,7 +355,20 @@ export async function writeSandboxEnv({
   ].join("\n");
   await writePrivate(path.join(sandboxRunDir, "agent-creds.env"), `${credsLines}\n`);
 
+  // `docker run --add-host` entries for docker-run (one "host ip" per line).
+  await writePrivate(path.join(agentDir, "sandbox-hosts"), sandboxHostLines(meta.runtime, useGeminiApiKey));
+
   return envFile;
+}
+
+/** Host overrides for an agent's container: Antigravity's direct Google calls go to a
+ *  closed port (see AGY_BLOCKED_HOSTS); nothing for other runtimes or the API-key mode. */
+export function sandboxHosts(runtime, useGeminiApiKey = false) {
+  return runtime === "antigravity" && !useGeminiApiKey ? AGY_BLOCKED_HOSTS.map((host) => [host, "127.0.0.1"]) : [];
+}
+
+function sandboxHostLines(runtime, useGeminiApiKey) {
+  return sandboxHosts(runtime, useGeminiApiKey).map(([host, ip]) => `${host} ${ip}\n`).join("");
 }
 
 /** Build the hardened `docker run` argument array. Pure function for testability. */
@@ -312,6 +381,7 @@ export function buildDockerArgs({
   libDir,
   agyBinaryPath = "",
   hasInstructions = false,
+  hosts = [],
   image = DEFAULT_DOCKER_IMAGE,
   network = SANDBOX_NETWORK,
   memory = DEFAULT_DOCKER_MEMORY,
@@ -371,6 +441,9 @@ export function buildDockerArgs({
   }
   if (agyBinaryPath) {
     args.push("-v", `${agyBinaryPath}:/opt/antigravity/agy:ro`);
+  }
+  for (const [host, ip] of hosts) {
+    args.push("--add-host", `${host}:${ip}`);
   }
 
   args.push(image, "node", "/opt/buzz-host/sandbox/container-entry.mjs");

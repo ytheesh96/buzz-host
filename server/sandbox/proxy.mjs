@@ -12,6 +12,8 @@
 //   - /anthropic/*    -> https://api.anthropic.com/*         (Claude Code OAuth or API key)
 //   - /agy/token      -> synthetic OAuth token exchange      (Antigravity CLI)
 //   - /agy/cloudcode/* -> https://daily-cloudcode-pa.googleapis.com/* (Antigravity CLI)
+//   - /openai/*       -> https://chatgpt.com/backend-api/codex/* (Codex, host ChatGPT login)
+//                        or https://api.openai.com/v1/*         (Codex, host API key)
 
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import { createServer } from "node:http";
@@ -27,6 +29,13 @@ const AGY_DEFAULT_ENDPOINT = "https://daily-cloudcode-pa.googleapis.com";
 const GEMINI_DEFAULT_ENDPOINT = "https://generativelanguage.googleapis.com";
 const ANTHROPIC_DEFAULT_ENDPOINT = "https://api.anthropic.com";
 const OPENCODE_GO_DEFAULT_ENDPOINT = "https://opencode.ai/zen/go";
+const OPENAI_API_DEFAULT_ENDPOINT = "https://api.openai.com/v1";
+const CHATGPT_CODEX_DEFAULT_ENDPOINT = "https://chatgpt.com/backend-api/codex";
+const OPENAI_AUTH_TOKEN_URL = "https://auth.openai.com/oauth/token";
+// Codex CLI's public OAuth client id (the one ~/.codex/auth.json tokens are issued to).
+const CODEX_OAUTH_CLIENT_ID = "app_EMoamEEZ73f0CkXaXp7hrann";
+// Refresh a ChatGPT access token this long before it expires.
+const CHATGPT_REFRESH_SKEW_MS = 5 * 60_000;
 
 const HOP_BY_HOP = new Set([
   "connection",
@@ -47,6 +56,18 @@ function safeEqual(a, b) {
   const bb = Buffer.from(b);
   if (ba.length !== bb.length) return false;
   return timingSafeEqual(ba, bb);
+}
+
+/** Expiry (ms since epoch) of a JWT access token, or 0 when it has none or isn't a JWT. */
+export function jwtExpiryMs(token) {
+  const part = String(token || "").split(".")[1];
+  if (!part) return 0;
+  try {
+    const claims = JSON.parse(Buffer.from(part, "base64url").toString("utf8"));
+    return Number.isFinite(claims?.exp) ? claims.exp * 1000 : 0;
+  } catch {
+    return 0;
+  }
 }
 
 /** Parse a KEY=VALUE line from a dotenv file (ignoring comments and quotes). */
@@ -133,6 +154,90 @@ export function createHostCredentialLoaders({
     throw new Error("Neither ANTHROPIC_API_KEY nor ~/.claude/.credentials.json is available on host");
   }
 
+  // Codex: OPENAI_API_KEY (env or ~/.codex/auth.json), else the host's ChatGPT login in
+  // ~/.codex/auth.json. A ChatGPT access token is refreshed here when it is near expiry
+  // and written back to auth.json, because OpenAI rotates the refresh token: keeping the
+  // old one would sign the host's own Codex out.
+  const codexAuthFile = path.join(homeDir, ".codex/auth.json");
+  let openaiRefresh = null;
+  // A failed refresh (e.g. a revoked login) is remembered for a minute per refresh token,
+  // so Codex's request retries don't each hit auth.openai.com.
+  let openaiRefreshFailure = null;
+
+  async function readCodexAuth() {
+    const raw = await fs.readFile(codexAuthFile, "utf8").catch(() => "");
+    if (!raw) return null;
+    try {
+      return JSON.parse(raw);
+    } catch {
+      throw new Error("~/.codex/auth.json on host is not valid JSON");
+    }
+  }
+
+  async function refreshChatGpt(auth) {
+    const resp = await fetchImpl(OPENAI_AUTH_TOKEN_URL, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        client_id: CODEX_OAUTH_CLIENT_ID,
+        grant_type: "refresh_token",
+        refresh_token: auth.tokens.refresh_token,
+        scope: "openid profile email",
+      }),
+    });
+    if (!resp.ok) {
+      const detail = (await resp.text().catch(() => "")).slice(0, 200);
+      throw new Error(`Codex ChatGPT token refresh failed (${resp.status}); run \`codex login\` on the host: ${detail}`);
+    }
+    const json = await resp.json();
+    if (!json?.access_token) throw new Error("Codex ChatGPT token refresh returned no access_token");
+    // Re-read so a concurrent `codex` write on the host isn't clobbered beyond the token fields.
+    const latest = (await readCodexAuth()) || auth;
+    const next = {
+      ...latest,
+      tokens: {
+        ...latest.tokens,
+        access_token: json.access_token,
+        ...(json.id_token ? { id_token: json.id_token } : {}),
+        ...(json.refresh_token ? { refresh_token: json.refresh_token } : {}),
+      },
+      last_refresh: new Date().toISOString(),
+    };
+    const tmp = `${codexAuthFile}.${randomBytes(4).toString("hex")}.tmp`;
+    await fs.writeFile(tmp, `${JSON.stringify(next, null, 2)}\n`, { mode: 0o600 });
+    await fs.rename(tmp, codexAuthFile);
+    return next;
+  }
+
+  async function loadOpenAi() {
+    if (env.OPENAI_API_KEY) return { mode: "api-key", apiKey: env.OPENAI_API_KEY };
+    let auth = await readCodexAuth();
+    if (typeof auth?.OPENAI_API_KEY === "string" && auth.OPENAI_API_KEY) {
+      return { mode: "api-key", apiKey: auth.OPENAI_API_KEY };
+    }
+    if (!auth?.tokens?.access_token) {
+      throw new Error("Codex is not signed in on host (no OPENAI_API_KEY or ChatGPT login in ~/.codex/auth.json)");
+    }
+    const exp = jwtExpiryMs(auth.tokens.access_token);
+    if (exp && Date.now() > exp - CHATGPT_REFRESH_SKEW_MS) {
+      if (!auth.tokens.refresh_token) throw new Error("Codex ChatGPT login on host has expired; run `codex login`");
+      const failure = openaiRefreshFailure;
+      if (failure && failure.refreshToken === auth.tokens.refresh_token && Date.now() - failure.at < 60_000) {
+        throw new Error(failure.message);
+      }
+      openaiRefresh ??= refreshChatGpt(auth)
+        .catch((error) => {
+          openaiRefreshFailure = { refreshToken: auth.tokens.refresh_token, at: Date.now(), message: error.message };
+          throw error;
+        })
+        .finally(() => {
+          openaiRefresh = null;
+        });
+      auth = await openaiRefresh;
+    }
+    return { mode: "chatgpt", accessToken: auth.tokens.access_token, accountId: auth.tokens.account_id || "" };
+  }
+
   async function loadAgyTokenMeta() {
     const raw = await fs
       .readFile(path.join(homeDir, ".gemini/antigravity-acp/acp_token.json"), "utf8")
@@ -202,6 +307,7 @@ export function createHostCredentialLoaders({
   return {
     opencodeGo: loadOpenCodeGo,
     anthropic: loadAnthropic,
+    openai: loadOpenAi,
     geminiApiKey: loadGeminiApiKey,
     hasGeminiApiKey,
     agyAccessToken: loadAgyAccessToken,
@@ -226,6 +332,8 @@ export function createSandboxProxy({
     anthropic: (upstreams.anthropic || ANTHROPIC_DEFAULT_ENDPOINT).replace(/\/+$/, ""),
     agyCloudcode: (upstreams.agyCloudcode || AGY_DEFAULT_ENDPOINT).replace(/\/+$/, ""),
     agyGemini: (upstreams.agyGemini || GEMINI_DEFAULT_ENDPOINT).replace(/\/+$/, ""),
+    openaiApi: (upstreams.openaiApi || OPENAI_API_DEFAULT_ENDPOINT).replace(/\/+$/, ""),
+    chatgptCodex: (upstreams.chatgptCodex || CHATGPT_CODEX_DEFAULT_ENDPOINT).replace(/\/+$/, ""),
   };
 
   /** pubkey -> { token, server, sockPath, hits: number[] } */
@@ -379,6 +487,24 @@ export function createSandboxProxy({
           res,
           targetUrl: `${endpoints.anthropic}${suffix}${search}`,
           extraHeaders,
+          bodyBuf,
+        });
+        return;
+      }
+
+      // 4b. Codex: /openai/* -> ChatGPT Codex backend (host ChatGPT login) or the OpenAI API (host key).
+      if (pathname.startsWith("/openai/")) {
+        const suffix = pathname.slice("/openai".length);
+        const auth = await creds.openai();
+        const bodyBuf = method === "GET" || method === "HEAD" ? null : await readBodyBuffer(req);
+        const chatgpt = auth.mode === "chatgpt";
+        await forwardUpstream({
+          req,
+          res,
+          targetUrl: `${chatgpt ? endpoints.chatgptCodex : endpoints.openaiApi}${suffix}${search}`,
+          extraHeaders: chatgpt
+            ? { authorization: `Bearer ${auth.accessToken}`, "chatgpt-account-id": auth.accountId || undefined }
+            : { authorization: `Bearer ${auth.apiKey}` },
           bodyBuf,
         });
         return;
