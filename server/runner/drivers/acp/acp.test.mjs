@@ -641,6 +641,23 @@ test("runner: switching back (claude → hermes → claude) resumes the chat's C
   assert.ok(filters.some((f) => f.since > 0), "the context query asks only for messages since the session's last turn");
 });
 
+test("runner: a switch back whose saved session is gone at the first message gets a new session's full prompt", async (t) => {
+  const { runner, done, relay, claude } = await makeRunner(t, { claudeScript: [{ text: "hi" }, { resumeMiss: true, text: "fresh" }] });
+  const older = signEvent(OWNER_SK, { kind: 9, tags: [["h", SOLO]], content: "an older message the lost session had" });
+  relay.query = async (filter) => (filter.since ? [] : [older]);
+  await runner.handleEvent(ownerMessage("hello"), { channelId: SOLO, channelInfo: SOLO_INFO });
+  assert.ok(await until(() => done.length === 1));
+  await runner.handleEvent(ownerMessage("/runtime hermes"), { channelId: SOLO, channelInfo: SOLO_INFO });
+  await runner.handleEvent(ownerMessage("[[tool]] carry on"), { channelId: SOLO, channelInfo: SOLO_INFO });
+  assert.ok(await until(() => done.length === 2));
+  await runner.handleEvent(ownerMessage("/runtime claude"), { channelId: SOLO, channelInfo: SOLO_INFO });
+  await runner.handleEvent(ownerMessage("back to you"), { channelId: SOLO, channelInfo: SOLO_INFO });
+  assert.ok(await until(() => done.length === 3));
+  const prompt = claude.calls.filter((c) => c.method === "prompt").at(-1).blocks.join("\n");
+  assert.match(prompt, /an older message the lost session had/);
+  assert.match(prompt, /This chat moved from Hermes to Claude Code, so this session is new\./);
+});
+
 test("runner: a first visit to a runtime gets the recent context once, not again in the handoff note", async (t) => {
   const { runner, done, relay, log } = await makeRunner(t);
   const older = signEvent(OWNER_SK, { kind: 9, tags: [["h", SOLO]], content: "please refactor the parser" });

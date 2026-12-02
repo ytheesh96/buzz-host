@@ -190,7 +190,7 @@ export function createClaudeDriver({
       return handle;
     },
 
-    async prompt(handle, blocks, { onEvent } = {}) {
+    async prompt(handle, blocks, { onEvent, onResumeMiss } = {}) {
       if (handle.closed) return { stopReason: "error", error: "Claude session is closed", sessionId: handle.sessionId };
       let child;
       try {
@@ -205,7 +205,9 @@ export function createClaudeDriver({
       if (settled.resumeMiss && !handle.started) {
         try {
           child = await startFresh(handle);
-          settled = await child.send(text, { onEvent });
+          // The caller may rebuild the prompt for a new session (it was written for a resumed one).
+          const rebuilt = typeof onResumeMiss === "function" ? await Promise.resolve(onResumeMiss()).catch(() => "") : "";
+          settled = await child.send(rebuilt || text, { onEvent });
         } catch (error) {
           return { stopReason: "error", error: error.message, sessionId: handle.sessionId, ...takeResumeMiss(handle) };
         }
