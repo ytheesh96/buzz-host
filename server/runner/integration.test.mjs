@@ -27,8 +27,13 @@ const OWNER_PK = bytesToHex(schnorr.getPublicKey(hexToBytes(OWNER_SK)));
 const STRANGER_SK = "33".repeat(32);
 const CHANNEL = "22222222-2222-4222-8222-222222222222";
 
-function createFakeRelay({ memberships = [CHANNEL] } = {}) {
+// `hScoped`: like the real relay, an `h`-tagged chat event reaches only
+// subscriptions filtered by that channel (`#h`), never a bare `#p` one. The
+// relay's own membership notices (also `h`-tagged) still reach `#p` filters.
+const NOTICE_KINDS = [44100, 44101];
+function createFakeRelay({ memberships = [CHANNEL], hScoped = false } = {}) {
   const published = [];
+  const queries = [];
   const authEvents = [];
   const subs = new Map();
   let activeSocket = null;
@@ -57,9 +62,9 @@ function createFakeRelay({ memberships = [CHANNEL] } = {}) {
         authEvents.push(a);
         this.emit("message", { data: JSON.stringify(["OK", a.id, true, ""]) });
       } else if (type === "REQ") {
-        subs.set(a, b);
+        if (a.startsWith("q-")) queries.push(b); else subs.set(a, b);
         if (b?.kinds?.includes(39002) && a.startsWith("q-")) {
-          for (const ch of memberships) {
+          for (const ch of memberships.filter((id) => !b["#d"] || b["#d"].includes(id))) {
             const mem = signEvent(OWNER_SK, { kind: 39002, tags: [["d", ch], ["p", AGENT_PK]], content: "" });
             this.emit("message", { data: JSON.stringify(["EVENT", a, mem]) });
           }
@@ -83,6 +88,7 @@ function createFakeRelay({ memberships = [CHANNEL] } = {}) {
     for (const [subId, filter] of subs.entries()) {
       if (subId.startsWith("q-")) continue;
       if (filter.kinds?.length && !filter.kinds.includes(event.kind)) continue;
+      if (hScoped && !NOTICE_KINDS.includes(event.kind) && event.tags?.some((t) => t[0] === "h") && !filter["#h"]?.length) continue;
       if (filter["#h"]?.length) {
         const h = event.tags?.find((t) => t[0] === "h")?.[1];
         if (!filter["#h"].includes(h)) continue;
@@ -96,7 +102,7 @@ function createFakeRelay({ memberships = [CHANNEL] } = {}) {
     }
   }
 
-  return { WebSocketImpl: FakeWebSocket, published, authEvents, subs, deliver };
+  return { WebSocketImpl: FakeWebSocket, published, authEvents, subs, queries, deliver };
 }
 
 function sendControl(sockPath, req) {
@@ -259,6 +265,93 @@ test("end-to-end: fake relay + mock driver runs mention, drops stranger, publish
   assert.equal(stateReply.hasSession, true);
   const compactReply = await sendControl(sock, { op: "compact", channel: CHANNEL });
   assert.equal(compactReply.compacted, true);
+});
+
+test("late join: a kind:44100 notice re-reads kind:39002, subscribes the new channel from created_at - 60 and the mention there runs a turn", async (t) => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "runner-latejoin-"));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const LATE = "33333333-3333-4333-8333-333333333333";
+  const NOT_MEMBER = "44444444-4444-4444-8444-444444444444";
+  const RELAY_SK = "44".repeat(32);
+  const memberships = [];
+  const fakeRelay = createFakeRelay({ memberships, hScoped: true });
+  const driver = createMockDriver({ script: [{ text: "Joined late and answering." }] });
+  const hostEvents = [];
+  const fallbacks = [];
+  const runner = await createRunner({
+    env: {
+      HOME: dir,
+      BUZZ_HOST_HARNESS: "native",
+      BUZZ_HOST_AGENT: AGENT_PK,
+      BUZZ_ACP_AGENT_OWNER: OWNER_PK,
+      BUZZ_PRIVATE_KEY: AGENT_SK,
+      BUZZ_AUTH_TAG: JSON.stringify(["auth", OWNER_PK, "", "0".repeat(128)]),
+      BUZZ_RELAY_URL: "wss://relay.local",
+      BUZZ_HOST_AGENT_DIR: dir,
+      BUZZ_ACP_BATCH_WINDOW_MS: "15",
+      BUZZ_ACP_NO_PRESENCE: "true",
+    },
+    WebSocketImpl: fakeRelay.WebSocketImpl,
+    driverFactory: async () => driver,
+    notifyHost: async (name, args) => { hostEvents.push({ name, args }); },
+    replyFallback: async (info) => { fallbacks.push(info.result.text); return true; },
+    batchWindowMs: 15,
+    control: false,
+    log: { warn() {}, error() {}, log() {} },
+  });
+  t.after(() => runner.stop());
+  await runner.start();
+
+  const channelSubs = (id) => [...fakeRelay.subs.values()].filter((f) => f["#h"]?.includes(id));
+  const memberQueries = (id) => fakeRelay.queries.filter((f) => f.kinds?.includes(39002) && f["#d"]?.includes(id));
+  const settle = async (done) => {
+    for (let i = 0; i < 50 && !done(); i++) await new Promise((r) => setTimeout(r, 10));
+  };
+  const notice = (kind, channel, createdAt) => signEvent(RELAY_SK, {
+    kind,
+    created_at: createdAt,
+    tags: [["p", AGENT_PK], ["h", channel], ["t", "stream"]],
+    content: JSON.stringify({ actor: OWNER_PK, channel_id: channel, type: kind === 44100 ? "member_added" : "member_removed" }),
+  });
+
+  // The runner subscribes to its own membership notices.
+  assert.ok([...fakeRelay.subs.values()].some((f) => f.kinds?.includes(44100) && f.kinds?.includes(44101) && f["#p"]?.includes(AGENT_PK)));
+  assert.equal(channelSubs(LATE).length, 0);
+
+  // A 44100 for a channel whose kind:39002 doesn't list the agent is ignored.
+  fakeRelay.deliver(notice(44100, NOT_MEMBER, Math.floor(Date.now() / 1000)));
+  await settle(() => memberQueries(NOT_MEMBER).length > 0);
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(memberQueries(NOT_MEMBER).length, 1);
+  assert.equal(channelSubs(NOT_MEMBER).length, 0);
+
+  // The agent is added after start: the relay pushes only the 44100.
+  memberships.push(LATE);
+  const addedAt = Math.floor(Date.now() / 1000);
+  fakeRelay.deliver(notice(44100, LATE, addedAt));
+  await settle(() => channelSubs(LATE).length > 0);
+  assert.equal(memberQueries(LATE).length, 1, "kind:39002 re-queried for the notice's channel");
+  assert.equal(channelSubs(LATE).length, 1);
+  assert.equal(channelSubs(LATE)[0].since, addedAt - 60, "replays from 60s before the notice");
+
+  // A duplicate notice neither re-queries nor double-subscribes.
+  fakeRelay.deliver(notice(44100, LATE, addedAt + 1));
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(memberQueries(LATE).length, 1);
+  assert.equal(channelSubs(LATE).length, 1);
+
+  // The owner's mention in the late channel runs a turn.
+  fakeRelay.deliver(signEvent(OWNER_SK, { kind: 9, tags: [["h", LATE], ["p", AGENT_PK]], content: "You there?" }));
+  await settle(() => hostEvents.some((e) => e.name === "_acp_turn_done"));
+  assert.ok(hostEvents.some((e) => e.name === "_acp_turn_done"), "expected a turn in the late-joined channel");
+  assert.deepEqual(fallbacks, ["Joined late and answering."]);
+
+  // A 44101 whose kind:39002 no longer lists the agent closes the channel subscription.
+  memberships.splice(memberships.indexOf(LATE), 1);
+  fakeRelay.deliver(notice(44101, LATE, addedAt + 5));
+  await settle(() => channelSubs(LATE).length === 0);
+  assert.equal(channelSubs(LATE).length, 0);
+  assert.equal(runner.channels.memberships.has(LATE), false);
 });
 
 test("host plumbing: agent-run dispatches native harness from meta.json, env override or the runtime default", async (t) => {

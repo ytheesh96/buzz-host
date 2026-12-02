@@ -11,6 +11,8 @@ const GENERATION_SIZE = 2_000;
 const CHAT_KINDS = [...MENTION_KINDS];
 /** Clock-skew slack when resuming a subscription from its newest seen event. */
 const RESUME_SLACK_SECS = 5;
+/** Relay membership notices: 44100 = member added, 44101 = member removed (`h` = channel). */
+const MEMBERSHIP_NOTICE_KINDS = Object.freeze([44100, 44101]);
 
 function messageText(data) {
   if (typeof data === "string") return data;
@@ -212,6 +214,17 @@ export class RelayClient {
     return this.addSubscription(id, { channelId: "", type: "membership", filter });
   }
 
+  /**
+   * Relay-signed kind:44100 (member added) / 44101 (member removed) notices
+   * p-tagged to the agent. The relay stores kind:39002 but does not push it
+   * live, so these are how a running agent learns it joined or left a channel.
+   */
+  subscribeMembershipNotices(since = undefined) {
+    const id = `notice-${randomUUID().slice(0, 8)}`;
+    const filter = { kinds: [...MEMBERSHIP_NOTICE_KINDS], "#p": [this.pubkey], ...(since ? { since } : {}) };
+    return this.addSubscription(id, { channelId: "", type: "membership-notice", filter });
+  }
+
   /** Owner -> agent kind:24200 observer control frames. */
   subscribeObserverControl(filter) {
     return this.addSubscription(`obs-${randomUUID().slice(0, 8)}`, { channelId: "", type: "observer-control", filter });
@@ -305,4 +318,4 @@ export class RelayClient {
 }
 
 export function createRelayClient(options) { return new RelayClient(options); }
-export { CHAT_KINDS };
+export { CHAT_KINDS, MEMBERSHIP_NOTICE_KINDS };
