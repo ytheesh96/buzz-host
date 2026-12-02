@@ -25,15 +25,7 @@ import {
 } from "./src/config.js";
 import { groupByProvider, modelChoices, profileOptions, providerOf } from "./src/ui.js";
 import { buildTurns, parseFrame, promptRequest } from "./src/activity.js";
-import {
-  VIEWPORT_PAGE_ICON,
-  VIEWPORT_PAGE_ID,
-  agentActivityPanelTarget,
-  parseViewportRoute,
-  previewKeys,
-  validateViewportRoute,
-  viewportPageTarget,
-} from "./src/desktop.js";
+import { createDesktop, previewKeys } from "./src/desktop.js";
 import { attentionTabFactory } from "./src/attention.js";
 import {
   INVITE_STATE_KEY,
@@ -536,100 +528,155 @@ test("DM guest invite helpers format, parse, validate, persist decisions, send D
   assert.equal(getInviteDecision("m3"), undefined);
 });
 
-test("Viewport route parsing, navigation targets, and no fullscreen/Esc-exit hijack", () => {
+// A React stand-in that renders a component once and returns its element tree.
+function shimReact() {
+  return {
+    Fragment: "Fragment",
+    createElement: (type, props, ...children) => ({ type, props: { ...props, children } }),
+    useState: (init) => [typeof init === "function" ? init() : init, () => {}],
+    useRef: (current) => ({ current }),
+    useMemo: (make) => make(),
+    useCallback: (fn) => fn,
+    useEffect: () => {},
+    useSyncExternalStore: (_subscribe, snapshot) => snapshot(),
+  };
+}
+
+function findElement(node, match) {
+  if (!node || typeof node !== "object") return undefined;
+  if (Array.isArray(node)) {
+    for (const child of node) {
+      const found = findElement(child, match);
+      if (found) return found;
+    }
+    return undefined;
+  }
+  if (match(node)) return node;
+  for (const value of Object.values(node.props ?? {})) {
+    const found = findElement(value, match);
+    if (found) return found;
+  }
+  return undefined;
+}
+
+test("desktop popup: the side pane posts into the turn's own scope, or the owner's DM", (t) => {
   const pk = "a".repeat(64);
-  assert.deepEqual(parseViewportRoute({}), { pubkey: "", take: false });
-  assert.deepEqual(parseViewportRoute({ pubkey: pk.toUpperCase() }), { pubkey: pk, take: false });
-  assert.deepEqual(parseViewportRoute({ pubkey: pk, take: true }), { pubkey: pk, take: true });
-  assert.deepEqual(parseViewportRoute({ pubkey: pk, take: "1" }), { pubkey: pk, take: true });
-  assert.equal(parseViewportRoute({ pubkey: "not-hex" }), null);
-  assert.equal(parseViewportRoute({ take: true }), null);
-  assert.equal(parseViewportRoute({ pubkey: pk, extra: 1 }), null);
-  assert.equal(validateViewportRoute({ pubkey: pk, take: true }), true);
-  assert.equal(validateViewportRoute({ pubkey: "bad" }), false);
-
-  assert.deepEqual(viewportPageTarget("local.buzz-host.viewport", pk), {
-    version: 1,
-    kind: "page",
-    pluginId: "local.buzz-host.viewport",
-    pageId: VIEWPORT_PAGE_ID,
-    route: { version: 1, params: { pubkey: pk } },
+  const viewer = "b".repeat(64);
+  const stub = { setAttribute() {}, style: {}, addEventListener() {}, remove() {} };
+  const hadDocument = "document" in globalThis;
+  globalThis.document ??= { createElement: () => ({ ...stub }) };
+  t.after(() => {
+    if (!hadDocument) delete globalThis.document;
   });
-  assert.deepEqual(viewportPageTarget("local.buzz-host.viewport", pk, { take: true }), {
-    version: 1,
-    kind: "page",
-    pluginId: "local.buzz-host.viewport",
-    pageId: VIEWPORT_PAGE_ID,
-    route: { version: 1, params: { pubkey: pk, take: true } },
+  const React = shimReact();
+  const Chat = () => null;
+  const ReviewViewer = () => null;
+  const session = {
+    viewer,
+    channels: {
+      list: () => ({
+        channels: [
+          { id: "group", channelType: "dm", participants: [viewer, pk, "c".repeat(64)] },
+          { id: "dm", name: "Agent", channelType: "dm", participants: [viewer, pk] },
+        ],
+      }),
+    },
+  };
+  const desktop = createDesktop({
+    React,
+    client: { call: async () => ({}) },
+    ctx: {
+      effect: () => {},
+      conversation: { ui: { Chat, ReviewViewer } },
+      reflect: { get: (name) => (name === "relay" ? { snapshot: () => ({ session, scope: "s" }) } : undefined) },
+    },
+    uiKit: { h: React.createElement, Note: () => null },
+    Btn: () => null,
+    Icon: () => null,
   });
+  const render = () => {
+    const popup = desktop.DesktopPopupHost();
+    return popup && popup.type(popup.props);
+  };
+  desktop.setOverlayHost();
+  assert.equal(desktop.DesktopPopupHost(), null);
 
-  assert.equal(agentActivityPanelTarget(pk.toUpperCase()), `buzz:profile?agent=${pk}&tab=activity`);
-  assert.equal(agentActivityPanelTarget("bad"), "");
+  // From a turn in a thread: the pane is that thread, with Stop.
+  desktop.openDesktop(pk.toUpperCase(), { turn: { channelId: "chan", threadRootId: "root" } });
+  let shown = render();
+  assert.equal(shown.type, ReviewViewer);
+  assert.deepEqual(
+    [shown.props.aside.content.type, shown.props.aside.content.props.channelId, shown.props.aside.content.props.threadRootId],
+    [Chat, "chan", "root"],
+  );
+  assert.ok(findElement(shown.props.actions, (n) => n.props?.["aria-label"] === "Stop the agent's turn"));
 
-  // Viewport opens inside Buzz's own page, never monitor-wide requestFullscreen.
+  // From a Solo chat's top-level turn: the pane posts at the top level.
+  desktop.openDesktop(pk, { turn: { channelId: "solo", threadRootId: "" } });
+  shown = render();
+  assert.equal(shown.props.aside.content.props.channelId, "solo");
+  assert.equal(shown.props.aside.content.props.threadRootId, undefined);
+
+  // From the Desktop tab: no turn, so the owner's one-to-one DM and no Stop.
+  desktop.openDesktop(pk);
+  shown = render();
+  assert.equal(shown.props.aside.content.props.channelId, "dm");
+  assert.equal(shown.props.aside.content.props.threadRootId, undefined);
+  assert.equal(findElement(shown.props.actions, (n) => n.props?.["aria-label"] === "Stop the agent's turn"), undefined);
+
+  desktop.closeDesktop();
+  assert.equal(desktop.DesktopPopupHost(), null);
+
+  // Opens in the app's popup, never monitor-wide requestFullscreen.
   const desktopSrc = fs.readFileSync(path.join(here, "src/desktop.js"), "utf8");
   assert.equal(/requestFullscreen|exitFullscreen|fullscreenchange/.test(desktopSrc), false);
-  assert.ok(VIEWPORT_PAGE_ICON.startsWith("data:image/svg+xml,"));
-  assert.ok(decodeURIComponent(VIEWPORT_PAGE_ICON).includes('stroke="currentColor"'));
 });
 
 test("Viewport: src and bundled plugin.js expose the same API surface", () => {
   assert.deepEqual(viewportBuilt.inject, viewportSrc.inject);
-  assert.deepEqual(viewportBuilt.inject, ["react", "agents", "conversation", "pages", "navigation", "panels"]);
+  assert.deepEqual(viewportBuilt.inject, ["react", "agents", "conversation", "pages"]);
   assert.equal(typeof viewportBuilt.apply, "function");
   assert.equal(typeof viewportBuilt.previewKeys, "function");
-  assert.equal(typeof viewportBuilt.parseViewportRoute, "function");
-  assert.equal(typeof viewportBuilt.validateViewportRoute, "function");
-  assert.equal(typeof viewportBuilt.viewportPageTarget, "function");
-  assert.equal(typeof viewportBuilt.agentActivityPanelTarget, "function");
 
-  for (const mod of [viewportSrc, viewportBuilt]) {
-    const cleanups = [];
-    const registered = { tabs: [], accessories: [], pages: [] };
-    try {
-      applyWithSharedClient(mod, {
-        react: { createElement: () => null },
-        pluginOwner: { id: "local.buzz-host.viewport" },
-        effect: (fn) => cleanups.push(fn()),
-        agents: {
-          registerTab: (t) => registered.tabs.push(t),
-        },
-        conversation: {
-          registerAccessory: (a) => registered.accessories.push(a),
-        },
-        pages: {
-          register: (p) => registered.pages.push(p),
-        },
-        navigation: {
-          open: async () => ({ status: "opened" }),
-        },
-        panels: {
-          resolve: () => undefined,
-          snapshot: () => [],
-          subscribe: () => () => {},
-        },
-      });
-      assert.deepEqual(registered.pages.map((p) => p.id), [VIEWPORT_PAGE_ID]);
-      assert.equal(registered.pages[0].title, "Viewport");
-      assert.equal(registered.pages[0].layout, "workspace");
-      assert.equal(registered.pages[0].primary, true);
-      assert.equal(registered.pages[0].placement, "dock");
-      assert.equal(registered.pages[0].icon, VIEWPORT_PAGE_ICON);
-      assert.equal(registered.pages[0].route.version, 1);
-      assert.equal(registered.pages[0].route.validate({ pubkey: "a".repeat(64), take: true }), true);
-      assert.equal(registered.pages[0].route.validate({ pubkey: "invalid" }), false);
+  for (const bundled of [true, false]) {
+    for (const mod of [viewportSrc, viewportBuilt]) {
+      const cleanups = [];
+      const registered = { tabs: [], accessories: [], pages: [], overlays: [] };
+      try {
+        applyWithSharedClient(mod, {
+          react: { createElement: () => null },
+          pluginOwner: { id: "local.buzz-host.viewport" },
+          effect: (fn) => cleanups.push(fn()),
+          agents: {
+            registerTab: (t) => registered.tabs.push(t),
+          },
+          conversation: {
+            registerAccessory: (a) => registered.accessories.push(a),
+          },
+          pages: {
+            register: (p) => registered.pages.push(p),
+            registerOverlay: (o) => {
+              if (!bundled) throw new Error("App overlays are available only to bundled plugins");
+              registered.overlays.push(o);
+            },
+          },
+        });
+        // No Viewport page: desktops open in a popup.
+        assert.deepEqual(registered.pages, []);
+        assert.deepEqual(registered.overlays.map((o) => o.id), bundled ? ["desktop-popup"] : []);
 
-      assert.deepEqual(registered.tabs.map((t) => t.id), ["desktop"]);
-      assert.equal(registered.tabs[0].title, "Desktop");
-      assert.equal(registered.tabs[0].when({ type: "omarchy" }), true);
-      assert.equal(registered.tabs[0].when({ type: "local.buzz-host/omarchy" }), true);
-      assert.equal(registered.tabs[0].when({ type: "claude-code" }), false);
+        assert.deepEqual(registered.tabs.map((t) => t.id), ["desktop"]);
+        assert.equal(registered.tabs[0].title, "Desktop");
+        assert.equal(registered.tabs[0].when({ type: "omarchy" }), true);
+        assert.equal(registered.tabs[0].when({ type: "local.buzz-host/omarchy" }), true);
+        assert.equal(registered.tabs[0].when({ type: "claude-code" }), false);
 
-      assert.deepEqual(registered.accessories.map((a) => a.id), ["desktop-preview"]);
-      assert.equal(registered.accessories[0].title, "Agent desktop preview");
-      assert.equal(registered.accessories[0].placement, "response");
-    } finally {
-      for (const fn of cleanups) fn?.();
+        assert.deepEqual(registered.accessories.map((a) => a.id), ["desktop-preview"]);
+        assert.equal(registered.accessories[0].title, "Agent desktop preview");
+        assert.equal(registered.accessories[0].placement, "response");
+      } finally {
+        for (const fn of cleanups) fn?.();
+      }
     }
   }
 });

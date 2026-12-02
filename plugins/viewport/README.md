@@ -1,23 +1,36 @@
 # Viewport
 
-See and control the desktop of a self-hosted agent directly inside Buzz. Needs
-**Self-hosted Agents**, and uses its connection to your machines. While
-Self-hosted Agents is off, Viewport adds nothing.
+See and control the desktop of a self-hosted agent directly inside Buzz, and
+steer the agent while you watch. Needs **Self-hosted Agents**, and uses its
+connection to your machines. While Self-hosted Agents is off, Viewport adds
+nothing.
 
 ## Getting started
 
 1. Open a self-hosted agent and go to the **Desktop** tab.
 2. Turn on **Desktop**. The agent gets its own virtual Linux desktop on your
    `buzz-host` machine, separate from your screen.
-3. Open **Viewport** from the app dock (or choose **Open desktop**) to watch
-   and control it inside Buzz.
+3. Choose **Open** beside **Open desktop**, or click the live preview under
+   the agent's reply while it works on its desktop.
 
 ## What it adds
 
-- **In-app Viewport page:** view and control self-hosted agent desktops without
-  leaving Buzz, with a collapsible agent Activity sidebar.
-- **Desktop** tab on self-hosted agents: turn the desktop on or off and open it.
+- **Desktop popup:** the agent's live desktop in a fullscreen viewer, like
+  Buzz's image viewer, with **Take over** / **Hand back**, **Stop** and a
+  close button. Escape or a click outside closes it, unless you have control:
+  then keys, Escape included, go to the desktop while it has focus.
+- **Side pane to steer the agent:** opened from a reply's preview, it shows
+  that conversation with Buzz's composer. A message you send there goes to
+  the same place as the agent's turn (its thread, or the top level of a Solo
+  chat), so the running turn picks it up. Opened from the Desktop tab, it
+  shows your DM with the agent if you have one. Typing there never reaches
+  the desktop.
+- **Desktop** tab on self-hosted agents: turn the desktop on or off, open it,
+  or stop it.
 - **In-chat preview:** while the agent works on its desktop, a live still
-  appears under its reply, with **Take over** and **Stop**.
-- **Interactive takeover:** take over the mouse and keyboard, then hand control
-  back to the agent.
+  appears under its reply, with **Take over** and **Stop**. Click it to open
+  the popup.
+
+The popup needs a Buzz build with `conversation.ui.ReviewViewer` and
+`conversation.ui.Chat`; older builds get a plain popup with the same controls.
+There is no separate Viewport page any more: links to it no longer open.
