@@ -2,12 +2,14 @@
 // (acp-proxy `_entry_target` / `chat_runtime` / `switch_chat_runtime` /
 // `take_handoff` / `rollback_switch` / `history_note`, ported). The runner
 // owns every session, so a move is: rewrite the chat's entry (the old
-// runtime's model/effort go, `handoff {from, at}` is set), drop the scope's
-// session (fresh marker), open one on the new target next turn, and give
-// that turn a short `<conversation-history>` note.
+// runtime's model/effort go, `handoff {from, at}` is set); the next turn
+// closes the scope's session and opens one on the new target, resuming that
+// target's saved session for the chat when it has one, and gives that turn a
+// short `<conversation-history>` note. A resumed session is given only the
+// messages since its last turn; a new one the usual recent context, once.
 import path from "node:path";
 import fs from "node:fs/promises";
-import { readChatSettings, requestFresh, updateChatSettings } from "./chat-settings.mjs";
+import { readChatSettings, updateChatSettings } from "./chat-settings.mjs";
 import { formatTarget, isDeferred, normalizeProfile, parseTarget, runtimeTitle } from "../drivers/acp/targets.mjs";
 
 /** Messages the relay is asked for, the newest kept, and their byte budget (acp-proxy HISTORY_*). */
@@ -60,8 +62,9 @@ export function effectiveTarget(settings, key, defaultTarget) {
 /**
  * Make `target` the chat's runtime. The old runtime's model/effort go
  * (unless `model` names the new one's); `handoff {from, at}` hands the next
- * session a history note; a fresh marker drops the scope's session.
- * Returns the settings dropped, `{model?, effort?}`.
+ * session a history note. No fresh marker: the next turn resumes `target`'s
+ * saved session for this chat if there is one (`freshDir` is accepted for
+ * callers and unused). Returns the settings dropped, `{model?, effort?}`.
  */
 export async function switchChatRuntime(agentDir, key, target, { model = "", from = "", defaultTarget = "", freshDir = "", now = Date.now() } = {}) {
   const parsed = parseTarget(target);
@@ -94,7 +97,6 @@ export async function switchChatRuntime(agentDir, key, target, { model = "", fro
     all[key] = entry;
     return all;
   });
-  await requestFresh(agentDir, key, freshDir);
   return dropped;
 }
 
@@ -193,10 +195,32 @@ export function historyLines(rows, { ownerPubkey = "", agentPubkey = "", exclude
   return lines;
 }
 
-/** The `<conversation-history>` body for the first turn on a chat's new runtime. */
-export function handoffNoteBody({ key, from, to, lines = [] }) {
+/**
+ * The `<conversation-history>` body for the first turn on a chat's new runtime.
+ * `resumed`: that runtime's own earlier session for this chat was resumed, so
+ * only what it missed follows (`missed` messages in the context section).
+ * `contextIncluded`: a new session whose recent messages are already in the
+ * context section, so no lines here and no request to fetch them again.
+ */
+export function handoffNoteBody({ key, from, to, lines = [], resumed = false, missed = 0, contextIncluded = false }) {
   const [channel, root] = String(key ?? "").split("_");
   const fetch = root ? `buzz messages thread --channel ${channel} --event ${root}` : `buzz messages get --channel ${channel} --limit 20`;
+  if (resumed) {
+    return [
+      `This chat is back on ${runtimeTitle(to)} after ${runtimeTitle(from)}; this is your earlier ${runtimeTitle(to)} session for it, resumed.`,
+      missed
+        ? `The messages posted since your last turn here (including ${runtimeTitle(from)}'s replies, which appear as yours) are in the context section above.`
+        : "Nothing was posted since your last turn here besides the new message.",
+      `If something seems missing, fetch it: \`${fetch}\`.`,
+    ].join("\n");
+  }
+  if (contextIncluded) {
+    return [
+      `This chat moved from ${runtimeTitle(from)} to ${runtimeTitle(to)}, so this session is new.`,
+      "The recent conversation is in the context section above; fetch older messages only if you need them.",
+      "Continue from the current task state on disk and the user's latest message.",
+    ].join("\n");
+  }
   return [
     `This chat moved from ${runtimeTitle(from)} to ${runtimeTitle(to)}, so this session is new.`,
     `${lines.length ? "Only the newest messages are included, for orientation. " : ""}The full conversation is not replayed; fetch it if you need it: \`${fetch}\`.`,
