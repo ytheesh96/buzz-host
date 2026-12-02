@@ -7,11 +7,17 @@ export const METADATA_RETRY_MS = 30_000;
 const [KIND_MEMBER_ADDED, KIND_MEMBER_REMOVED] = MEMBERSHIP_NOTICE_KINDS;
 /** Waits before re-reading kind:39002 after a failed read; the notice itself does not replay. */
 export const MEMBERSHIP_RETRY_DELAYS_MS = Object.freeze([2_000, 5_000]);
+/**
+ * Waits before re-reading a kind:39002 that disagrees with a membership
+ * notice and is not newer than it. The relay sends 44100/44101 before it rewrites the
+ * channel's 39002, so a read right after the notice can return the old list.
+ */
+export const STALE_MEMBER_LIST_RETRY_DELAYS_MS = Object.freeze([250, 1_000, 3_000]);
 /** The membership-notice subscription starts this far before startup's kind:39002 query, so a join in between is not lost. */
 const NOTICE_LOOKBACK_SECS = 60;
 
 export class ChannelDirectory {
-  constructor({ relay, agentPubkey, onMessage = () => {}, onChannel = () => {}, onMembership = () => {}, log = console, clock = Date.now, membershipRetryDelaysMs = MEMBERSHIP_RETRY_DELAYS_MS } = {}) {
+  constructor({ relay, agentPubkey, onMessage = () => {}, onChannel = () => {}, onMembership = () => {}, log = console, clock = Date.now, membershipRetryDelaysMs = MEMBERSHIP_RETRY_DELAYS_MS, staleMemberListRetryDelaysMs = STALE_MEMBER_LIST_RETRY_DELAYS_MS } = {}) {
     this.relay = relay;
     this.agentPubkey = agentPubkey;
     this.onMessage = onMessage;
@@ -29,6 +35,7 @@ export class ChannelDirectory {
     this.startupChannels = new Set();
     this.noticeChecks = new Map();
     this.membershipRetryDelaysMs = [...membershipRetryDelaysMs];
+    this.staleMemberListRetryDelaysMs = [...staleMemberListRetryDelaysMs];
     this.retryTimers = new Set();
     this.stopped = false;
   }
@@ -162,12 +169,26 @@ export class ChannelDirectory {
     }
     // Not subscribed: nothing to leave.
     if (!added && !this.subscriptions.has(channelId)) return;
-    const records = await this.readMemberList(channelId);
-    if (!records || this.stopped) return;
-    const list = (records ?? [])
-      .filter((record) => record?.kind === 39002 && record.tags?.some((tag) => tag?.[0] === "d" && tag[1] === channelId))
-      .sort((a, b) => Number(b.created_at ?? 0) - Number(a.created_at ?? 0))[0];
-    const member = Boolean(list?.tags?.some((tag) => tag?.[0] === "p" && tag[1] === this.agentPubkey));
+    let member = false;
+    for (let attempt = 0; ; attempt++) {
+      const records = await this.readMemberList(channelId);
+      if (!records || this.stopped) return;
+      const list = records
+        .filter((record) => record?.kind === 39002 && record.tags?.some((tag) => tag?.[0] === "d" && tag[1] === channelId))
+        .sort((a, b) => Number(b.created_at ?? 0) - Number(a.created_at ?? 0))[0];
+      member = Boolean(list?.tags?.some((tag) => tag?.[0] === "p" && tag[1] === this.agentPubkey));
+      // A list that agrees with the notice, or one written after it, decides. One
+      // that disagrees and is not newer (created_at is in seconds, so the same
+      // second counts as not newer) may predate the change: read it again.
+      if (member === added || Number(list?.created_at ?? 0) > Number(event.created_at ?? 0)) break;
+      const delay = this.staleMemberListRetryDelaysMs[attempt];
+      if (delay === undefined) {
+        this.log.warn?.(`channel ${channelId.slice(0, 8)}: kind:39002 (created_at ${list?.created_at ?? "none"}) still disagrees with the kind:${event.kind} notice (created_at ${event.created_at}); ignoring the notice`);
+        return;
+      }
+      await this.sleep(delay);
+      if (this.stopped) return;
+    }
     if (added && member) {
       this.log.log?.(`channel ${channelId.slice(0, 8)}: joined (kind:${event.kind})`);
       this.admit(channelId, event);
