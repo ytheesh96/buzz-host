@@ -576,8 +576,9 @@ test("desktop popup: the side pane posts into the turn's own scope, or the owner
     channels: {
       list: () => ({
         channels: [
-          { id: "group", channelType: "dm", participants: [viewer, pk, "c".repeat(64)] },
-          { id: "dm", name: "Agent", channelType: "dm", participants: [viewer, pk] },
+          // A DM's participants are its other members.
+          { id: "group", channelType: "dm", participants: [pk, "c".repeat(64)] },
+          { id: "dm", name: "Agent", channelType: "dm", participants: [pk] },
         ],
       }),
     },
