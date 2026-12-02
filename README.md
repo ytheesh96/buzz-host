@@ -29,8 +29,8 @@ Buzz (laptop) ── plugins (Self-hosted Agents + companions) ── wss://omar
 | `server/service-manager.mjs` | `~/.local/lib/buzz-host/` | Runs each agent: `systemd --user` units on Linux, launchd LaunchAgents (`~/Library/LaunchAgents/com.buzz-host.agent.<pubkey>.plist`, logs in `~/Library/Logs/buzz-host/`) on macOS |
 | `server/com.buzz-host.server.plist` | `~/Library/LaunchAgents/` (macOS) | buzz-host itself on macOS, filled in by `deploy.sh --local` |
 | `server/desktop/` | `~/.local/lib/buzz-host/desktop/` | Agent desktops (see below): `desktop.mjs` (Xvnc + Xfce + cua-driver per agent), `lease.mjs` (take over / hand back), `computer.mjs` (the agent's computer tools), `rfb-bridge.mjs` + `rfb-filter.mjs` (the `/desktop` live view), `launcher.sh` (Hermes Bot Desktop's) |
-| `plugin/` | installed in Buzz | **Self-hosted Agents** plugin (ID `local.buzz-host`): source modules under `plugin/src/` bundled into `plugin/plugin.js` by `node plugin/build.mjs`. Registers the **Self-hosted** agent type (ID `omarchy`, tabs: Activity, Attention, Settings), composer runtime/model/effort picker & session controls, accepting DM invites, and a Settings → Plugins card linking to Agent setup. Owns the one buzz-host client and provides it to the companion plugins below as the `buzzHostClient` service; they add nothing while it is off |
-| `plugins/sharing/` | installed in Buzz | **Host Sharing** plugin (ID `local.buzz-host.sharing`): admin-only Shared access card (guest invites, quotas, permissions, invites sent as Buzz DMs) |
+| `plugin/` | installed in Buzz | **Self-hosted Agents** plugin (ID `local.buzz-host`): source modules under `plugin/src/` bundled into `plugin/plugin.js` by `node plugin/build.mjs`. Registers the **Self-hosted** agent type (ID `omarchy`, tabs: Activity, Attention, Settings), composer runtime/model/effort picker & session controls, accepting DM invites, and the type's `machineSharing` adapter behind Buzz's Machines page Share dialog (`plugin/src/machine-share.js`). Owns the one buzz-host client and provides it to the companion plugins below as the `buzzHostClient` service; they add nothing while it is off |
+| `plugins/sharing/` | installed in Buzz | **Host Sharing** plugin (ID `local.buzz-host.sharing`): retired; sharing moved to Buzz's Machines page. Kept loadable and empty |
 | `plugins/orchestrator/` | installed in Buzz | **Orchestrator** plugin (ID `local.buzz-host.orchestrator`): **Orchestrator** tab on self-hosted agents (per-agent switch, worker tasks, stop) |
 | `plugins/viewport/` | installed in Buzz | **Viewport** plugin (ID `local.buzz-host.viewport`): adds dedicated **Desktop** tab on self-hosted agents, in-chat desktop preview accessory, and full-screen noVNC viewer |
 | `hermes-plugin/` | `~/.hermes/plugins/` | Per-session agent identity for Hermes agents (see below) |
@@ -74,10 +74,14 @@ block/buzz desktop amd64 deb; adapters are npm packages in `~/.local/lib/buzz-ho
   cua-driver. Only its `rfb.sock` (Viewport, previews) and `cua.sock` (computer
   tools, forwarded through the agent's scoped `mcp.sock`) leave the container.
   Build the image once with `server/sandbox/build-image.sh --desktop`. Guest
-  tokens get it by default (`--no-sandbox-desktop`, or unticking the invite's
-  "Allow a sandboxed desktop" box, turns it off). `--allow-host-desktop` still
-  means a trusted, unsandboxed host-runner agent; admin tokens always have host
-  desktops.
+  tokens get it by default (`--no-sandbox-desktop`, or unticking "Sandboxed
+  desktop" in a person's limits, turns it off). The agent's workspace is
+  mounted at `/workspace` in its desktop, and the desktop's Terminal and Files
+  open there, so a guest sees the files their agent works on.
+  `--allow-host-desktop` still means a trusted, unsandboxed host-runner agent,
+  but only the `buzz-host tokens` CLI can make one: `tokens.create` and
+  `tokens.update` from Buzz refuse host access and admin. Admin tokens always
+  have host desktops.
 
 ## Patched buzz-acp (no fork repo)
 

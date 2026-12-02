@@ -2321,7 +2321,7 @@ function recoveryActions({ client, pubkey, recovery, setBusy, setError }) {
 
 //#endregion
 //#region plugin/src/type.js
-function createType({ React, client, ctx, uiKit, invalidateCatalog, ActivityTab, shareAccess, hostedModels, hostedSessions }) {
+function createType({ React, client, ctx, uiKit, invalidateCatalog, ActivityTab, shareAccess, machineSharing, hostedModels, hostedSessions }) {
 	const { h, Row, Select, Area, Note, control } = uiKit;
 	const runtimeOptions = RUNTIMES.map((r) => ({
 		value: r.id,
@@ -3295,6 +3295,7 @@ function createType({ React, client, ctx, uiKit, invalidateCatalog, ActivityTab,
 			component: SettingsTab
 		}],
 		...shareAccess ? { shareAccess } : {},
+		...machineSharing ? { machineSharing } : {},
 		remote: {
 			async provision({ name, picture, community, config, signal }) {
 				const machineId = typeof config?.machineId === "string" ? config.machineId : "";
@@ -3397,40 +3398,11 @@ function createType({ React, client, ctx, uiKit, invalidateCatalog, ActivityTab,
 }
 
 //#endregion
-//#region plugin/src/self-hosted-card.js
-const SELF_HOSTED_SETUP_TARGET = Object.freeze({
-	version: 1,
-	kind: "settings",
-	section: "agents",
-	provider: "local.buzz-host/omarchy"
-});
-function createSelfHostedCard({ React, uiKit, Btn, navigation }) {
-	const { h, Note } = uiKit;
-	const Button = ({ variant, ...props }) => Btn ? h(Btn, {
-		variant,
-		...props
-	}) : h("button", {
-		type: "button",
-		...props
-	});
-	return function SelfHostedCard() {
-		return h("div", { style: {
-			display: "grid",
-			gap: "var(--space-2)",
-			justifyItems: "start"
-		} }, h(Note, null, "Connect and manage the machines that run your self-hosted agents in Agent setup."), h(Button, {
-			variant: "primary",
-			onClick: () => void navigation?.open?.(SELF_HOSTED_SETUP_TARGET)
-		}, "Manage machines"));
-	};
-}
-
-//#endregion
 //#region plugin/src/invite.js
 const INVITE_FENCE = "buzz-host-invite";
 const INVITE_STATE_KEY = "local.buzz-host.invite-state.v1";
 const INVITE_MAX_AGE_SECS = 604800;
-const HEX64$2 = /^[0-9a-f]{64}$/i;
+const HEX64$3 = /^[0-9a-f]{64}$/i;
 const TOKEN_RE = /^bhg_[0-9a-fA-F]{16,}$/;
 const FENCE_RE = /```buzz-host-invite[ \t]*\r?\n([\s\S]*?)\r?\n```/;
 const MAX_STORED_DECISIONS = 100;
@@ -3513,7 +3485,7 @@ function parseInviteMessage(content) {
 	if (!TOKEN_RE.test(token)) return null;
 	let ownerPubkey;
 	if (data.ownerPubkey !== void 0 && data.ownerPubkey !== null && data.ownerPubkey !== "") {
-		if (typeof data.ownerPubkey !== "string" || !HEX64$2.test(data.ownerPubkey.trim())) return null;
+		if (typeof data.ownerPubkey !== "string" || !HEX64$3.test(data.ownerPubkey.trim())) return null;
 		ownerPubkey = data.ownerPubkey.trim().toLowerCase();
 	}
 	const label = typeof data.label === "string" ? data.label.trim().slice(0, 80) : "";
@@ -4011,7 +3983,7 @@ function createClientService(client) {
 
 //#endregion
 //#region plugin/src/agent-records.js
-const HEX64$1 = /^[0-9a-f]{64}$/;
+const HEX64$2 = /^[0-9a-f]{64}$/;
 const KIND_AGENT = 30177;
 const RECORD_INTERVAL_MS = 18e4;
 const SAVE_DELAY_MS = 2e3;
@@ -4113,7 +4085,7 @@ function createAgentRecordSync({ client, relay, intervalMs = RECORD_INTERVAL_MS,
 		const outbox = session?.outbox;
 		const viewer = String(snap?.viewer ?? "").toLowerCase();
 		const origin = communityOrigin(snap?.origin);
-		if (snap?.status !== "ready" || snap.cached || !HEX64$1.test(viewer) || !origin) return;
+		if (snap?.status !== "ready" || snap.cached || !HEX64$2.test(viewer) || !origin) return;
 		if (!outbox?.supports?.(KIND_AGENT) || typeof session.read !== "function") return;
 		if (!client.listMachines?.().length) return;
 		const { agents = [] } = await client.call("list", {}, {
@@ -4123,7 +4095,7 @@ function createAgentRecordSync({ client, relay, intervalMs = RECORD_INTERVAL_MS,
 		const wanted = /* @__PURE__ */ new Map();
 		for (const agent of agents) {
 			const pubkey = String(agent?.pubkey ?? "").toLowerCase();
-			if (!HEX64$1.test(pubkey) || !agent.record) continue;
+			if (!HEX64$2.test(pubkey) || !agent.record) continue;
 			if (String(agent.owner ?? "").toLowerCase() !== viewer) continue;
 			if (communityOrigin(agent.community) !== origin) continue;
 			wanted.set(pubkey, agent.record);
@@ -4213,13 +4185,13 @@ function createAgentRecordSync({ client, relay, intervalMs = RECORD_INTERVAL_MS,
 
 //#endregion
 //#region plugin/src/share.js
-const HEX64 = /^[0-9a-f]{64}$/;
+const HEX64$1 = /^[0-9a-f]{64}$/;
 const HOST_NOTE = HOST_SHARED_NOTE;
 const SAVE_NOTE = "Saving restarts the agent.";
 /** The settings.set params for a picked mode and people (owner and agent left out). */
 function shareParams(pubkey, respondTo, picked, { owner = "", agent = "" } = {}) {
 	const drop = /* @__PURE__ */ new Set([String(owner).toLowerCase(), String(agent).toLowerCase()]);
-	const list = respondTo === "allowlist" ? [...new Set(picked.map((pk) => String(pk).toLowerCase()))].filter((pk) => HEX64.test(pk) && !drop.has(pk)) : [];
+	const list = respondTo === "allowlist" ? [...new Set(picked.map((pk) => String(pk).toLowerCase()))].filter((pk) => HEX64$1.test(pk) && !drop.has(pk)) : [];
 	if (respondTo === "allowlist" && !list.length) return {
 		pubkey,
 		respondTo: "owner-only",
@@ -4255,6 +4227,208 @@ function createShareAccess({ client }) {
 			}));
 		}
 	} };
+}
+
+//#endregion
+//#region plugin/src/invite-send.js
+function formatInviteMessage({ url, token, label, ownerPubkey }) {
+	const cleanUrl = normalizeWsUrl(url);
+	if (!cleanUrl) throw new Error("Guest invite requires a valid wss:// server URL.");
+	const cleanToken = String(token ?? "").trim();
+	if (!TOKEN_RE.test(cleanToken)) throw new Error("Guest invite requires a valid access token.");
+	const host = extractHost(cleanUrl);
+	const payload = {
+		v: 1,
+		url: cleanUrl,
+		token: cleanToken,
+		host
+	};
+	const cleanLabel = String(label ?? "").trim().slice(0, 80);
+	if (cleanLabel) payload.label = cleanLabel;
+	const cleanPubkey = String(ownerPubkey ?? "").trim().toLowerCase();
+	if (cleanPubkey) {
+		if (!HEX64$3.test(cleanPubkey)) throw new Error("ownerPubkey must be a 64-character hex pubkey.");
+		payload.ownerPubkey = cleanPubkey;
+	}
+	return [
+		`Self-hosted Agents invite — connect to hosted agents on \`${host}\``,
+		"",
+		`\`\`\`${INVITE_FENCE}`,
+		JSON.stringify(payload),
+		"```"
+	].join("\n");
+}
+async function sendInviteDm(session, recipientPubkey, inviteMessage, signal) {
+	const cleanKey = String(recipientPubkey ?? "").trim().toLowerCase();
+	if (!HEX64$3.test(cleanKey)) throw new Error("Choose a valid community member.");
+	if (!session?.directMessages?.open || !session?.messages?.send) throw new Error("Direct messages are unavailable on this connection.");
+	const activeSignal = signal ?? new AbortController().signal;
+	const channelId = await session.directMessages.open([cleanKey], activeSignal);
+	const eventId = session.messages.send(channelId, inviteMessage);
+	if (eventId && typeof session.directMessages.delivered === "function") await session.directMessages.delivered(eventId, channelId, activeSignal);
+	return {
+		channelId,
+		eventId
+	};
+}
+
+//#endregion
+//#region plugin/src/machine-share.js
+const DEFAULT_LIMITS = Object.freeze({
+	maxAgents: 2,
+	maxConcurrency: 2,
+	allowSandboxDesktop: true
+});
+const RELAY_DISCONNECTED = { status: "disconnected" };
+/** The limits Buzz shows and edits for a guest token. */
+function shareLimits(t) {
+	return {
+		maxAgents: Number(t?.maxAgents) || DEFAULT_LIMITS.maxAgents,
+		maxConcurrency: Number(t?.maxConcurrency) || DEFAULT_LIMITS.maxConcurrency,
+		allowedRuntimes: Array.isArray(t?.allowedRuntimes) ? [...t.allowedRuntimes] : [],
+		allowSandboxDesktop: t?.allowSandboxDesktop !== false
+	};
+}
+/**
+* Where a guest token stands: "link" (a copied invite link no one has used),
+* "pending" (sent to someone who hasn't connected yet) or "active".
+*/
+function shareState(t) {
+	if ((t?.agentCount ?? 0) > 0 || t?.lastUsedAt) return "active";
+	return t?.ownerPubkey ? "pending" : "link";
+}
+/** The people a machine is shared with: live guest tokens only. */
+function machineShares(tokens) {
+	return (Array.isArray(tokens) ? tokens : []).filter((t) => t && t.role === "guest" && !t.revokedAt).map((t) => ({
+		id: t.id,
+		pubkey: t.ownerPubkey || null,
+		label: t.label,
+		state: shareState(t),
+		agentCount: t.agentCount ?? 0,
+		limits: shareLimits(t)
+	}));
+}
+/** tokens.create / tokens.update params from Buzz's limits (never host access). */
+function limitParams(limits = {}) {
+	const out = {};
+	if (limits.maxAgents !== void 0) out.maxAgents = Number(limits.maxAgents);
+	if (limits.maxConcurrency !== void 0) out.maxConcurrency = Number(limits.maxConcurrency);
+	if (Array.isArray(limits.allowedRuntimes) && limits.allowedRuntimes.length) out.allowedRuntimes = [...limits.allowedRuntimes];
+	if (limits.allowSandboxDesktop !== void 0) out.allowSandboxDesktop = limits.allowSandboxDesktop !== false;
+	return out;
+}
+const HEX64 = /^[0-9a-f]{64}$/;
+const cleanKey = (k) => {
+	const key = String(k ?? "").trim().toLowerCase();
+	return HEX64.test(key) ? key : void 0;
+};
+/** The Self-hosted type's `machineSharing`. `machine` is Buzz's machine record (its `id`). */
+function createMachineSharing({ client, relay, timeoutMs = 2e4 }) {
+	const session = () => {
+		const snap = relay?.snapshot?.() ?? RELAY_DISCONNECTED;
+		return snap?.status === "ready" ? snap.session : void 0;
+	};
+	const on = (machine, signal) => ({
+		machineId: machine.id,
+		...signal ? { signal } : {},
+		timeoutMs
+	});
+	async function hello(machine, signal) {
+		return client.call("hello", {}, on(machine, signal));
+	}
+	return {
+		/**
+		* The machine's sharing state. For an admin: `people` (see machineShares),
+		* `runtimes` it can offer, and whether invites can reach it from outside
+		* (`invitable`: a public guest URL is configured). For a guest: only
+		* `sharedBy`, the pubkey of whoever invited them, when the server knows it.
+		*/
+		async read(machine, signal) {
+			const info = await hello(machine, signal);
+			const runtimes = (Array.isArray(info?.runtimes) ? info.runtimes : []).filter((r) => r?.available !== false).map((r) => ({
+				id: r.id,
+				title: r.title || r.id
+			}));
+			if (info?.role !== "admin") return {
+				role: "guest",
+				sharedBy: cleanKey(info?.sharedBy) ?? null,
+				people: [],
+				runtimes
+			};
+			return {
+				role: "admin",
+				people: machineShares((await client.call("tokens.list", {}, on(machine, signal)))?.tokens),
+				runtimes,
+				invitable: Boolean(info.publicGuestUrl)
+			};
+		},
+		/**
+		* Invite a Buzz member: a guest token bound to their pubkey, sent to them
+		* as a DM. A failed DM keeps the invite and returns `dmError` with the
+		* link to copy instead (the secret is shown only this once).
+		*/
+		async invite(machine, { pubkey, name, limits, invitedBy }, signal) {
+			const recipient = cleanKey(pubkey);
+			if (!recipient) throw new Error("Choose a community member to invite.");
+			const info = await hello(machine, signal);
+			if (!info?.publicGuestUrl) throw new Error("This machine has no public guest address (publicGuestUrl), so friends can't reach it yet.");
+			const created = await client.call("tokens.create", {
+				label: String(name || recipient.slice(0, 8)).slice(0, 80),
+				ownerPubkey: recipient,
+				...cleanKey(invitedBy) ? { invitedBy: cleanKey(invitedBy) } : {},
+				...limitParams({
+					...DEFAULT_LIMITS,
+					...limits
+				})
+			}, on(machine, signal));
+			try {
+				const message = formatInviteMessage({
+					url: info.publicGuestUrl,
+					token: created.token,
+					label: created.record?.label,
+					ownerPubkey: recipient
+				});
+				await sendInviteDm(session(), recipient, message, signal);
+				return {
+					id: created.record?.id,
+					sent: true
+				};
+			} catch (error) {
+				return {
+					id: created.record?.id,
+					sent: false,
+					inviteUrl: created.inviteUrl || "",
+					dmError: `The invite was created, but sending it failed (${String(error?.message ?? error)}). Copy the link to send it yourself.`
+				};
+			}
+		},
+		/** A one-person invite link to send another way. Whoever connects first owns it. */
+		async createLink(machine, { label = "Invite link", limits, invitedBy } = {}, signal) {
+			const created = await client.call("tokens.create", {
+				label: String(label).slice(0, 80) || "Invite link",
+				...cleanKey(invitedBy) ? { invitedBy: cleanKey(invitedBy) } : {},
+				...limitParams({
+					...DEFAULT_LIMITS,
+					...limits
+				})
+			}, on(machine, signal));
+			if (!created?.inviteUrl) throw new Error("This machine has no public guest address (publicGuestUrl), so there is no link to copy.");
+			return {
+				id: created.record?.id,
+				inviteUrl: created.inviteUrl
+			};
+		},
+		async update(machine, id, limits, signal) {
+			await client.call("tokens.update", {
+				id,
+				...limitParams(limits)
+			}, on(machine, signal));
+		},
+		/** Remove someone: revoke their token (their connections close, their desktops stop). */
+		async remove(machine, id, signal) {
+			await client.call("tokens.revoke", { id }, on(machine, signal));
+		}
+	};
 }
 
 //#endregion
@@ -4303,6 +4477,10 @@ function apply(ctx) {
 		Btn
 	});
 	const { shareAccess } = createShareAccess({ client });
+	const machineSharing = createMachineSharing({
+		client,
+		relay
+	});
 	createType({
 		React,
 		client,
@@ -4311,6 +4489,7 @@ function apply(ctx) {
 		invalidateCatalog,
 		ActivityTab,
 		shareAccess,
+		machineSharing,
 		hostedModels,
 		hostedSessions
 	});
@@ -4325,17 +4504,6 @@ function apply(ctx) {
 		title: "Attention",
 		when: (agent) => isSelfHostedAgent(agent) && attention.available(),
 		component: attention.AttentionTab
-	});
-	ctx.settingsCards.register({
-		id: "server",
-		title: "Self-hosted Agents",
-		group: "Plugins",
-		component: createSelfHostedCard({
-			React,
-			uiKit,
-			Btn,
-			navigation: ctx.navigation
-		})
 	});
 	ctx.inject?.(["conversation"], (scope) => {
 		scope.conversation?.registerMessage?.({

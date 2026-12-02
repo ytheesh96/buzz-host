@@ -2,7 +2,7 @@
   "id": "local.buzz-host.sharing",
   "name": "Host Sharing",
   "apiVersion": 1,
-  "description": "Let friends run sandboxed agents on a buzz-host machine you administer: guest invites, quotas, permissions, and invites sent as Buzz DMs.",
+  "description": "Retired: share a machine from the Machines page instead. Adds nothing.",
   "updates": {
     "defaultEnabled": true
   },
