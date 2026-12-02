@@ -107,6 +107,19 @@ if [[ -x "$agy_bin" ]]; then
   args+=(-v "$agy_bin:/opt/antigravity/agy:ro")
 fi
 
+# Host overrides buzz-host chose for this runtime (sandbox-hosts: "host ip" per line,
+# e.g. Antigravity's direct Google calls pointed at a closed port).
+if [[ -f "$agent_dir/sandbox-hosts" ]]; then
+  while read -r host ip _; do
+    [[ -z "$host" ]] && continue
+    if [[ "$host" =~ ^[a-z0-9.-]+$ && "$ip" =~ ^[0-9.]+$ ]]; then
+      args+=(--add-host "$host:$ip")
+    else
+      echo "ignoring bad sandbox-hosts line: $host $ip" >&2
+    fi
+  done < "$agent_dir/sandbox-hosts"
+fi
+
 args+=("$image" node /opt/buzz-host/sandbox/container-entry.mjs)
 
 docker "${args[@]}" &
