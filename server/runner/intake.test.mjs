@@ -212,7 +212,8 @@ test("channel directory: kind:44100/44101 notices re-check kind:39002; concurren
       queries.push(filter);
       if (gate) await gate;
       if (failNext > 0) { failNext--; throw new Error("relay read timed out"); }
-      if (filter.kinds?.includes(39002)) return (lists.get(filter["#d"]?.[0]) ? [{ kind: 39002, created_at: 1, tags: [["d", filter["#d"][0]], ...lists.get(filter["#d"][0]).map((p) => ["p", p])] }] : []);
+      // Written after every notice below, so each read is current (stale lists: next test).
+      if (filter.kinds?.includes(39002)) return (lists.get(filter["#d"]?.[0]) ? [{ kind: 39002, created_at: 1_700_000_200, tags: [["d", filter["#d"][0]], ...lists.get(filter["#d"][0]).map((p) => ["p", p])] }] : []);
       return [];
     },
   };
@@ -291,6 +292,73 @@ test("channel directory: kind:44100/44101 notices re-check kind:39002; concurren
   assert.equal(dir.subscriptions.has(mixed), false);
   assert.equal(dir.channelInfo(mixed), null);
   assert.equal(dir.metaFailures.has(mixed), false);
+});
+
+test("channel directory: a kind:39002 that disagrees with a notice and is not newer is re-read (the relay sends 44100/44101 before it rewrites 39002)", async () => {
+  const subs = [];
+  const reads = [];
+  // Each read returns the next list; the last one repeats.
+  let script = [];
+  const fakeRelay = {
+    async connect() {},
+    subscribeChannel(channelId, since) { subs.push({ channelId, since }); return `ch-${subs.length}`; },
+    subscribeChannelMetadata(ids) { return ids?.length ? `meta-${ids[0]}` : "meta-start"; },
+    closeSubscription() {},
+    async query(filter) {
+      const next = script.length > 1 ? script.shift() : script[0];
+      reads.push(next);
+      return next ? [{ kind: 39002, created_at: next.created_at, tags: [["d", filter["#d"][0]], ...next.members.map((p) => ["p", p])] }] : [];
+    },
+  };
+  const warnings = [];
+  const dir = new ChannelDirectory({ relay: fakeRelay, agentPubkey: AGENT, staleMemberListRetryDelaysMs: [1, 1, 1], log: { warn: (m) => warnings.push(m), log() {} } });
+  await dir.start({ channelIds: [] });
+  const notice = (kind, created_at) => ({ kind, created_at, tags: [["p", AGENT], ["h", CHANNEL]] });
+
+  // Live order on the relay: 44100 at t=963, then the 39002 read still returns the t=958 list; it is updated a moment later.
+  script = [{ created_at: 958, members: [OWNER] }, { created_at: 958, members: [OWNER] }, { created_at: 963, members: [OWNER, AGENT] }];
+  await dir.handleEvent(notice(44100, 963), { type: "membership-notice" });
+  assert.equal(reads.length, 3);
+  assert.deepEqual(subs, [{ channelId: CHANNEL, since: 903 }]);
+
+  // 44101 with an older list that still lists the agent: re-read until it doesn't.
+  reads.length = 0;
+  script = [{ created_at: 963, members: [OWNER, AGENT] }, { created_at: 970, members: [OWNER] }];
+  await dir.handleEvent(notice(44101, 970), { type: "membership-notice" });
+  assert.equal(reads.length, 2);
+  assert.equal(dir.subscriptions.has(CHANNEL), false);
+
+  // Same second (created_at has 1 s resolution; seen live on m1): still re-read.
+  reads.length = 0;
+  script = [{ created_at: 972, members: [OWNER] }, { created_at: 972, members: [OWNER, AGENT] }];
+  await dir.handleEvent(notice(44100, 972), { type: "membership-notice" });
+  assert.equal(reads.length, 2);
+  assert.equal(dir.subscriptions.has(CHANNEL), true);
+  script = [{ created_at: 973, members: [OWNER] }];
+  await dir.handleEvent(notice(44101, 973), { type: "membership-notice" });
+  assert.equal(dir.subscriptions.has(CHANNEL), false);
+
+  // A list newer than the notice decides at once, even when it disagrees (removed again since).
+  reads.length = 0;
+  script = [{ created_at: 980, members: [OWNER] }];
+  await dir.handleEvent(notice(44100, 975), { type: "membership-notice" });
+  assert.equal(reads.length, 1);
+  assert.equal(dir.subscriptions.has(CHANNEL), false);
+
+  // A list that never catches up: bounded re-reads, a warning, and the notice is ignored.
+  reads.length = 0;
+  script = [{ created_at: 980, members: [OWNER] }];
+  await dir.handleEvent(notice(44100, 990), { type: "membership-notice" });
+  assert.equal(reads.length, 4);
+  assert.equal(dir.subscriptions.has(CHANNEL), false);
+  assert.match(warnings.at(-1), /channel 11111111: kind:39002 \(created_at 980\) still disagrees with the kind:44100 notice \(created_at 990\); ignoring the notice/);
+
+  // No readable list (no 39002 yet) on a 44100 counts as stale too.
+  reads.length = 0;
+  script = [null, { created_at: 995, members: [AGENT] }];
+  await dir.handleEvent(notice(44100, 995), { type: "membership-notice" });
+  assert.equal(reads.length, 2);
+  assert.equal(dir.subscriptions.has(CHANNEL), true);
 });
 
 test("channel directory: a relay CLOSED for lost access drops the channel without a CLOSE; the next 44100 re-admits it", async () => {
