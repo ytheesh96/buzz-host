@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { moveModelRestore, recordTurnAuthor, requestFresh, writeSessionChat } from "./chat-settings.mjs";
+import { forgetSessionChats, moveModelRestore, recordTurnAuthor, requestFresh, touchSessionChat, writeSessionChat } from "./chat-settings.mjs";
 import { applyModelEffortToSession } from "./picks.mjs";
 import { UsageTracker, usageOfTurn } from "../activity/usage.mjs";
 import { consumeFreshMarker } from "../intake/scope.mjs";
@@ -122,15 +122,12 @@ export class SessionPool {
     fresh = fresh || (consumeForceFresh && state.forceFresh === true);
     if (consumeForceFresh) state.forceFresh = false;
     let switchTarget = false;
-    // The chat moved to another runtime (settings changed under a live session): start there.
-    // A quota-recovery move (an explicit per-turn target, or leaving one) closes the session
-    // and resumes the other runtime's own saved session for this chat instead.
+    // The chat moved to another runtime (settings changed under a live session, or a
+    // quota-recovery move): close this session and resume the other runtime's own saved
+    // session for this chat, if it has one, rather than paying to rebuild its context.
     if (!fresh && state.session && (override || typeof this.targetOf === "function")) {
       const wanted = override || await this.targetOf(scope, state);
-      if (wanted && state.target && wanted !== state.target) {
-        if (override || state.recoveryTarget) switchTarget = true;
-        else fresh = true;
-      }
+      if (wanted && state.target && wanted !== state.target) switchTarget = true;
     }
     if ((fresh || switchTarget) && state.session) {
       await state.driver?.close?.(state.session).catch?.(() => {});
@@ -156,9 +153,10 @@ export class SessionPool {
       options = { ...(await this.sessionOptions(scope, state, { fresh, target, driver, ...(modelOverride !== undefined ? { model: modelOverride } : {}) })), ...(selected?.options ?? {}), scopeKey: state.key };
       session = await driver.open(options);
     } catch (error) {
-      // A chat that just moved to a runtime that can't start (not signed in) goes back and retries once.
+      // A chat that just moved to a runtime that can't start (not signed in) goes back and retries once,
+      // resuming the session it had there unless this turn asked for a fresh one.
       if (!retried && !this.closed && typeof this.onOpenFailed === "function" && await this.onOpenFailed(scope, error, { target, state }).catch(() => false)) {
-        return this.ensureSession(state, scope, { fresh: true, consumeForceFresh: false, retried: true, target: override, model: modelOverride });
+        return this.ensureSession(state, scope, { fresh, consumeForceFresh: false, retried: true, target: override, model: modelOverride });
       }
       throw error;
     }
@@ -324,6 +322,9 @@ export class SessionPool {
       const fallbackPosted = stopReason === "end_turn" && result.text
         ? await this.replyFallback({ scope, batch, session, result, startedAtMs }).catch((fallbackError) => { this.log.warn?.(`reply fallback: ${fallbackError.message}`); return false; })
         : false;
+      if (this.agentDir && state.sessionId) {
+        await this.bestEffort("session last turn", () => touchSessionChat(this.agentDir, state.sessionId, this.clock()));
+      }
       state.firstTurn = false;
       state.lastUsed = this.clock();
       await this.bestEffort("host turn done", () => this.notifyHost("_acp_turn_done", { channel: scope?.channelId, root: scope?.root, runtime: state.runtime, model: state.model, effort: state.effort, turnId, stopReason, error: result.error, ...(result.errorCode !== undefined ? { errorCode: result.errorCode } : {}), ...(result.limit ? { usageLimited: true, limit: result.limit } : {}), finalText: result.text, fallbackPosted: Boolean(fallbackPosted) }));
@@ -373,6 +374,8 @@ export class SessionPool {
     state.forceFresh = true;
     // Persist the request too: a runner restart before the next turn must not resume the old session.
     if (this.freshDir) await this.bestEffort("fresh marker", () => requestFresh(this.agentDir, key, this.freshDir));
+    // Every runtime's: a later runtime switch back must not resume a session from before `/new`.
+    if (this.agentDir) await this.bestEffort("forget sessions", () => forgetSessionChats(this.agentDir, key));
     return { ok: true };
   }
 

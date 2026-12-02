@@ -13,7 +13,8 @@ export function createMockDriver({ id = "mock", capabilities = {}, script = [] }
     capabilities: { systemPrompt: true, steer: true, interrupt: true, compact: true, ...capabilities },
     calls,
     async open(options = {}) {
-      const session = { id: options.sessionId || `mock-${++sessionCounter}-${randomUUID()}`, options, closed: false };
+      const resumed = Boolean(options.resumeSessionId);
+      const session = { id: options.resumeSessionId || options.sessionId || `mock-${++sessionCounter}-${randomUUID()}`, options, closed: false, resumed };
       calls.push({ method: "open", sessionId: session.id, options });
       return session;
     },
