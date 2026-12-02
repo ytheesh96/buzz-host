@@ -7512,8 +7512,9 @@ function createDesktop({ React, client, ctx, uiKit, Btn, Icon }) {
 			const { channels } = session.channels.list();
 			return channels.find((c) => {
 				if (c.channelType !== "dm") return false;
-				const people = c.participants?.length ? c.participants : c.members ?? [];
-				return people.includes(pubkey) && (!viewer || people.includes(viewer)) && people.length <= 2;
+				if (c.participants?.length) return c.participants.length === 1 && c.participants[0] === pubkey;
+				const members = c.members ?? [];
+				return members.includes(pubkey) && members.every((m) => m === pubkey || m === viewer) && members.length <= 2;
 			});
 		} catch {
 			return;
