@@ -3,6 +3,10 @@ import { eventChannelId, recordChannelLabels } from "../intake/scope.mjs";
 const METADATA_FETCH_TIMEOUT_MS = 5_000;
 /** After a failed kind:39000 query, messages in that channel skip re-querying for this long. */
 export const METADATA_RETRY_MS = 30_000;
+const KIND_MEMBER_ADDED = 44100;
+const KIND_MEMBER_REMOVED = 44101;
+/** The membership-notice subscription starts this far before startup's kind:39002 query, so a join in between is not lost. */
+const NOTICE_LOOKBACK_SECS = 60;
 
 export class ChannelDirectory {
   constructor({ relay, agentPubkey, onMessage = () => {}, onChannel = () => {}, onMembership = () => {}, log = console, clock = Date.now } = {}) {
@@ -21,6 +25,8 @@ export class ChannelDirectory {
     this.metaFailures = new Map();
     this.clock = clock;
     this.startupChannels = new Set();
+    this.noticeChecks = new Map();
+    this.stopped = false;
   }
 
   /**
@@ -88,14 +94,11 @@ export class ChannelDirectory {
     if (event.kind === 39002) {
       const member = (event.tags ?? []).some((tag) => tag?.[0] === "p" && tag[1] === this.agentPubkey);
       const channelId = event.tags?.find((tag) => tag?.[0] === "d")?.[1];
-      if (channelId && member) {
-        this.memberships.add(channelId);
-        this.watchMetadata(channelId);
-        // Patch 0002: replay from 60s before membership notification so the first message is not missed.
-        const since = Math.max(0, Number(event.created_at ?? Math.floor(Date.now() / 1000)) - 60);
-        this.subscribe(channelId, since);
-        this.onMembership(channelId, event);
-      }
+      if (channelId && member) this.admit(channelId, event);
+      return;
+    }
+    if (event.kind === KIND_MEMBER_ADDED || event.kind === KIND_MEMBER_REMOVED) {
+      await this.handleMembershipNotice(event);
       return;
     }
     // An `h`-tagged event belongs to that channel even when it arrived on the
@@ -112,6 +115,57 @@ export class ChannelDirectory {
     if (!channelId) return;
     const channelInfo = await this.ensureChannelInfo(channelId);
     await this.onMessage(event, { ...subscription, type: subscription.type === "dm" ? "channel" : subscription.type, channelId, channelInfo });
+  }
+
+  /** Subscribe to a channel the agent is a member of, replaying from 60s before `event` (patch 0002) so the first message is not missed. */
+  admit(channelId, event) {
+    if (this.stopped) return;
+    this.memberships.add(channelId);
+    this.watchMetadata(channelId);
+    const since = Math.max(0, Number(event?.created_at ?? Math.floor(this.clock() / 1000)) - 60);
+    this.subscribe(channelId, since);
+    this.onMembership(channelId, event);
+  }
+
+  /**
+   * kind:44100 / 44101: the relay's live, p-tagged "member added / removed"
+   * notice, naming the channel in its `h` tag. It is a hint, not authority:
+   * the channel's kind:39002 member list is re-read and decides. Checks for
+   * one channel run one at a time, so a repeated notice finds the channel
+   * already handled and costs no query.
+   */
+  handleMembershipNotice(event) {
+    const channelId = event.tags?.find((tag) => tag?.[0] === "h")?.[1];
+    if (!channelId || typeof this.relay?.query !== "function") return undefined;
+    const previous = this.noticeChecks.get(channelId) ?? Promise.resolve();
+    const check = previous.then(() => this.reconcileMembership(channelId, event));
+    this.noticeChecks.set(channelId, check);
+    return check.finally(() => {
+      if (this.noticeChecks.get(channelId) === check) this.noticeChecks.delete(channelId);
+    });
+  }
+
+  async reconcileMembership(channelId, event) {
+    const added = event.kind === KIND_MEMBER_ADDED;
+    // Already where the notice says: nothing to re-check.
+    if (this.stopped || added === this.subscriptions.has(channelId)) return;
+    let records;
+    try {
+      records = await this.relay.query({ kinds: [39002], "#d": [channelId], limit: 1 }, METADATA_FETCH_TIMEOUT_MS);
+    } catch (error) {
+      this.log.warn?.(`channel membership ${channelId.slice(0, 8)}: ${error.message}`);
+      return;
+    }
+    const list = (records ?? [])
+      .filter((record) => record?.kind === 39002 && record.tags?.some((tag) => tag?.[0] === "d" && tag[1] === channelId))
+      .sort((a, b) => Number(b.created_at ?? 0) - Number(a.created_at ?? 0))[0];
+    const member = Boolean(list?.tags?.some((tag) => tag?.[0] === "p" && tag[1] === this.agentPubkey));
+    if (added && member) {
+      this.log.log?.(`channel ${channelId.slice(0, 8)}: joined (kind:${event.kind})`);
+      this.admit(channelId, event);
+    } else if (!added && !member && this.unsubscribe(channelId)) {
+      this.log.log?.(`channel ${channelId.slice(0, 8)}: left (kind:${event.kind})`);
+    }
   }
 
   subscribe(channelId, since) {
@@ -143,6 +197,7 @@ export class ChannelDirectory {
   }
 
   async start({ channelIds = [], replayFloor = 0 } = {}) {
+    this.stopped = false;
     await this.relay.connect();
     for (const id of channelIds ?? []) this.startupChannels.add(id);
     this.seedMemberships(channelIds, replayFloor || undefined);
@@ -152,10 +207,14 @@ export class ChannelDirectory {
     if (metaSub) this.controlSubIds.push(metaSub);
     const memSub = this.relay.subscribeMemberships?.(replayFloor || undefined);
     if (memSub) this.controlSubIds.push(memSub);
+    // The relay does not push kind:39002 live; 44100/44101 notices are the live signal for later joins/leaves.
+    const noticeSub = this.relay.subscribeMembershipNotices?.(Math.max(0, Math.floor(this.clock() / 1000) - NOTICE_LOOKBACK_SECS));
+    if (noticeSub) this.controlSubIds.push(noticeSub);
     return this;
   }
 
   async stop() {
+    this.stopped = true;
     for (const channelId of [...this.subscriptions.keys()]) this.unsubscribe(channelId);
     for (const subId of this.controlSubIds.splice(0)) this.relay.closeSubscription?.(subId);
   }

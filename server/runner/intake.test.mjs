@@ -190,6 +190,76 @@ test("channel directory: buzz.solo labels update dynamically and kind:39002 repl
   assert.equal(subs[0].since, 1_700_000_040);
 });
 
+test("channel directory: kind:44100/44101 notices re-check kind:39002; concurrent duplicates query once; failures and non-members change nothing", async () => {
+  const subs = [];
+  const closed = [];
+  const queries = [];
+  const lists = new Map();
+  let failNext = false;
+  let release;
+  let gate = null;
+  const fakeRelay = {
+    async connect() {},
+    subscribeChannel(channelId, since) { subs.push({ channelId, since }); return `sub-${subs.length}`; },
+    subscribeDirectMessages() { return "dm-1"; },
+    subscribeChannelMetadata() { return "meta-1"; },
+    subscribeMemberships() { return "mem-1"; },
+    subscribeMembershipNotices(since) { subs.push({ notices: true, since }); return "notice-1"; },
+    closeSubscription(id) { closed.push(id); },
+    async query(filter) {
+      queries.push(filter);
+      if (gate) await gate;
+      if (failNext) { failNext = false; throw new Error("relay read timed out"); }
+      if (filter.kinds?.includes(39002)) return (lists.get(filter["#d"]?.[0]) ? [{ kind: 39002, created_at: 1, tags: [["d", filter["#d"][0]], ...lists.get(filter["#d"][0]).map((p) => ["p", p])] }] : []);
+      return [];
+    },
+  };
+  const warnings = [];
+  const dir = new ChannelDirectory({ relay: fakeRelay, agentPubkey: AGENT, clock: () => 1_700_000_000_000, log: { warn: (m) => warnings.push(m), log() {} } });
+  await dir.start({ channelIds: [] });
+  assert.deepEqual(subs[0], { notices: true, since: 1_700_000_000 - 60 });
+  const notice = (kind, channel, created_at = 1_700_000_100) => ({ kind, created_at, tags: [["p", AGENT], ["h", channel], ["t", "stream"]] });
+  const channelSubs = (id) => subs.filter((s) => s.channelId === id);
+
+  // Not listed by kind:39002: ignored.
+  lists.set(CHANNEL, [OWNER]);
+  await dir.handleEvent(notice(44100, CHANNEL), { type: "membership-notice" });
+  assert.equal(channelSubs(CHANNEL).length, 0);
+
+  // A failed kind:39002 read subscribes nothing and warns; the next notice retries.
+  lists.set(CHANNEL, [OWNER, AGENT]);
+  failNext = true;
+  await dir.handleEvent(notice(44100, CHANNEL), { type: "membership-notice" });
+  assert.equal(channelSubs(CHANNEL).length, 0);
+  assert.match(warnings.join("\n"), /channel membership 11111111: relay read timed out/);
+
+  // Two notices racing: one kind:39002 read, one subscription from created_at - 60.
+  const before = queries.length;
+  gate = new Promise((resolve) => { release = resolve; });
+  const first = dir.handleEvent(notice(44100, CHANNEL), { type: "membership-notice" });
+  const second = dir.handleEvent(notice(44100, CHANNEL, 1_700_000_101), { type: "membership-notice" });
+  release();
+  gate = null;
+  await Promise.all([first, second]);
+  assert.equal(queries.length - before, 1);
+  assert.deepEqual(channelSubs(CHANNEL), [{ channelId: CHANNEL, since: 1_700_000_040 }]);
+  assert.equal(dir.memberships.has(CHANNEL), true);
+
+  // 44101 while kind:39002 still lists the agent (removed then re-added): kept.
+  await dir.handleEvent(notice(44101, CHANNEL), { type: "membership-notice" });
+  assert.equal(dir.subscriptions.has(CHANNEL), true);
+  // 44101 once it doesn't: unsubscribed.
+  lists.set(CHANNEL, [OWNER]);
+  await dir.handleEvent(notice(44101, CHANNEL), { type: "membership-notice" });
+  assert.equal(dir.subscriptions.has(CHANNEL), false);
+  assert.equal(dir.memberships.has(CHANNEL), false);
+  // A 44101 for a channel not subscribed costs no query; one without an `h` tag is dropped.
+  const afterRemoval = queries.length;
+  await dir.handleEvent(notice(44101, CHANNEL), { type: "membership-notice" });
+  await dir.handleEvent({ kind: 44100, created_at: 1, tags: [["p", AGENT]] }, { type: "membership-notice" });
+  assert.equal(queries.length, afterRemoval);
+});
+
 test("admission: same-owner sibling agents count as the owner; DMs admit only the owner side (buzz-acp author gate)", () => {
   const SIBLING = "5".repeat(64);
   const base = { agentPubkey: AGENT, ownerPubkey: OWNER, respondTo: "owner-only" };
