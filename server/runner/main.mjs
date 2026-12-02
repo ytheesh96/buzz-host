@@ -399,7 +399,9 @@ export async function createRunner(options = {}) {
     }),
     promptBuilder: async (batch, { scope, session, sessionId, firstTurn, options: turnOptions, driver }) => {
       const injected = await notes({ scope, sessionId, key: scope.key });
-      const move = turnOptions.runtimeSwitch === true ? switches.get(scope?.key) : null;
+      // A switch that ended where the live session already was (A → B → A with no turn between)
+      // keeps that session: no switch note then.
+      const move = turnOptions.runtimeSwitch === true && firstTurn ? switches.get(scope?.key) : null;
       // Back on a runtime whose own session for this chat was resumed: it already holds the earlier
       // turns, so it is given only the messages posted since its last turn (the other runtime's part).
       const resumedSwitch = Boolean(move && !move.rolledBack && session?.resumed === true);
@@ -440,7 +442,7 @@ export async function createRunner(options = {}) {
         ...(standingContext?.length ? { standingContext } : {}),
         startedByAttention: turnOptions.wake === true,
         wakePrompt: batch.wakePrompt ?? batch.wake?.prompt,
-        runtimeSwitch: turnOptions.runtimeSwitch === true && !rolledBack,
+        runtimeSwitch: turnOptions.runtimeSwitch === true && !rolledBack && (firstTurn || Boolean(turnOptions.historyNote)),
         historyNote: rolledBack ? "" : historyNote,
         basePrompt: turnOptions.basePrompt,
         systemPrompt: turnOptions.systemPrompt,
