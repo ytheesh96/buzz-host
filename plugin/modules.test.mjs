@@ -326,14 +326,9 @@ test("Self-hosted Agents: src and bundled plugin.js expose the same API surface"
   assert.equal(typeof remoteAgentsBuilt.composerModels, "function");
 
   for (const mod of [sharingSrc, sharingBuilt]) {
-    const { inviteAccessLabel, inviteState } = mod;
-    assert.equal(inviteState({ agentCount: 1, ownerPubkey: "a".repeat(64) }), "In use");
-    assert.equal(inviteState({ agentCount: 0, ownerPubkey: "a".repeat(64) }), "Invited via Buzz DM");
-    assert.equal(inviteState({ agentCount: 0 }), "Not used yet");
-    assert.equal(inviteAccessLabel({ allowHostDesktop: true }), "Trusted host access");
-    assert.equal(inviteAccessLabel({ allowSandboxDesktop: false }), "Sandboxed · no desktop");
-    assert.equal(inviteAccessLabel({ allowSandboxDesktop: true }), "Sandboxed");
-    assert.equal(inviteAccessLabel({}), "Sandboxed");
+    // Host Sharing is retired: it loads and contributes nothing.
+    assert.deepEqual(mod.inject, []);
+    assert.equal(mod.apply({}), undefined);
   }
   assert.deepEqual(Object.keys(orchestratorBuilt).sort(), Object.keys(orchestratorSrc).sort());
   assert.deepEqual(Object.keys(sharingBuilt).sort(), Object.keys(sharingSrc).sort());
@@ -371,8 +366,9 @@ test("Self-hosted Agents: src and bundled plugin.js expose the same API surface"
       const attentionTab = registered.tabs[1];
       assert.equal(attentionTab.title, "Attention");
       assert.equal(attentionTab.when({ type: "omarchy" }), false);
-      assert.deepEqual(registered.cards.map((c) => c.id), ["server"]);
-      assert.equal(registered.cards[0].title, "Self-hosted Agents");
+      // Machines live on Buzz's Machines page; the type carries the sharing adapter.
+      assert.deepEqual(registered.cards, []);
+      assert.equal(typeof registered.types[0].machineSharing?.read, "function");
       assert.deepEqual(registered.provided.map((p) => p.name), ["buzzHostClient"]);
       assert.deepEqual(registered.messages.map((m) => m.id), ["guest-invite"]);
       assert.deepEqual(registered.overlays.map((o) => o.id), ["guest-invite"]);
@@ -843,7 +839,8 @@ test("public build emits Self-hosted Agents, Host Sharing, Orchestrator and View
   };
   for (const dir of Object.keys(local)) {
     const bundle = fs.readFileSync(path.join(tmp, dir, "plugin.js"), "utf8");
-    assert.ok(bundle.length > 1000, `${dir} bundle should be non-empty`);
+    // Host Sharing is retired and empty; the others are full bundles.
+    assert.ok(bundle.length > (dir === "sharing" ? 100 : 1000), `${dir} bundle should be non-empty`);
     assert.ok(!/\.ts\.net/i.test(bundle), `${dir} public bundle must not contain private tailnet hostname`);
     assert.doesNotMatch(bundle, /\bfrom\s*["']\.?\.\//, `${dir} public bundle must not keep relative imports`);
     if (bundle.includes("DEFAULT_URL")) {

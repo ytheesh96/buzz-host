@@ -76,6 +76,7 @@ export const ADMIN_ONLY_METHODS = new Set([
   "tokens.create",
   "tokens.createDelegate",
   "tokens.list",
+  "tokens.update",
   "tokens.revoke",
   "machine.attest",
   "links.add",
@@ -282,10 +283,27 @@ export function publicTokenView(record) {
     allowedRuntimes: [...record.allowedRuntimes],
     allowHostDesktop: record.allowHostDesktop === true,
     allowSandboxDesktop: sandboxDesktopAllowed(record),
+    // The admin's Buzz pubkey that sent the invite (shown to the guest as "Shared by").
+    invitedBy: record.invitedBy || null,
     createdAt: record.createdAt,
     lastUsedAt: record.lastUsedAt || null,
     revokedAt: record.revokedAt || null,
   };
+}
+
+/**
+ * What Buzz (the `tokens.create` / `tokens.update` RPCs) may ask for when it
+ * shares this machine: sandboxed guests only. A host-runner ("trusted") guest
+ * or an admin token is made with the `buzz-host tokens` CLI on the machine
+ * itself, never from an app connection.
+ */
+export function assertSandboxedShare(params) {
+  if (params?.allowHostDesktop === true) {
+    throw new Error("Sharing from Buzz is sandboxed only: host access can't be granted here (use `buzz-host tokens` on the machine)");
+  }
+  if (params?.role !== undefined && params.role !== "guest") {
+    throw new Error("Sharing from Buzz makes guest accounts only (admin tokens come from `buzz-host tokens create-admin`)");
+  }
 }
 
 /** Guest tokens get a sandboxed desktop unless it was turned off (`false`);
@@ -336,9 +354,11 @@ export function createTokenStore({ filePath }) {
     allowedRuntimes,
     allowHostDesktop = false,
     allowSandboxDesktop = true,
+    invitedBy,
   } = {}) {
     const cleanLabel = checkLabel(label);
     const cleanOwner = checkOptionalPubkey(ownerPubkey);
+    const cleanInvitedBy = checkOptionalPubkey(invitedBy);
     const cleanMaxAgents = checkCap(maxAgents, DEFAULT_GUEST_MAX_AGENTS, 1, 20, "maxAgents");
     const cleanMaxConc = checkCap(maxConcurrency, DEFAULT_GUEST_MAX_CONCURRENCY, 1, 8, "maxConcurrency");
     const cleanRuntimes = checkAllowedRuntimes(allowedRuntimes, DEFAULT_GUEST_RUNTIMES);
@@ -359,6 +379,7 @@ export function createTokenStore({ filePath }) {
       // A desktop in the agent's own sidecar container (sandbox/desktop-sidecar.mjs):
       // a guest agent's desktop without running anything on the host as the owner.
       allowSandboxDesktop: cleanAllowSandboxDesktop,
+      ...(cleanInvitedBy ? { invitedBy: cleanInvitedBy } : {}),
       createdAt: new Date().toISOString(),
       lastUsedAt: null,
       revokedAt: null,
@@ -503,6 +524,29 @@ export function createTokenStore({ filePath }) {
     return tokens.map(publicTokenView).filter(Boolean);
   }
 
+  /**
+   * Change a live guest token's limits. Only the fields given change; host
+   * access (`allowHostDesktop`) and the role are never changed here.
+   */
+  async function update(id, { label, maxAgents, maxConcurrency, allowedRuntimes, allowSandboxDesktop } = {}) {
+    if (typeof id !== "string" || !TOKEN_ID_RE.test(id)) throw new Error("Invalid token id");
+    const next = {};
+    if (label !== undefined) next.label = checkLabel(label);
+    if (maxAgents !== undefined) next.maxAgents = checkCap(maxAgents, DEFAULT_GUEST_MAX_AGENTS, 1, 20, "maxAgents");
+    if (maxConcurrency !== undefined)
+      next.maxConcurrency = checkCap(maxConcurrency, DEFAULT_GUEST_MAX_CONCURRENCY, 1, 8, "maxConcurrency");
+    if (allowedRuntimes !== undefined) next.allowedRuntimes = checkAllowedRuntimes(allowedRuntimes);
+    if (allowSandboxDesktop !== undefined) next.allowSandboxDesktop = allowSandboxDesktop !== false;
+    return mutate((tokens) => {
+      const hit = tokens.find((t) => t.id === id);
+      if (!hit) throw new Error(`Token ${id} not found`);
+      if (hit.revokedAt) throw new Error("Access token has been revoked");
+      if (tokenRole(hit) !== "guest") throw new Error("Only guest tokens have limits to change");
+      Object.assign(hit, next);
+      return publicTokenView(hit);
+    });
+  }
+
   async function revoke(id) {
     if (typeof id !== "string" || !TOKEN_ID_RE.test(id)) throw new Error("Invalid token id");
     return mutate((tokens) => {
@@ -513,7 +557,7 @@ export function createTokenStore({ filePath }) {
     });
   }
 
-  return { create, createAdmin, createDelegate, verify, getById, bindOwner, list, revoke };
+  return { create, createAdmin, createDelegate, verify, getById, bindOwner, list, update, revoke };
 }
 
 /**

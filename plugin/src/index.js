@@ -16,11 +16,11 @@ import { createActivity } from "./activity.js";
 import { createAttention } from "./attention.js";
 import { isSelfHostedAgent } from "./config.js";
 import { createType } from "./type.js";
-import { createSelfHostedCard } from "./self-hosted-card.js";
 import { createInviteFeature } from "./invite.js";
 import { CLIENT_SERVICE, createClientService } from "./service.js";
 import { createAgentRecordSync } from "./agent-records.js";
 import { createShareAccess } from "./share.js";
+import { createMachineSharing } from "./machine-share.js";
 
 export { catalogKey, catalogParams, composerModels } from "./composer.js";
 
@@ -61,6 +61,8 @@ export function apply(ctx) {
   });
 
   const { shareAccess } = createShareAccess({ client });
+  // Buzz's Machines page draws machine sharing; this reads and writes it.
+  const machineSharing = createMachineSharing({ client, relay });
 
   createType({
     React,
@@ -70,6 +72,7 @@ export function apply(ctx) {
     invalidateCatalog,
     ActivityTab,
     shareAccess,
+    machineSharing,
     hostedModels,
     hostedSessions,
   });
@@ -87,13 +90,8 @@ export function apply(ctx) {
     });
   }
 
-  // ----- Settings → Plugins → Self-hosted Agents: link to Agent setup only -----
-  ctx.settingsCards.register({
-    id: "server",
-    title: "Self-hosted Agents",
-    group: "Plugins",
-    component: createSelfHostedCard({ React, uiKit, Btn, navigation: ctx.navigation }),
-  });
+  // Machines (connect, share, per-agent desktops) live on Buzz's Machines
+  // page, so this plugin adds no Settings card of its own.
 
   // ----- Passive 1:1 DM invites: inline card + automatic Accept overlay -----
   // Recipient side only, so invites can be accepted while Host Sharing is off.

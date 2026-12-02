@@ -46,6 +46,7 @@ export function createType({
   invalidateCatalog,
   ActivityTab,
   shareAccess,
+  machineSharing,
   hostedModels,
   hostedSessions,
 }) {
@@ -1104,6 +1105,8 @@ export function createType({
     ],
     // Buzz's Share access dialog (share button on the agent's profile) reads and writes this.
     ...(shareAccess ? { shareAccess } : {}),
+    // Buzz's Machines page (Share on a machine card) reads and changes who a machine is shared with.
+    ...(machineSharing ? { machineSharing } : {}),
     remote: {
       async provision({ name, picture, community, config, signal }) {
         const machineId = typeof config?.machineId === "string" ? config.machineId : "";

@@ -13,7 +13,7 @@ import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 import { CLIENT_FACADE_METHODS, CLIENT_SERVICE, createClientService } from "./src/service.js";
-import { SELF_HOSTED_SETUP_TARGET, createSelfHostedCard } from "./src/self-hosted-card.js";
+import { createMachineSharing, limitParams, machineShares, shareState } from "./src/machine-share.js";
 import { parseInviteMessage } from "./src/invite.js";
 import * as inviteCore from "./src/invite.js";
 import { ui } from "./src/ui.js";
@@ -21,7 +21,6 @@ import * as coreSrc from "./src/index.js";
 import * as coreBuilt from "./plugin.js";
 import * as sharingSrc from "../plugins/sharing/src/index.js";
 import * as sharingBuilt from "../plugins/sharing/plugin.js";
-import { createGuestInvite, createSharingCard, sharingAccess } from "../plugins/sharing/src/server-card.js";
 import * as orchestratorSrc from "../plugins/orchestrator/src/index.js";
 import * as orchestratorBuilt from "../plugins/orchestrator/plugin.js";
 import {
@@ -116,8 +115,6 @@ test("only Self-hosted Agents constructs a client; consumer sources and bundles 
   const read = (p) => fs.readFileSync(path.join(root, p), "utf8");
   assert.match(read("plugin/src/index.js"), /createClientService\(records\.observe\(createClient\(\)\)\)/);
   for (const p of [
-    "plugins/sharing/src/index.js",
-    "plugins/sharing/src/server-card.js",
     "plugins/orchestrator/src/index.js",
     "plugins/orchestrator/src/orchestrator.js",
     "plugins/viewport/src/index.js",
@@ -127,7 +124,9 @@ test("only Self-hosted Agents constructs a client; consumer sources and bundles 
     assert.doesNotMatch(src, /\.close\(\)/, `${p} must not close the client`);
     if (p.endsWith("/index.js")) assert.match(src, /withBuzzHostClient\(ctx,/, `${p} defers on the service`);
   }
-  for (const p of ["plugins/sharing/plugin.js", "plugins/orchestrator/plugin.js", "plugins/viewport/plugin.js"]) {
+  // Host Sharing is retired: an empty plugin with no client of its own.
+  assert.doesNotMatch(read("plugins/sharing/plugin.js"), /createClient|buzzHostClient|tokens\./);
+  for (const p of ["plugins/orchestrator/plugin.js", "plugins/viewport/plugin.js"]) {
     const bundle = read(p);
     assert.doesNotMatch(bundle, /function createClient\(/, `${p} bundles no client`);
     assert.doesNotMatch(bundle, /function createMachineSocket\(/, `${p} bundles no socket pool`);
@@ -135,13 +134,10 @@ test("only Self-hosted Agents constructs a client; consumer sources and bundles 
   }
   const core = read("plugin/plugin.js");
   assert.equal(core.match(/function createClient\(/g)?.length, 1);
-  // Host Sharing's admin calls and the old status card are gone from core.
-  for (const gone of ["tokens.create", "tokens.list", "tokens.revoke", "orchestrator.set", "orchestrator.cancel", "Connection details", "StatusPill"]) {
+  // Orchestrator's admin calls and the old status card are gone from core.
+  for (const gone of ["orchestrator.set", "orchestrator.cancel", "Connection details", "StatusPill"]) {
     assert.equal(core.includes(gone), false, `core bundle must not contain ${gone}`);
   }
-  // The core card is a link: no hello/list polling.
-  const card = read("plugin/src/self-hosted-card.js");
-  assert.doesNotMatch(card, /client|"hello"|"list"/);
 });
 
 // ---------------------------------------------------------------------------
@@ -197,7 +193,10 @@ test("Self-hosted Agents: provides buzzHostClient, a link-only card, passive inv
       assert.deepEqual(registered.types[0].tabs.map((t) => t.id), ["activity", "settings"]);
       assert.equal(typeof registered.types[0].shareAccess?.read, "function");
       assert.deepEqual(registered.tabs.map((t) => t.id), ["catalog-sync", "attention"], "no Orchestrator tab in core");
-      assert.deepEqual(registered.cards.map((c) => [c.id, c.title]), [["server", "Self-hosted Agents"]]);
+      assert.deepEqual(registered.cards, [], "machines live on Buzz's Machines page, not a Settings card");
+      const type = registered.types.find((t) => t.id === "omarchy");
+      for (const fn of ["read", "invite", "createLink", "update", "remove"])
+        assert.equal(typeof type.machineSharing?.[fn], "function", `machineSharing.${fn}`);
       assert.deepEqual(registered.messages.map((m) => [m.id, m.title]), [["guest-invite", "Self-hosted Agents invite"]]);
       assert.deepEqual(registered.overlays.map((o) => o.id), ["guest-invite"]);
     } finally {
@@ -212,7 +211,6 @@ test("Self-hosted Agents: provides buzzHostClient, a link-only card, passive inv
 });
 
 const CONSUMERS = [
-  ["Host Sharing", sharingSrc, sharingBuilt, ["react", "settingsCards", "navigation"], (r) => r.cards.map((c) => [c.id, c.title]), [["sharing", "Host Sharing"]]],
   ["Orchestrator", orchestratorSrc, orchestratorBuilt, ["react", "agents"], (r) => r.tabs.map((t) => [t.id, t.title]), [["orchestrator", "Orchestrator"]]],
   ["Viewport", viewportSrc, viewportBuilt, ["react", "agents", "conversation", "pages", "navigation"], (r) => [...r.pages.map((p) => p.id), ...r.overlays.map((o) => o.id), ...r.tabs.map((t) => t.id), ...r.accessories.map((a) => a.id)], ["desktops", "desktop-popup", "desktop", "desktop-preview"]],
 ];
@@ -289,7 +287,6 @@ test("Cordis: one provider, deferred consumers; disable tears down consumers and
   const plugin = (name, mod) =>
     rootCtx.extend({ pluginOwner: { id: name } }).plugin({ name, inject: mod.inject, apply: (ctx) => mod.apply(ctx) });
   const consumerKeys = [
-    "settingsCards.register:sharing",
     "agents.registerTab:orchestrator",
     "pages.registerOverlay:desktop-popup",
     "agents.registerTab:desktop",
@@ -299,7 +296,6 @@ test("Cordis: one provider, deferred consumers; disable tears down consumers and
     "agents.register:omarchy",
     "agents.registerTab:catalog-sync",
     "agents.registerTab:attention",
-    "settingsCards.register:server",
     "conversation.registerMessage:guest-invite",
     "pages.registerOverlay:guest-invite",
   ];
@@ -346,7 +342,6 @@ test("Cordis: one provider, deferred consumers; disable tears down consumers and
     // Disabling a consumer removes only its own contributions.
     consumers[0].dispose();
     await tick();
-    assert.equal(live.has("settingsCards.register:sharing"), false);
     assert.ok(live.has("agents.registerTab:orchestrator"));
     assert.ok(live.has("conversation.registerMessage:guest-invite"), "invites still accepted with Host Sharing off");
 
@@ -435,55 +430,84 @@ test("Orchestrator calls route by the worker's pubkey to its own machine (omarch
 });
 
 // ---------------------------------------------------------------------------
-// Host Sharing helpers
+// Machine sharing (the type's machineSharing, drawn by Buzz's Machines page)
 
-test("Host Sharing: admin-only access, token create + DM send, and copy-link fallback when the DM fails", async () => {
-  assert.equal(sharingAccess({ configured: false, hello: { role: "admin" } }), "unconfigured");
-  assert.equal(sharingAccess({ configured: true }), "unknown");
-  assert.equal(sharingAccess({ configured: true, hello: { role: "guest" } }), "guest");
-  assert.equal(sharingAccess({ configured: true, hello: {} }), "guest", "a missing role never grants admin controls");
-  assert.equal(sharingAccess({ configured: true, hello: { role: "admin" } }), "admin");
-
+test("machineSharing: guest tokens only, sandboxed invites sent as DMs, limits, links and removal", async () => {
   const friend = HEX("c");
+  const me = HEX("d");
+  const tokens = [
+    { id: "tok_admin", role: "admin", label: "My laptop" },
+    { id: "tok_link", role: "delegate", label: "from omarchy", ownerPubkey: HEX("e") },
+    { id: "tok_sam", role: "guest", label: "Sam", ownerPubkey: HEX("f"), agentCount: 1, maxAgents: 3, maxConcurrency: 2, allowedRuntimes: ["claude"] },
+    { id: "tok_anu", role: "guest", label: "Anu", ownerPubkey: friend, agentCount: 0, lastUsedAt: null, maxAgents: 2, maxConcurrency: 2, allowSandboxDesktop: false },
+    { id: "tok_old", role: "guest", label: "Old", revokedAt: "x" },
+  ];
+  // Machine links and admin tokens are not people (the "from omarchy · 0/undefined agents" card).
+  assert.deepEqual(
+    machineShares(tokens).map((p) => [p.id, p.label, p.state, p.limits.maxAgents, p.limits.allowSandboxDesktop]),
+    [["tok_sam", "Sam", "active", 3, true], ["tok_anu", "Anu", "pending", 2, false]],
+  );
+  assert.equal(shareState({ lastUsedAt: "2026-12-01" , ownerPubkey: friend }), "active");
+  assert.equal(shareState({}), "link");
+  assert.deepEqual(limitParams({ maxAgents: "4", allowedRuntimes: [], allowSandboxDesktop: false, allowHostDesktop: true }), { maxAgents: 4, allowSandboxDesktop: false });
+
   const token = `bhg_${"7".repeat(48)}`;
-  const client = stubClient({ "tokens.create": (p) => ({ token, inviteUrl: `wss://g.example/_buzz-host#token=${token}`, record: { label: p.label } }) });
-
-  // Link only: no DM.
-  const linkOnly = await createGuestInvite({ client, label: "Alex", limits: { maxAgents: "3", allowSandboxDesktop: false } });
-  assert.equal(linkOnly.created.token, token);
-  assert.deepEqual(client.calls[0].params, { label: "Alex", maxAgents: 3, maxConcurrency: 2, allowHostDesktop: false, allowSandboxDesktop: false });
-
-  // DM delivered: the payload is the v1 fence the core plugin parses.
+  const guestUrl = "wss://g.example/_buzz-host";
+  const client = stubClient({
+    hello: { role: "admin", publicGuestUrl: guestUrl, runtimes: [{ id: "claude", title: "Claude Code", available: true }, { id: "codex", title: "Codex", available: false }] },
+    "tokens.list": { tokens },
+    "tokens.create": (p) => ({ token, inviteUrl: p.ownerPubkey ? "" : `${guestUrl}#token=${token}`, record: { id: "tok_new", label: p.label } }),
+  });
   const dms = [];
-  const session = {
+  let relaySession = {
     directMessages: { open: async (keys) => (dms.push(["open", keys]), "dm-1") },
     messages: { send: (ch, text) => (dms.push(["send", ch, text]), "evt-1") },
   };
-  const sent = await createGuestInvite({
-    client,
-    session,
-    label: "Alex",
-    recipient: { pubkey: friend, name: "Alex" },
-    publicGuestUrl: "wss://g.example/_buzz-host",
-  });
-  assert.equal(sent.dmSentTo, "Alex");
-  assert.equal(client.calls[1].params.ownerPubkey, friend);
-  assert.deepEqual(parseInviteMessage(dms[1][2]), { v: 1, url: "wss://g.example/_buzz-host", token, host: "g.example", label: "Alex", ownerPubkey: friend });
+  const relay = { snapshot: () => ({ status: "ready", session: relaySession }) };
+  const sharing = createMachineSharing({ client, relay });
+  const machine = { id: "m-omarchy" };
 
-  // DM fails: the created invite is kept, with the copy-link fallback message.
-  const failing = {
-    directMessages: { open: async () => { throw new Error("relay offline"); } },
-    messages: { send: () => "x" },
-  };
-  const fallback = await createGuestInvite({ client, session: failing, label: "Alex", recipient: { pubkey: friend, name: "Alex" }, publicGuestUrl: "wss://g.example/_buzz-host" });
-  assert.equal(fallback.created.token, token);
-  assert.equal(fallback.dmSentTo, undefined);
-  assert.match(fallback.dmError, /invite was created, but sending it failed \(relay offline\)\. Copy the link below/);
+  const state = await sharing.read(machine);
+  assert.equal(state.role, "admin");
+  assert.equal(state.invitable, true);
+  assert.deepEqual(state.runtimes, [{ id: "claude", title: "Claude Code" }]);
+  assert.deepEqual(state.people.map((p) => p.id), ["tok_sam", "tok_anu"]);
+  assert.ok(client.calls.every((c) => c.options.machineId === "m-omarchy"), "every call goes to that machine");
 
-  // No relay session at all also falls back instead of hiding the secret.
-  const noSession = await createGuestInvite({ client, label: "Alex", recipient: { pubkey: friend, name: "Alex" }, publicGuestUrl: "wss://g.example/_buzz-host" });
-  assert.equal(noSession.created.token, token);
-  assert.match(noSession.dmError, /Direct messages are unavailable/);
+  // Invite: a sandboxed guest token bound to them, recording who invited, sent as the v1 DM fence.
+  const sent = await sharing.invite(machine, { pubkey: friend, name: "Anu", limits: { maxAgents: 3 }, invitedBy: me });
+  assert.deepEqual(sent, { id: "tok_new", sent: true });
+  const create = client.calls.find((c) => c.method === "tokens.create").params;
+  assert.deepEqual(create, { label: "Anu", ownerPubkey: friend, invitedBy: me, maxAgents: 3, maxConcurrency: 2, allowSandboxDesktop: true });
+  assert.equal("allowHostDesktop" in create, false);
+  assert.deepEqual(parseInviteMessage(dms[1][2]), { v: 1, url: guestUrl, token, host: "g.example", label: "Anu", ownerPubkey: friend });
+
+  // A failed DM keeps the invite and says so.
+  relaySession = { directMessages: { open: async () => { throw new Error("relay offline"); } }, messages: { send: () => "x" } };
+  const failed = await sharing.invite(machine, { pubkey: friend, name: "Anu" });
+  assert.equal(failed.sent, false);
+  assert.match(failed.dmError, /invite was created, but sending it failed \(relay offline\)/);
+
+  // Copy invite link: an unbound guest token whose link is returned once.
+  const link = await sharing.createLink(machine, { invitedBy: me });
+  assert.equal(link.inviteUrl, `${guestUrl}#token=${token}`);
+
+  await sharing.update(machine, "tok_anu", { maxAgents: 1, allowSandboxDesktop: true });
+  await sharing.remove(machine, "tok_anu");
+  assert.deepEqual(
+    client.calls.filter((c) => c.method === "tokens.update" || c.method === "tokens.revoke").map((c) => [c.method, c.params]),
+    [["tokens.update", { id: "tok_anu", maxAgents: 1, allowSandboxDesktop: true }], ["tokens.revoke", { id: "tok_anu" }]],
+  );
+
+  // A guest's view: only who shared it, no token calls.
+  const guestClient = stubClient({ hello: { role: "guest", sharedBy: me.toUpperCase(), runtimes: [] } });
+  const guest = await createMachineSharing({ client: guestClient, relay }).read(machine);
+  assert.deepEqual(guest, { role: "guest", sharedBy: me, people: [], runtimes: [] });
+  assert.deepEqual(guestClient.calls.map((c) => c.method), ["hello"]);
+
+  // No public guest address: nothing to invite with.
+  const noUrl = createMachineSharing({ client: stubClient({ hello: { role: "admin" } }), relay });
+  await assert.rejects(noUrl.invite(machine, { pubkey: friend, name: "Anu" }), /no public guest address/);
 });
 
 // ---------------------------------------------------------------------------
@@ -532,67 +556,6 @@ async function renderer(t) {
     },
   };
 }
-
-test("rendered: Self-hosted Agents card is a single link to Agent setup", { skip: !hasReact && "no buzz-app react/jsdom" }, async (t) => {
-  const r = await renderer(t);
-  const opened = [];
-  const Card = createSelfHostedCard({ React: r.React, uiKit: ui(r.React), navigation: { open: async (target) => opened.push(target) } });
-  await r.render(r.React.createElement(Card));
-  assert.deepEqual(r.buttons(), ["Manage machines"]);
-  assert.doesNotMatch(r.text(), /Online|Offline|Shared access|Invite/);
-  await r.click("Manage machines");
-  assert.deepEqual(opened, [SELF_HOSTED_SETUP_TARGET]);
-  assert.deepEqual(SELF_HOSTED_SETUP_TARGET, { version: 1, kind: "settings", section: "agents", provider: "local.buzz-host/omarchy" });
-});
-
-test("rendered: Host Sharing shows token controls to admins only, lists/revokes guest invites, and links to setup when unconfigured", { skip: !hasReact && "no buzz-app react/jsdom" }, async (t) => {
-  const storage = installStorage(t);
-  const r = await renderer(t);
-  const uiKit = ui(r.React);
-  const opened = [];
-  const navigation = { open: async (target) => opened.push(target) };
-
-  // Unconfigured: no calls, link to Self-hosted setup.
-  const none = stubClient();
-  await r.render(r.React.createElement(createSharingCard({ React: r.React, client: none, uiKit, navigation })));
-  assert.match(r.text(), /No machine connected/);
-  assert.deepEqual(none.calls, []);
-  await r.click("Open Self-hosted setup");
-  assert.deepEqual(opened, [SELF_HOSTED_SETUP_TARGET]);
-
-  storage.set("local.buzz-host.url", "wss://host.example");
-
-  // Guest: no admin controls and no token calls.
-  const guest = stubClient({ hello: { role: "guest", host: "host.example", label: "Alex" } });
-  await r.render(r.React.createElement(createSharingCard({ React: r.React, client: guest, uiKit, navigation })));
-  assert.match(r.text(), /as a guest \(Alex\)\. Only the machine's admin can invite people\./);
-  assert.equal(r.buttons().includes("+ Invite"), false);
-  assert.deepEqual(guest.calls.map((c) => c.method), ["hello"]);
-
-  // Admin: token list (admin connection tokens hidden), revoke, invite composer.
-  const tokens = [
-    { id: "adm", role: "admin", label: "Laptop", maxAgents: 0 },
-    { id: "g1", role: "guest", label: "Sam", agentCount: 1, maxAgents: 2 },
-    { id: "g2", role: "guest", label: "Old", agentCount: 0, maxAgents: 2, revokedAt: 1 },
-  ];
-  const admin = stubClient({
-    hello: { role: "admin", host: "host.example", publicGuestUrl: "wss://g.example/_buzz-host" },
-    "tokens.list": () => ({ tokens }),
-    "tokens.revoke": ({ id }) => ({ id }),
-  });
-  await r.render(r.React.createElement(createSharingCard({ React: r.React, client: admin, uiKit, navigation })));
-  assert.match(r.text(), /Shared access/);
-  assert.match(r.text(), /Sam1\/2 agents · Sandboxed · In use/);
-  assert.doesNotMatch(r.text(), /Laptop/);
-  assert.ok(r.buttons().includes("+ Invite"));
-  assert.ok(r.buttons().includes("Show revoked invites (1)"));
-  await r.click("Revoke Sam");
-  assert.deepEqual(admin.calls.filter((c) => c.method === "tokens.revoke").map((c) => c.params), [{ id: "g1" }]);
-  await r.click("+ Invite");
-  assert.match(r.text(), /Limits & permissions/);
-  assert.ok(r.buttons().includes("Create link"), "without relay DMs the composer offers a shareable link");
-  assert.equal(admin.closed + guest.closed + none.closed, 0);
-});
 
 test("rendered: Orchestrator tab shows the per-agent switch (off by default), live task cancel, and the sandbox gate", { skip: !hasReact && "no buzz-app react/jsdom" }, async (t) => {
   const r = await renderer(t);
