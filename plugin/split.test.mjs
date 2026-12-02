@@ -214,7 +214,7 @@ test("Self-hosted Agents: provides buzzHostClient, a link-only card, passive inv
 const CONSUMERS = [
   ["Host Sharing", sharingSrc, sharingBuilt, ["react", "settingsCards", "navigation"], (r) => r.cards.map((c) => [c.id, c.title]), [["sharing", "Host Sharing"]]],
   ["Orchestrator", orchestratorSrc, orchestratorBuilt, ["react", "agents"], (r) => r.tabs.map((t) => [t.id, t.title]), [["orchestrator", "Orchestrator"]]],
-  ["Viewport", viewportSrc, viewportBuilt, ["react", "agents", "conversation", "pages"], (r) => [...r.pages.map((p) => p.id), ...r.overlays.map((o) => o.id), ...r.tabs.map((t) => t.id), ...r.accessories.map((a) => a.id)], ["desktop-popup", "desktop", "desktop-preview"]],
+  ["Viewport", viewportSrc, viewportBuilt, ["react", "agents", "conversation", "pages", "navigation"], (r) => [...r.pages.map((p) => p.id), ...r.overlays.map((o) => o.id), ...r.tabs.map((t) => t.id), ...r.accessories.map((a) => a.id)], ["desktops", "desktop-popup", "desktop", "desktop-preview"]],
 ];
 
 for (const [name, src, built, inject, contributions, expected] of CONSUMERS) {
