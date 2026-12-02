@@ -539,8 +539,17 @@ function shimReact() {
     useCallback: (fn) => fn,
     useEffect: () => {},
     useSyncExternalStore: (_subscribe, snapshot) => snapshot(),
+    // One value per context, set by the test.
+    createContext: (value) => ({ Provider: "Provider", value }),
+    useContext: (context) => context.value,
   };
 }
+const paneContent = (aside) => {
+  // The pane is wrapped in the "inside the popup" provider.
+  assert.equal(aside.content.type, "Provider");
+  assert.equal(aside.content.props.value, true);
+  return aside.content.props.children[0];
+};
 
 function findElement(node, match) {
   if (!node || typeof node !== "object") return undefined;
@@ -606,23 +615,21 @@ test("desktop popup: the side pane posts into the turn's own scope, or the owner
   desktop.openDesktop(pk.toUpperCase(), { turn: { channelId: "chan", threadRootId: "root" } });
   let shown = render();
   assert.equal(shown.type, ReviewViewer);
-  assert.deepEqual(
-    [shown.props.aside.content.type, shown.props.aside.content.props.channelId, shown.props.aside.content.props.threadRootId],
-    [Chat, "chan", "root"],
-  );
+  const chat = paneContent(shown.props.aside);
+  assert.deepEqual([chat.type, chat.props.channelId, chat.props.threadRootId], [Chat, "chan", "root"]);
   assert.ok(findElement(shown.props.actions, (n) => n.props?.["aria-label"] === "Stop the agent's turn"));
 
   // From a Solo chat's top-level turn: the pane posts at the top level.
   desktop.openDesktop(pk, { turn: { channelId: "solo", threadRootId: "" } });
   shown = render();
-  assert.equal(shown.props.aside.content.props.channelId, "solo");
-  assert.equal(shown.props.aside.content.props.threadRootId, undefined);
+  assert.equal(paneContent(shown.props.aside).props.channelId, "solo");
+  assert.equal(paneContent(shown.props.aside).props.threadRootId, undefined);
 
   // From the Desktop tab: no turn, so the owner's one-to-one DM and no Stop.
   desktop.openDesktop(pk);
   shown = render();
-  assert.equal(shown.props.aside.content.props.channelId, "dm");
-  assert.equal(shown.props.aside.content.props.threadRootId, undefined);
+  assert.equal(paneContent(shown.props.aside).props.channelId, "dm");
+  assert.equal(paneContent(shown.props.aside).props.threadRootId, undefined);
   assert.equal(findElement(shown.props.actions, (n) => n.props?.["aria-label"] === "Stop the agent's turn"), undefined);
 
   desktop.closeDesktop();
@@ -633,23 +640,111 @@ test("desktop popup: the side pane posts into the turn's own scope, or the owner
   assert.equal(/requestFullscreen|exitFullscreen|fullscreenchange/.test(desktopSrc), false);
 });
 
+test("desktop: card dot, Open desktop action, old links and the preview inside the popup", async (t) => {
+  const pk = "a".repeat(64);
+  const other = "c".repeat(64);
+  const React = shimReact();
+  let calls = 0;
+  const desktop = createDesktop({
+    React,
+    client: {
+      call: async (method) => {
+        assert.equal(method, "list");
+        calls++;
+        return {
+          agents: [
+            { pubkey: pk.toUpperCase(), name: "Desk", desktop: true, desktopRunning: true, desktopLease: { holder: "agent" } },
+            { pubkey: other, name: "Idle", desktop: true, desktopRunning: false },
+            { pubkey: "d".repeat(64), name: "None", desktop: false },
+          ],
+        };
+      },
+    },
+    ctx: { effect: () => {} },
+    uiKit: { h: React.createElement, Note: () => null },
+    Btn: () => null,
+    Icon: () => null,
+  });
+  // Before the list arrives nothing applies; subscribing loads it.
+  assert.equal(desktop.hasDesktop({ pubkey: pk }), false);
+  let changed = 0;
+  const unsubscribe = desktop.subscribeDesktopAgents(() => changed++);
+  await new Promise((r) => setImmediate(r));
+  unsubscribe();
+  assert.deepEqual([calls, changed], [1, 1]);
+  assert.equal(desktop.hasDesktop({ pubkey: pk }), true);
+  assert.equal(desktop.hasDesktop({ pubkey: other }), true);
+  assert.equal(desktop.hasDesktop({ pubkey: "d".repeat(64) }), false);
+
+  // The dot shows only while the desktop runs.
+  const dot = desktop.DesktopStatusDot({ agent: { pubkey: pk } });
+  assert.equal(dot.props["data-buzz-host-desktop-dot"], "live");
+  assert.equal(dot.props["aria-label"], "Its desktop is running");
+  assert.equal(desktop.DesktopStatusDot({ agent: { pubkey: other } }), null);
+
+  // Inside the popup's own side pane the preview draws nothing.
+  const contexts = [];
+  const R = { ...React, createContext: (value) => contexts[contexts.push({ Provider: "Provider", value }) - 1] };
+  const inPane = createDesktop({
+    React: R,
+    client: { call: async () => ({ agents: [] }) },
+    ctx: { effect: () => {} },
+    uiKit: { h: R.createElement, Note: () => null },
+    Btn: () => null,
+    Icon: () => null,
+  });
+  const props = { session: {}, channelId: "c", message: { id: "m" } };
+  assert.notEqual(inPane.DesktopPreview(props), null);
+  contexts[0].value = true;
+  assert.equal(inPane.DesktopPreview(props), null);
+
+  // An old Viewport link opens the popup for its agent and goes back.
+  for (const [params, opens] of [
+    [{ pubkey: pk.toUpperCase(), take: "1" }, { pubkey: pk, take: true }],
+    [{}, null],
+  ]) {
+    const effects = [];
+    const R = { ...React, useEffect: (fn) => effects.push(fn) };
+    let backs = 0;
+    const d = createDesktop({
+      React: R,
+      client: { call: async () => ({ agents: [] }) },
+      ctx: { effect: () => {}, navigation: { back: () => backs++ } },
+      uiKit: { h: R.createElement, Note: () => null },
+      Btn: () => null,
+      Icon: () => null,
+    });
+    d.setOverlayHost();
+    d.ForwardPage({ navigation: { entryId: "e", target: { kind: "page", route: { version: 1, params } } } });
+    for (const fn of effects) fn();
+    const shown = d.DesktopPopupHost();
+    assert.deepEqual(shown && { pubkey: shown.props.pubkey, take: shown.props.take }, opens);
+    assert.equal(backs, 1);
+  }
+});
+
 test("Viewport: src and bundled plugin.js expose the same API surface", () => {
   assert.deepEqual(viewportBuilt.inject, viewportSrc.inject);
-  assert.deepEqual(viewportBuilt.inject, ["react", "agents", "conversation", "pages"]);
+  assert.deepEqual(viewportBuilt.inject, ["react", "agents", "conversation", "pages", "navigation"]);
   assert.equal(typeof viewportBuilt.apply, "function");
   assert.equal(typeof viewportBuilt.previewKeys, "function");
 
-  for (const bundled of [true, false]) {
+  for (const [bundled, cardHooks] of [[true, true], [true, false], [false, true]]) {
     for (const mod of [viewportSrc, viewportBuilt]) {
       const cleanups = [];
-      const registered = { tabs: [], accessories: [], pages: [], overlays: [] };
+      const registered = { tabs: [], accessories: [], pages: [], overlays: [], actions: [], statuses: [] };
       try {
         applyWithSharedClient(mod, {
           react: { createElement: () => null },
           pluginOwner: { id: "local.buzz-host.viewport" },
           effect: (fn) => cleanups.push(fn()),
+          navigation: { back() {} },
           agents: {
             registerTab: (t) => registered.tabs.push(t),
+            ...(cardHooks && {
+              registerAction: (a) => registered.actions.push(a),
+              registerCardStatus: (c) => registered.statuses.push(c),
+            }),
           },
           conversation: {
             registerAccessory: (a) => registered.accessories.push(a),
@@ -662,9 +757,28 @@ test("Viewport: src and bundled plugin.js expose the same API surface", () => {
             },
           },
         });
-        // No Viewport page: desktops open in a popup.
-        assert.deepEqual(registered.pages, []);
+        // No Viewport page: only a hidden page under its old id that forwards
+        // old links to the popup.
+        assert.deepEqual(
+          registered.pages.map((p) => [p.id, p.hidden, p.primary, p.placement]),
+          [["desktops", true, undefined, undefined]],
+        );
+        const route = registered.pages[0].route;
+        assert.equal(route.version, 1);
+        assert.equal(route.validate({ pubkey: "A".repeat(64), take: true }), true);
+        assert.equal(route.validate({}), true);
+        assert.equal(route.validate({ take: true }), false);
+        assert.equal(route.validate({ pubkey: "nope" }), false);
+        assert.equal(route.validate({ pubkey: "a".repeat(64), other: 1 }), false);
         assert.deepEqual(registered.overlays.map((o) => o.id), bundled ? ["desktop-popup"] : []);
+
+        // The card action needs the overlay to draw the popup; the dot doesn't.
+        assert.deepEqual(registered.actions.map((a) => [a.id, a.label]), bundled && cardHooks ? [["open-desktop", "Open desktop"]] : []);
+        if (registered.actions[0]) {
+          assert.equal(registered.actions[0].appliesTo({ pubkey: "f".repeat(64) }), false);
+          assert.equal(typeof registered.actions[0].subscribe, "function");
+        }
+        assert.deepEqual(registered.statuses.map((c) => c.id), cardHooks ? ["desktop-live"] : []);
 
         assert.deepEqual(registered.tabs.map((t) => t.id), ["desktop"]);
         assert.equal(registered.tabs[0].title, "Desktop");

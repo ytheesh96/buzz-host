@@ -5,6 +5,26 @@ import { novncClient } from "./generated/novnc-client.js";
 
 const HEX_PUBKEY = /^[0-9a-f]{64}$/i;
 
+/** The removed Viewport page's id. A hidden page under it forwards old links to the popup. */
+export const VIEWPORT_PAGE_ID = "desktops";
+
+/** Route params of an old Viewport link (`{ pubkey?, take? }`), or null if invalid. */
+export function parseViewportRoute(params) {
+  if (!params || typeof params !== "object" || Array.isArray(params)) return null;
+  if (Object.keys(params).some((k) => k !== "pubkey" && k !== "take")) return null;
+  const pubkey = typeof params.pubkey === "string" && HEX_PUBKEY.test(params.pubkey) ? params.pubkey.toLowerCase() : "";
+  if (params.pubkey !== undefined && !pubkey) return null;
+  if (params.take !== undefined && typeof params.take !== "boolean" && params.take !== "1" && params.take !== "true")
+    return null;
+  const take = params.take === true || params.take === "1" || params.take === "true";
+  if (take && !pubkey) return null;
+  return { pubkey, take };
+}
+
+export function validateViewportRoute(params) {
+  return parseViewportRoute(params) !== null;
+}
+
 /** "<agent> <turn> <live|done> <threadRoot>" per desktop agent working on this request. */
 export function previewKeys(snap, channelId, messageId, agents) {
   if (!snap?.turns || !messageId || !agents.size) return "";
@@ -426,7 +446,7 @@ export function createDesktop({ React, client, ctx, uiKit, Btn, Icon }) {
       stopError && h("div", { style: { position: "absolute", insetInline: 16, bottom: 16, zIndex: 2 } }, h(Note, { tone: "error" }, stopError)),
     );
 
-    const pane =
+    let pane =
       chat && session && scope
         ? ui?.Chat
           ? h(ui.Chat, {
@@ -453,6 +473,7 @@ export function createDesktop({ React, client, ctx, uiKit, Btn, Icon }) {
         : null;
 
     const title = `${name}’s desktop`;
+    if (pane && InPopupPane) pane = h(InPopupPane.Provider, { value: true }, pane);
     if (ui?.ReviewViewer)
       return h(ui.ReviewViewer, {
         title,
@@ -685,24 +706,32 @@ export function createDesktop({ React, client, ctx, uiKit, Btn, Icon }) {
   }
 
   // ----- In-chat preview of the agent's desktop -----
-  // Agents with a desktop, by pubkey: { name }.
+  // Agents with a desktop, by pubkey: { name, running, human }. `running`:
+  // its desktop is up; `human`: someone has control of it.
   const desktopAgents = (() => {
     let agents = new Map();
     let checkedAt = 0;
     let loading = null;
     const listeners = new Set();
-    const load = () => {
-      if (loading || Date.now() - checkedAt < 60000) return;
+    // Card status dots want fresher running state than previews' names.
+    let watchers = 0;
+    let timer;
+    const same = (a, b) => a && b && a.name === b.name && a.running === b.running && a.human === b.human;
+    const load = (maxAge = 60000) => {
+      if (loading || Date.now() - checkedAt < maxAge) return;
       loading = client
         .call("list", {}, { timeoutMs: 20000, allMachines: true })
         .then((r) => {
           const next = new Map(
             (r.agents ?? [])
-              .filter((a) => a.desktop && a.desktopSupported !== false)
-              .map((a) => [a.pubkey, { name: a.name || "" }]),
+              .filter((a) => a.desktop && a.desktopSupported !== false && typeof a.pubkey === "string")
+              .map((a) => [
+                a.pubkey.toLowerCase(),
+                { name: a.name || "", running: a.desktopRunning === true, human: a.desktopLease?.holder === "human" },
+              ]),
           );
           checkedAt = Date.now();
-          if (next.size !== agents.size || [...next].some(([p, a]) => agents.get(p)?.name !== a.name)) {
+          if (next.size !== agents.size || [...next].some(([p, a]) => !same(agents.get(p), a))) {
             agents = next;
             for (const l of listeners) l();
           }
@@ -716,9 +745,22 @@ export function createDesktop({ React, client, ctx, uiKit, Btn, Icon }) {
         load();
         return () => listeners.delete(listener);
       },
+      /** Like `subscribe`, and polls every 15 s while anyone watches. */
+      watch(listener) {
+        listeners.add(listener);
+        load(15000);
+        if (watchers++ === 0) timer = setInterval(() => load(15000), 15000);
+        return () => {
+          listeners.delete(listener);
+          if (--watchers === 0) clearInterval(timer);
+        };
+      },
       snapshot: () => agents,
     };
   })();
+  // Set inside the popup's own side pane: the desktop is already open beside it.
+  const InPopupPane = React.createContext ? React.createContext(false) : null;
+  const useInPopupPane = () => (InPopupPane && React.useContext ? React.useContext(InPopupPane) : false);
   const stills = new Map(); // turnId -> the last still seen (survives a row remount)
   const turnStarts = new Map(); // turnId -> ms
   const noSubscribe = () => () => {};
@@ -774,6 +816,11 @@ export function createDesktop({ React, client, ctx, uiKit, Btn, Icon }) {
   }
 
   function DesktopPreview(props) {
+    const inPane = useInPopupPane();
+    if (inPane) return null;
+    return h(DesktopPreviewRows, props);
+  }
+  function DesktopPreviewRows(props) {
     const { session, channelId, message } = props;
     const agents = React.useSyncExternalStore(desktopAgents.subscribe, desktopAgents.snapshot);
     const activity = session?.agentActivity;
@@ -871,7 +918,11 @@ export function createDesktop({ React, client, ctx, uiKit, Btn, Icon }) {
         {
           className: "ui-card",
           "data-buzz-host-preview": live ? "live" : "last",
-          style: { display: "grid", gap: "var(--space-2)", padding: "var(--space-2)", width: "fit-content", maxWidth: "100%", minWidth: 0 },
+          // Shrinks to fit a narrow column; never wider than the picture.
+          style: {
+            display: "grid", gap: "var(--space-2)", padding: "var(--space-2)", boxSizing: "border-box", minWidth: 0,
+            width: `min(100%, calc(${live ? 320 : 200}px + 2 * var(--space-2)))`,
+          },
         },
         h(
           "button",
@@ -886,8 +937,7 @@ export function createDesktop({ React, client, ctx, uiKit, Btn, Icon }) {
               cursor: "pointer",
               display: "block",
               position: "relative",
-              width: live ? 320 : 200,
-              maxWidth: "100%",
+              width: "100%",
               aspectRatio: `${still.width} / ${still.height}`,
               borderRadius: "var(--radius-md, 8px)",
               overflow: "hidden",
@@ -928,7 +978,67 @@ export function createDesktop({ React, client, ctx, uiKit, Btn, Icon }) {
     );
   }
 
+  // ----- On agent cards -----
+  /** A dot beside the agent's name while its desktop is running. */
+  function DesktopStatusDot({ agent }) {
+    const agents = React.useSyncExternalStore(desktopAgents.watch, desktopAgents.snapshot);
+    const pubkey = typeof agent?.pubkey === "string" ? agent.pubkey.toLowerCase() : "";
+    const entry = agents.get(pubkey);
+    if (!entry?.running) return null;
+    const label = entry.human ? "You have control of its desktop" : "Its desktop is running";
+    return h("span", {
+      role: "img",
+      "aria-label": label,
+      title: label,
+      "data-buzz-host-desktop-dot": entry.human ? "control" : "live",
+      style: { display: "inline-block", width: 8, height: 8, borderRadius: 999, flex: "none", background: "#e5484d" },
+    });
+  }
+  /** Whether the "Open desktop" card action applies (the agent has a desktop). */
+  const hasDesktop = (agent) =>
+    typeof agent?.pubkey === "string" && desktopAgents.snapshot().has(agent.pubkey.toLowerCase());
+
+  // ----- The removed Viewport page's old links -----
+  // A hidden page under the old id opens the popup for the link's agent, then
+  // goes back. Without the app overlay it draws the popup itself and goes
+  // back when it closes.
+  function ForwardPage({ navigation: pageNav }) {
+    const params = pageNav?.target?.kind === "page" ? pageNav.target.route?.params : undefined;
+    const route = React.useMemo(() => parseViewportRoute(params), [params]);
+    const owner = usePopupOwner();
+    const popup = React.useSyncExternalStore(popupStore.subscribe, popupStore.snapshot);
+    const opened = React.useRef(false);
+    const back = React.useCallback(() => {
+      try {
+        ctx.navigation?.back?.();
+      } catch {}
+    }, []);
+    React.useEffect(() => {
+      // Back/Forward onto this visit: nothing to forward again.
+      if (pageNav?.traversal === true || !route?.pubkey) {
+        back();
+        return;
+      }
+      openDesktop(route.pubkey, { take: route.take, owner: overlayHost ? undefined : owner });
+      opened.current = true;
+      if (overlayHost) back();
+    }, [pageNav?.entryId]);
+    React.useEffect(() => {
+      if (opened.current && !overlayHost && !popup) back();
+    }, [popup, back]);
+    return h(
+      "div",
+      { style: { display: "grid", placeItems: "center", height: "100%", padding: "var(--space-4)" } },
+      h("span", { className: "text-body-sm text-secondary" }, route?.pubkey ? "Opening the agent’s desktop…" : "Desktops now open from the agent’s card or chat."),
+      !overlayHost && h(DesktopPopupHost, { owner }),
+    );
+  }
+
   return {
+    DesktopStatusDot,
+    ForwardPage,
+    hasDesktop,
+    subscribeDesktopAgents: desktopAgents.subscribe,
     desktopViewer,
     openDesktop,
     closeDesktop,

@@ -7230,6 +7230,25 @@ while (r === o[++i] && r === o[++i] && r === o[++i] && r === o[++i] && r === o[+
 //#endregion
 //#region plugin/src/desktop.js
 const HEX_PUBKEY = /^[0-9a-f]{64}$/i;
+/** The removed Viewport page's id. A hidden page under it forwards old links to the popup. */
+const VIEWPORT_PAGE_ID = "desktops";
+/** Route params of an old Viewport link (`{ pubkey?, take? }`), or null if invalid. */
+function parseViewportRoute(params) {
+	if (!params || typeof params !== "object" || Array.isArray(params)) return null;
+	if (Object.keys(params).some((k) => k !== "pubkey" && k !== "take")) return null;
+	const pubkey = typeof params.pubkey === "string" && HEX_PUBKEY.test(params.pubkey) ? params.pubkey.toLowerCase() : "";
+	if (params.pubkey !== void 0 && !pubkey) return null;
+	if (params.take !== void 0 && typeof params.take !== "boolean" && params.take !== "1" && params.take !== "true") return null;
+	const take = params.take === true || params.take === "1" || params.take === "true";
+	if (take && !pubkey) return null;
+	return {
+		pubkey,
+		take
+	};
+}
+function validateViewportRoute(params) {
+	return parseViewportRoute(params) !== null;
+}
 /** "<agent> <turn> <live|done> <threadRoot>" per desktop agent working on this request. */
 function previewKeys(snap, channelId, messageId, agents) {
 	if (!snap?.turns || !messageId || !agents.size) return "";
@@ -7666,7 +7685,7 @@ function createDesktop({ React, client, ctx, uiKit, Btn, Icon }) {
 			bottom: 16,
 			zIndex: 2
 		} }, h(Note, { tone: "error" }, stopError)));
-		const pane = chat && session && scope ? ui?.Chat ? h(ui.Chat, {
+		let pane = chat && session && scope ? ui?.Chat ? h(ui.Chat, {
 			session,
 			scope,
 			channelId: chat.channelId,
@@ -7693,6 +7712,7 @@ function createDesktop({ React, client, ctx, uiKit, Btn, Icon }) {
 			label: `Message ${name}`
 		})) : null : null;
 		const title = `${name}’s desktop`;
+		if (pane && InPopupPane) pane = h(InPopupPane.Provider, { value: true }, pane);
 		if (ui?.ReviewViewer) return h(ui.ReviewViewer, {
 			title,
 			actions,
@@ -7959,15 +7979,22 @@ function createDesktop({ React, client, ctx, uiKit, Btn, Icon }) {
 		let checkedAt = 0;
 		let loading = null;
 		const listeners = /* @__PURE__ */ new Set();
-		const load = () => {
-			if (loading || Date.now() - checkedAt < 6e4) return;
+		let watchers = 0;
+		let timer;
+		const same = (a, b) => a && b && a.name === b.name && a.running === b.running && a.human === b.human;
+		const load = (maxAge = 6e4) => {
+			if (loading || Date.now() - checkedAt < maxAge) return;
 			loading = client.call("list", {}, {
 				timeoutMs: 2e4,
 				allMachines: true
 			}).then((r) => {
-				const next = new Map((r.agents ?? []).filter((a) => a.desktop && a.desktopSupported !== false).map((a) => [a.pubkey, { name: a.name || "" }]));
+				const next = new Map((r.agents ?? []).filter((a) => a.desktop && a.desktopSupported !== false && typeof a.pubkey === "string").map((a) => [a.pubkey.toLowerCase(), {
+					name: a.name || "",
+					running: a.desktopRunning === true,
+					human: a.desktopLease?.holder === "human"
+				}]));
 				checkedAt = Date.now();
-				if (next.size !== agents.size || [...next].some(([p, a]) => agents.get(p)?.name !== a.name)) {
+				if (next.size !== agents.size || [...next].some(([p, a]) => !same(agents.get(p), a))) {
 					agents = next;
 					for (const l of listeners) l();
 				}
@@ -7979,9 +8006,21 @@ function createDesktop({ React, client, ctx, uiKit, Btn, Icon }) {
 				load();
 				return () => listeners.delete(listener);
 			},
+			/** Like `subscribe`, and polls every 15 s while anyone watches. */
+			watch(listener) {
+				listeners.add(listener);
+				load(15e3);
+				if (watchers++ === 0) timer = setInterval(() => load(15e3), 15e3);
+				return () => {
+					listeners.delete(listener);
+					if (--watchers === 0) clearInterval(timer);
+				};
+			},
 			snapshot: () => agents
 		};
 	})();
+	const InPopupPane = React.createContext ? React.createContext(false) : null;
+	const useInPopupPane = () => InPopupPane && React.useContext ? React.useContext(InPopupPane) : false;
 	const stills = /* @__PURE__ */ new Map();
 	const turnStarts = /* @__PURE__ */ new Map();
 	const noSubscribe = () => () => {};
@@ -8031,6 +8070,10 @@ function createDesktop({ React, client, ctx, uiKit, Btn, Icon }) {
 		}, children))));
 	}
 	function DesktopPreview(props) {
+		if (useInPopupPane()) return null;
+		return h(DesktopPreviewRows, props);
+	}
+	function DesktopPreviewRows(props) {
 		const { session, channelId, message } = props;
 		const agents = React.useSyncExternalStore(desktopAgents.subscribe, desktopAgents.snapshot);
 		const activity = session?.agentActivity;
@@ -8154,9 +8197,9 @@ function createDesktop({ React, client, ctx, uiKit, Btn, Icon }) {
 				display: "grid",
 				gap: "var(--space-2)",
 				padding: "var(--space-2)",
-				width: "fit-content",
-				maxWidth: "100%",
-				minWidth: 0
+				boxSizing: "border-box",
+				minWidth: 0,
+				width: `min(100%, calc(${live ? 320 : 200}px + 2 * var(--space-2)))`
 			}
 		}, h("button", {
 			type: "button",
@@ -8169,8 +8212,7 @@ function createDesktop({ React, client, ctx, uiKit, Btn, Icon }) {
 				cursor: "pointer",
 				display: "block",
 				position: "relative",
-				width: live ? 320 : 200,
-				maxWidth: "100%",
+				width: "100%",
 				aspectRatio: `${still.width} / ${still.height}`,
 				borderRadius: "var(--radius-md, 8px)",
 				overflow: "hidden",
@@ -8233,7 +8275,68 @@ function createDesktop({ React, client, ctx, uiKit, Btn, Icon }) {
 			"aria-label": "Stop the agent's turn"
 		}, stopping ? "Stopping…" : "Stop")), error && h(Note, { tone: "error" }, error), !overlayHost && h(DesktopPopupHost, { owner: popupOwner })));
 	}
+	/** A dot beside the agent's name while its desktop is running. */
+	function DesktopStatusDot({ agent }) {
+		const agents = React.useSyncExternalStore(desktopAgents.watch, desktopAgents.snapshot);
+		const pubkey = typeof agent?.pubkey === "string" ? agent.pubkey.toLowerCase() : "";
+		const entry = agents.get(pubkey);
+		if (!entry?.running) return null;
+		const label = entry.human ? "You have control of its desktop" : "Its desktop is running";
+		return h("span", {
+			role: "img",
+			"aria-label": label,
+			title: label,
+			"data-buzz-host-desktop-dot": entry.human ? "control" : "live",
+			style: {
+				display: "inline-block",
+				width: 8,
+				height: 8,
+				borderRadius: 999,
+				flex: "none",
+				background: "#e5484d"
+			}
+		});
+	}
+	/** Whether the "Open desktop" card action applies (the agent has a desktop). */
+	const hasDesktop = (agent) => typeof agent?.pubkey === "string" && desktopAgents.snapshot().has(agent.pubkey.toLowerCase());
+	function ForwardPage({ navigation: pageNav }) {
+		const params = pageNav?.target?.kind === "page" ? pageNav.target.route?.params : void 0;
+		const route = React.useMemo(() => parseViewportRoute(params), [params]);
+		const owner = usePopupOwner();
+		const popup = React.useSyncExternalStore(popupStore.subscribe, popupStore.snapshot);
+		const opened = React.useRef(false);
+		const back = React.useCallback(() => {
+			try {
+				ctx.navigation?.back?.();
+			} catch {}
+		}, []);
+		React.useEffect(() => {
+			if (pageNav?.traversal === true || !route?.pubkey) {
+				back();
+				return;
+			}
+			openDesktop(route.pubkey, {
+				take: route.take,
+				owner: overlayHost ? void 0 : owner
+			});
+			opened.current = true;
+			if (overlayHost) back();
+		}, [pageNav?.entryId]);
+		React.useEffect(() => {
+			if (opened.current && !overlayHost && !popup) back();
+		}, [popup, back]);
+		return h("div", { style: {
+			display: "grid",
+			placeItems: "center",
+			height: "100%",
+			padding: "var(--space-4)"
+		} }, h("span", { className: "text-body-sm text-secondary" }, route?.pubkey ? "Opening the agent’s desktop…" : "Desktops now open from the agent’s card or chat."), !overlayHost && h(DesktopPopupHost, { owner }));
+	}
 	return {
+		DesktopStatusDot,
+		ForwardPage,
+		hasDesktop,
+		subscribeDesktopAgents: desktopAgents.subscribe,
 		desktopViewer,
 		openDesktop,
 		closeDesktop,
@@ -8253,7 +8356,8 @@ const inject = [
 	"react",
 	"agents",
 	"conversation",
-	"pages"
+	"pages",
+	"navigation"
 ];
 function apply(ctx) {
 	const React = ctx.react;
@@ -8268,7 +8372,7 @@ function apply(ctx) {
 		}
 	};
 	withBuzzHostClient(ctx, (scope, client) => {
-		const { DesktopSettings, DesktopPreview, DesktopPopupHost, setOverlayHost } = createDesktop({
+		const { DesktopSettings, DesktopPreview, DesktopPopupHost, DesktopStatusDot, ForwardPage, hasDesktop, openDesktop, subscribeDesktopAgents, setOverlayHost } = createDesktop({
 			React,
 			client,
 			ctx: scope,
@@ -8276,13 +8380,38 @@ function apply(ctx) {
 			Btn,
 			Icon
 		});
+		let overlay = false;
 		try {
 			scope.pages.registerOverlay({
 				id: "desktop-popup",
 				component: DesktopPopupHost
 			});
 			setOverlayHost();
+			overlay = true;
 		} catch {}
+		try {
+			scope.pages.register({
+				id: VIEWPORT_PAGE_ID,
+				title: "Agent desktop",
+				hidden: true,
+				route: {
+					version: 1,
+					validate: validateViewportRoute
+				},
+				component: ForwardPage
+			});
+		} catch {}
+		if (overlay && typeof scope.agents.registerAction === "function") scope.agents.registerAction({
+			id: "open-desktop",
+			label: "Open desktop",
+			appliesTo: hasDesktop,
+			subscribe: subscribeDesktopAgents,
+			run: (agent) => openDesktop(agent.pubkey)
+		});
+		if (typeof scope.agents.registerCardStatus === "function") scope.agents.registerCardStatus({
+			id: "desktop-live",
+			component: DesktopStatusDot
+		});
 		function DesktopTab({ agent }) {
 			const ui = agentUi();
 			return React.createElement("div", { className: "grid gap-4 [container-type:inline-size]" }, React.createElement(DesktopSettings, {
@@ -8307,4 +8436,4 @@ function apply(ctx) {
 }
 
 //#endregion
-export { apply, inject, previewKeys };
+export { VIEWPORT_PAGE_ID, apply, inject, parseViewportRoute, previewKeys, validateViewportRoute };
