@@ -2,7 +2,7 @@
   "id": "local.buzz-host.viewport",
   "name": "Viewport",
   "apiVersion": 1,
-  "description": "In-app Viewport page, live remote desktop preview, and takeover controls for self-hosted agents.",
+  "description": "Desktop popup with a side pane to steer the agent, live remote desktop preview, and takeover controls for self-hosted agents.",
   "updates": {
     "defaultEnabled": true
   },
