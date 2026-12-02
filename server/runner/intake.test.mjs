@@ -190,12 +190,13 @@ test("channel directory: buzz.solo labels update dynamically and kind:39002 repl
   assert.equal(subs[0].since, 1_700_000_040);
 });
 
-test("channel directory: kind:44100/44101 notices re-check kind:39002; concurrent duplicates query once; failures and non-members change nothing", async () => {
+test("channel directory: kind:44100/44101 notices re-check kind:39002; concurrent duplicates query once; failed reads retry; non-members change nothing", async () => {
   const subs = [];
   const closed = [];
   const queries = [];
+  const refreshed = [];
   const lists = new Map();
-  let failNext = false;
+  let failNext = 0;
   let release;
   let gate = null;
   const fakeRelay = {
@@ -206,16 +207,17 @@ test("channel directory: kind:44100/44101 notices re-check kind:39002; concurren
     subscribeMemberships() { return "mem-1"; },
     subscribeMembershipNotices(since) { subs.push({ notices: true, since }); return "notice-1"; },
     closeSubscription(id) { closed.push(id); },
+    refreshSubscription(id) { refreshed.push(id); return true; },
     async query(filter) {
       queries.push(filter);
       if (gate) await gate;
-      if (failNext) { failNext = false; throw new Error("relay read timed out"); }
+      if (failNext > 0) { failNext--; throw new Error("relay read timed out"); }
       if (filter.kinds?.includes(39002)) return (lists.get(filter["#d"]?.[0]) ? [{ kind: 39002, created_at: 1, tags: [["d", filter["#d"][0]], ...lists.get(filter["#d"][0]).map((p) => ["p", p])] }] : []);
       return [];
     },
   };
   const warnings = [];
-  const dir = new ChannelDirectory({ relay: fakeRelay, agentPubkey: AGENT, clock: () => 1_700_000_000_000, log: { warn: (m) => warnings.push(m), log() {} } });
+  const dir = new ChannelDirectory({ relay: fakeRelay, agentPubkey: AGENT, clock: () => 1_700_000_000_000, membershipRetryDelaysMs: [1, 1], log: { warn: (m) => warnings.push(m), log() {} } });
   await dir.start({ channelIds: [] });
   assert.deepEqual(subs[0], { notices: true, since: 1_700_000_000 - 60 });
   const notice = (kind, channel, created_at = 1_700_000_100) => ({ kind, created_at, tags: [["p", AGENT], ["h", channel], ["t", "stream"]] });
@@ -226,12 +228,15 @@ test("channel directory: kind:44100/44101 notices re-check kind:39002; concurren
   await dir.handleEvent(notice(44100, CHANNEL), { type: "membership-notice" });
   assert.equal(channelSubs(CHANNEL).length, 0);
 
-  // A failed kind:39002 read subscribes nothing and warns; the next notice retries.
+  // kind:39002 reads that keep failing: one try plus the bounded retries, then nothing is subscribed.
   lists.set(CHANNEL, [OWNER, AGENT]);
-  failNext = true;
+  failNext = 3;
+  const beforeFailures = queries.length;
   await dir.handleEvent(notice(44100, CHANNEL), { type: "membership-notice" });
+  assert.equal(queries.length - beforeFailures, 3);
   assert.equal(channelSubs(CHANNEL).length, 0);
-  assert.match(warnings.join("\n"), /channel membership 11111111: relay read timed out/);
+  assert.match(warnings.join("\n"), /channel membership 11111111: relay read timed out; retrying in 1ms/);
+  assert.match(warnings.at(-1), /channel membership 11111111: relay read timed out$/);
 
   // Two notices racing: one kind:39002 read, one subscription from created_at - 60.
   const before = queries.length;
@@ -244,6 +249,8 @@ test("channel directory: kind:44100/44101 notices re-check kind:39002; concurren
   assert.equal(queries.length - before, 1);
   assert.deepEqual(channelSubs(CHANNEL), [{ channelId: CHANNEL, since: 1_700_000_040 }]);
   assert.equal(dir.memberships.has(CHANNEL), true);
+  assert.deepEqual(refreshed, [dir.subscriptions.get(CHANNEL)], "the second notice found it subscribed and only refreshed the REQ");
+  refreshed.length = 0;
 
   // 44101 while kind:39002 still lists the agent (removed then re-added): kept.
   await dir.handleEvent(notice(44101, CHANNEL), { type: "membership-notice" });
@@ -253,11 +260,65 @@ test("channel directory: kind:44100/44101 notices re-check kind:39002; concurren
   await dir.handleEvent(notice(44101, CHANNEL), { type: "membership-notice" });
   assert.equal(dir.subscriptions.has(CHANNEL), false);
   assert.equal(dir.memberships.has(CHANNEL), false);
-  // A 44101 for a channel not subscribed costs no query; one without an `h` tag is dropped.
+  // A 44101 for a channel not subscribed costs no query; one without a valid channel `h` tag is dropped.
   const afterRemoval = queries.length;
   await dir.handleEvent(notice(44101, CHANNEL), { type: "membership-notice" });
   await dir.handleEvent({ kind: 44100, created_at: 1, tags: [["p", AGENT]] }, { type: "membership-notice" });
+  await dir.handleEvent(notice(44100, "not-a-channel"), { type: "membership-notice" });
   assert.equal(queries.length, afterRemoval);
+
+  // One failed read, then the retry succeeds; the `h` tag is normalized to the lowercase channel id.
+  const MIXED = "ABCDEF01-2345-4678-89AB-CDEF01234567";
+  const mixed = MIXED.toLowerCase();
+  lists.set(mixed, [AGENT]);
+  failNext = 1;
+  await dir.handleEvent(notice(44100, MIXED), { type: "membership-notice" });
+  assert.deepEqual(channelSubs(mixed), [{ channelId: mixed, since: 1_700_000_040 }]);
+  assert.equal(channelSubs(MIXED).length, 0);
+
+  // A 44100 for an already-subscribed channel re-sends its REQ (a stale local
+  // entry after a missed CLOSED) without a kind:39002 read.
+  const beforeRefresh = queries.length;
+  await dir.handleEvent(notice(44100, mixed), { type: "membership-notice" });
+  assert.equal(queries.length, beforeRefresh);
+  assert.deepEqual(refreshed, [dir.subscriptions.get(mixed)]);
+
+  // Leaving forgets the channel's cached kind:39000 metadata and its negative cache.
+  await dir.handleEvent({ kind: 39000, tags: [["d", mixed], ["name", "Old name"]] });
+  dir.metaFailures.set(mixed, Number.MAX_SAFE_INTEGER);
+  lists.set(mixed, []);
+  await dir.handleEvent(notice(44101, mixed), { type: "membership-notice" });
+  assert.equal(dir.subscriptions.has(mixed), false);
+  assert.equal(dir.channelInfo(mixed), null);
+  assert.equal(dir.metaFailures.has(mixed), false);
+});
+
+test("channel directory: a relay CLOSED for lost access drops the channel without a CLOSE; the next 44100 re-admits it", async () => {
+  const subs = [];
+  const closed = [];
+  const fakeRelay = {
+    async connect() {},
+    subscribeChannel(channelId, since) { subs.push({ channelId, since }); return `ch-${subs.length}`; },
+    subscribeChannelMetadata(ids) { return ids?.length ? `meta-${ids[0]}` : "meta-start"; },
+    closeSubscription(id) { closed.push(id); },
+    async query(filter) { return [{ kind: 39002, created_at: 1, tags: [["d", filter["#d"][0]], ["p", AGENT]] }]; },
+  };
+  const dir = new ChannelDirectory({ relay: fakeRelay, agentPubkey: AGENT, log: { warn() {}, log() {} } });
+  await dir.start({ channelIds: [] });
+  await dir.handleEvent({ kind: 44100, created_at: 1_700_000_100, tags: [["p", AGENT], ["h", CHANNEL]] }, { type: "membership-notice" });
+  const subId = dir.subscriptions.get(CHANNEL);
+  await dir.handleEvent({ kind: 39000, tags: [["d", CHANNEL], ["name", "Archived"]] });
+
+  assert.equal(dir.handleSubscriptionClosed("ch-unknown", "restricted: channel access revoked"), false);
+  assert.equal(dir.handleSubscriptionClosed(subId, "restricted: channel access revoked"), true);
+  assert.equal(dir.subscriptions.has(CHANNEL), false);
+  assert.equal(dir.memberships.has(CHANNEL), false);
+  assert.equal(dir.channelInfo(CHANNEL), null);
+  assert.deepEqual(closed, [`meta-${CHANNEL}`], "the relay already closed the channel sub; only the metadata sub is closed");
+
+  await dir.handleEvent({ kind: 44100, created_at: 1_700_000_200, tags: [["p", AGENT], ["h", CHANNEL]] }, { type: "membership-notice" });
+  assert.deepEqual(subs.map((s) => s.since), [1_700_000_040, 1_700_000_140]);
+  assert.notEqual(dir.subscriptions.get(CHANNEL), subId);
 });
 
 test("admission: same-owner sibling agents count as the owner; DMs admit only the owner side (buzz-acp author gate)", () => {

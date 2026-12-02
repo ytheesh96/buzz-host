@@ -1,15 +1,17 @@
 import { eventChannelId, recordChannelLabels } from "../intake/scope.mjs";
+import { MEMBERSHIP_NOTICE_KINDS } from "./client.mjs";
 
 const METADATA_FETCH_TIMEOUT_MS = 5_000;
 /** After a failed kind:39000 query, messages in that channel skip re-querying for this long. */
 export const METADATA_RETRY_MS = 30_000;
-const KIND_MEMBER_ADDED = 44100;
-const KIND_MEMBER_REMOVED = 44101;
+const [KIND_MEMBER_ADDED, KIND_MEMBER_REMOVED] = MEMBERSHIP_NOTICE_KINDS;
+/** Waits before re-reading kind:39002 after a failed read; the notice itself does not replay. */
+export const MEMBERSHIP_RETRY_DELAYS_MS = Object.freeze([2_000, 5_000]);
 /** The membership-notice subscription starts this far before startup's kind:39002 query, so a join in between is not lost. */
 const NOTICE_LOOKBACK_SECS = 60;
 
 export class ChannelDirectory {
-  constructor({ relay, agentPubkey, onMessage = () => {}, onChannel = () => {}, onMembership = () => {}, log = console, clock = Date.now } = {}) {
+  constructor({ relay, agentPubkey, onMessage = () => {}, onChannel = () => {}, onMembership = () => {}, log = console, clock = Date.now, membershipRetryDelaysMs = MEMBERSHIP_RETRY_DELAYS_MS } = {}) {
     this.relay = relay;
     this.agentPubkey = agentPubkey;
     this.onMessage = onMessage;
@@ -26,6 +28,8 @@ export class ChannelDirectory {
     this.clock = clock;
     this.startupChannels = new Set();
     this.noticeChecks = new Map();
+    this.membershipRetryDelaysMs = [...membershipRetryDelaysMs];
+    this.retryTimers = new Set();
     this.stopped = false;
   }
 
@@ -135,7 +139,7 @@ export class ChannelDirectory {
    * already handled and costs no query.
    */
   handleMembershipNotice(event) {
-    const channelId = event.tags?.find((tag) => tag?.[0] === "h")?.[1];
+    const channelId = eventChannelId(event);
     if (!channelId || typeof this.relay?.query !== "function") return undefined;
     const previous = this.noticeChecks.get(channelId) ?? Promise.resolve();
     const check = previous.then(() => this.reconcileMembership(channelId, event));
@@ -147,15 +151,19 @@ export class ChannelDirectory {
 
   async reconcileMembership(channelId, event) {
     const added = event.kind === KIND_MEMBER_ADDED;
-    // Already where the notice says: nothing to re-check.
-    if (this.stopped || added === this.subscriptions.has(channelId)) return;
-    let records;
-    try {
-      records = await this.relay.query({ kinds: [39002], "#d": [channelId], limit: 1 }, METADATA_FETCH_TIMEOUT_MS);
-    } catch (error) {
-      this.log.warn?.(`channel membership ${channelId.slice(0, 8)}: ${error.message}`);
+    if (this.stopped) return;
+    if (added && this.subscriptions.has(channelId)) {
+      // Already subscribed. The relay also sends 44100 to resubscribe agents
+      // after an unarchive; if its CLOSED for the archive was missed (e.g. it
+      // raced a reconnect), the local entry is stale, so re-send the REQ.
+      // The relay gates that REQ on membership; no kind:39002 read needed.
+      this.relay.refreshSubscription?.(this.subscriptions.get(channelId));
       return;
     }
+    // Not subscribed: nothing to leave.
+    if (!added && !this.subscriptions.has(channelId)) return;
+    const records = await this.readMemberList(channelId);
+    if (!records || this.stopped) return;
     const list = (records ?? [])
       .filter((record) => record?.kind === 39002 && record.tags?.some((tag) => tag?.[0] === "d" && tag[1] === channelId))
       .sort((a, b) => Number(b.created_at ?? 0) - Number(a.created_at ?? 0))[0];
@@ -168,6 +176,45 @@ export class ChannelDirectory {
     }
   }
 
+  /** kind:39002 for `channelId`, retried after MEMBERSHIP_RETRY_DELAYS_MS; null when every read failed. */
+  async readMemberList(channelId) {
+    for (let attempt = 0; ; attempt++) {
+      try {
+        return (await this.relay.query({ kinds: [39002], "#d": [channelId], limit: 1 }, METADATA_FETCH_TIMEOUT_MS)) ?? [];
+      } catch (error) {
+        const delay = this.membershipRetryDelaysMs[attempt];
+        const retry = delay !== undefined && !this.stopped;
+        this.log.warn?.(`channel membership ${channelId.slice(0, 8)}: ${error.message}${retry ? `; retrying in ${delay}ms` : ""}`);
+        if (!retry) return null;
+        await this.sleep(delay);
+        if (this.stopped) return null;
+      }
+    }
+  }
+
+  sleep(ms) {
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => { this.retryTimers.delete(entry); resolve(); }, ms);
+      const entry = { timer, resolve };
+      this.retryTimers.add(entry);
+      timer.unref?.();
+    });
+  }
+
+  /**
+   * The relay closed this channel's subscription for lost access (archive
+   * eviction, member removal). Drop the channel; a later 44100 (unarchive,
+   * re-add) re-admits it with a fresh subscription. buzz-acp:
+   * drop_channel_on_access_denied.
+   */
+  handleSubscriptionClosed(subId, reason = "") {
+    const channelId = [...this.subscriptions].find(([, id]) => id === subId)?.[0];
+    if (!channelId) return false;
+    this.log.log?.(`channel ${channelId.slice(0, 8)}: subscription closed by relay (${reason || "no reason"}); dropped until re-added`);
+    this.dropChannel(channelId, { closeRelaySub: false });
+    return true;
+  }
+
   subscribe(channelId, since) {
     if (this.subscriptions.has(channelId)) return this.subscriptions.get(channelId);
     const id = this.relay.subscribeChannel(channelId, since);
@@ -176,9 +223,14 @@ export class ChannelDirectory {
   }
 
   unsubscribe(channelId) {
+    return this.dropChannel(channelId, { closeRelaySub: true });
+  }
+
+  /** Forget a channel: its subscription, membership, metadata subscription and cached kind:39000 metadata. */
+  dropChannel(channelId, { closeRelaySub = true } = {}) {
     const id = this.subscriptions.get(channelId);
     if (!id) return false;
-    this.relay.closeSubscription(id);
+    if (closeRelaySub) this.relay.closeSubscription(id);
     this.subscriptions.delete(channelId);
     this.memberships.delete(channelId);
     const metaId = this.metaSubs.get(channelId);
@@ -186,6 +238,9 @@ export class ChannelDirectory {
       this.relay.closeSubscription?.(metaId);
       this.metaSubs.delete(channelId);
     }
+    // Metadata may change while the agent is out (rename, solo flag); re-read it on return.
+    this.channels.delete(channelId);
+    this.metaFailures.delete(channelId);
     return true;
   }
 
@@ -215,6 +270,8 @@ export class ChannelDirectory {
 
   async stop() {
     this.stopped = true;
+    for (const { timer, resolve } of this.retryTimers) { clearTimeout(timer); resolve(); }
+    this.retryTimers.clear();
     for (const channelId of [...this.subscriptions.keys()]) this.unsubscribe(channelId);
     for (const subId of this.controlSubIds.splice(0)) this.relay.closeSubscription?.(subId);
   }
