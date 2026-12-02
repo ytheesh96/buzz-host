@@ -257,6 +257,8 @@ export async function createRunner(options = {}) {
     noPresence: config.noPresence,
     log: options.log ?? console,
     onEvent: async (event, subscription) => routeRelayEvent(event, subscription),
+    // A channel subscription the relay closed for lost access (archive, removal).
+    onClosed: (subId, _subscription, reason) => channelDirectory?.handleSubscriptionClosed(subId, reason),
   });
   const handlers = new EventQueue({
     batchWindowMs: options.batchWindowMs ?? config.batchWindowMs,
