@@ -19,9 +19,15 @@ export function createMockDriver({ id = "mock", capabilities = {}, script = [] }
       return session;
     },
     async prompt(session, blocks, options = {}) {
+      const next = script[scriptIndex++] ?? {};
+      // `resumeMiss`: the resumed session turns out to be gone at the first message (Claude): rerun fresh.
+      if (next.resumeMiss && session.resumed) {
+        session.resumed = false;
+        const rebuilt = await options.onResumeMiss?.();
+        if (rebuilt) blocks = [rebuilt];
+      }
       calls.push({ method: "prompt", sessionId: session.id, blocks, options });
       interrupted = false;
-      const next = script[scriptIndex++] ?? {};
       const delayMs = next.delayMs ?? 0;
       if (delayMs) await new Promise((resolve) => setTimeout(resolve, delayMs));
       next.onStart?.(options);

@@ -267,7 +267,12 @@ export class SessionPool {
         }
         state.driver?.onEvent?.(session, event);
       };
-      result = await state.driver.prompt(session, [text], { turnId, steerOf: options.steerOf, signal: options.signal, onEvent: emit });
+      // A resume that misses only at the first message (Claude) reruns the turn in a new session:
+      // rebuild its prompt then, so a prompt cut down for the resumed session isn't all it gets.
+      const onResumeMiss = typeof this.promptBuilder === "function"
+        ? () => this.promptBuilder(batch, { scope, session, sessionId: state.sessionId, firstTurn: true, options, driver: state.driver, target: state.target })
+        : undefined;
+      result = await state.driver.prompt(session, [text], { turnId, steerOf: options.steerOf, signal: options.signal, onEvent: emit, onResumeMiss });
       let stopReason = normalizeStopReason(result);
       result = { ...result, stopReason };
       if (this.classifyLimit && stopReason !== "cancelled") {
@@ -322,8 +327,10 @@ export class SessionPool {
       const fallbackPosted = stopReason === "end_turn" && result.text
         ? await this.replyFallback({ scope, batch, session, result, startedAtMs }).catch((fallbackError) => { this.log.warn?.(`reply fallback: ${fallbackError.message}`); return false; })
         : false;
-      if (this.agentDir && state.sessionId) {
-        await this.bestEffort("session last turn", () => touchSessionChat(this.agentDir, state.sessionId, this.clock()));
+      // The session has seen the chat up to this turn's start (a switch back is given what came after).
+      // Only for a turn the model really took in: an errored one may never have reached it.
+      if (this.agentDir && state.sessionId && (stopReason === "end_turn" || stopReason === "cancelled")) {
+        await this.bestEffort("session last turn", () => touchSessionChat(this.agentDir, state.sessionId, startedAtMs));
       }
       state.firstTurn = false;
       state.lastUsed = this.clock();
