@@ -36,6 +36,9 @@ function createFakeRelay({ memberships = [CHANNEL], hScoped = false } = {}) {
   const queries = [];
   const authEvents = [];
   const subs = new Map();
+  // Events the relay already holds: a new subscription's REQ replays the ones its filter matches.
+  const stored = [];
+  const reqs = [];
   let activeSocket = null;
 
   class FakeWebSocket {
@@ -62,7 +65,10 @@ function createFakeRelay({ memberships = [CHANNEL], hScoped = false } = {}) {
         authEvents.push(a);
         this.emit("message", { data: JSON.stringify(["OK", a.id, true, ""]) });
       } else if (type === "REQ") {
-        if (a.startsWith("q-")) queries.push(b); else subs.set(a, b);
+        if (a.startsWith("q-")) queries.push(b); else { subs.set(a, b); reqs.push({ id: a, filter: b }); }
+        if (!a.startsWith("q-")) {
+          for (const event of stored.filter((e) => matches(b, e))) this.emit("message", { data: JSON.stringify(["EVENT", a, event]) });
+        }
         if (b?.kinds?.includes(39002) && a.startsWith("q-")) {
           for (const ch of memberships.filter((id) => !b["#d"] || b["#d"].includes(id))) {
             const mem = signEvent(OWNER_SK, { kind: 39002, tags: [["d", ch], ["p", AGENT_PK]], content: "" });
@@ -84,6 +90,24 @@ function createFakeRelay({ memberships = [CHANNEL], hScoped = false } = {}) {
     }
   }
 
+  function matches(filter, event) {
+    if (filter.kinds?.length && !filter.kinds.includes(event.kind)) return false;
+    if (filter.since !== undefined && Number(event.created_at) < filter.since) return false;
+    const h = event.tags?.find((t) => t[0] === "h")?.[1];
+    if (filter["#h"]?.length && !filter["#h"].includes(h)) return false;
+    if (filter["#p"]?.length && !event.tags?.some((t) => t[0] === "p" && filter["#p"].includes(t[1]))) return false;
+    return true;
+  }
+
+  // Server-side CLOSED, as the relay sends when it evicts a channel's live subscriptions on archive.
+  function closeChannelSubs(channelId, reason = "restricted: channel access revoked") {
+    for (const [subId, filter] of [...subs.entries()]) {
+      if (!filter["#h"]?.includes(channelId)) continue;
+      subs.delete(subId);
+      activeSocket?.emit("message", { data: JSON.stringify(["CLOSED", subId, reason]) });
+    }
+  }
+
   function deliver(event) {
     for (const [subId, filter] of subs.entries()) {
       if (subId.startsWith("q-")) continue;
@@ -102,7 +126,7 @@ function createFakeRelay({ memberships = [CHANNEL], hScoped = false } = {}) {
     }
   }
 
-  return { WebSocketImpl: FakeWebSocket, published, authEvents, subs, queries, deliver };
+  return { WebSocketImpl: FakeWebSocket, published, authEvents, subs, queries, reqs, stored, deliver, closeChannelSubs };
 }
 
 function sendControl(sockPath, req) {
@@ -325,26 +349,30 @@ test("late join: a kind:44100 notice re-reads kind:39002, subscribes the new cha
   assert.equal(memberQueries(NOT_MEMBER).length, 1);
   assert.equal(channelSubs(NOT_MEMBER).length, 0);
 
-  // The agent is added after start: the relay pushes only the 44100.
+  // The agent is added after start: the relay pushes only the 44100. The
+  // owner's mention was posted right before the add reached the runner, so
+  // only the subscription's replay from created_at - 60 can deliver it.
   memberships.push(LATE);
   const addedAt = Math.floor(Date.now() / 1000);
+  fakeRelay.stored.push(signEvent(OWNER_SK, { kind: 9, created_at: addedAt - 1, tags: [["h", LATE], ["p", AGENT_PK]], content: "You there?" }));
   fakeRelay.deliver(notice(44100, LATE, addedAt));
   await settle(() => channelSubs(LATE).length > 0);
   assert.equal(memberQueries(LATE).length, 1, "kind:39002 re-queried for the notice's channel");
   assert.equal(channelSubs(LATE).length, 1);
   assert.equal(channelSubs(LATE)[0].since, addedAt - 60, "replays from 60s before the notice");
 
-  // A duplicate notice neither re-queries nor double-subscribes.
+  // The replayed pre-add mention runs a turn.
+  await settle(() => hostEvents.some((e) => e.name === "_acp_turn_done"));
+  assert.ok(hostEvents.some((e) => e.name === "_acp_turn_done"), "expected a turn in the late-joined channel");
+  assert.deepEqual(fallbacks, ["Joined late and answering."]);
+
+  // A duplicate notice neither re-queries nor double-subscribes (it only
+  // re-sends the live REQ under the same id), and the replay runs no second turn.
   fakeRelay.deliver(notice(44100, LATE, addedAt + 1));
   await new Promise((r) => setTimeout(r, 30));
   assert.equal(memberQueries(LATE).length, 1);
   assert.equal(channelSubs(LATE).length, 1);
-
-  // The owner's mention in the late channel runs a turn.
-  fakeRelay.deliver(signEvent(OWNER_SK, { kind: 9, tags: [["h", LATE], ["p", AGENT_PK]], content: "You there?" }));
-  await settle(() => hostEvents.some((e) => e.name === "_acp_turn_done"));
-  assert.ok(hostEvents.some((e) => e.name === "_acp_turn_done"), "expected a turn in the late-joined channel");
-  assert.deepEqual(fallbacks, ["Joined late and answering."]);
+  assert.equal(hostEvents.filter((e) => e.name === "_acp_turn_done").length, 1);
 
   // A 44101 whose kind:39002 no longer lists the agent closes the channel subscription.
   memberships.splice(memberships.indexOf(LATE), 1);
@@ -352,6 +380,72 @@ test("late join: a kind:44100 notice re-reads kind:39002, subscribes the new cha
   await settle(() => channelSubs(LATE).length === 0);
   assert.equal(channelSubs(LATE).length, 0);
   assert.equal(runner.channels.memberships.has(LATE), false);
+});
+
+test("archive/unarchive: a relay CLOSED (channel access revoked) drops the channel; the unarchive kind:44100 re-subscribes it and its mention runs a turn", async (t) => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "runner-unarchive-"));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const RELAY_SK = "44".repeat(32);
+  const fakeRelay = createFakeRelay({ memberships: [CHANNEL], hScoped: true });
+  const driver = createMockDriver({ script: [{ text: "Back after the unarchive." }] });
+  const hostEvents = [];
+  const fallbacks = [];
+  const runner = await createRunner({
+    env: {
+      HOME: dir,
+      BUZZ_HOST_HARNESS: "native",
+      BUZZ_HOST_AGENT: AGENT_PK,
+      BUZZ_ACP_AGENT_OWNER: OWNER_PK,
+      BUZZ_PRIVATE_KEY: AGENT_SK,
+      BUZZ_AUTH_TAG: JSON.stringify(["auth", OWNER_PK, "", "0".repeat(128)]),
+      BUZZ_RELAY_URL: "wss://relay.local",
+      BUZZ_HOST_AGENT_DIR: dir,
+      BUZZ_ACP_BATCH_WINDOW_MS: "15",
+      BUZZ_ACP_NO_PRESENCE: "true",
+    },
+    WebSocketImpl: fakeRelay.WebSocketImpl,
+    driverFactory: async () => driver,
+    notifyHost: async (name, args) => { hostEvents.push({ name, args }); },
+    replyFallback: async (info) => { fallbacks.push(info.result.text); return true; },
+    batchWindowMs: 15,
+    control: false,
+    log: { warn() {}, error() {}, log() {} },
+  });
+  t.after(() => runner.stop());
+  await runner.start();
+
+  const channelReqs = () => fakeRelay.reqs.filter((r) => r.filter["#h"]?.includes(CHANNEL));
+  const settle = async (done) => {
+    for (let i = 0; i < 50 && !done(); i++) await new Promise((r) => setTimeout(r, 10));
+  };
+  await settle(() => channelReqs().length > 0);
+  assert.equal(channelReqs().length, 1);
+  const original = channelReqs()[0].id;
+  assert.equal(runner.channels.subscriptions.get(CHANNEL), original);
+
+  // Archive: the relay evicts the live channel subscription with a CLOSED.
+  fakeRelay.closeChannelSubs(CHANNEL);
+  await settle(() => !runner.channels.subscriptions.has(CHANNEL));
+  assert.equal(runner.channels.subscriptions.has(CHANNEL), false, "the stale subscription is dropped");
+  assert.equal(runner.channels.memberships.has(CHANNEL), false);
+
+  // Unarchive: the relay re-emits kind:44100 as the resubscribe trigger. The
+  // owner mentioned the agent right after restoring the channel.
+  const unarchivedAt = Math.floor(Date.now() / 1000);
+  fakeRelay.stored.push(signEvent(OWNER_SK, { kind: 9, created_at: unarchivedAt, tags: [["h", CHANNEL], ["p", AGENT_PK]], content: "Welcome back" }));
+  fakeRelay.deliver(signEvent(RELAY_SK, {
+    kind: 44100,
+    created_at: unarchivedAt,
+    tags: [["p", AGENT_PK], ["h", CHANNEL], ["t", "stream"]],
+    content: JSON.stringify({ actor: OWNER_PK, channel_id: CHANNEL, type: "member_added" }),
+  }));
+  await settle(() => channelReqs().length > 1);
+  assert.equal(channelReqs().length, 2, "a new REQ for the restored channel");
+  assert.notEqual(channelReqs()[1].id, original);
+  assert.equal(channelReqs()[1].filter.since, unarchivedAt - 60);
+  await settle(() => hostEvents.some((e) => e.name === "_acp_turn_done"));
+  assert.ok(hostEvents.some((e) => e.name === "_acp_turn_done"), "expected a turn in the restored channel");
+  assert.deepEqual(fallbacks, ["Back after the unarchive."]);
 });
 
 test("host plumbing: agent-run dispatches native harness from meta.json, env override or the runtime default", async (t) => {
