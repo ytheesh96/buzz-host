@@ -20,16 +20,19 @@ import {
   normalizeRunner,
   agentRecordFields,
 } from "./index.mjs";
-import { createSandboxProxy, parseDotEnvValue } from "./proxy.mjs";
+import { createHostCredentialLoaders, createSandboxProxy, jwtExpiryMs, parseDotEnvValue } from "./proxy.mjs";
 import { createSandboxMcpBridge, isAllowedSandboxTool } from "./mcp-bridge.mjs";
 import { ENTRY as DESKTOP_ENTRY, buildDesktopArgs, containerName as desktopContainerName } from "./desktop-sidecar.mjs";
 import {
+  AGY_BLOCKED_HOSTS,
+  CODEX_PROXY_KEY_ENV,
   SANDBOX_BRIDGE,
   SANDBOX_FIREWALL_UNIT,
   SANDBOX_NETWORK,
   buildDockerArgs,
   containerName,
   prepareSandboxHome,
+  sandboxHosts,
   writeSandboxEnv,
 } from "./docker.mjs";
 
@@ -570,6 +573,26 @@ test("Docker sandbox config and args harden container and never leak host secret
   assert.equal(agyToken.refresh_token, proxyToken);
   assert.equal(agyToken.project_id, "proj-123");
 
+  // Antigravity >= 1.5.21 signs in from antigravity-cli/antigravity-oauth-token (keyring format).
+  const agyOauth = JSON.parse(
+    await fs.readFile(path.join(sandboxHome, ".gemini/antigravity-cli/antigravity-oauth-token"), "utf8"),
+  );
+  assert.equal(agyOauth.auth_method, "consumer");
+  assert.equal(agyOauth.token.access_token, proxyToken);
+  assert.equal(agyOauth.token.refresh_token, proxyToken);
+  assert.ok(Date.parse(agyOauth.token.expiry) > Date.parse("2090-01-01"));
+  const agyOauthStat = await fs.stat(path.join(sandboxHome, ".gemini/antigravity-cli/antigravity-oauth-token"));
+  assert.equal(agyOauthStat.mode & 0o777, 0o600);
+
+  // Codex uses a custom provider pointing at the proxy; no OpenAI login in the container.
+  const codexConfig = await fs.readFile(path.join(sandboxHome, ".codex/config.toml"), "utf8");
+  assert.match(codexConfig, /^model_provider = "buzz-host"$/m);
+  assert.match(codexConfig, /^base_url = "http:\/\/127\.0\.0\.1:18461\/openai"$/m);
+  assert.match(codexConfig, new RegExp(`^env_key = "${CODEX_PROXY_KEY_ENV}"$`, "m"));
+  assert.match(codexConfig, /^wire_api = "responses"$/m);
+  assert.ok(!codexConfig.includes(proxyToken));
+  await assert.rejects(fs.access(path.join(sandboxHome, ".codex/auth.json")));
+
   const envFile = await writeSandboxEnv({
     agentDir,
     sandboxRunDir,
@@ -594,6 +617,10 @@ test("Docker sandbox config and args harden container and never leak host secret
   assert.match(envContent, /ANTHROPIC_BASE_URL=http:\/\/127\.0\.0\.1:18461\/anthropic/);
   assert.match(envContent, new RegExp(`CLAUDE_CODE_OAUTH_TOKEN=${proxyToken}`));
   assert.match(envContent, /BUZZ_HOST_SANDBOX=1/);
+  assert.match(envContent, /CODEX_HOME=\/home\/agent\/\.codex/);
+  assert.match(envContent, new RegExp(`${CODEX_PROXY_KEY_ENV}=${proxyToken}`));
+  // Hermes needs no host overrides.
+  assert.equal(await fs.readFile(path.join(agentDir, "sandbox-hosts"), "utf8"), "");
 
   const args = buildDockerArgs({
     pubkey: PUBKEY_A,
@@ -624,6 +651,170 @@ test("Docker sandbox config and args harden container and never leak host secret
   assert.ok(!args.includes(`${agentDir}:`));
   assert.ok(args.includes(`${path.join(agentDir, "instructions.md")}:/run/buzz-sandbox/instructions.md:ro`));
   assert.ok(args.includes("/opt/host-agy:/opt/antigravity/agy:ro"));
+  assert.ok(!args.includes("--add-host"));
+
+  // Antigravity: its direct Google calls are pointed at a closed port.
+  await writeSandboxEnv({
+    agentDir,
+    sandboxRunDir,
+    pubkey: PUBKEY_A,
+    meta: { community: "wss://buzz.example.ts.net", owner: OWNER, runtime: "antigravity" },
+    proxyToken,
+  });
+  const hostsFile = await fs.readFile(path.join(agentDir, "sandbox-hosts"), "utf8");
+  assert.equal(hostsFile, AGY_BLOCKED_HOSTS.map((h) => `${h} 127.0.0.1\n`).join(""));
+  assert.ok(hostsFile.includes("www.googleapis.com 127.0.0.1"));
+  assert.deepEqual(sandboxHosts("antigravity", true), []);
+  assert.deepEqual(sandboxHosts("claude"), []);
+  const agyArgs = buildDockerArgs({
+    pubkey: PUBKEY_A,
+    agentDir,
+    workspaceDir: path.join(tmp, "work", PUBKEY_A),
+    sandboxRunDir,
+    controlDir: path.join(tmp, "run", `${PUBKEY_A.slice(0, 16)}.d`),
+    libDir: "/opt/host-lib",
+    hosts: sandboxHosts("antigravity"),
+  });
+  assert.ok(agyArgs.includes("www.googleapis.com:127.0.0.1"));
+  assert.ok(agyArgs.indexOf("--add-host") < agyArgs.indexOf("buzz-host-sandbox:latest"));
+});
+
+test("prepareSandboxHome skips the Antigravity OAuth token file in Gemini API key mode", async (t) => {
+  const tmp = await makeTempDir("buzz-sandbox-agykey-");
+  t.after(() => fs.rm(tmp, { recursive: true, force: true }));
+  const agentDir = path.join(tmp, "agent");
+  const proxyToken = "bhs_" + "8".repeat(32);
+  await prepareSandboxHome({ agentDir, pubkey: PUBKEY_A, proxyToken });
+  const tokenFile = path.join(agentDir, "sandbox-home/.gemini/antigravity-cli/antigravity-oauth-token");
+  await fs.access(tokenFile);
+  await prepareSandboxHome({ agentDir, pubkey: PUBKEY_A, proxyToken, useGeminiApiKey: true });
+  await assert.rejects(fs.access(tokenFile));
+});
+
+function fakeJwt(expSeconds) {
+  const b64 = (o) => Buffer.from(JSON.stringify(o)).toString("base64url");
+  return `${b64({ alg: "none" })}.${b64({ exp: expSeconds })}.sig`;
+}
+
+test("jwtExpiryMs reads exp and tolerates non-JWTs", () => {
+  assert.equal(jwtExpiryMs(fakeJwt(1_700_000_000)), 1_700_000_000_000);
+  assert.equal(jwtExpiryMs("sk-not-a-jwt"), 0);
+  assert.equal(jwtExpiryMs(""), 0);
+});
+
+test("host credential proxy routes Codex /openai/* to the ChatGPT backend or the OpenAI API", async (t) => {
+  const tmp = await makeTempDir("buzz-sandbox-openai-");
+  t.after(() => fs.rm(tmp, { recursive: true, force: true }));
+  const upstreamCalls = [];
+  const mockFetch = async (url, init = {}) => {
+    upstreamCalls.push({ url, headers: Object.fromEntries(new Headers(init.headers).entries()) });
+    return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { "content-type": "application/json" } });
+  };
+  let openaiAuth = { mode: "chatgpt", accessToken: "REAL_CHATGPT_ACCESS", accountId: "acct-1" };
+  const proxy = createSandboxProxy({
+    dataDir: path.join(tmp, "data"),
+    runDir: path.join(tmp, "run"),
+    fetchImpl: mockFetch,
+    upstreams: { chatgptCodex: "https://chatgpt.example/backend-api/codex", openaiApi: "https://openai.example/v1" },
+    credentials: { openai: async () => openaiAuth },
+    log: { warn() {} },
+  });
+  t.after(() => proxy.close());
+  const { token, sockPath } = await proxy.ensureAgent(PUBKEY_A);
+
+  const denied = await unixHttpRequest(sockPath, {
+    method: "POST",
+    path: "/openai/responses",
+    headers: { authorization: "Bearer nope" },
+    body: "{}",
+  });
+  assert.equal(denied.status, 401);
+  assert.equal(upstreamCalls.length, 0);
+
+  const viaChatgpt = await unixHttpRequest(sockPath, {
+    method: "POST",
+    path: "/openai/responses",
+    headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+    body: "{}",
+  });
+  assert.equal(viaChatgpt.status, 200);
+  assert.equal(upstreamCalls.at(-1).url, "https://chatgpt.example/backend-api/codex/responses");
+  assert.equal(upstreamCalls.at(-1).headers.authorization, "Bearer REAL_CHATGPT_ACCESS");
+  assert.equal(upstreamCalls.at(-1).headers["chatgpt-account-id"], "acct-1");
+
+  openaiAuth = { mode: "api-key", apiKey: "REAL_OPENAI_KEY" };
+  const viaApi = await unixHttpRequest(sockPath, {
+    method: "GET",
+    path: "/openai/models?client_version=1",
+    headers: { authorization: `Bearer ${token}` },
+  });
+  assert.equal(viaApi.status, 200);
+  assert.equal(upstreamCalls.at(-1).url, "https://openai.example/v1/models?client_version=1");
+  assert.equal(upstreamCalls.at(-1).headers.authorization, "Bearer REAL_OPENAI_KEY");
+  assert.equal(upstreamCalls.at(-1).headers["chatgpt-account-id"], undefined);
+});
+
+test("Codex host credentials refresh an expiring ChatGPT login and write it back to auth.json", async (t) => {
+  const home = await makeTempDir("buzz-sandbox-codexhome-");
+  t.after(() => fs.rm(home, { recursive: true, force: true }));
+  const authFile = path.join(home, ".codex/auth.json");
+  await fs.mkdir(path.dirname(authFile), { recursive: true });
+  const expired = fakeJwt(Math.floor(Date.now() / 1000) - 60);
+  await fs.writeFile(
+    authFile,
+    JSON.stringify({
+      auth_mode: "chatgpt",
+      OPENAI_API_KEY: null,
+      tokens: { access_token: expired, id_token: "old-id", refresh_token: "old-refresh", account_id: "acct-9" },
+      last_refresh: "2026-01-01T00:00:00Z",
+    }),
+    { mode: 0o600 },
+  );
+  const fresh = fakeJwt(Math.floor(Date.now() / 1000) + 3600);
+  const refreshCalls = [];
+  let refreshStatus = 200;
+  const fetchImpl = async (url, init) => {
+    refreshCalls.push({ url, body: JSON.parse(init.body) });
+    if (refreshStatus !== 200) return new Response('{"error":"invalid_refresh_token"}', { status: refreshStatus });
+    return new Response(JSON.stringify({ access_token: fresh, id_token: "new-id", refresh_token: "new-refresh" }), {
+      status: 200,
+    });
+  };
+  const creds = createHostCredentialLoaders({ homeDir: home, env: {}, fetchImpl });
+
+  // Concurrent callers share one refresh.
+  const [a, b] = await Promise.all([creds.openai(), creds.openai()]);
+  assert.deepEqual(a, { mode: "chatgpt", accessToken: fresh, accountId: "acct-9" });
+  assert.deepEqual(b, a);
+  assert.equal(refreshCalls.length, 1);
+  assert.equal(refreshCalls[0].url, "https://auth.openai.com/oauth/token");
+  assert.equal(refreshCalls[0].body.grant_type, "refresh_token");
+  assert.equal(refreshCalls[0].body.refresh_token, "old-refresh");
+  const saved = JSON.parse(await fs.readFile(authFile, "utf8"));
+  assert.equal(saved.tokens.access_token, fresh);
+  assert.equal(saved.tokens.refresh_token, "new-refresh");
+  assert.equal(saved.tokens.id_token, "new-id");
+  assert.equal(saved.tokens.account_id, "acct-9");
+  assert.equal(saved.auth_mode, "chatgpt");
+  assert.notEqual(saved.last_refresh, "2026-01-01T00:00:00Z");
+  assert.equal((await fs.stat(authFile)).mode & 0o777, 0o600);
+
+  // A fresh token is used as is.
+  await creds.openai();
+  assert.equal(refreshCalls.length, 1);
+
+  // A revoked login fails once, and the failure is remembered instead of retried.
+  saved.tokens.access_token = expired;
+  await fs.writeFile(authFile, JSON.stringify(saved));
+  refreshStatus = 401;
+  await assert.rejects(creds.openai(), /codex login/);
+  await assert.rejects(creds.openai(), /codex login/);
+  assert.equal(refreshCalls.length, 2);
+  assert.equal(JSON.parse(await fs.readFile(authFile, "utf8")).tokens.refresh_token, "new-refresh");
+
+  // An API key wins over the ChatGPT login.
+  const keyed = createHostCredentialLoaders({ homeDir: home, env: { OPENAI_API_KEY: "sk-env" }, fetchImpl });
+  assert.deepEqual(await keyed.openai(), { mode: "api-key", apiKey: "sk-env" });
 });
 
 test("runnerManager prepares and cleans up a docker agent cleanly", async (t) => {
@@ -845,4 +1036,39 @@ test("docker-run accepts only the agent's own folder or a guest sandbox folder a
   const linked = await run(`${tmp}/buzz-sandboxes/tok_aaaaaaaaaaaa`);
   assert.equal(linked.code, 78);
   assert.match(linked.stderr, /symlinked shared workspace/);
+});
+
+test("docker-run adds the sandbox-hosts overrides and skips malformed lines", async (t) => {
+  const tmp = await makeTempDir("buzz-docker-run-hosts-");
+  t.after(() => fs.rm(tmp, { recursive: true, force: true }));
+  const here = path.dirname(new URL(import.meta.url).pathname);
+  const stubs = path.join(tmp, "stubs");
+  await fs.mkdir(stubs);
+  const argsLog = path.join(tmp, "docker-args");
+  await fs.writeFile(path.join(stubs, "systemctl"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+  await fs.writeFile(
+    path.join(stubs, "docker"),
+    `#!/bin/sh\ncase "$1" in\n  network) [ "$2" = inspect ] && [ "$3" = -f ] && echo buzzsbx0; exit 0 ;;\n  run) printf '%s\\n' "$@" > '${argsLog}' ;;\nesac\nexit 0\n`,
+    { mode: 0o755 },
+  );
+  const agentDir = path.join(tmp, ".local/share/buzz-host/agents", PUBKEY_A);
+  const sockDir = path.join(tmp, "run/buzz-host/sandbox", PUBKEY_A.slice(0, 16));
+  await fs.mkdir(agentDir, { recursive: true });
+  await fs.mkdir(sockDir, { recursive: true });
+  await fs.writeFile(path.join(agentDir, "sandbox.env"), "X=1\n");
+  await fs.writeFile(
+    path.join(agentDir, "sandbox-hosts"),
+    "www.googleapis.com 127.0.0.1\n\nbad;host 127.0.0.1\naicode.googleapis.com 1.2.3.4; rm\n",
+  );
+  const sock = (await import("node:net")).createServer();
+  await new Promise((resolve) => sock.listen(path.join(sockDir, "proxy.sock"), resolve));
+  t.after(() => sock.close());
+
+  await promisify(execFile)("bash", [path.join(here, "docker-run"), PUBKEY_A], {
+    env: { PATH: `${stubs}:${process.env.PATH}`, HOME: tmp, XDG_RUNTIME_DIR: path.join(tmp, "run") },
+  });
+  const args = (await fs.readFile(argsLog, "utf8")).trim().split("\n");
+  const added = args.flatMap((a, i) => (a === "--add-host" ? [args[i + 1]] : []));
+  assert.deepEqual(added, ["www.googleapis.com:127.0.0.1"]);
+  assert.ok(args.indexOf("--add-host") < args.indexOf("buzz-host-sandbox:latest"));
 });

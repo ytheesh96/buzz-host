@@ -1,2 +1,4 @@
 #!/bin/sh
-exec /opt/buzz-host/bin/acp-proxy codex-acp
+# Sandboxed Codex ACP shim (host's codex-acp from the read-only buzz-host lib; talks to
+# OpenAI through the host-side credential proxy via the provider in ~/.codex/config.toml).
+exec /opt/buzz-host/bin/acp-proxy /opt/buzz-host/npm/node_modules/.bin/codex-acp
