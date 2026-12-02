@@ -246,6 +246,30 @@ if [[ -n "${HERMES_BD_BROWSER_EXEC:-}" && -n "${HERMES_BD_BROWSER_EXEC_LINE:-}" 
   d="$L/launcher-$bn/hermes.desktop"
   [[ -f "$d" ]] && sed -i "s|^Exec=.*|$(printf '%s' "$HERMES_BD_BROWSER_EXEC_LINE" | sed 's/[&|\\]/\\&/g')|" "$d"
 fi
+# BUZZ_DESKTOP_WORKDIR (a sandboxed desktop with its agent's workspace mounted, desktop-sidecar.mjs):
+# the session, Terminal and Files start in that folder and it is bookmarked as "Agent workspace". Without
+# it they go back to plain $HOME. Only our own launchers (hermes.desktop) and our bookmark line are
+# rewritten, so a human's other changes stay.
+WD="${BUZZ_DESKTOP_WORKDIR:-}"
+[[ -n "$WD" && ! "$WD" =~ ^/[^[:space:]\'\"\\]*$ ]] && WD=""
+for d in "$L"/launcher-*/hermes.desktop; do
+  [[ -f "$d" ]] || continue
+  if grep -qx 'Name=Terminal' "$d"; then
+    sed -i "s|^Exec=xfce4-terminal.*|Exec=xfce4-terminal${WD:+ --default-working-directory=$WD}|" "$d"
+  elif grep -qx 'Name=Files' "$d"; then
+    sed -i "s|^Exec=thunar.*|Exec=thunar${WD:+ $WD}|" "$d"
+  fi
+done
+B="$XDG_CONFIG_HOME/gtk-3.0/bookmarks"
+if [[ -f "$B" ]]; then
+  grep -v ' Agent workspace$' "$B" > "$B.tmp" || true
+  mv -f "$B.tmp" "$B"
+fi
+if [[ -n "$WD" ]]; then
+  mkdir -p "$(dirname "$B")"
+  printf 'file://%s Agent workspace\n' "$WD" >> "$B"
+  cd "$WD" 2>/dev/null || true
+fi
 
 # Tests seed the config tree on a fake PATH and stop here (no X server needed).
 [[ -n "${HERMES_BD_SEED_ONLY:-}" ]] && exit 0

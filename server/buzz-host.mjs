@@ -69,6 +69,7 @@ import {
 import {
   assertAgentAccess,
   assertMethodAllowed,
+  assertSandboxedShare,
   buildInviteUrl,
   canAccessAgent,
   createAuthRateLimiter,
@@ -896,6 +897,7 @@ const methods = {
     session.tokenId = record.id;
     session.label = record.label;
     session.ownerPubkey = record.ownerPubkey;
+    session.invitedBy = record.invitedBy ?? null;
     session.limits = {
       maxAgents: record.maxAgents,
       maxConcurrency: record.maxConcurrency,
@@ -957,6 +959,8 @@ const methods = {
         ? {
             label: session.label,
             ownerPubkey: session.ownerPubkey ?? null,
+            // Who shared this machine with the guest (their Buzz pubkey), when known.
+            sharedBy: session.invitedBy ?? null,
             limits: session.limits,
           }
         : {
@@ -1559,19 +1563,21 @@ const methods = {
     return orchestrator.cancel({ pubkey, taskId });
   },
 
-  // Admin-only guest token management (multi-tenant hosting).
-  async "tokens.create"(
-    config,
-    { label, ownerPubkey, maxAgents, maxConcurrency, allowedRuntimes, allowHostDesktop, allowSandboxDesktop },
-  ) {
+  // Admin-only guest token management (multi-tenant hosting). Sandboxed
+  // guests only: a host-access guest or an admin token comes from the
+  // `buzz-host tokens` CLI on the machine, never from an app connection.
+  async "tokens.create"(config, params = {}) {
+    assertSandboxedShare(params);
+    const { label, ownerPubkey, maxAgents, maxConcurrency, allowedRuntimes, allowSandboxDesktop, invitedBy } = params;
     const { token, record } = await tokenStore.create({
       label,
       ownerPubkey,
       maxAgents,
       maxConcurrency,
       allowedRuntimes,
-      allowHostDesktop: allowHostDesktop === true,
+      allowHostDesktop: false,
       allowSandboxDesktop: allowSandboxDesktop !== false,
+      invitedBy,
     });
     return {
       token,
@@ -1620,6 +1626,15 @@ const methods = {
               },
       ),
     };
+  },
+  // Change a guest's limits. Its open connections are closed so they sign in
+  // again under the new limits (the Buzz client reconnects by itself).
+  async "tokens.update"(_config, params = {}) {
+    assertSandboxedShare(params);
+    const { id, label, maxAgents, maxConcurrency, allowedRuntimes, allowSandboxDesktop } = params;
+    const record = await tokenStore.update(id, { label, maxAgents, maxConcurrency, allowedRuntimes, allowSandboxDesktop });
+    closeTokenSockets(record.id);
+    return { record };
   },
   async "tokens.revoke"(_config, { id }) {
     const record = await tokenStore.revoke(id);
@@ -1805,24 +1820,28 @@ const guestSockets = new Map();
 /** Tokens revoked while this server runs: their sessions refuse every further call. */
 const revokedTokenIds = new Set();
 
+/** Close every open socket signed in with this token. */
+function closeTokenSockets(tokenId) {
+  const sockets = guestSockets.get(tokenId);
+  if (!sockets) return;
+  for (const sock of sockets) {
+    try {
+      sock.end(frame(8, Buffer.alloc(0)));
+    } catch {}
+    // end() only half-closes: a client that ignores the close frame could
+    // keep sending. Cut the socket once the close frame has had a moment.
+    setTimeout(() => sock.destroy(), 1_000).unref();
+  }
+  guestSockets.delete(tokenId);
+}
+
 /** Close a revoked/expired token's sockets, stop delegate tasks, drop desktop tickets, and stop guest desktops. */
 async function dropTokenAccess(record, reason = "revoked") {
   revokedTokenIds.add(record.id);
   if (record.role === "delegate") {
     await delegateExecutor.dropToken(record.id, reason).catch(() => {});
   }
-  const sockets = guestSockets.get(record.id);
-  if (sockets) {
-    for (const sock of sockets) {
-      try {
-        sock.end(frame(8, Buffer.alloc(0)));
-      } catch {}
-      // end() only half-closes: a client that ignores the close frame could
-      // keep sending. Cut the socket once the close frame has had a moment.
-      setTimeout(() => sock.destroy(), 1_000).unref();
-    }
-    guestSockets.delete(record.id);
-  }
+  closeTokenSockets(record.id);
   for (const [t, v] of viewTickets) {
     if (v.tokenId === record.id) viewTickets.delete(t);
   }
