@@ -790,6 +790,9 @@ test("desktop sidecar mounts the agent's workspace at /workspace only when given
   const shared = buildDesktopArgs({ ...base, workspaceDir: "/home/u/buzz-sandboxes/tok_0123456789ab" });
   const ws = mountsOf(shared).filter((m) => m.endsWith(":/workspace:rw"));
   assert.deepEqual(ws, ["/home/u/buzz-sandboxes/tok_0123456789ab:/workspace:rw"]);
+  // The desktop starts in it (Terminal, Files, bookmark: launcher.sh), and only when it is mounted.
+  assert.equal(shared[shared.indexOf("BUZZ_DESKTOP_WORKDIR=/workspace") - 1], "-e");
+  assert.ok(!buildDesktopArgs(base).some((a) => a.startsWith("BUZZ_DESKTOP_WORKDIR=")));
   // Still hardened, and still nothing of the agent's identity or credentials.
   for (const flag of ["--cap-drop=ALL", "--security-opt=no-new-privileges:true", "--read-only"]) assert.ok(shared.includes(flag));
   assert.doesNotMatch(shared.join(" "), /sandbox\.env|\/key\b|auth\.json|proxy\.sock|docker\.sock/);

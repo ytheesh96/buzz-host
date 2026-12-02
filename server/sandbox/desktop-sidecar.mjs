@@ -12,12 +12,15 @@
 //   - buzz-host's desktop launcher and this entry script (ro)
 //   - the cua-driver release dir (ro)
 //   - a passwd/group naming this uid (dbus refuses to run without one)
-//   - optionally the agent's workspace (rw) at /workspace, the same folder its
-//     agent container has there (~/buzz-sandboxes/<tokenId> for a guest's
-//     owner-only agents, else ~/buzz-agents/<pubkey>); ~/Workspace links to it
+//   - the agent's workspace (rw) at /workspace when buzz-host passes one (it
+//     does for every sandboxed agent): the same folder its agent container has
+//     there (~/buzz-sandboxes/<tokenId> for a guest's owner-only agents, else
+//     ~/buzz-agents/<pubkey>). ~/Workspace links to it, and the launcher
+//     (BUZZ_DESKTOP_WORKDIR) starts the session, Terminal and Files there and
+//     bookmarks it, so the desktop shows the files the agent works on
 // Every other path is mounted at its host path, so the env file, the browser
 // wrapper and launch_app paths mean the same on both sides. No agent key,
-// relay auth or credentials are mounted.
+// relay auth, credentials or anyone else's workspace is mounted.
 
 import fs from "node:fs";
 import path from "node:path";
@@ -66,6 +69,7 @@ export function buildDesktopArgs({
     BUZZ_DESKTOP_LAUNCHER: path.join(launcherDir, "launcher.sh"),
     BUZZ_DESKTOP_CUA: cuaDriver,
     BUZZ_DESKTOP_LOG: path.join(dir, "launcher.log"),
+    ...(workspaceDir ? { BUZZ_DESKTOP_WORKDIR: "/workspace" } : {}),
     ...env,
   };
   const args = [

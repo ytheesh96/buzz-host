@@ -13,6 +13,7 @@ import {
   assertAgentAccess,
   assertGuestDesktop,
   assertMethodAllowed,
+  assertSandboxedShare,
   buildInviteUrl,
   canAccessAgent,
   createAuthRateLimiter,
@@ -796,4 +797,43 @@ test("delegate allow-list refuses every non-delegate method, desktop tickets, an
     desktopTicketTokenAllowed(ticket, { id: "tok_dddddddddddd", role: "delegate", revokedAt: null, expiresAt: parseExpiresAt("1d") }),
     false,
   );
+});
+
+test("sharing from Buzz: sandboxed guests only, with limits the admin can change and the inviter recorded", async (t) => {
+  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "buzz-auth-share-"));
+  t.after(() => fs.rm(tmp, { recursive: true, force: true }));
+  const store = createTokenStore({ filePath: path.join(tmp, "tokens.json") });
+
+  // The tokens.create / tokens.update RPCs refuse host access and other roles.
+  assert.throws(() => assertSandboxedShare({ label: "Anu", allowHostDesktop: true }), /sandboxed only/);
+  assert.throws(() => assertSandboxedShare({ label: "Anu", role: "admin" }), /guest accounts only/);
+  assert.doesNotThrow(() => assertSandboxedShare({ label: "Anu", allowHostDesktop: false, allowSandboxDesktop: true }));
+  assert.ok(ADMIN_ONLY_METHODS.has("tokens.update"));
+  assert.throws(
+    () => assertMethodAllowed({ authenticated: true, role: "guest", limits: {} }, "tokens.update"),
+    /not permitted for guest/,
+  );
+
+  const { token, record } = await store.create({ label: "Anu", ownerPubkey: OWNER_B, invitedBy: OWNER_A });
+  assert.equal(record.invitedBy, OWNER_A);
+  assert.equal((await store.verify(token)).invitedBy, OWNER_A);
+
+  const updated = await store.update(record.id, { maxAgents: 4, maxConcurrency: 3, allowedRuntimes: ["claude"], allowSandboxDesktop: false });
+  assert.deepEqual(
+    [updated.maxAgents, updated.maxConcurrency, updated.allowedRuntimes, updated.allowSandboxDesktop, updated.allowHostDesktop],
+    [4, 3, ["claude"], false, false],
+  );
+  // Only the fields given change; the new limits apply at the next sign-in.
+  const partial = await store.update(record.id, { maxAgents: 1 });
+  assert.equal(partial.maxConcurrency, 3);
+  const signedIn = await store.verify(token);
+  assert.equal(signedIn.maxAgents, 1);
+  assert.equal(sandboxDesktopAllowed(signedIn), false);
+  await assert.rejects(store.update(record.id, { maxAgents: 99 }), /maxAgents/);
+
+  // Admin tokens have no limits to change; revoked tokens stay revoked.
+  const admin = await store.createAdmin({ label: "My laptop" });
+  await assert.rejects(store.update(admin.record.id, { maxAgents: 2 }), /Only guest tokens/);
+  await store.revoke(record.id);
+  await assert.rejects(store.update(record.id, { maxAgents: 2 }), /revoked/);
 });
