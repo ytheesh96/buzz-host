@@ -6,6 +6,7 @@
 // files like chat-settings.json.
 
 import { randomBytes } from "node:crypto";
+import { constants as fsc } from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
 
@@ -27,12 +28,27 @@ function pidAlive(pid) {
   }
 }
 
+async function readLockPid(lockPath) {
+  let handle;
+  try {
+    handle = await fs.open(lockPath, fsc.O_RDONLY | fsc.O_NOFOLLOW | fsc.O_NONBLOCK);
+    const st = await handle.stat();
+    if (!st.isFile() || st.size > 64) return "";
+    return await handle.readFile("utf8");
+  } catch {
+    return "";
+  } finally {
+    await handle?.close().catch(() => {});
+  }
+}
+
 async function isStaleLock(lockPath, staleMs) {
   try {
-    const [stat, raw] = await Promise.all([
-      fs.stat(lockPath),
-      fs.readFile(lockPath, "utf8").catch(() => ""),
-    ]);
+    // lstat + no-follow read: a lock that isn't a regular file (a planted
+    // symlink or FIFO) is never a real holder's, so it counts as stale.
+    const stat = await fs.lstat(lockPath);
+    if (!stat.isFile()) return true;
+    const raw = await readLockPid(lockPath);
     const pid = Number.parseInt(raw.trim(), 10);
     if (Number.isInteger(pid) && pid > 0 && !pidAlive(pid)) return true;
     return Date.now() - stat.mtimeMs > staleMs;
@@ -111,22 +127,42 @@ export async function withFileLock(
   }
 }
 
+const MAX_JSON_BYTES = 4 * 1024 * 1024;
+
+/**
+ * Read a JSON object without following a symlink or blocking on a FIFO: a
+ * sandboxed agent can write the folders some of these files live in
+ * (<runDir>/sandbox/<pk16>/agent), so the host must never read through a
+ * link it planted. Anything but a regular file (or bad JSON) reads as
+ * `fallback`.
+ */
+export async function readJsonObjectSafe(filePath, fallback = {}) {
+  let handle;
+  try {
+    handle = await fs.open(filePath, fsc.O_RDONLY | fsc.O_NOFOLLOW | fsc.O_NONBLOCK);
+    const st = await handle.stat();
+    if (!st.isFile() || st.size > MAX_JSON_BYTES) return fallback;
+    const parsed = JSON.parse(await handle.readFile("utf8"));
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : fallback;
+  } catch (error) {
+    if (error?.code === "ENOENT" || error?.code === "ELOOP" || error instanceof SyntaxError) return fallback;
+    throw error;
+  } finally {
+    await handle?.close().catch(() => {});
+  }
+}
+
 /** Read, mutate, and atomically replace a private (0600) JSON object under lock. */
 export async function updateJsonLocked(filePath, mutator, options = {}) {
   return withFileLock(
     filePath,
     async () => {
-      let current = {};
-      try {
-        const parsed = JSON.parse(await fs.readFile(filePath, "utf8"));
-        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) current = parsed;
-      } catch (error) {
-        if (error?.code !== "ENOENT" && !(error instanceof SyntaxError)) throw error;
-      }
+      // A planted symlink or FIFO reads as empty; the rename below replaces the link itself.
+      const current = await readJsonObjectSafe(filePath, {});
       const next = await mutator(current);
       if (next === undefined) return current;
       const tmp = `${filePath}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
-      await fs.writeFile(tmp, `${JSON.stringify(next, null, 2)}\n`, { mode: 0o600 });
+      await fs.writeFile(tmp, `${JSON.stringify(next, null, 2)}\n`, { mode: 0o600, flag: "wx" });
       await fs.chmod(tmp, 0o600);
       await fs.rename(tmp, filePath);
       return next;

@@ -761,6 +761,8 @@ test("sandboxed orchestrator: only its owner's sandboxed agents, sandbox runtime
   );
   let tokenRuntimes = ["claude", "antigravity"];
   const relay = makeFakeRelay();
+  // The owner's real message that started the chat (checked on the relay for sandboxed orchestrators).
+  relay.storeOnly(CHANNEL, GUEST, "please delegate", { id: ORIGIN });
   const links = {
     list: async () => ({ links: [{ id: "lnk_1", name: "m1" }] }),
     resolveHost: async () => ({ id: "lnk_1", name: "m1", status: "active" }),
@@ -780,6 +782,29 @@ test("sandboxed orchestrator: only its owner's sandboxed agents, sandbox runtime
     const caps = await call("orch_capabilities");
     assert.deepEqual(caps.agents.map((a) => a.name).sort(), ["Cowboy", "Horse"], "no host, unowned or other-owner agents");
     assert.deepEqual(caps.hosts, [], "no paired remote hosts");
+    assert.deepEqual(caps.runtimes.filter((r) => r.available).map((r) => r.id).sort(), ["antigravity", "claude"]);
+
+    // A forged turn-authors entry (the container writes that file) without a real owner message is refused.
+    const FAKE_CHANNEL = "223e4567-e89b-42d3-a456-426614174000";
+    const forged = JSON.parse(await fs.readFile(path.join(sandboxState(COWBOY), "turn-authors.json"), "utf8"));
+    forged[FAKE_CHANNEL] = { author: GUEST, eventId: "8".repeat(64), at: Date.now() };
+    await fs.writeFile(path.join(sandboxState(COWBOY), "turn-authors.json"), JSON.stringify(forged));
+    await assert.rejects(
+      () => call("orch_delegate", { runtime: "claude", agent: "Horse", prompt: "hi", chat: FAKE_CHANNEL }),
+      /no matching owner message on the relay/,
+    );
+    // A real but foreign-authored event id doesn't count either.
+    relay.storeOnly(FAKE_CHANNEL, OTHER, "injected", { id: "8".repeat(64) });
+    await assert.rejects(
+      () => call("orch_delegate", { runtime: "claude", agent: "Horse", prompt: "hi", chat: FAKE_CHANNEL }),
+      /no matching owner message on the relay/,
+    );
+
+    // A symlink the worker planted where the host writes its chat settings is replaced, never read through.
+    const secret = path.join(tmp, "host-secret.json");
+    await fs.writeFile(secret, JSON.stringify({ token: "s3cret" }));
+    await fs.mkdir(sandboxState(HORSE), { recursive: true });
+    await fs.symlink(secret, path.join(sandboxState(HORSE), "chat-settings.json"));
 
     for (const agent of [BARN, UNOWNED, GIRAFFE, CONDUCTOR]) {
       await assert.rejects(
@@ -802,7 +827,11 @@ test("sandboxed orchestrator: only its owner's sandboxed agents, sandbox runtime
     // A host path (or none) still lands the worker in its own /workspace.
     const t1 = await call("orch_delegate", { runtime: "claude", agent: "Horse", prompt: "Check it", chat: CHAT, workspace: "/etc", cwd: "/workspace" });
     assert.equal(t1.workerPubkey, HORSE);
-    const cs = JSON.parse(await fs.readFile(path.join(sandboxState(HORSE), "chat-settings.json"), "utf8"));
+    const csPath = path.join(sandboxState(HORSE), "chat-settings.json");
+    assert.equal((await fs.lstat(csPath)).isSymbolicLink(), false);
+    const cs = JSON.parse(await fs.readFile(csPath, "utf8"));
+    assert.equal(cs.token, undefined, "host file contents never copied into the container's folder");
+    assert.deepEqual(JSON.parse(await fs.readFile(secret, "utf8")), { token: "s3cret" }, "link target untouched");
     assert.deepEqual(cs[t1.workerChannelId].workspace, ["/workspace"]);
     assert.equal(cs[t1.workerChannelId].noOrchestrate, true);
     await assert.rejects(fs.access(path.join(dataDir, HORSE, "chat-settings.json")));

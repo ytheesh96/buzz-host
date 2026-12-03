@@ -1594,6 +1594,12 @@ const methods = {
   async "orchestrator.set"(config, { pubkey, enabled }, session) {
     const m = await ownedMeta(pubkey, session);
     const nextEnabled = enabled === true;
+    // A guest's orchestrator must be sandboxed: orchestrator.mjs then keeps its
+    // workers to the guest's own sandboxed agents (a host-runner agent would
+    // get host workspaces, unowned agents and remote hosts).
+    if (nextEnabled && session?.role === "guest" && !isSandboxed(m)) {
+      throw new Error("Guest accounts can turn on Orchestrator only for sandboxed agents");
+    }
     const next = { ...m, orchestrate: nextEnabled };
     if (nextEnabled) {
       assertSandboxRestrictions(next);
