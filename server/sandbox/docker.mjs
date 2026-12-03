@@ -23,6 +23,7 @@ import { promisify } from "node:util";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { quotaRecoveryEnv, storedQuotaRecovery } from "../quota-recovery.mjs";
+import { defaultHarness } from "../runner/drivers/registry.mjs";
 
 const run = promisify(execFile);
 
@@ -274,6 +275,8 @@ export async function writeSandboxEnv({
     ],
   });
 
+  // meta.json's harness, else the runtime's default (native for claude/hermes/antigravity).
+  const native = (meta.harness === "native" || meta.harness === "acp" ? meta.harness : defaultHarness(meta.runtime)) === "native";
   const envEntries = {
     HOME: "/home/agent",
     USER: "agent",
@@ -281,9 +284,9 @@ export async function writeSandboxEnv({
     BUZZ_HOST_SANDBOX: "1",
     // Native runner: it drives the runtime itself (Claude CLI, or hermes-acp / agy acp resolved
     // from BUZZ_HOST_ADAPTERS_JSON below); its agent workspace is the /workspace mount.
-    ...(meta.harness === "native" ? { BUZZ_HOST_HARNESS: "native", BUZZ_HOST_RUNTIME: meta.runtime || "", BUZZ_HOST_WORKSPACE: "/workspace" } : {}),
+    ...(native ? { BUZZ_HOST_HARNESS: "native", BUZZ_HOST_RUNTIME: meta.runtime || "", BUZZ_HOST_WORKSPACE: "/workspace" } : {}),
     // Quota recovery for the native runner in the container (no host Hermes profile in a sandbox).
-    ...(meta.harness === "native" ? quotaRecoveryEnv({ ...storedQuotaRecovery(meta.quotaRecovery), backupProfile: "" }) : {}),
+    ...(native ? quotaRecoveryEnv({ ...storedQuotaRecovery(meta.quotaRecovery), backupProfile: "" }) : {}),
     BUZZ_HOST_AGENT: pubkey,
     BUZZHOST_AGENT: pubkey,
     BUZZ_MANAGED_AGENT: pubkey,

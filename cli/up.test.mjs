@@ -301,10 +301,12 @@ test("missing ACP adapters are npm-installed with the bundle's npm, once", async
   await up({ service: false }, deps(t, { root, home, state, calls }));
   const npmCall = calls.find((c) => c[0].endsWith("npm"));
   assert.equal(npmCall[0], path.join(root, "node/bin/npm"));
-  assert.ok(npmCall.includes("@agentclientprotocol/claude-agent-acp@^0.107.0"));
+  assert.ok(npmCall.includes("@agentclientprotocol/codex-acp@^2.6.0"));
+  // Claude runs on the native harness (the `claude` CLI): no claude-agent-acp.
+  assert.ok(!npmCall.some((arg) => arg.includes("claude-agent-acp")));
   assert.ok(npmCall.includes(path.join(home, ".local/lib/buzz-host/npm")));
-  // Pretend npm installed them: the next run doesn't call npm.
-  for (const name of ["@agentclientprotocol/claude-agent-acp", "@agentclientprotocol/codex-acp"]) {
+  // Pretend npm installed it: the next run doesn't call npm.
+  for (const name of ["@agentclientprotocol/codex-acp"]) {
     const d = path.join(home, ".local/lib/buzz-host/npm/node_modules", name);
     await fs.mkdir(d, { recursive: true });
     await fs.writeFile(path.join(d, "package.json"), "{}");

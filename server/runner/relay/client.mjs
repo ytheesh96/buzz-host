@@ -11,6 +11,19 @@ const GENERATION_SIZE = 2_000;
 const CHAT_KINDS = [...MENTION_KINDS];
 /** Clock-skew slack when resuming a subscription from its newest seen event. */
 const RESUME_SLACK_SECS = 5;
+/** Relay membership notices: 44100 = member added, 44101 = member removed (`h` = channel). */
+const MEMBERSHIP_NOTICE_KINDS = Object.freeze([44100, 44101]);
+/**
+ * CLOSED reasons that deny one channel, not the connection (same exact strings
+ * as buzz-acp's CHANNEL_ACCESS_DENIED_REASONS; never a "restricted" prefix,
+ * which would also match connection-level `restricted: insufficient scope`).
+ * The relay sends "channel access revoked" when it evicts a channel's live
+ * subscriptions (archive, member removal) and "not a channel member" on a REQ.
+ */
+const CHANNEL_ACCESS_DENIED_REASONS = Object.freeze([
+  "restricted: not a channel member",
+  "restricted: channel access revoked",
+]);
 
 function messageText(data) {
   if (typeof data === "string") return data;
@@ -26,13 +39,14 @@ function parseAuthTag(authTag) {
 }
 
 export class RelayClient {
-  constructor({ url, privateKey, pubkey, authTag, WebSocketImpl = globalThis.WebSocket, onEvent = () => {}, log = console, replayFloor = 0, noPresence = false, noTyping = false }) {
+  constructor({ url, privateKey, pubkey, authTag, WebSocketImpl = globalThis.WebSocket, onEvent = () => {}, onClosed = () => {}, log = console, replayFloor = 0, noPresence = false, noTyping = false }) {
     this.url = url;
     this.privateKey = privateKey;
     this.pubkey = pubkey;
     this.authTag = parseAuthTag(authTag);
     this.WebSocketImpl = WebSocketImpl;
     this.onEvent = onEvent;
+    this.onClosed = onClosed;
     this.log = log;
     this.replayFloor = replayFloor;
     this.noPresence = noPresence;
@@ -116,6 +130,10 @@ export class RelayClient {
           finish(accepted ? null : new Error(reason));
           return;
         }
+        if (type === "CLOSED" && this.subscriptions.has(id)) {
+          this.handleClosed(id, typeof payload === "string" ? payload : "");
+          return;
+        }
         if (type === "EVENT") {
           const sub = this.subscriptions.get(id);
           if (sub) this.noteSeen(sub, payload);
@@ -135,6 +153,25 @@ export class RelayClient {
       });
     }).finally(() => { this.connectPromise = null; });
     return this.connectPromise;
+  }
+
+  /**
+   * The relay closed a live subscription. A per-channel access denial on a
+   * channel subscription is final for that subscription: forget it (so a
+   * reconnect does not replay it) and tell `onClosed`, which drops the
+   * channel until a membership notice re-admits it (buzz-acp
+   * drop_channel_on_access_denied). Other reasons are only logged.
+   */
+  handleClosed(id, reason) {
+    const sub = this.subscriptions.get(id);
+    if (!sub?.channelId || !id.startsWith("ch-") || !CHANNEL_ACCESS_DENIED_REASONS.includes(reason)) {
+      this.log.warn?.(`relay closed subscription ${id}: ${reason || "no reason"}`);
+      return;
+    }
+    this.subscriptions.delete(id);
+    Promise.resolve()
+      .then(() => this.onClosed(id, sub, reason))
+      .catch((error) => this.log.warn?.(`relay closed handler: ${error.message}`));
   }
 
   scheduleReconnect() {
@@ -212,6 +249,17 @@ export class RelayClient {
     return this.addSubscription(id, { channelId: "", type: "membership", filter });
   }
 
+  /**
+   * Relay-signed kind:44100 (member added) / 44101 (member removed) notices
+   * p-tagged to the agent. The relay stores kind:39002 but does not push it
+   * live, so these are how a running agent learns it joined or left a channel.
+   */
+  subscribeMembershipNotices(since = undefined) {
+    const id = `notice-${randomUUID().slice(0, 8)}`;
+    const filter = { kinds: [...MEMBERSHIP_NOTICE_KINDS], "#p": [this.pubkey], ...(since ? { since } : {}) };
+    return this.addSubscription(id, { channelId: "", type: "membership-notice", filter });
+  }
+
   /** Owner -> agent kind:24200 observer control frames. */
   subscribeObserverControl(filter) {
     return this.addSubscription(`obs-${randomUUID().slice(0, 8)}`, { channelId: "", type: "observer-control", filter });
@@ -220,6 +268,18 @@ export class RelayClient {
   replaySubscriptions() {
     if (!this.ready) return;
     for (const [id, sub] of this.subscriptions) this.send(["REQ", id, this.resumeFilter(sub)]);
+  }
+
+  /**
+   * Re-send a live subscription's REQ (same id, so the relay replaces it),
+   * resuming from its newest seen event. Recovers a subscription the relay
+   * dropped without a CLOSED this client saw. Returns false if `id` is unknown.
+   */
+  refreshSubscription(id) {
+    const sub = this.subscriptions.get(id);
+    if (!sub) return false;
+    if (this.ready) this.send(["REQ", id, this.resumeFilter(sub)]);
+    return true;
   }
 
   closeSubscription(id) {
@@ -305,4 +365,4 @@ export class RelayClient {
 }
 
 export function createRelayClient(options) { return new RelayClient(options); }
-export { CHAT_KINDS };
+export { CHANNEL_ACCESS_DENIED_REASONS, CHAT_KINDS, MEMBERSHIP_NOTICE_KINDS };

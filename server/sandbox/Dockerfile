@@ -19,7 +19,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     ripgrep \
   && rm -rf /var/lib/apt/lists/*
 
-# Install Claude Code CLI + ACP adapter globally.
+# Install Claude Code CLI (the native runner drives it over stream-json) and the
+# claude-agent-acp ACP adapter, kept only so a sandboxed Claude agent can roll back
+# to the legacy acp harness until the next release.
 RUN npm install -g --no-audit --no-fund \
     @anthropic-ai/claude-code \
     @agentclientprotocol/claude-agent-acp \

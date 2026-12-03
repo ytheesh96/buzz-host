@@ -306,6 +306,12 @@ export class RecoveryCoordinator {
       await this.recordFailover(scope, primary, backup, plan.hold);
       await this.say(scope, `failover:${plan.hold.holdKey}:${plan.hold.resetsAtMs}`, `${runtimeTitle(primary.target)} is at its usage limit${this.resetPhrase(plan.hold)}, so this chat continues on ${runtimeTitle(backup.target)} and moves back once it resets.`);
     }
+    if (plan.mode === "switchback") {
+      // Said before the turn, so it lands ahead of the answer. Keyed by the hold's boundary
+      // attempts: a turn that errors and retries doesn't repeat it, a re-rejected one does.
+      const attempts = this.anyHold(primary)?.boundaryAttempts ?? 0;
+      await this.say(scope, `switchback:${primary.target}:${failover.startedAtMs}:${attempts}`, `${runtimeTitle(primary.target)}'s usage limit has reset; this chat is back on ${runtimeTitle(primary.target)}.`);
+    }
     const switching = plan.mode === "failover" || plan.mode === "switchback";
     const note = switching ? await this.note(plan.mode === "switchback" ? "switchback" : "failover", scope, plan.mode === "switchback" ? backup : primary, plan.target, batch) : "";
     const result = await run({ target: plan.target, ...(switching ? { runtimeSwitch: true, historyNote: note } : {}) });
@@ -320,10 +326,7 @@ export class RecoveryCoordinator {
     if (!limit) {
       if (result.stopReason !== "error") {
         await this.releaseFor(executed);
-        if (plan.mode === "switchback") {
-          await this.mutate((state) => { delete state.failovers[key]; return state; });
-          await this.say(scope, `switchback:${primary.target}:${this.clock()}`, `${runtimeTitle(primary.target)}'s usage limit has reset; this chat is back on ${runtimeTitle(primary.target)}.`);
-        }
+        if (plan.mode === "switchback") await this.mutate((state) => { delete state.failovers[key]; return state; });
       }
       if (kind === "resume") await this.mutate((state) => { delete state.pendingResumes[key]; return state; });
       return result;
@@ -336,6 +339,9 @@ export class RecoveryCoordinator {
       if (firstFailover) {
         await this.recordFailover(scope, primary, backup, hold);
         await this.say(scope, `failover:${hold.holdKey}:${hold.resetsAtMs}`, `${runtimeTitle(primary.target)} hit its usage limit${this.resetPhrase(hold)}; continuing on ${runtimeTitle(backup.target)} until it resets.`);
+      } else if (plan.mode === "switchback") {
+        // The "back on" notice went out before the turn: correct it.
+        await this.say(scope, `switchback-refused:${hold.holdKey}:${hold.boundaryAttempts}`, `${runtimeTitle(primary.target)} is still at its usage limit; this chat stays on ${runtimeTitle(backup.target)} for now.`);
       }
       const replay = !result.hadTool && !result.fallbackPosted;
       const note = await this.note("failover", scope, primary, backup, batch);

@@ -11,6 +11,8 @@ import { PassThrough } from "node:stream";
 
 import { createClaudeDriver, claudeSessionExists } from "./driver.mjs";
 import { ClaudeSession } from "./session.mjs";
+import { probeClaudeCatalog } from "./probe.mjs";
+import { toModelList, toModels } from "../../../catalog.mjs";
 import { SessionPool } from "../../session/pool.mjs";
 import { cliFeatures, launchArgs, launchEnv, mcpConfigFor } from "./spawn.mjs";
 import { LineFramer, catalogModels, detectLimit, isAuthFailure, isLimitRefusal, normalizeEffort, toolTitle, turnEventsOf, usageOfResult } from "./protocol.mjs";
@@ -711,4 +713,24 @@ test("protocol: event mapping skips sub-agent traffic and replays; tool titles; 
   assert.equal(usageOfResult({}), null);
   assert.equal(usageOfResult({ usage: {} }), null, "a result without tokens is not a zero-usage row");
   assert.deepEqual(usageOfResult({ usage: { input_tokens: 2, output_tokens: 4, cache_read_input_tokens: 9446, cache_creation_input_tokens: 11638 } }), { inputTokens: 21086, outputTokens: 4, totalTokens: 21090, cacheReadTokens: 9446, cacheWriteTokens: 11638 });
+});
+
+test("catalog probe: stream-json initialize lists the models and their efforts, never prompts, and exits", async (t) => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "claude-probe-"));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const logFile = path.join(dir, "fake.jsonl");
+  const probed = await probeClaudeCatalog({ command: FAKE, env: { ...process.env, CLAUDECODE: "1", FAKE_CLAUDE_LOG: logFile }, cwd: dir });
+  assert.deepEqual(probed.model.options.map((o) => o.value), ["default", "sonnet", "haiku"]);
+  assert.equal(probed.model.options[0].name, "Default (Opus 5.5)", "the default alias names what it resolves to");
+  assert.deepEqual(probed.efforts.haiku.options.map((o) => o.value), ["low", "medium", "high"]);
+  assert.ok(!probed.efforts.sonnet.options.some((o) => o.value === "max"), "max runs as xhigh");
+  // Buzz's picker and the `models` RPC take it as an ACP probe.
+  assert.deepEqual(toModels(probed, "sonnet").models.map((m) => m.id), ["sonnet", "haiku"]);
+  assert.deepEqual(toModelList(probed).models.map((m) => m.id), ["default", "sonnet", "haiku"]);
+  const log = (await fs.readFile(logFile, "utf8")).trim().split("\n").map((line) => JSON.parse(line));
+  const launch = log.find((entry) => entry.argv && entry.argv.includes("--input-format"));
+  assert.ok(launch.argv.includes("--print"));
+  assert.equal(launch.env.CLAUDECODE, undefined, "a parent Claude session's markers are dropped");
+  assert.ok(log.some((entry) => entry.in?.request?.subtype === "initialize"), "initialize is sent");
+  assert.ok(!log.some((entry) => entry.in?.type === "user"), "no prompt is sent");
 });

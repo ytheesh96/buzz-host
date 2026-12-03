@@ -40,7 +40,7 @@ async function onPath(fs, name, env) {
   return null;
 }
 
-/** The ACP adapter each runtime needs, and where its sign-in lives (null when it can't be checked here). */
+/** What each runtime runs (the native runner's binary; Codex: its ACP adapter), and where its sign-in lives (null when it can't be checked here). */
 function runtimeSpecs(host) {
   const lib = host.paths.lib;
   const h = host.home;
@@ -48,8 +48,15 @@ function runtimeSpecs(host) {
   return [
     {
       id: "claude",
-      adapter: path.join(lib, "npm/node_modules/.bin/claude-agent-acp"),
-      installHint: "run `buzz-host up` (it installs the Claude/Codex adapters)",
+      // The native runner starts the `claude` CLI itself (stream-json), on the agent's PATH.
+      adapter: [
+        path.join(h, ".local/bin/claude"),
+        path.join(h, ".local/share/mise/shims/claude"),
+        "/usr/local/bin/claude",
+        "/usr/bin/claude",
+        "/opt/homebrew/bin/claude",
+      ],
+      installHint: "install Claude Code (the `claude` CLI) for this user",
       signedIn: mac ? null : [path.join(h, ".claude/.credentials.json")],
       envKeys: ["ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN"],
       loginHint: "run `claude` once and sign in",
@@ -57,7 +64,7 @@ function runtimeSpecs(host) {
     {
       id: "codex",
       adapter: path.join(lib, "npm/node_modules/.bin/codex-acp"),
-      installHint: "run `buzz-host up` (it installs the Claude/Codex adapters)",
+      installHint: "run `buzz-host up` (it installs the Codex adapter)",
       signedIn: [path.join(h, ".codex/auth.json")],
       envKeys: ["OPENAI_API_KEY"],
       loginHint: "run `codex login`",
@@ -166,15 +173,24 @@ export async function runChecks(host) {
     else add("iroh", state === "active" ? "warn" : "info", "the iroh endpoint is not up yet", "give it a few seconds after start; see `buzz-host logs`");
   }
 
-  // --- binaries agents need
-  const missingBins = [];
-  for (const name of ["buzz-acp", "buzz", "acp-proxy"]) {
-    if (!(await exists(fs, path.join(paths.bin, name)))) missingBins.push(name);
+  // --- binaries agents need. Every agent needs `buzz`; only agents on the
+  // legacy acp harness (Codex, or a rolled-back agent) need buzz-acp,
+  // acp-proxy and python3.
+  const legacyAgents = (await host.agents().catch(() => [])).filter((a) => a.harness === "acp");
+  const legacyLevel = legacyAgents.length ? "fail" : "info";
+  const legacyWhy = legacyAgents.length
+    ? `needed by ${legacyAgents.map((a) => a.name).join(", ")} (acp harness)`
+    : "only needed for Codex agents (acp harness)";
+  if (!(await exists(fs, path.join(paths.bin, "buzz")))) add("binaries", "fail", `missing from ${paths.bin}: buzz`, "run `buzz-host up` (bundle) or `./deploy.sh` (checkout)");
+  else add("binaries", "ok", "buzz is installed");
+  const missingLegacy = [];
+  for (const name of ["buzz-acp", "acp-proxy"]) {
+    if (!(await exists(fs, path.join(paths.bin, name)))) missingLegacy.push(name);
   }
-  if (missingBins.length) add("binaries", "fail", `missing from ${paths.bin}: ${missingBins.join(", ")}`, "run `buzz-host up` (bundle) or `./deploy.sh` (checkout)");
-  else add("binaries", "ok", "buzz-acp, buzz and acp-proxy are installed");
+  if (missingLegacy.length) add("legacy-harness", legacyLevel, `missing from ${paths.bin}: ${missingLegacy.join(", ")}; ${legacyWhy}`, "run `buzz-host up` (bundle) or `./deploy.sh` + `./build-acp.sh` (checkout)");
+  else add("legacy-harness", "ok", `buzz-acp and acp-proxy are installed (${legacyWhy})`);
   const python = await onPath(fs, "python3", env);
-  add("python", python ? "ok" : "fail", python ? `python3 is ${python}` : "python3 is not on PATH (acp-proxy needs it)", python ? undefined : "install python3");
+  add("python", python ? "ok" : legacyLevel, python ? `python3 is ${python}` : `python3 is not on PATH (acp-proxy needs it; ${legacyWhy})`, python ? undefined : "install python3");
 
   // --- runtimes: on PATH/installed, and signed in
   let anyRuntime = false;
