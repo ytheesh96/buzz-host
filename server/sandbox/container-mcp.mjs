@@ -5,10 +5,12 @@
 // which pins the agent's pubkey server-side and allows only Memory tools (+ Attention
 // tools if enabled). With BUZZ_SANDBOX_COMPUTER=1 it also lists and forwards
 // the computer tools of the agent's own desktop, which runs in a separate
-// sidecar container (never on the host's displays). With
-// BUZZ_SANDBOX_ORCHESTRATE=1 (the owner turned Orchestrator on) it lists the
-// orch_* tools the bridge returns, except in a delegated worker chat
-// (BUZZHOST_NO_ORCHESTRATE=1, MAX_DEPTH = 1); the bridge re-checks the setting.
+// sidecar container (never on the host's displays). It also lists the orch_*
+// tools the bridge returns (none unless the owner turned Orchestrator on),
+// except in a delegated worker chat (BUZZHOST_NO_ORCHESTRATE=1, MAX_DEPTH = 1).
+// It asks the bridge rather than reading a container env flag, because some
+// runtimes don't pass their env on to MCP servers; the bridge re-checks the
+// setting on every call.
 
 import fs from "node:fs/promises";
 import { createConnection } from "node:net";
@@ -21,8 +23,7 @@ const SOCKET = process.env.BUZZ_HOST_MCP_SOCK || "/run/buzz-sandbox/mcp.sock";
 const withAttention = process.env.BUZZ_SANDBOX_ATTENTION === "1";
 const TOOLS = [...MEMORY_TOOLS, ...(withAttention ? ATTENTION_TOOLS : [])];
 const withComputer = process.env.BUZZ_SANDBOX_COMPUTER === "1";
-const withOrchestrate =
-  process.env.BUZZ_SANDBOX_ORCHESTRATE === "1" && process.env.BUZZHOST_NO_ORCHESTRATE !== "1";
+const withOrchestrate = process.env.BUZZHOST_NO_ORCHESTRATE !== "1";
 const CALL_TIMEOUT_MS = 60_000;
 // Same budget rules as buzz-mcp.mjs: orch_wait may wait as long as it asked.
 const ORCH_WAIT_DEFAULT_MS = 120_000;
