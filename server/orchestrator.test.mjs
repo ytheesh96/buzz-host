@@ -730,3 +730,96 @@ test("review regressions: concurrent delegate respects maxLive, expired chat-set
     await h.cleanup();
   }
 });
+
+test("sandboxed orchestrator: only its owner's sandboxed agents, sandbox runtimes within the token, /workspace, no remote hosts", async () => {
+  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "buzz-orch-sandbox-"));
+  const dataDir = path.join(tmp, "agents");
+  const runDir = path.join(tmp, "run");
+  const GUEST = "3".repeat(64);
+  const COWBOY = "4".repeat(64); // guest's sandboxed orchestrator
+  const HORSE = "5".repeat(64); // guest's other sandboxed agent
+  const BARN = "6".repeat(64); // guest-owned agent on the host runner
+  const UNOWNED = "7".repeat(64); // sandboxed, no owner
+  const agents = {
+    [COWBOY]: { name: "Cowboy", owner: GUEST, runner: "docker", runtime: "antigravity", orchestrate: true, createdByTokenId: "tok_0123456789ab" },
+    [HORSE]: { name: "Horse", owner: GUEST, runner: "docker", runtime: "claude", createdByTokenId: "tok_0123456789ab" },
+    [BARN]: { name: "Barn", owner: GUEST, runner: "host", runtime: "claude" },
+    [UNOWNED]: { name: "Stray", runner: "docker", runtime: "claude" },
+    [CONDUCTOR]: { name: "Conductor", owner: OWNER, runner: "host", runtime: "claude" },
+    [GIRAFFE]: { name: "Giraffe", owner: OWNER, runner: "docker", runtime: "claude" },
+  };
+  for (const [pk, m] of Object.entries(agents)) {
+    await fs.mkdir(path.join(dataDir, pk), { recursive: true });
+    await fs.writeFile(path.join(dataDir, pk, "meta.json"), JSON.stringify({ pubkey: pk, concurrency: 2, activated: true, ...m }));
+  }
+  // A sandboxed runner keeps its turn authors and chat settings under the sandbox run dir.
+  const sandboxState = (pk) => path.join(runDir, "sandbox", pk.slice(0, 16), "agent");
+  await fs.mkdir(sandboxState(COWBOY), { recursive: true });
+  await fs.writeFile(
+    path.join(sandboxState(COWBOY), "turn-authors.json"),
+    JSON.stringify({ [CHAT]: { author: GUEST, eventId: ORIGIN, at: Math.floor(Date.now() / 1000) } }),
+  );
+  let tokenRuntimes = ["claude", "antigravity"];
+  const relay = makeFakeRelay();
+  const links = {
+    list: async () => ({ links: [{ id: "lnk_1", name: "m1" }] }),
+    resolveHost: async () => ({ id: "lnk_1", name: "m1", status: "active" }),
+  };
+  const orch = createOrchestrator({
+    dataDir,
+    stateDir: path.join(tmp, "orchestrator"),
+    runDir,
+    relay,
+    links,
+    cancelWorker: async () => ({ cancelled: true }),
+    sandboxRuntimes: async (m) => (m.createdByTokenId ? tokenRuntimes : null),
+    limits: { checkShimAccess: false },
+  });
+  const call = async (name, args = {}, pubkey = COWBOY) => JSON.parse(await orch.call(pubkey, name, args));
+  try {
+    const caps = await call("orch_capabilities");
+    assert.deepEqual(caps.agents.map((a) => a.name).sort(), ["Cowboy", "Horse"], "no host, unowned or other-owner agents");
+    assert.deepEqual(caps.hosts, [], "no paired remote hosts");
+
+    for (const agent of [BARN, UNOWNED, GIRAFFE, CONDUCTOR]) {
+      await assert.rejects(
+        () => call("orch_delegate", { runtime: "claude", agent, prompt: "hi", chat: CHAT }),
+        /not found, is not activated, or belongs to a different owner/,
+        agents[agent].name,
+      );
+    }
+    await assert.rejects(
+      () => call("orch_delegate", { runtime: "claude", host: "m1", prompt: "hi", chat: CHAT }),
+      /only delegate to its owner's sandboxed agents on this machine/,
+    );
+    // Codex has no sandbox adapter; hermes is outside this token's runtimes.
+    await assert.rejects(() => call("orch_delegate", { runtime: "codex", agent: "Horse", prompt: "hi", chat: CHAT }), /not available to Horse/);
+    await assert.rejects(() => call("orch_delegate", { runtime: "hermes", agent: "Horse", prompt: "hi", chat: CHAT }), /not available to Horse/);
+    tokenRuntimes = [];
+    await assert.rejects(() => call("orch_delegate", { runtime: "claude", agent: "Horse", prompt: "hi", chat: CHAT }), /Use one of: none/);
+    tokenRuntimes = ["claude", "antigravity"];
+
+    // A host path (or none) still lands the worker in its own /workspace.
+    const t1 = await call("orch_delegate", { runtime: "claude", agent: "Horse", prompt: "Check it", chat: CHAT, workspace: "/etc", cwd: "/workspace" });
+    assert.equal(t1.workerPubkey, HORSE);
+    const cs = JSON.parse(await fs.readFile(path.join(sandboxState(HORSE), "chat-settings.json"), "utf8"));
+    assert.deepEqual(cs[t1.workerChannelId].workspace, ["/workspace"]);
+    assert.equal(cs[t1.workerChannelId].noOrchestrate, true);
+    await assert.rejects(fs.access(path.join(dataDir, HORSE, "chat-settings.json")));
+
+    // The worker's turn notice (via its sandbox bridge, pinned to HORSE) finishes the task.
+    const waitP = call("orch_wait", { taskId: t1.taskId, timeoutMs: 5000 });
+    relay.deliver(t1.workerChannelId, HORSE, "Done.");
+    await call("_acp_turn_done", { channel: t1.workerChannelId, stopReason: "end_turn" }, HORSE);
+    const res = await waitP;
+    assert.equal(res.task.status, "completed");
+    assert.equal(res.task.result.text, "Done.");
+
+    // MAX_DEPTH = 1 reads the sandboxed agent's own chat settings.
+    await fs.writeFile(path.join(sandboxState(COWBOY), "chat-settings.json"), JSON.stringify({ [CHANNEL]: { noOrchestrate: true } }));
+    await assert.rejects(() => call("orch_delegate", { runtime: "claude", prompt: "hi", chat: CHAT }), /MAX_DEPTH = 1/);
+  } finally {
+    await orch.close();
+    await fs.rm(tmp, { recursive: true, force: true });
+  }
+});

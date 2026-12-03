@@ -300,6 +300,8 @@ export async function writeSandboxEnv({
     BUZZ_SANDBOX_ATTENTION: withAttention ? "1" : "0",
     // Computer tools for the agent's own sidecar desktop (desktop-sidecar.mjs).
     BUZZ_SANDBOX_COMPUTER: meta.desktop === true ? "1" : "0",
+    // orch_* tools (container-mcp.mjs lists them from the bridge).
+    BUZZ_SANDBOX_ORCHESTRATE: meta.orchestrate === true ? "1" : "0",
     BUZZ_HOST_ADAPTERS_JSON: adaptersJson,
     BUZZ_RELAY_URL: meta.community,
     BUZZ_PRIVATE_KEY: key,

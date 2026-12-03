@@ -27,7 +27,6 @@ import {
   createOrchestrator,
   orchestratorCalls,
   taskSubtitle,
-  unavailableReason,
 } from "../plugins/orchestrator/src/orchestrator.js";
 import * as viewportSrc from "../plugins/viewport/src/index.js";
 import * as viewportBuilt from "../plugins/viewport/plugin.js";
@@ -423,9 +422,6 @@ test("Orchestrator calls route by the worker's pubkey to its own machine (omarch
     owner.close();
   }
 
-  assert.equal(unavailableReason({ serverInfo: { role: "guest" }, settings: { runner: "host" } }), "Orchestrator is available only to this machine's admin.");
-  assert.match(unavailableReason({ serverInfo: { role: "admin" }, settings: { runner: "docker" }, name: "Po" }), /Po runs in a sandbox/);
-  assert.equal(unavailableReason({ serverInfo: { role: "admin" }, settings: { runner: "host" } }), "");
   assert.equal(taskSubtitle({ status: "failed", runtime: "codex", model: "", error: "boom" }), "failed · codex · boom");
 });
 
@@ -557,7 +553,7 @@ async function renderer(t) {
   };
 }
 
-test("rendered: Orchestrator tab shows the per-agent switch (off by default), live task cancel, and the sandbox gate", { skip: !hasReact && "no buzz-app react/jsdom" }, async (t) => {
+test("rendered: Orchestrator tab shows the per-agent switch (off by default), live task cancel, also for a guest's sandboxed agent", { skip: !hasReact && "no buzz-app react/jsdom" }, async (t) => {
   const r = await renderer(t);
   const uiKit = ui(r.React);
   const pubkey = HEX("2");
@@ -586,9 +582,14 @@ test("rendered: Orchestrator tab shows the per-agent switch (off by default), li
     ],
   );
 
-  const sandboxed = stubClient({ hello: { role: "admin" }, "settings.get": { runner: "docker" } });
-  const gated = createOrchestrator({ React: r.React, client: sandboxed, uiKit, agentUi: () => undefined });
-  await r.render(r.React.createElement(gated.OrchestratorTab, { agent: { pubkey, name: "Box" } }));
-  assert.match(r.text(), /Orchestrator runs only for agents on the host runner; Box runs in a sandbox\./);
-  assert.equal(sandboxed.calls.some((c) => c.method.startsWith("orchestrator.")), false);
+  // A guest's sandboxed agent gets the same switch (buzz-host scopes its workers).
+  const guest = stubClient({
+    hello: { role: "guest" },
+    "settings.get": { runner: "docker" },
+    "orchestrator.tasks": () => ({ enabled: false, tasks: [] }),
+  });
+  const open = createOrchestrator({ React: r.React, client: guest, uiKit, agentUi: () => undefined });
+  await r.render(r.React.createElement(open.OrchestratorTab, { agent: { pubkey, name: "Cowboy" } }));
+  assert.equal(r.container.querySelector('[role="switch"]').getAttribute("aria-checked"), "false");
+  assert.doesNotMatch(r.text(), /only to this machine's admin|runs in a sandbox/);
 });
