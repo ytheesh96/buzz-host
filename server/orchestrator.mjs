@@ -22,11 +22,8 @@ import { signEvent } from "./attention-relay.mjs";
 import { proxyControl } from "./control.mjs";
 import { buildDelegateAuthEvent } from "./delegate-executor.mjs";
 import { isSandboxed } from "./sandbox/index.mjs";
-import {
-  pruneExpiredChatSettingsInPlace,
-  readChatSettings,
-  updateChatSettings,
-} from "./runner/session/chat-settings.mjs";
+import { readJsonObjectSafe } from "./file-lock.mjs";
+import { pruneExpiredChatSettingsInPlace, updateChatSettings } from "./runner/session/chat-settings.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 
@@ -42,6 +39,9 @@ export const SANDBOX_RUNTIMES = ["claude", "hermes", "antigravity"];
 // A sandboxed worker's workspace is its own /workspace mount, whatever path the
 // orchestrator names (host paths don't exist in the container).
 const SANDBOX_WORKSPACE = "/workspace";
+// A sandboxed agent writes its own turn-authors.json, so its "owner-initiated"
+// claim must name a real owner message in that channel, this recent.
+const SANDBOX_ORIGIN_MAX_AGE_SECS = 12 * 3600;
 export const MAX_LIVE = 4;
 export const MAX_QUEUE = 16;
 export const MAX_STEERS = 16;
@@ -1053,6 +1053,31 @@ export function createOrchestrator({
     };
   }
 
+  /** The sandboxed agent's claimed origin must be a recent owner message in that channel (checked on the relay). */
+  async function requireOwnerOrigin(pubkey, owner, channelId, originEventId) {
+    const refuse = () => {
+      throw new Error("Orchestration is only allowed in owner-initiated chats (no matching owner message on the relay).");
+    };
+    if (!originEventId || !UUID_RE.test(channelId)) refuse();
+    const since = Math.floor(Date.now() / 1000) - SANDBOX_ORIGIN_MAX_AGE_SECS;
+    const events = await relay.getMessages({ pubkey, channelId, authorPubkey: owner, since }).catch(() => []);
+    const hit = (events ?? []).find(
+      (ev) => ev?.id === originEventId && String(ev.pubkey ?? "").toLowerCase() === owner && (ev.created_at || 0) >= since,
+    );
+    if (!hit) refuse();
+  }
+
+  /** Throws unless a sandboxed worker may run `runtime` (Docker adapters, within its guest token). */
+  async function checkWorkerRuntime(worker, runtime) {
+    if (!worker.sandboxed) return;
+    const allowed = await allowedSandboxRuntimes(worker.meta);
+    if (!allowed.includes(runtime)) {
+      throw new Error(
+        `Runtime ${runtime} is not available to ${worker.name} (sandboxed). Use one of: ${allowed.join(", ") || "none"}.`,
+      );
+    }
+  }
+
   async function requireOwnerChat(pubkey, chat) {
     const meta = await requireOptIn(pubkey);
     const owner = String(meta.owner ?? "").toLowerCase();
@@ -1065,16 +1090,17 @@ export function createOrchestrator({
     if (soloByChannel.has(channelId) || soloByChannel.has(key)) {
       throw new Error("Workers inside a delegated Solo chat cannot delegate further (MAX_DEPTH = 1).");
     }
-    const chatSettings = await readChatSettings(chatSettingsFile(pubkey, meta));
+    const chatSettings = await readJsonObjectSafe(chatSettingsFile(pubkey, meta), {});
     if (chatSettings?.[channelId]?.noOrchestrate === true || chatSettings?.[key]?.noOrchestrate === true) {
       throw new Error("Workers inside a delegated Solo chat cannot delegate further (MAX_DEPTH = 1).");
     }
-    const authors = await readJson(turnAuthorsFile(pubkey, meta), {});
-    const entry = authors && typeof authors === "object" ? authors[key] : null;
+    const authors = await readJsonObjectSafe(turnAuthorsFile(pubkey, meta), {});
+    const entry = authors[key];
     if (!entry || typeof entry !== "object" || String(entry.author ?? "").toLowerCase() !== owner) {
       throw new Error("Orchestration is only allowed in owner-initiated chats.");
     }
     const originEventId = HEX64.test(String(entry.eventId ?? "")) ? String(entry.eventId).toLowerCase() : "";
+    if (isSandboxed(meta)) await requireOwnerOrigin(pubkey, owner, channelId, originEventId);
     return { meta, owner, originEventId };
   }
 
@@ -1171,6 +1197,9 @@ export function createOrchestrator({
           continue;
         }
         try {
+          // Re-checked at start: the token may have narrowed while the task was queued.
+          await checkWorkerRuntime(worker, task.runtime);
+          if (worker.sandboxed) task.workspace = SANDBOX_WORKSPACE;
           await startSoloWorker(pubkey, orchMeta, worker, state, task);
         } catch (err) {
           await finishTask(pubkey, state, task, {
@@ -2342,6 +2371,16 @@ export function createOrchestrator({
     const active = activeTasks.filter((t) => LIVE_STATUSES.has(t.status)).length;
     const queued = activeTasks.filter((t) => t.status === "queued").length;
 
+    // A sandboxed orchestrator's workers run only Docker runtimes within its guest token.
+    if (isSandboxed(orchMeta)) {
+      const allowed = await allowedSandboxRuntimes(orchMeta);
+      for (let i = 0; i < runtimes.length; i++) {
+        if (!allowed.includes(runtimes[i].id)) {
+          runtimes[i] = { ...runtimes[i], available: false, reason: "not available to sandboxed agents", models: null, current: "" };
+        }
+      }
+    }
+
     let hosts = [];
     if (links && !isSandboxed(orchMeta)) {
       const { links: savedLinks } = await links.list();
@@ -2617,14 +2656,7 @@ export function createOrchestrator({
 
     const { worker, error: workerError } = await resolveTargetAgent(pubkey, orchMeta, args.agent);
     if (!worker) throw new Error(workerError);
-    if (worker.sandboxed) {
-      const allowed = await allowedSandboxRuntimes(worker.meta);
-      if (!allowed.includes(runtime)) {
-        throw new Error(
-          `Runtime ${runtime} is not available to ${worker.name} (sandboxed). Use one of: ${allowed.join(", ") || "none"}.`,
-        );
-      }
-    }
+    await checkWorkerRuntime(worker, runtime);
 
     const fail = await activeAuthFailure(runtime);
     if (fail) {
@@ -2928,6 +2960,8 @@ export function createOrchestrator({
       notifyWaiters(taskId, { closed: true });
     }
     await relay.close?.().catch(() => {});
+    // Let an in-flight queue pump finish (it sees `closed` and stops) before the last saves.
+    await Promise.all([...pumpChains.values()].map((p) => p.catch(() => {})));
     await Promise.all([...saveChains.values()].map((p) => p.catch(() => {})));
   }
 

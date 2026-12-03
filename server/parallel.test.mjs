@@ -362,3 +362,28 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
     await fs.rm(tmp, { recursive: true, force: true });
   }
 });
+
+test("updateJsonLocked never reads through a planted symlink or FIFO (sandbox-writable folders)", async () => {
+  const { execFileSync } = await import("node:child_process");
+  const dir = await fs.mkdtemp(path.join("/tmp", "buzz-lock-nofollow-"));
+  try {
+    const secret = path.join(dir, "secret.json");
+    await fs.writeFile(secret, JSON.stringify({ token: "s3cret" }));
+    const file = path.join(dir, "chat-settings.json");
+    await fs.symlink(secret, file);
+    await updateJsonLocked(file, (data) => ({ ...data, chat: { runtime: "claude" } }));
+    assert.equal((await fs.lstat(file)).isSymbolicLink(), false, "the link is replaced, not followed");
+    assert.deepEqual(JSON.parse(await fs.readFile(file, "utf8")), { chat: { runtime: "claude" } });
+    assert.deepEqual(JSON.parse(await fs.readFile(secret, "utf8")), { token: "s3cret" });
+
+    // A FIFO in place of the file (or of its lock) must not block the host.
+    const fifoFile = path.join(dir, "turn-authors.json");
+    execFileSync("mkfifo", [fifoFile]);
+    execFileSync("mkfifo", [`${fifoFile}.lock`]);
+    const next = await updateJsonLocked(fifoFile, (data) => ({ ...data, ok: true }), { timeoutMs: 2000, staleMs: 60_000 });
+    assert.deepEqual(next, { ok: true });
+    assert.equal((await fs.lstat(fifoFile)).isFile(), true);
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});
