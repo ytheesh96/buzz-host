@@ -5,8 +5,10 @@
 // which pins the agent's pubkey server-side and allows only Memory tools (+ Attention
 // tools if enabled). With BUZZ_SANDBOX_COMPUTER=1 it also lists and forwards
 // the computer tools of the agent's own desktop, which runs in a separate
-// sidecar container (never on the host's displays). Never exposes orchestrator
-// tools.
+// sidecar container (never on the host's displays). With
+// BUZZ_SANDBOX_ORCHESTRATE=1 (the owner turned Orchestrator on) it lists the
+// orch_* tools the bridge returns, except in a delegated worker chat
+// (BUZZHOST_NO_ORCHESTRATE=1, MAX_DEPTH = 1); the bridge re-checks the setting.
 
 import fs from "node:fs/promises";
 import { createConnection } from "node:net";
@@ -19,7 +21,21 @@ const SOCKET = process.env.BUZZ_HOST_MCP_SOCK || "/run/buzz-sandbox/mcp.sock";
 const withAttention = process.env.BUZZ_SANDBOX_ATTENTION === "1";
 const TOOLS = [...MEMORY_TOOLS, ...(withAttention ? ATTENTION_TOOLS : [])];
 const withComputer = process.env.BUZZ_SANDBOX_COMPUTER === "1";
+const withOrchestrate =
+  process.env.BUZZ_SANDBOX_ORCHESTRATE === "1" && process.env.BUZZHOST_NO_ORCHESTRATE !== "1";
 const CALL_TIMEOUT_MS = 60_000;
+// Same budget rules as buzz-mcp.mjs: orch_wait may wait as long as it asked.
+const ORCH_WAIT_DEFAULT_MS = 120_000;
+const ORCH_WAIT_MAX_MS = 600_000;
+function callTimeoutFor(name, args) {
+  if (name !== "orch_wait") return CALL_TIMEOUT_MS;
+  const parsed = Number(args?.timeoutMs);
+  const requested = Number.isFinite(parsed) ? parsed : ORCH_WAIT_DEFAULT_MS;
+  return Math.min(Math.max(requested, 1_000), ORCH_WAIT_MAX_MS) + 15_000;
+}
+const ORCHESTRATE_GUIDE =
+  "Orchestration: you can delegate tasks to real Solo-chat workers, on yourself or on your owner's other sandboxed agents on this machine, with orch_capabilities, orch_delegate, orch_wait, orch_status, orch_list, orch_steer, and orch_cancel. orch_capabilities lists the agents and runtimes you can use. Workers see no history from this chat, so write each orch_delegate prompt as a self-contained brief and put background (decisions, constraints, findings so far) in its optional context field. Each worker works in its own /workspace. Each delegated task opens a real Solo chat that links back to the owner's message here, with a buzz://message link — include that link verbatim in your chat updates so the owner can open and inspect the worker chat directly. Don't post in or @mention a worker in its Solo chat yourself: it is already started, and the orchestrator returns its reply to you. Use orch_steer for follow-ups.";
+let orchTools = null; // [{name, description, inputSchema}] once listed
 // The desktop starts on first use (up to a minute), and a computer call may
 // itself take up to two minutes (desktop/computer.mjs).
 const COMPUTER_TIMEOUT_MS = 200_000;
@@ -36,11 +52,23 @@ async function prepareArgs(name, args) {
     const { path: _, ...rest } = args;
     return { ...rest, text: await fs.readFile(full, "utf8") };
   }
+  if (name.startsWith("orch_")) {
+    // The chat key lets buzz-host check the chat is owner-initiated and scope
+    // tasks to it. Workers always run in their own /workspace.
+    const { cwd: _cwd, workspace: _ws, ...rest } = args;
+    return name === "orch_list" ? rest : { ...rest, chat: process.env.BUZZHOST_CHAT || "" };
+  }
   return args;
 }
 
 function call(name, args) {
-  return bridgeRequest({ name, args }).then((reply) => reply.result);
+  return bridgeRequest({ name, args }, callTimeoutFor(name, args)).then((reply) => reply.result);
+}
+
+async function orchestratorTools() {
+  if (!withOrchestrate) return [];
+  orchTools ??= await bridgeRequest({ op: "orch.tools" }).then((reply) => reply.result?.tools ?? []);
+  return orchTools;
 }
 
 async function computerTools() {
@@ -112,6 +140,7 @@ async function handle(request) {
               ]
             : []),
           ...(desk?.instructions ? [desk.instructions] : []),
+          ...((await orchestratorTools().catch(() => [])).length ? [ORCHESTRATE_GUIDE] : []),
         ].join("\n"),
       };
     }
@@ -120,13 +149,16 @@ async function handle(request) {
     case "tools/list": {
       const own = TOOLS.map(({ name, description, inputSchema }) => ({ name, description, inputSchema }));
       const ownNames = new Set(own.map((t) => t.name));
+      const orch = (await orchestratorTools().catch(() => [])).filter((t) => !ownNames.has(t.name));
+      for (const t of orch) ownNames.add(t.name);
       const desk = await computerTools().catch(() => null);
-      return { tools: [...own, ...(desk?.tools ?? []).filter((t) => !ownNames.has(t.name))] };
+      return { tools: [...own, ...orch, ...(desk?.tools ?? []).filter((t) => !ownNames.has(t.name))] };
     }
     case "tools/call": {
       const name = params?.name;
       try {
-        if (!TOOLS.some((t) => t.name === name)) {
+        const isOrch = (await orchestratorTools().catch(() => [])).some((t) => t.name === name);
+        if (!isOrch && !TOOLS.some((t) => t.name === name)) {
           const desk = await computerTools().catch(() => null);
           if (!desk?.tools?.some((t) => t.name === name)) throw new Error(`No tool ${name}`);
           const reply = await bridgeRequest(

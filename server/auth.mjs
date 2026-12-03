@@ -67,10 +67,10 @@ export const DESKTOP_METHODS = new Set([
   "desktop.lease",
 ]);
 
+// orchestrator.* is not here: a guest may turn Orchestrator on for agents it
+// owns (buzz-host.mjs checks ownership; orchestrator.mjs keeps a sandboxed
+// orchestrator to its owner's other sandboxed agents).
 export const ADMIN_ONLY_METHODS = new Set([
-  "orchestrator.set",
-  "orchestrator.tasks",
-  "orchestrator.cancel",
   "harness.set",
   "hermes.profiles",
   "tokens.create",

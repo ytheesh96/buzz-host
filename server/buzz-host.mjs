@@ -27,7 +27,7 @@ import os from "node:os";
 import { createAttention } from "./attention.mjs";
 import { createMcpServer } from "./mcp-server.mjs";
 import { createMemory } from "./memory.mjs";
-import { createOrchestrator } from "./orchestrator.mjs";
+import { createOrchestrator, ORCHESTRATOR_TOOLS } from "./orchestrator.mjs";
 import { createRelayWatcher } from "./attention-relay.mjs";
 import { createDelegateExecutor } from "./delegate-executor.mjs";
 import {
@@ -1518,15 +1518,14 @@ const methods = {
 
   // Cross-harness worker orchestration (orchestrator.mjs). Off by default;
   // turning it on or off rewrites the agent's MCP wrapper and restarts it.
-  async "orchestrator.set"(config, { pubkey, enabled }) {
-    checkPubkey(pubkey);
-    const m = await meta(pubkey);
+  async "orchestrator.set"(config, { pubkey, enabled }, session) {
+    const m = await ownedMeta(pubkey, session);
     const nextEnabled = enabled === true;
     const next = { ...m, orchestrate: nextEnabled };
     if (nextEnabled) {
       assertSandboxRestrictions(next);
       // Best-effort: prepare Hermes plugin so Hermes Solo-chat workers work.
-      await ensureSessionEnv(m.profile || "").catch(() => {});
+      if (!isSandboxed(next)) await ensureSessionEnv(m.profile || "").catch(() => {});
     }
     await saveMeta(pubkey, next);
     if (m.activated && next.orchestrate !== (m.orchestrate === true)) {
@@ -1535,8 +1534,9 @@ const methods = {
     }
     return { enabled: next.orchestrate };
   },
-  async "orchestrator.tasks"(config, { pubkey, channelId, threadRootId, taskId, since, full }) {
+  async "orchestrator.tasks"(config, { pubkey, channelId, threadRootId, taskId, since, full }, session) {
     checkPubkey(pubkey);
+    await ownedMeta(pubkey, session);
     if (channelId != null) checkPlace(channelId, threadRootId);
     if (taskId != null && (typeof taskId !== "string" || !taskId)) throw new Error("Invalid taskId");
     const parsedSince = since != null ? Number(since) : undefined;
@@ -1556,9 +1556,8 @@ const methods = {
       ...(view?.task !== undefined ? { task: view.task } : {}),
     };
   },
-  async "orchestrator.cancel"(config, { pubkey, taskId }) {
-    checkPubkey(pubkey);
-    await meta(pubkey);
+  async "orchestrator.cancel"(config, { pubkey, taskId }, session) {
+    await ownedMeta(pubkey, session);
     if (typeof taskId !== "string" || !taskId) throw new Error("taskId is required");
     return orchestrator.cancel({ pubkey, taskId });
   },
@@ -1918,6 +1917,14 @@ orchestrator = createOrchestrator({
   links: linkManager,
   catalog: (runtime) => runtimeCatalog(runtime),
   ensureHermes: (profile) => ensureSessionEnv(profile || ""),
+  // A guest's sandboxed agent runs only the runtimes its access token allows
+  // (none once the token is revoked or gone).
+  sandboxRuntimes: async (m) => {
+    if (!m?.createdByTokenId) return null;
+    const token = await tokenStore.getById(m.createdByTokenId).catch(() => null);
+    if (!token || token.revokedAt) return [];
+    return Array.isArray(token.allowedRuntimes) ? token.allowedRuntimes : [];
+  },
 });
 // Route _acp_turn_start / _acp_turn_done to delegateExecutor first for channels
 // owned by a cross-machine delegate task, falling through to local orchestrator.
@@ -1953,8 +1960,16 @@ const runnerManager = createRunnerManager({
   workDir: WORK,
   libDir: LIB,
   homeDir: HOME,
-  callTool: (pubkey, name, args) => attention.callTool(pubkey, name, args),
+  // The bridge's allowlist decides what a sandboxed agent may call; Memory,
+  // orchestrator and turn notices answer here, Attention the rest (no host
+  // Hermes profile tools).
+  callTool: (pubkey, name, args) => {
+    const handler = [memory, turnAndOrchExtra].find((h) => h?.handles?.(name));
+    return handler ? handler.call(pubkey, name, args ?? {}) : attention.callTool(pubkey, name, args);
+  },
   isAttentionEnabled: async (pubkey) => (await attention.load(pubkey)).record.attentionEnabled,
+  isOrchestrateEnabled: async (pubkey) => (await meta(pubkey).catch(() => ({}))).orchestrate === true,
+  orchestratorTools: ORCHESTRATOR_TOOLS,
   // Computer tools for a Docker agent's own sidecar desktop.
   isDesktopEnabled: async (pubkey) => DESKTOP_SUPPORTED && (await meta(pubkey).catch(() => ({}))).desktop === true,
   computerModule: () => import("./desktop/computer.mjs"),

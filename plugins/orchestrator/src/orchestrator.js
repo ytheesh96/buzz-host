@@ -2,7 +2,6 @@
 // as an agent-settings tab on self-hosted agents. Every call carries the
 // agent's pubkey, so the shared client routes it to the machine that hosts
 // that agent (pubkey → machine map), never to a remembered active machine.
-import { useServerInfo } from "../../../plugin/src/ui.js";
 
 export const ORCH_LIVE_STATUSES = new Set(["queued", "starting", "running"]);
 
@@ -19,14 +18,6 @@ export function orchestratorCalls(client, pubkey) {
   const stopAll = (list) =>
     Promise.all((list ?? []).filter((t) => ORCH_LIVE_STATUSES.has(t.status)).map((t) => cancel(t.taskId)));
   return { tasks, set, cancel, stopAll };
-}
-
-/** Why Orchestrator can't run for this agent, or "" when it can. */
-export function unavailableReason({ serverInfo, settings, name = "the agent" }) {
-  if (serverInfo?.role === "guest") return "Orchestrator is available only to this machine's admin.";
-  if (settings && (settings.runner || "host") !== "host")
-    return `Orchestrator runs only for agents on the host runner; ${name} runs in a sandbox.`;
-  return "";
 }
 
 /** One line describing a worker task: status, harness, model, error. */
@@ -186,33 +177,12 @@ export function createOrchestrator({ React, client, uiKit, agentUi }) {
     );
   }
 
+  // Any agent the viewer owns can orchestrate, sandboxed agents included:
+  // buzz-host keeps a sandboxed agent's workers to its owner's other
+  // sandboxed agents on the same machine.
   function OrchestratorTab({ agent }) {
     const ui = agentUi?.();
-    const pubkey = agent.pubkey;
-    const name = agent.name || "the agent";
-    const machineId = client.machineFor?.(pubkey)?.id ?? "";
-    const { info: serverInfo } = useServerInfo(React, client, machineId);
-    const [settings, setSettings] = React.useState();
-    const [error, setError] = React.useState("");
-    React.useEffect(() => {
-      const controller = new AbortController();
-      setError("");
-      client.call("settings.get", { pubkey }, { signal: controller.signal, timeoutMs: 30000 }).then(
-        (s) => !controller.signal.aborted && setSettings(s ?? {}),
-        (e) => !controller.signal.aborted && setError(String(e.message ?? e)),
-      );
-      return () => controller.abort();
-    }, [pubkey]);
-
-    const reason = unavailableReason({ serverInfo, settings, name });
-    const body = error
-      ? h(Note, { tone: "error" }, error)
-      : !settings
-        ? h(Note, null, "Reading from buzz-host…")
-        : reason
-          ? h(Note, null, reason)
-          : h(OrchestratorSettings, { ui, agent });
-    return h("div", { className: "grid gap-4 [container-type:inline-size]" }, body);
+    return h("div", { className: "grid gap-4 [container-type:inline-size]" }, h(OrchestratorSettings, { ui, agent }));
   }
 
   return { OrchestratorSettings, OrchestratorTab };

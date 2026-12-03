@@ -55,6 +55,9 @@ export function wakeOutcome(result = {}) {
 }
 
 function attentionSocketPath(env = process.env) {
+  // In a Docker sandbox this is the agent's own bridge socket (sandbox/mcp-bridge.mjs),
+  // the same one acp-proxy and targets.mjs use.
+  if (env.BUZZ_HOST_MCP_SOCK) return env.BUZZ_HOST_MCP_SOCK;
   const base = env.XDG_RUNTIME_DIR || `/run/user/${process.getuid?.() ?? 0}`;
   return path.join(base, "buzz-host", "attention.sock");
 }

@@ -116,7 +116,9 @@ test("access control enforces per-owner isolation, guest method restrictions, an
   assert.doesNotThrow(() => assertMethodAllowed(admin, "tokens.create"));
   assert.doesNotThrow(() => assertMethodAllowed(guestA, "provision"));
   assert.throws(() => assertMethodAllowed(guestA, "desktop.status"), /not permitted for guest/);
-  assert.throws(() => assertMethodAllowed(guestA, "orchestrator.set"), /not permitted for guest/);
+  // Orchestrator is open to guests; buzz-host checks they own the agent.
+  for (const m of ["orchestrator.set", "orchestrator.tasks", "orchestrator.cancel"])
+    assert.doesNotThrow(() => assertMethodAllowed(guestA, m));
   assert.throws(() => assertMethodAllowed(guestA, "tokens.create"), /not permitted for guest/);
 
   // Guest settings caps.
@@ -307,7 +309,7 @@ test("trusted guest tokens allow the host runner (shared or not) and desktop.* m
     assert.doesNotThrow(() => assertMethodAllowed(trustedSession, m));
     assert.throws(() => assertMethodAllowed(stdSession, m), /not permitted for guest/);
   }
-  for (const m of ["orchestrator.set", "hermes.profiles", "tokens.create", "tokens.list", "tokens.revoke"]) {
+  for (const m of ["hermes.profiles", "tokens.create", "tokens.list", "tokens.revoke"]) {
     assert.throws(() => assertMethodAllowed(trustedSession, m), /not permitted for guest/);
   }
 
@@ -473,7 +475,7 @@ test("guest tokens can never escalate to admin", async (t) => {
 
   // Guest sessions keep every guest restriction whatever the token's flags.
   const session = { authenticated: true, role: "guest", tokenId: guest.record.id, limits: guestView };
-  for (const m of ["tokens.create", "tokens.list", "tokens.revoke", "orchestrator.set", "hermes.profiles"]) {
+  for (const m of ["tokens.create", "tokens.list", "tokens.revoke", "hermes.profiles"]) {
     assert.throws(() => assertMethodAllowed(session, m), /not permitted for guest/);
   }
   assert.equal(canAccessAgent(session, { owner: OWNER_B, activated: true }), false);
@@ -556,7 +558,7 @@ test("sandboxed-desktop guests: desktop methods only for their sandboxed agents,
   };
   for (const m of ["desktop.status", "desktop.set", "desktop.start", "desktop.view", "desktop.lease"])
     assert.doesNotThrow(() => assertMethodAllowed(guest, m));
-  assert.throws(() => assertMethodAllowed(guest, "orchestrator.set"), /not permitted for guest/);
+  assert.throws(() => assertMethodAllowed(guest, "hermes.profiles"), /not permitted for guest/);
   // Their agents are still forced into Docker.
   const s = enforceGuestSettings(guest, {
     runtime: "claude",
