@@ -103,6 +103,8 @@ if [[ -f "$agent_dir/instructions.md" ]]; then
 fi
 
 agy_bin="${BUZZ_HOST_AGY_BIN:-$HOME/.local/share/mise/installs/antigravity-cli/latest/antigravity}"
+# Not installed via mise (e.g. a distro package): use agy from PATH.
+[[ -x "$agy_bin" ]] || agy_bin="$(command -v agy || true)"
 if [[ -x "$agy_bin" ]]; then
   args+=(-v "$agy_bin:/opt/antigravity/agy:ro")
 fi
