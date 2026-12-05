@@ -13,14 +13,21 @@ export function createMockDriver({ id = "mock", capabilities = {}, script = [] }
     capabilities: { systemPrompt: true, steer: true, interrupt: true, compact: true, ...capabilities },
     calls,
     async open(options = {}) {
-      const session = { id: options.sessionId || `mock-${++sessionCounter}-${randomUUID()}`, options, closed: false };
+      const resumed = Boolean(options.resumeSessionId);
+      const session = { id: options.resumeSessionId || options.sessionId || `mock-${++sessionCounter}-${randomUUID()}`, options, closed: false, resumed };
       calls.push({ method: "open", sessionId: session.id, options });
       return session;
     },
     async prompt(session, blocks, options = {}) {
+      const next = script[scriptIndex++] ?? {};
+      // `resumeMiss`: the resumed session turns out to be gone at the first message (Claude): rerun fresh.
+      if (next.resumeMiss && session.resumed) {
+        session.resumed = false;
+        const rebuilt = await options.onResumeMiss?.();
+        if (rebuilt) blocks = [rebuilt];
+      }
       calls.push({ method: "prompt", sessionId: session.id, blocks, options });
       interrupted = false;
-      const next = script[scriptIndex++] ?? {};
       const delayMs = next.delayMs ?? 0;
       if (delayMs) await new Promise((resolve) => setTimeout(resolve, delayMs));
       next.onStart?.(options);
