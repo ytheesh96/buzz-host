@@ -419,7 +419,7 @@ function settingsFrom(input, previous = {}) {
   if (profile === "default") profile = "";
   if (profile && !PROFILE.test(profile)) throw new Error("Invalid Hermes profile name");
   const concurrency = checkConcurrency(input?.concurrency, previous.concurrency ?? DEFAULT_CONCURRENCY);
-  // Quota recovery (auto-resume, backup runtime): off unless set; never the primary as backup.
+  // Quota recovery: auto-resume on unless explicitly false; backup off unless set; never the primary as backup.
   const quotaRecovery = normalizeQuotaRecovery(input?.quotaRecovery, previous.quotaRecovery, { runtime, runner, harness });
   return { runtime, model, profile, concurrency, runner, harness, respondTo, respondToAllowlist, quotaRecovery };
 }
@@ -473,7 +473,7 @@ async function writeRuntimeEnv(pubkey, m) {
     // The Hermes profile: hermes-acp and its gateway session use this home.
     HERMES_HOME: profile ? hermesHome(profile) : undefined,
     BUZZ_HOST_HERMES_PROFILE: profile || undefined,
-    // Quota recovery (read by the native runner only; nothing is written while it is off).
+    // Quota recovery (read by the native runner only): auto-resume always explicit (1/0), backup lines only when set.
     ...quotaRecoveryEnv(sandboxed ? { ...storedQuotaRecovery(m.quotaRecovery), backupProfile: "" } : m.quotaRecovery),
     BUZZ_ACP_SYSTEM_PROMPT_FILE: m.hasInstructions
       ? path.join(dir(pubkey), "instructions.md")

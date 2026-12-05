@@ -545,6 +545,8 @@ test("native runner: the default Claude factory publishes activity, usage, and s
       BUZZ_ACP_MODEL: "sonnet",
       FAKE_CLAUDE_LOG: path.join(dir, "fake.jsonl"),
       FAKE_CLAUDE_SESSIONS: sessions,
+      // The limit below holds Claude until 2026-11; auto-resume would queue the next turn behind it.
+      BUZZ_HOST_QUOTA_AUTO_RESUME: "0",
     }),
     relayClient: relay,
     notifyHost: async (name, args) => { if (name === "_acp_turn_done") done.push(args); },

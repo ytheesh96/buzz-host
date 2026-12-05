@@ -320,7 +320,7 @@ export async function createRunner(options = {}) {
   const chatReply = (scope, text) => (options.sendReply
     ? options.sendReply(text, { channelId: scope.channelId, replyTo: scope.replyTo || scope.root || "" })
     : sendBuzz(config, identity, scope.channelId, text, scope.replyTo || scope.root || "", env));
-  // Quota recovery (off unless BUZZ_HOST_QUOTA_* turn it on): auto-resume after a limit resets, and
+  // Quota recovery (BUZZ_HOST_QUOTA_*; auto-resume on by default): auto-resume after a limit resets, and
   // failover to a backup runtime (only with real per-target drivers: not the single mock driver).
   const multiRuntime = !options.driverFactory && !mockDrivers;
   const recovery = options.recovery ?? new RecoveryCoordinator({

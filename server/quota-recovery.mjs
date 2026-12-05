@@ -18,10 +18,12 @@ const HOLD_KEY = /^[A-Za-z0-9:._@/+-]{1,200}$/;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const HEX64 = /^[0-9a-f]{64}$/;
 
-export const EMPTY_QUOTA_RECOVERY = Object.freeze({ autoResume: false, backupRuntime: "", backupModel: "", backupProfile: "" });
+// Auto-resume is on unless the owner turned it off (explicit `false`); a backup runtime is off unless set.
+export const EMPTY_QUOTA_RECOVERY = Object.freeze({ autoResume: true, backupRuntime: "", backupModel: "", backupProfile: "" });
 
 /**
- * A stored value without further validation: missing → both features off. A
+ * A stored value without further validation: missing → auto-resume on (only
+ * an explicit `false` turns it off), no backup runtime. A
  * stored backup that can't be one (e.g. Codex, saved before backups were
  * limited to QUOTA_BACKUP_RUNTIMES) reads as no backup.
  */
@@ -30,7 +32,7 @@ export function storedQuotaRecovery(value) {
   const backupRuntime = typeof raw.backupRuntime === "string" ? raw.backupRuntime : "";
   const usable = !backupRuntime || QUOTA_BACKUP_RUNTIMES.includes(backupRuntime.trim());
   return {
-    autoResume: raw.autoResume === true,
+    autoResume: raw.autoResume !== false,
     backupRuntime: usable ? backupRuntime : "",
     backupModel: usable && typeof raw.backupModel === "string" ? raw.backupModel : "",
     backupProfile: usable && typeof raw.backupProfile === "string" ? raw.backupProfile : "",
@@ -49,7 +51,7 @@ export function normalizeQuotaRecovery(input, previous, { runtime, runner = "hos
   const prior = storedQuotaRecovery(previous);
   const raw = explicit ? { ...prior, ...input } : prior;
   if (raw.autoResume !== undefined && typeof raw.autoResume !== "boolean") throw new Error("quotaRecovery.autoResume must be true or false");
-  const autoResume = raw.autoResume === true;
+  const autoResume = raw.autoResume !== false;
   let backupRuntime = String(raw.backupRuntime ?? "").trim();
   if (backupRuntime && !QUOTA_BACKUP_RUNTIMES.includes(backupRuntime)) {
     throw new Error(QUOTA_RECOVERY_RUNTIMES.includes(backupRuntime) ? `${backupRuntime} can't be a backup runtime (choose Claude, Hermes or Antigravity)` : "Unknown backup runtime");
@@ -69,11 +71,11 @@ export function normalizeQuotaRecovery(input, previous, { runtime, runner = "hos
   return { autoResume, backupRuntime, backupModel, backupProfile };
 }
 
-/** runtime.env lines (only what is on: a default agent's env is unchanged). */
+/** runtime.env lines: auto-resume always explicit ("1"/"0"), backup lines only when set. */
 export function quotaRecoveryEnv(value) {
   const qr = storedQuotaRecovery(value);
   return {
-    BUZZ_HOST_QUOTA_AUTO_RESUME: qr.autoResume ? "1" : undefined,
+    BUZZ_HOST_QUOTA_AUTO_RESUME: qr.autoResume ? "1" : "0",
     BUZZ_HOST_QUOTA_BACKUP_RUNTIME: qr.backupRuntime || undefined,
     BUZZ_HOST_QUOTA_BACKUP_MODEL: qr.backupRuntime && qr.backupModel ? qr.backupModel : undefined,
     BUZZ_HOST_QUOTA_BACKUP_PROFILE: qr.backupRuntime === "hermes" && qr.backupProfile ? qr.backupProfile : undefined,
