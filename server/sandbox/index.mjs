@@ -149,11 +149,11 @@ export async function ensureAgentWorkspace(dir, { homeDir = os.homedir() } = {})
   return dir;
 }
 
+// Settings a sandboxed agent may not use. Orchestrator is allowed: its orch_*
+// tools go through the per-agent MCP bridge, and orchestrator.mjs limits a
+// sandboxed orchestrator to its owner's other sandboxed agents on this host.
 export function assertSandboxRestrictions(meta) {
   if (!isSandboxed(meta)) return;
-  if (meta.orchestrate === true) {
-    throw new Error("Sandboxed agents cannot enable host orchestration");
-  }
 }
 
 export function createRunnerManager({
@@ -169,6 +169,9 @@ export function createRunnerManager({
   computerModule = null,
   // pubkey -> the agent's workspace dir, for its sidecar desktop's /workspace.
   workspaceDirFor = null,
+  // pubkey -> whether the owner turned Orchestrator on, and the orch_* tool list.
+  isOrchestrateEnabled = null,
+  orchestratorTools = [],
   log = console,
 }) {
   const proxy = createSandboxProxy({ dataDir, runDir, homeDir, log });
@@ -179,6 +182,8 @@ export function createRunnerManager({
     isAttentionEnabled,
     isDesktopEnabled,
     computerModule,
+    isOrchestrateEnabled,
+    orchestratorTools,
     log,
   });
 

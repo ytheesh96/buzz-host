@@ -21,11 +21,9 @@ import { fileURLToPath } from "node:url";
 import { signEvent } from "./attention-relay.mjs";
 import { proxyControl } from "./control.mjs";
 import { buildDelegateAuthEvent } from "./delegate-executor.mjs";
-import {
-  pruneExpiredChatSettingsInPlace,
-  readChatSettings,
-  updateChatSettings,
-} from "./runner/session/chat-settings.mjs";
+import { isSandboxed } from "./sandbox/index.mjs";
+import { assertNoSymlinkBelow, readJsonObjectSafe } from "./file-lock.mjs";
+import { pruneExpiredChatSettingsInPlace, updateChatSettings } from "./runner/session/chat-settings.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 
@@ -35,6 +33,15 @@ export const RUNTIMES = {
   hermes: { title: "Hermes", shim: "hermes-acp" },
   antigravity: { title: "Antigravity", shim: "antigravity-acp" },
 };
+// Runtimes a Docker-sandboxed agent can run (sandbox/docker.mjs adapters);
+// Codex has no credential proxy in the container.
+export const SANDBOX_RUNTIMES = ["claude", "hermes", "antigravity"];
+// A sandboxed worker's workspace is its own /workspace mount, whatever path the
+// orchestrator names (host paths don't exist in the container).
+const SANDBOX_WORKSPACE = "/workspace";
+// A sandboxed agent writes its own turn-authors.json, so its "owner-initiated"
+// claim must name a real owner message in that channel, this recent.
+const SANDBOX_ORIGIN_MAX_AGE_SECS = 12 * 3600;
 export const MAX_LIVE = 4;
 export const MAX_QUEUE = 16;
 export const MAX_STEERS = 16;
@@ -689,6 +696,9 @@ function createRelayTransport({ dataDir, log = console }) {
  * @param {object} [options.relay]   relay transport override (tests)
  * @param {(req: { workerPubkey: string, wakeId: string, channelId: string, prompt: string }) => Promise<{ id?: string, path?: string }>} [options.wakeWorker] override (tests)
  * @param {(workerPubkey: string, channelId: string) => Promise<object>} [options.cancelWorker] override (tests)
+ * @param {(meta: object) => Promise<string[]|null>} [options.sandboxRuntimes]
+ *   runtimes a sandboxed agent may run beyond SANDBOX_RUNTIMES (its guest
+ *   token's allowedRuntimes); null = no extra limit
  * @param {object} [options.log]     console-like
  * @param {object} [options.limits]  test overrides
  */
@@ -705,6 +715,7 @@ export function createOrchestrator({
   relay: customRelay,
   wakeWorker: customWakeWorker,
   cancelWorker: customCancelWorker,
+  sandboxRuntimes = null,
   log = console,
   limits = {},
 } = {}) {
@@ -773,8 +784,25 @@ export function createOrchestrator({
 
   const agentFile = (pubkey) => path.join(stateDir, `${pubkey}.json`);
   const agentMetaFile = (pubkey) => path.join(dataDir, pubkey, "meta.json");
-  const turnAuthorsFile = (pubkey) => path.join(dataDir, pubkey, "turn-authors.json");
-  const chatSettingsFile = (pubkey) => path.join(dataDir, pubkey, "chat-settings.json");
+  // A sandboxed agent's runner writes these inside its container, under
+  // /run/buzz-sandbox/agent (the host's <runDir>/sandbox/<pubkey16>/agent).
+  const agentStateDir = (pubkey, meta) =>
+    meta && isSandboxed(meta) ? path.join(runDir, "sandbox", pubkey.slice(0, 16), "agent") : path.join(dataDir, pubkey);
+  // The container can write <runDir>/sandbox/<pubkey16>, so check that `agent`
+  // is still a plain folder before the host reads or writes through it.
+  const stateFile = async (pubkey, meta, name) => {
+    const dir = agentStateDir(pubkey, meta);
+    if (meta && isSandboxed(meta)) await assertNoSymlinkBelow(path.join(runDir, "sandbox", pubkey.slice(0, 16)), dir);
+    return path.join(dir, name);
+  };
+  const turnAuthorsFile = (pubkey, meta) => stateFile(pubkey, meta, "turn-authors.json");
+  const chatSettingsFile = (pubkey, meta) => stateFile(pubkey, meta, "chat-settings.json");
+
+  /** Runtimes a sandboxed agent may run: SANDBOX_RUNTIMES within its guest token's limits. */
+  async function allowedSandboxRuntimes(meta) {
+    const extra = typeof sandboxRuntimes === "function" ? await sandboxRuntimes(meta) : null;
+    return SANDBOX_RUNTIMES.filter((id) => !Array.isArray(extra) || extra.includes(id));
+  }
 
   // ---------- persistence ----------
 
@@ -964,6 +992,9 @@ export function createOrchestrator({
 
   async function listEligibleAgents(orchPubkey, orchMeta) {
     const orchOwner = String(orchMeta.owner ?? "").toLowerCase();
+    // A sandboxed orchestrator (a guest's agent) may only reach its own
+    // owner's other sandboxed agents: never a host agent, never an unowned one.
+    const orchSandboxed = isSandboxed(orchMeta);
     const entries = await fs.readdir(dataDir, { withFileTypes: true }).catch(() => []);
     const out = [];
     for (const ent of entries) {
@@ -973,6 +1004,7 @@ export function createOrchestrator({
       if (!m || !m.activated) continue;
       const owner = String(m.owner ?? "").toLowerCase();
       if (orchOwner && owner && owner !== orchOwner) continue;
+      if (orchSandboxed && pk !== orchPubkey && (!HEX64.test(orchOwner) || owner !== orchOwner || !isSandboxed(m))) continue;
       out.push({
         pubkey: pk,
         name: m.name || pk.slice(0, 8),
@@ -980,6 +1012,8 @@ export function createOrchestrator({
         profile: m.profile || "",
         concurrency: Number.isInteger(m.concurrency) ? m.concurrency : 4,
         self: pk === orchPubkey,
+        sandboxed: isSandboxed(m),
+        meta: m,
       });
     }
     out.sort((a, b) => (a.self === b.self ? a.name.localeCompare(b.name) : a.self ? -1 : 1));
@@ -1026,6 +1060,31 @@ export function createOrchestrator({
     };
   }
 
+  /** The sandboxed agent's claimed origin must be a recent owner message in that channel (checked on the relay). */
+  async function requireOwnerOrigin(pubkey, owner, channelId, originEventId) {
+    const refuse = () => {
+      throw new Error("Orchestration is only allowed in owner-initiated chats (no matching owner message on the relay).");
+    };
+    if (!originEventId || !UUID_RE.test(channelId)) refuse();
+    const since = Math.floor(Date.now() / 1000) - SANDBOX_ORIGIN_MAX_AGE_SECS;
+    const events = await relay.getMessages({ pubkey, channelId, authorPubkey: owner, since }).catch(() => []);
+    const hit = (events ?? []).find(
+      (ev) => ev?.id === originEventId && String(ev.pubkey ?? "").toLowerCase() === owner && (ev.created_at || 0) >= since,
+    );
+    if (!hit) refuse();
+  }
+
+  /** Throws unless a sandboxed worker may run `runtime` (Docker adapters, within its guest token). */
+  async function checkWorkerRuntime(worker, runtime) {
+    if (!worker.sandboxed) return;
+    const allowed = await allowedSandboxRuntimes(worker.meta);
+    if (!allowed.includes(runtime)) {
+      throw new Error(
+        `Runtime ${runtime} is not available to ${worker.name} (sandboxed). Use one of: ${allowed.join(", ") || "none"}.`,
+      );
+    }
+  }
+
   async function requireOwnerChat(pubkey, chat) {
     const meta = await requireOptIn(pubkey);
     const owner = String(meta.owner ?? "").toLowerCase();
@@ -1038,16 +1097,17 @@ export function createOrchestrator({
     if (soloByChannel.has(channelId) || soloByChannel.has(key)) {
       throw new Error("Workers inside a delegated Solo chat cannot delegate further (MAX_DEPTH = 1).");
     }
-    const chatSettings = await readChatSettings(chatSettingsFile(pubkey));
+    const chatSettings = await readJsonObjectSafe(await chatSettingsFile(pubkey, meta), {});
     if (chatSettings?.[channelId]?.noOrchestrate === true || chatSettings?.[key]?.noOrchestrate === true) {
       throw new Error("Workers inside a delegated Solo chat cannot delegate further (MAX_DEPTH = 1).");
     }
-    const authors = await readJson(turnAuthorsFile(pubkey), {});
-    const entry = authors && typeof authors === "object" ? authors[key] : null;
+    const authors = await readJsonObjectSafe(await turnAuthorsFile(pubkey, meta), {});
+    const entry = authors[key];
     if (!entry || typeof entry !== "object" || String(entry.author ?? "").toLowerCase() !== owner) {
       throw new Error("Orchestration is only allowed in owner-initiated chats.");
     }
     const originEventId = HEX64.test(String(entry.eventId ?? "")) ? String(entry.eventId).toLowerCase() : "";
+    if (isSandboxed(meta)) await requireOwnerOrigin(pubkey, owner, channelId, originEventId);
     return { meta, owner, originEventId };
   }
 
@@ -1144,6 +1204,9 @@ export function createOrchestrator({
           continue;
         }
         try {
+          // Re-checked at start: the token may have narrowed while the task was queued.
+          await checkWorkerRuntime(worker, task.runtime);
+          if (worker.sandboxed) task.workspace = SANDBOX_WORKSPACE;
           await startSoloWorker(pubkey, orchMeta, worker, state, task);
         } catch (err) {
           await finishTask(pubkey, state, task, {
@@ -1168,7 +1231,7 @@ export function createOrchestrator({
     const isAbortedBeforeStart = () =>
       closed || forgetting.has(pubkey) || startingCancelled.has(task.taskId) || TERMINAL_STATUSES.has(task.status);
 
-    if (task.runtime === "hermes" && typeof ensureHermes === "function") {
+    if (task.runtime === "hermes" && !worker.sandboxed && typeof ensureHermes === "function") {
       await ensureHermes(worker.profile || "").catch((e) =>
         log.warn?.(`orchestrator: ensureHermes failed: ${e.message}`),
       );
@@ -1185,7 +1248,7 @@ export function createOrchestrator({
     //    chat-settings.json does not grow unbounded over time.
     const nowMs = Date.now();
     const expiresAt = soloTtlSecs > 0 ? nowMs + soloTtlSecs * 1000 : 0;
-    await updateChatSettings(chatSettingsFile(worker.pubkey), (data) => {
+    await updateChatSettings(await chatSettingsFile(worker.pubkey, worker.meta), (data) => {
       pruneExpiredChatSettingsInPlace(data, nowMs);
       const entry = {
         runtime: task.runtime,
@@ -2315,8 +2378,18 @@ export function createOrchestrator({
     const active = activeTasks.filter((t) => LIVE_STATUSES.has(t.status)).length;
     const queued = activeTasks.filter((t) => t.status === "queued").length;
 
+    // A sandboxed orchestrator's workers run only Docker runtimes within its guest token.
+    if (isSandboxed(orchMeta)) {
+      const allowed = await allowedSandboxRuntimes(orchMeta);
+      for (let i = 0; i < runtimes.length; i++) {
+        if (!allowed.includes(runtimes[i].id)) {
+          runtimes[i] = { ...runtimes[i], available: false, reason: "not available to sandboxed agents", models: null, current: "" };
+        }
+      }
+    }
+
     let hosts = [];
-    if (links) {
+    if (links && !isSandboxed(orchMeta)) {
       const { links: savedLinks } = await links.list();
       hosts = await Promise.all(
         savedLinks.map(async (link) => {
@@ -2463,7 +2536,11 @@ export function createOrchestrator({
 
     const hostSpec = typeof args.host === "string" ? args.host.trim() : "";
     const isRemote = Boolean(hostSpec) && hostSpec.toLowerCase() !== "local";
+    const orchSandboxed = isSandboxed(orchMeta);
 
+    if (isRemote && orchSandboxed) {
+      throw new Error("A sandboxed agent can only delegate to its owner's sandboxed agents on this machine.");
+    }
     if (isRemote) {
       if (!links) throw new Error("Cross-machine delegation is not configured on this host.");
       const link = await links.resolveHost(hostSpec);
@@ -2586,6 +2663,7 @@ export function createOrchestrator({
 
     const { worker, error: workerError } = await resolveTargetAgent(pubkey, orchMeta, args.agent);
     if (!worker) throw new Error(workerError);
+    await checkWorkerRuntime(worker, runtime);
 
     const fail = await activeAuthFailure(runtime);
     if (fail) {
@@ -2599,11 +2677,16 @@ export function createOrchestrator({
       if (!ok) throw new Error(`Runtime shim not installed: ${RUNTIMES[runtime].shim}`);
     }
 
-    const explicitWorkspace = typeof args.workspace === "string" && args.workspace.trim().length > 0;
-    const ws = expandWorkspace(explicitWorkspace ? args.workspace : args.cwd || "");
-    if (!ws || !path.isAbsolute(ws)) throw new Error("workspace must be an absolute path");
-    const stat = await fs.stat(ws).catch(() => null);
-    if (!stat?.isDirectory()) throw new Error(`workspace directory does not exist: ${ws}`);
+    let ws = SANDBOX_WORKSPACE;
+    if (!worker.sandboxed) {
+      // A sandboxed orchestrator only reaches sandboxed workers (listEligibleAgents),
+      // so a container path never names a host directory here.
+      const explicitWorkspace = typeof args.workspace === "string" && args.workspace.trim().length > 0;
+      ws = expandWorkspace(explicitWorkspace ? args.workspace : args.cwd || "");
+      if (!ws || !path.isAbsolute(ws)) throw new Error("workspace must be an absolute path");
+      const stat = await fs.stat(ws).catch(() => null);
+      if (!stat?.isDirectory()) throw new Error(`workspace directory does not exist: ${ws}`);
+    }
 
     const state = await loadAgent(pubkey);
     const live = liveCount(state);
@@ -2884,6 +2967,8 @@ export function createOrchestrator({
       notifyWaiters(taskId, { closed: true });
     }
     await relay.close?.().catch(() => {});
+    // Let an in-flight queue pump finish (it sees `closed` and stops) before the last saves.
+    await Promise.all([...pumpChains.values()].map((p) => p.catch(() => {})));
     await Promise.all([...saveChains.values()].map((p) => p.catch(() => {})));
   }
 

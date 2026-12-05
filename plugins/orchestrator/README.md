@@ -18,3 +18,7 @@ Self-hosted Agents is off, Orchestrator adds nothing.
   worker tasks, and **Stop all** for running or queued workers.
 - **Workers on any machine:** calls go to the machine that hosts the agent,
   so an agent on one machine can use workers on another.
+- **Sandboxed agents too:** an agent in the Docker sandbox, including one on
+  a machine shared with you, can orchestrate. Its workers are limited to your
+  other sandboxed agents on the same machine, the runtimes your access allows
+  (Claude, Hermes, Antigravity; no Codex), and each worker's own /workspace.

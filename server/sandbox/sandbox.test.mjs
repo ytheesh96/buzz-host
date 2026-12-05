@@ -119,13 +119,13 @@ test("runner and respondTo are independent; respondTo and allowlist are validate
   );
   assert.throws(() => normalizeAllowlist(["not-a-pubkey"]), /Invalid pubkey/);
 
-  // Sandboxed agents cannot enable orchestration; a desktop is allowed (it
-  // runs in a sidecar container, never on the host).
+  // Sandboxed agents may orchestrate (orchestrator.mjs keeps them to their
+  // owner's sandboxed agents) and have a desktop (a sidecar container).
   assert.equal(isSandboxed({ runner: "host" }), false);
   assert.equal(isSandboxed({ runner: "docker" }), true);
   assert.doesNotThrow(() => assertSandboxRestrictions({ runner: "host", desktop: true, orchestrate: true }));
   assert.doesNotThrow(() => assertSandboxRestrictions({ runner: "docker", desktop: true }));
-  assert.throws(() => assertSandboxRestrictions({ runner: "docker", orchestrate: true }), /host orchestration/);
+  assert.doesNotThrow(() => assertSandboxRestrictions({ runner: "docker", orchestrate: true }));
 });
 
 test("agentRecordFields gives the kind:30177 respond_to fields for meta.json", () => {
@@ -336,10 +336,13 @@ test("scoped MCP bridge pins pubkey server-side, allows memory/optional attentio
   t.after(() => fs.rm(tmp, { recursive: true, force: true }));
 
   let attentionEnabled = false;
+  let orchestrateEnabled = false;
   const seenCalls = [];
   const bridge = createSandboxMcpBridge({
     runDir: path.join(tmp, "run"),
     isAttentionEnabled: async () => attentionEnabled,
+    isOrchestrateEnabled: async () => orchestrateEnabled,
+    orchestratorTools: [{ name: "orch_delegate" }, { name: "orch_capabilities" }],
     callTool: async (pubkey, name, args) => {
       seenCalls.push({ pubkey, name, args });
       return `ok:${pubkey.slice(0, 4)}:${name}`;
@@ -370,10 +373,32 @@ test("scoped MCP bridge pins pubkey server-side, allows memory/optional attentio
   const attOn = await unixJsonLine(sockPath, { name: "interest_list", args: {} });
   assert.equal(attOn.result, `ok:${PUBKEY_A.slice(0, 4)}:interest_list`);
 
-  // Host-only tools (orchestrator, hermes profile, unknown) are ALWAYS blocked.
+  // Host-only tools (hermes profile, unknown) are ALWAYS blocked; orch_* only
+  // while Orchestrator is off.
   for (const blocked of ["orch_delegate", "orch_capabilities", "_ensure_hermes_profile", "desktop_click"]) {
     const res = await unixJsonLine(sockPath, { name: blocked, args: {} });
     assert.match(res.error, /not permitted/, `${blocked} should be blocked`);
+  }
+  assert.deepEqual((await unixJsonLine(sockPath, { op: "orch.tools" })).result.tools, []);
+
+  // Orchestrator on: orch_* tools listed and forwarded under the socket's own pubkey.
+  orchestrateEnabled = true;
+  assert.deepEqual((await unixJsonLine(sockPath, { op: "orch.tools" })).result.tools.map((t) => t.name), ["orch_delegate", "orch_capabilities"]);
+  const orch = await unixJsonLine(sockPath, { pubkey: PUBKEY_B, name: "orch_delegate", args: { chat: "x" } });
+  assert.equal(orch.result, `ok:${PUBKEY_A.slice(0, 4)}:orch_delegate`);
+  assert.equal(seenCalls.at(-1).pubkey, PUBKEY_A);
+  for (const blocked of ["orch_unknown", "_ensure_hermes_profile"]) {
+    const res = await unixJsonLine(sockPath, { name: blocked, args: {} });
+    assert.match(res.error, /not permitted/, `${blocked} should be blocked`);
+  }
+  orchestrateEnabled = false;
+
+  // The runner's turn notices always pass (orchestrator.mjs only accepts them
+  // for this agent's own worker chats), pinned to this agent.
+  for (const name of ["_acp_turn_start", "_acp_turn_done"]) {
+    const res = await unixJsonLine(sockPath, { pubkey: PUBKEY_B, name, args: { channel: "c" } });
+    assert.equal(res.result, `ok:${PUBKEY_A.slice(0, 4)}:${name}`);
+    assert.equal(seenCalls.at(-1).pubkey, PUBKEY_A);
   }
 });
 

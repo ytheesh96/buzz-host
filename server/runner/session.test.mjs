@@ -497,6 +497,27 @@ test("picks: a driver that replaces the saved session keeps its restore point un
   assert.equal(pool.scopes.get(CHANNEL).sessionId, "newer-sid");
 });
 
+test("turn author: recorded before the prompt runs, so the owner-chat check passes during the chat's first turn", async (t) => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "runner-turn-author-"));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const mock = createMockDriver();
+  let seen = null;
+  const driver = {
+    ...mock,
+    async prompt(session, blocks, options) {
+      seen = JSON.parse(await fs.readFile(path.join(dir, "turn-authors.json"), "utf8").catch(() => "{}"));
+      return mock.prompt(session, blocks, options);
+    },
+  };
+  const pool = new SessionPool({ agentDir: dir, agentPubkey: AGENT, driverFactory: async () => driver });
+  t.after(() => pool.close());
+  const key = `${CHANNEL}_${ROOT}`;
+  const ev = { id: "d".repeat(64), pubkey: OWNER, kind: 9, content: "delegate this", tags: [] };
+  await pool.runTurn({ kind: "thread", channelId: CHANNEL, root: ROOT, key }, { prompt: "hi", events: [ev] });
+  assert.equal(seen?.[key]?.author, OWNER);
+  assert.equal(seen?.[key]?.eventId, ev.id);
+});
+
 test("shutdown: close() stops queued turns from opening new driver sessions", async (t) => {
   let opens = 0;
   const pending = new Set();

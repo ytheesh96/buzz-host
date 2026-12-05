@@ -236,6 +236,11 @@ export class SessionPool {
         if (applied.effortApplied) state.effort = applied.effort;
         await this.bestEffort("picks applied", () => this.onPicksApplied?.(scope, options.picks, applied, { ...options, target: state.target }));
       }
+      // Before the prompt, as acp-proxy does: buzz-host's owner-initiated chat
+      // check (orch_delegate) reads this during the turn.
+      if (this.agentDir && Array.isArray(batch?.events) && batch.events.length) {
+        await recordTurnAuthor(this.agentDir, state.key, batch.events, this.agentPubkey, this.clock());
+      }
       const active = { turnId, driver: state.driver, session, wake: options.wake === true, compacting: false, route: options.route ?? "", startedAt: startedAtMs };
       state.active = active;
       void this.bestEffort("typing", () => this.relay?.publishTyping?.(scope?.channelId));
@@ -319,9 +324,6 @@ export class SessionPool {
       const fallbackPosted = stopReason === "end_turn" && result.text
         ? await this.replyFallback({ scope, batch, session, result, startedAtMs }).catch((fallbackError) => { this.log.warn?.(`reply fallback: ${fallbackError.message}`); return false; })
         : false;
-      if (this.agentDir && Array.isArray(batch?.events) && batch.events.length) {
-        await recordTurnAuthor(this.agentDir, state.key, batch.events, this.agentPubkey, this.clock());
-      }
       state.firstTurn = false;
       state.lastUsed = this.clock();
       await this.bestEffort("host turn done", () => this.notifyHost("_acp_turn_done", { channel: scope?.channelId, root: scope?.root, runtime: state.runtime, model: state.model, effort: state.effort, turnId, stopReason, error: result.error, ...(result.errorCode !== undefined ? { errorCode: result.errorCode } : {}), ...(result.limit ? { usageLimited: true, limit: result.limit } : {}), finalText: result.text, fallbackPosted: Boolean(fallbackPosted) }));
