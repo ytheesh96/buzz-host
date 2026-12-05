@@ -24,6 +24,26 @@ const CHANNEL_ACCESS_DENIED_REASONS = Object.freeze([
   "restricted: not a channel member",
   "restricted: channel access revoked",
 ]);
+/**
+ * A `rate-limited:` CLOSED ends the subscription (NIP-01), e.g. the start-up burst
+ * of one REQ per channel: "rate-limited: quota exceeded; retry in 4s". Re-send the
+ * REQ after the relay's hint (or the default) times 1-2 (jitter, so a burst of
+ * closes doesn't come back as the same burst), doubling per repeat, capped.
+ */
+const RATE_LIMIT_DEFAULT_RETRY_MS = 5_000;
+const RATE_LIMIT_MIN_RETRY_MS = 500; // "retry in 0s" must not become a tight REQ/CLOSED loop
+const RATE_LIMIT_MAX_RETRY_MS = 60_000;
+/** A rate limit this long after the last one starts the backoff over. */
+const RATE_LIMIT_RESET_MS = 5 * 60_000;
+
+/** Delay in ms from a relay's "retry in 4s" / "retry in 500ms" hint; null when there is none. */
+export function rateLimitRetryHintMs(reason) {
+  const match = /retry in (\d+(?:\.\d+)?)\s*(ms|milliseconds?|s|secs?|seconds?|m|mins?|minutes?)?\b/i.exec(String(reason ?? ""));
+  if (!match) return null;
+  const unit = (match[2] ?? "s").toLowerCase();
+  const scale = unit.startsWith("ms") || unit.startsWith("milli") ? 1 : unit.startsWith("m") ? 60_000 : 1000;
+  return Math.round(Number(match[1]) * scale);
+}
 
 function messageText(data) {
   if (typeof data === "string") return data;
@@ -39,7 +59,7 @@ function parseAuthTag(authTag) {
 }
 
 export class RelayClient {
-  constructor({ url, privateKey, pubkey, authTag, WebSocketImpl = globalThis.WebSocket, onEvent = () => {}, onClosed = () => {}, log = console, replayFloor = 0, noPresence = false, noTyping = false }) {
+  constructor({ url, privateKey, pubkey, authTag, WebSocketImpl = globalThis.WebSocket, onEvent = () => {}, onClosed = () => {}, log = console, replayFloor = 0, noPresence = false, noTyping = false, random = Math.random }) {
     this.url = url;
     this.privateKey = privateKey;
     this.pubkey = pubkey;
@@ -48,6 +68,8 @@ export class RelayClient {
     this.onEvent = onEvent;
     this.onClosed = onClosed;
     this.log = log;
+    this.random = random;
+    this.rateLimitRetries = new Map(); // subscription id -> { timer, attempts }
     this.replayFloor = replayFloor;
     this.noPresence = noPresence;
     this.noTyping = noTyping;
@@ -164,6 +186,10 @@ export class RelayClient {
    */
   handleClosed(id, reason) {
     const sub = this.subscriptions.get(id);
+    if (sub && /^rate-limited:/.test(reason)) {
+      this.retryRateLimited(id, sub, reason);
+      return;
+    }
     if (!sub?.channelId || !id.startsWith("ch-") || !CHANNEL_ACCESS_DENIED_REASONS.includes(reason)) {
       this.log.warn?.(`relay closed subscription ${id}: ${reason || "no reason"}`);
       return;
@@ -267,6 +293,9 @@ export class RelayClient {
 
   replaySubscriptions() {
     if (!this.ready) return;
+    // Every REQ goes out again now; a pending rate-limit retry would only repeat it.
+    for (const { timer } of this.rateLimitRetries.values()) clearTimeout(timer);
+    this.rateLimitRetries.clear();
     for (const [id, sub] of this.subscriptions) this.send(["REQ", id, this.resumeFilter(sub)]);
   }
 
@@ -282,7 +311,31 @@ export class RelayClient {
     return true;
   }
 
+  /** Re-send a rate-limited subscription's REQ later (see RATE_LIMIT_DEFAULT_RETRY_MS). */
+  retryRateLimited(id, sub, reason) {
+    const previous = this.rateLimitRetries.get(id);
+    clearTimeout(previous?.timer);
+    const now = Date.now();
+    const recent = previous && now - previous.at < RATE_LIMIT_RESET_MS;
+    const attempts = (recent ? previous.attempts : 0) + 1;
+    const hint = rateLimitRetryHintMs(reason);
+    const base = hint ?? RATE_LIMIT_DEFAULT_RETRY_MS;
+    const backoff = Math.min(Math.round(base * 2 ** Math.min(attempts - 1, 4) * (1 + this.random())), RATE_LIMIT_MAX_RETRY_MS);
+    // Never earlier than the relay asked, nor sooner than the floor.
+    const delay = Math.max(backoff, hint ?? 0, RATE_LIMIT_MIN_RETRY_MS);
+    this.log.warn?.(`relay closed subscription ${id}: ${reason}; re-subscribing in ${delay}ms`);
+    const timer = setTimeout(() => {
+      const entry = this.rateLimitRetries.get(id);
+      if (entry?.timer === timer) entry.timer = null;
+      if (!this.closed && this.subscriptions.get(id) === sub) this.refreshSubscription(id);
+    }, delay);
+    timer.unref?.();
+    this.rateLimitRetries.set(id, { timer, attempts, at: now });
+  }
+
   closeSubscription(id) {
+    clearTimeout(this.rateLimitRetries.get(id)?.timer);
+    this.rateLimitRetries.delete(id);
     this.subscriptions.delete(id);
     if (this.ready) this.send(["CLOSE", id]);
   }
@@ -351,6 +404,8 @@ export class RelayClient {
   async close() {
     this.closed = true;
     clearTimeout(this.retryTimer);
+    for (const { timer } of this.rateLimitRetries.values()) clearTimeout(timer);
+    this.rateLimitRetries.clear();
     clearInterval(this.presenceTimer);
     this.presenceTimer = null;
     this.ready = false;
