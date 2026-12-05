@@ -12,6 +12,7 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { createServiceManager, runDir } from "../server/service-manager.mjs";
 import { describeBundle, hostPaths } from "./up.mjs";
+import { defaultHarness } from "../server/runner/drivers/registry.mjs";
 
 const HEX64 = /^[0-9a-f]{64}$/;
 const defaultRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -129,7 +130,9 @@ export function createHost(deps = {}) {
             name: typeof meta.name === "string" && meta.name ? meta.name : pubkey.slice(0, 8),
             runtime: typeof meta.runtime === "string" ? meta.runtime : "",
             runner: typeof meta.runner === "string" ? meta.runner : "host",
-            harness: meta.harness === "native" ? "native" : "acp",
+            harness: meta.harness === "native" || meta.harness === "acp" ? meta.harness : defaultHarness(meta.runtime),
+            // Rolled back from native (vs. only pinned to acp by the migration opt-out).
+            rolledBack: Boolean(meta.harnessMigration?.rolledBackAt),
             activated: meta.activated === true,
           });
         } catch {}

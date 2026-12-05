@@ -11,6 +11,39 @@ const GENERATION_SIZE = 2_000;
 const CHAT_KINDS = [...MENTION_KINDS];
 /** Clock-skew slack when resuming a subscription from its newest seen event. */
 const RESUME_SLACK_SECS = 5;
+/** Relay membership notices: 44100 = member added, 44101 = member removed (`h` = channel). */
+const MEMBERSHIP_NOTICE_KINDS = Object.freeze([44100, 44101]);
+/**
+ * CLOSED reasons that deny one channel, not the connection (same exact strings
+ * as buzz-acp's CHANNEL_ACCESS_DENIED_REASONS; never a "restricted" prefix,
+ * which would also match connection-level `restricted: insufficient scope`).
+ * The relay sends "channel access revoked" when it evicts a channel's live
+ * subscriptions (archive, member removal) and "not a channel member" on a REQ.
+ */
+const CHANNEL_ACCESS_DENIED_REASONS = Object.freeze([
+  "restricted: not a channel member",
+  "restricted: channel access revoked",
+]);
+/**
+ * A `rate-limited:` CLOSED ends the subscription (NIP-01), e.g. the start-up burst
+ * of one REQ per channel: "rate-limited: quota exceeded; retry in 4s". Re-send the
+ * REQ after the relay's hint (or the default) times 1-2 (jitter, so a burst of
+ * closes doesn't come back as the same burst), doubling per repeat, capped.
+ */
+const RATE_LIMIT_DEFAULT_RETRY_MS = 5_000;
+const RATE_LIMIT_MIN_RETRY_MS = 500; // "retry in 0s" must not become a tight REQ/CLOSED loop
+const RATE_LIMIT_MAX_RETRY_MS = 60_000;
+/** A rate limit this long after the last one starts the backoff over. */
+const RATE_LIMIT_RESET_MS = 5 * 60_000;
+
+/** Delay in ms from a relay's "retry in 4s" / "retry in 500ms" hint; null when there is none. */
+export function rateLimitRetryHintMs(reason) {
+  const match = /retry in (\d+(?:\.\d+)?)\s*(ms|milliseconds?|s|secs?|seconds?|m|mins?|minutes?)?\b/i.exec(String(reason ?? ""));
+  if (!match) return null;
+  const unit = (match[2] ?? "s").toLowerCase();
+  const scale = unit.startsWith("ms") || unit.startsWith("milli") ? 1 : unit.startsWith("m") ? 60_000 : 1000;
+  return Math.round(Number(match[1]) * scale);
+}
 
 function messageText(data) {
   if (typeof data === "string") return data;
@@ -26,14 +59,17 @@ function parseAuthTag(authTag) {
 }
 
 export class RelayClient {
-  constructor({ url, privateKey, pubkey, authTag, WebSocketImpl = globalThis.WebSocket, onEvent = () => {}, log = console, replayFloor = 0, noPresence = false, noTyping = false }) {
+  constructor({ url, privateKey, pubkey, authTag, WebSocketImpl = globalThis.WebSocket, onEvent = () => {}, onClosed = () => {}, log = console, replayFloor = 0, noPresence = false, noTyping = false, random = Math.random }) {
     this.url = url;
     this.privateKey = privateKey;
     this.pubkey = pubkey;
     this.authTag = parseAuthTag(authTag);
     this.WebSocketImpl = WebSocketImpl;
     this.onEvent = onEvent;
+    this.onClosed = onClosed;
     this.log = log;
+    this.random = random;
+    this.rateLimitRetries = new Map(); // subscription id -> { timer, attempts }
     this.replayFloor = replayFloor;
     this.noPresence = noPresence;
     this.noTyping = noTyping;
@@ -116,6 +152,10 @@ export class RelayClient {
           finish(accepted ? null : new Error(reason));
           return;
         }
+        if (type === "CLOSED" && this.subscriptions.has(id)) {
+          this.handleClosed(id, typeof payload === "string" ? payload : "");
+          return;
+        }
         if (type === "EVENT") {
           const sub = this.subscriptions.get(id);
           if (sub) this.noteSeen(sub, payload);
@@ -135,6 +175,29 @@ export class RelayClient {
       });
     }).finally(() => { this.connectPromise = null; });
     return this.connectPromise;
+  }
+
+  /**
+   * The relay closed a live subscription. A per-channel access denial on a
+   * channel subscription is final for that subscription: forget it (so a
+   * reconnect does not replay it) and tell `onClosed`, which drops the
+   * channel until a membership notice re-admits it (buzz-acp
+   * drop_channel_on_access_denied). Other reasons are only logged.
+   */
+  handleClosed(id, reason) {
+    const sub = this.subscriptions.get(id);
+    if (sub && /^rate-limited:/.test(reason)) {
+      this.retryRateLimited(id, sub, reason);
+      return;
+    }
+    if (!sub?.channelId || !id.startsWith("ch-") || !CHANNEL_ACCESS_DENIED_REASONS.includes(reason)) {
+      this.log.warn?.(`relay closed subscription ${id}: ${reason || "no reason"}`);
+      return;
+    }
+    this.subscriptions.delete(id);
+    Promise.resolve()
+      .then(() => this.onClosed(id, sub, reason))
+      .catch((error) => this.log.warn?.(`relay closed handler: ${error.message}`));
   }
 
   scheduleReconnect() {
@@ -212,6 +275,17 @@ export class RelayClient {
     return this.addSubscription(id, { channelId: "", type: "membership", filter });
   }
 
+  /**
+   * Relay-signed kind:44100 (member added) / 44101 (member removed) notices
+   * p-tagged to the agent. The relay stores kind:39002 but does not push it
+   * live, so these are how a running agent learns it joined or left a channel.
+   */
+  subscribeMembershipNotices(since = undefined) {
+    const id = `notice-${randomUUID().slice(0, 8)}`;
+    const filter = { kinds: [...MEMBERSHIP_NOTICE_KINDS], "#p": [this.pubkey], ...(since ? { since } : {}) };
+    return this.addSubscription(id, { channelId: "", type: "membership-notice", filter });
+  }
+
   /** Owner -> agent kind:24200 observer control frames. */
   subscribeObserverControl(filter) {
     return this.addSubscription(`obs-${randomUUID().slice(0, 8)}`, { channelId: "", type: "observer-control", filter });
@@ -219,10 +293,49 @@ export class RelayClient {
 
   replaySubscriptions() {
     if (!this.ready) return;
+    // Every REQ goes out again now; a pending rate-limit retry would only repeat it.
+    for (const { timer } of this.rateLimitRetries.values()) clearTimeout(timer);
+    this.rateLimitRetries.clear();
     for (const [id, sub] of this.subscriptions) this.send(["REQ", id, this.resumeFilter(sub)]);
   }
 
+  /**
+   * Re-send a live subscription's REQ (same id, so the relay replaces it),
+   * resuming from its newest seen event. Recovers a subscription the relay
+   * dropped without a CLOSED this client saw. Returns false if `id` is unknown.
+   */
+  refreshSubscription(id) {
+    const sub = this.subscriptions.get(id);
+    if (!sub) return false;
+    if (this.ready) this.send(["REQ", id, this.resumeFilter(sub)]);
+    return true;
+  }
+
+  /** Re-send a rate-limited subscription's REQ later (see RATE_LIMIT_DEFAULT_RETRY_MS). */
+  retryRateLimited(id, sub, reason) {
+    const previous = this.rateLimitRetries.get(id);
+    clearTimeout(previous?.timer);
+    const now = Date.now();
+    const recent = previous && now - previous.at < RATE_LIMIT_RESET_MS;
+    const attempts = (recent ? previous.attempts : 0) + 1;
+    const hint = rateLimitRetryHintMs(reason);
+    const base = hint ?? RATE_LIMIT_DEFAULT_RETRY_MS;
+    const backoff = Math.min(Math.round(base * 2 ** Math.min(attempts - 1, 4) * (1 + this.random())), RATE_LIMIT_MAX_RETRY_MS);
+    // Never earlier than the relay asked, nor sooner than the floor.
+    const delay = Math.max(backoff, hint ?? 0, RATE_LIMIT_MIN_RETRY_MS);
+    this.log.warn?.(`relay closed subscription ${id}: ${reason}; re-subscribing in ${delay}ms`);
+    const timer = setTimeout(() => {
+      const entry = this.rateLimitRetries.get(id);
+      if (entry?.timer === timer) entry.timer = null;
+      if (!this.closed && this.subscriptions.get(id) === sub) this.refreshSubscription(id);
+    }, delay);
+    timer.unref?.();
+    this.rateLimitRetries.set(id, { timer, attempts, at: now });
+  }
+
   closeSubscription(id) {
+    clearTimeout(this.rateLimitRetries.get(id)?.timer);
+    this.rateLimitRetries.delete(id);
     this.subscriptions.delete(id);
     if (this.ready) this.send(["CLOSE", id]);
   }
@@ -291,6 +404,8 @@ export class RelayClient {
   async close() {
     this.closed = true;
     clearTimeout(this.retryTimer);
+    for (const { timer } of this.rateLimitRetries.values()) clearTimeout(timer);
+    this.rateLimitRetries.clear();
     clearInterval(this.presenceTimer);
     this.presenceTimer = null;
     this.ready = false;
@@ -305,4 +420,4 @@ export class RelayClient {
 }
 
 export function createRelayClient(options) { return new RelayClient(options); }
-export { CHAT_KINDS };
+export { CHANNEL_ACCESS_DENIED_REASONS, CHAT_KINDS, MEMBERSHIP_NOTICE_KINDS };
