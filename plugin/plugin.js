@@ -40,6 +40,10 @@ const RESPOND_TO_OPTIONS = [
 		label: "Only me"
 	},
 	{
+		value: "owner-agents",
+		label: "Me and my agents"
+	},
+	{
 		value: "allowlist",
 		label: "Specific people"
 	},
@@ -48,6 +52,8 @@ const RESPOND_TO_OPTIONS = [
 		label: "Everyone in this community"
 	}
 ];
+/** True when people other than the owner can start this agent's turns. */
+const sharedWithPeople = (respondTo) => respondTo === "allowlist" || respondTo === "anyone";
 /** Shown wherever a host agent is shared: informational, it blocks nothing. */
 const HOST_SHARED_NOTE = "This agent runs on the host: people you share it with can run commands on this computer as you.";
 const DEFAULT_CONCURRENCY = 4;
@@ -2478,7 +2484,7 @@ function createType({ React, client, ctx, uiKit, invalidateCatalog, ActivityTab,
 			variant: "preference",
 			value: effective.runner || (canUseHost ? "host" : "docker"),
 			disabled: disabled || !canUseHost,
-			...!canUseHost ? { description: "Guest accounts always run agents in an isolated Docker sandbox." } : respondTo !== "owner-only" && (effective.runner || "host") === "host" ? { description: "This agent runs on the host: people you share it with can run commands on this computer as you." } : {},
+			...!canUseHost ? { description: "Guest accounts always run agents in an isolated Docker sandbox." } : sharedWithPeople(respondTo) && (effective.runner || "host") === "host" ? { description: "This agent runs on the host: people you share it with can run commands on this computer as you." } : {},
 			groups: one(runnerChoices),
 			onValueChange: (nextRunner) => onChange(applyRunnerChange(effective, nextRunner))
 		}));
@@ -2704,7 +2710,7 @@ function createType({ React, client, ctx, uiKit, invalidateCatalog, ActivityTab,
 			disabled
 		}), h(Row, {
 			label: "Sandbox runner",
-			hint: !canUseHost ? "Guest accounts always run agents in an isolated Docker sandbox." : (draft.respondTo || "owner-only") !== "owner-only" && (draft.runner || "host") === "host" ? HOST_SHARED_NOTE : "Choose Docker sandbox to isolate this agent from host files and keys."
+			hint: !canUseHost ? "Guest accounts always run agents in an isolated Docker sandbox." : sharedWithPeople(draft.respondTo) && (draft.runner || "host") === "host" ? HOST_SHARED_NOTE : "Choose Docker sandbox to isolate this agent from host files and keys."
 		}, h(Select, {
 			value: draft.runner || (canUseHost ? "host" : "docker"),
 			disabled: disabled || !canUseHost,
@@ -3198,7 +3204,7 @@ function createType({ React, client, ctx, uiKit, invalidateCatalog, ActivityTab,
 			})
 		}), h(OwnRecoveryCard, { pubkey }), h(Row, {
 			label: "Sandbox runner",
-			hint: isGuest ? "Guest accounts always run agents in an isolated Docker sandbox." : (draft.respondTo || "owner-only") !== "owner-only" && (draft.runner || "host") === "host" ? HOST_SHARED_NOTE : "Choose Docker sandbox to isolate this agent from host files and keys."
+			hint: isGuest ? "Guest accounts always run agents in an isolated Docker sandbox." : sharedWithPeople(draft.respondTo) && (draft.runner || "host") === "host" ? HOST_SHARED_NOTE : "Choose Docker sandbox to isolate this agent from host files and keys."
 		}, h(Select, {
 			value: draft.runner || (isGuest ? "docker" : "host"),
 			disabled: !!busy || isGuest,
@@ -4191,12 +4197,12 @@ const HEX64$1 = /^[0-9a-f]{64}$/;
 const HOST_NOTE = HOST_SHARED_NOTE;
 const SAVE_NOTE = "Saving restarts the agent.";
 /** The settings.set params for a picked mode and people (owner and agent left out). */
-function shareParams(pubkey, respondTo, picked, { owner = "", agent = "" } = {}) {
+function shareParams(pubkey, respondTo, picked, { owner = "", agent = "", previous = "" } = {}) {
 	const drop = /* @__PURE__ */ new Set([String(owner).toLowerCase(), String(agent).toLowerCase()]);
 	const list = respondTo === "allowlist" ? [...new Set(picked.map((pk) => String(pk).toLowerCase()))].filter((pk) => HEX64$1.test(pk) && !drop.has(pk)) : [];
 	if (respondTo === "allowlist" && !list.length) return {
 		pubkey,
-		respondTo: "owner-only",
+		respondTo: previous === "owner-agents" ? "owner-agents" : "owner-only",
 		respondToAllowlist: []
 	};
 	return {
@@ -4223,9 +4229,11 @@ function createShareAccess({ client }) {
 		},
 		async write(agent, next) {
 			const respondTo = next.access === "anyone" ? "anyone" : "allowlist";
+			const previous = respondTo === "allowlist" && !(next.people ?? []).length ? (await client.call("settings.get", { pubkey: agent.pubkey }).catch(() => null))?.respondTo ?? "" : "";
 			await client.call("settings.set", shareParams(agent.pubkey, respondTo, next.people ?? [], {
 				owner: agent.owner,
-				agent: agent.pubkey
+				agent: agent.pubkey,
+				previous
 			}));
 		}
 	} };

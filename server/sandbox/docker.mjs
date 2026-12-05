@@ -308,7 +308,8 @@ export async function writeSandboxEnv({
     BUZZ_ACP_AGENT_COMMAND: containerShimFor(meta.runtime),
     BUZZ_ACP_AGENTS: String(meta.concurrency ?? 4),
     BUZZ_ACP_MODEL: meta.model || "",
-    BUZZ_ACP_RESPOND_TO: meta.respondTo || "owner-only",
+    // buzz-acp has no owner-agents mode; its owner-only already admits the owner's agents.
+    BUZZ_ACP_RESPOND_TO: !native && meta.respondTo === "owner-agents" ? "owner-only" : meta.respondTo || "owner-only",
     BUZZ_ACP_RESPOND_TO_ALLOWLIST:
       meta.respondTo === "allowlist" && Array.isArray(meta.respondToAllowlist)
         ? meta.respondToAllowlist.join(",")
