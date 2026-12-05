@@ -21,8 +21,13 @@ import { writeSandboxEnv } from "./sandbox/docker.mjs";
 
 const CHANNEL = "77777777-7777-4777-8777-777777777777";
 
-test("normalizeQuotaRecovery: off by default; validates runtime, model, profile and the native driver", () => {
-  assert.deepEqual(normalizeQuotaRecovery(undefined, undefined, { runtime: "claude" }), { autoResume: false, backupRuntime: "", backupModel: "", backupProfile: "" });
+test("normalizeQuotaRecovery: auto-resume on by default (explicit false is off); validates runtime, model, profile and the native driver", () => {
+  assert.deepEqual(normalizeQuotaRecovery(undefined, undefined, { runtime: "claude" }), { autoResume: true, backupRuntime: "", backupModel: "", backupProfile: "" });
+  assert.equal(normalizeQuotaRecovery({}, undefined, { runtime: "claude" }).autoResume, true, "unset → on");
+  assert.equal(normalizeQuotaRecovery({ backupRuntime: "hermes" }, {}, { runtime: "claude" }).autoResume, true, "a stored value without autoResume → on");
+  assert.equal(normalizeQuotaRecovery({ autoResume: false }, undefined, { runtime: "claude" }).autoResume, false, "explicit false → off");
+  assert.equal(normalizeQuotaRecovery({ backupRuntime: "hermes" }, { autoResume: false }, { runtime: "claude" }).autoResume, false, "a saved opt-out is kept");
+  assert.equal(normalizeQuotaRecovery(undefined, { autoResume: false }, { runtime: "claude" }).autoResume, false);
   assert.deepEqual(
     normalizeQuotaRecovery({ autoResume: true, backupRuntime: "antigravity", backupModel: " gemini-3-pro " }, undefined, { runtime: "claude" }),
     { autoResume: true, backupRuntime: "antigravity", backupModel: "gemini-3-pro", backupProfile: "" },
@@ -53,7 +58,7 @@ test("a stored Codex backup (saved before backups excluded it) loads as no backu
     assert.deepEqual(normalizeQuotaRecovery(undefined, saved, { runtime: "claude", harness, env: {} }), none);
     assert.deepEqual(normalizeQuotaRecovery({ autoResume: false }, saved, { runtime: "claude", harness, env: {} }), { ...none, autoResume: false });
   }
-  assert.deepEqual(Object.values(quotaRecoveryEnv(saved)).filter(Boolean), ["1"], "only auto-resume reaches runtime.env");
+  assert.deepEqual(Object.values(quotaRecoveryEnv(saved)).filter((v) => v !== undefined), ["1"], "only auto-resume reaches runtime.env");
 });
 
 test("normalizeQuotaRecovery: an omitted value keeps the saved one; a primary that became the backup clears it", () => {
@@ -63,14 +68,17 @@ test("normalizeQuotaRecovery: an omitted value keeps the saved one; a primary th
   assert.deepEqual(normalizeQuotaRecovery(undefined, saved, { runtime: "hermes" }), { autoResume: true, backupRuntime: "", backupModel: "", backupProfile: "" });
 });
 
-test("runtime.env lines: nothing while off; the runner reads them back", () => {
-  assert.deepEqual(Object.values(quotaRecoveryEnv(undefined)).filter(Boolean), []);
+test("runtime.env lines: auto-resume always explicit; backup lines only when set; the runner reads them back", () => {
+  assert.deepEqual(quotaRecoveryEnv(undefined), { BUZZ_HOST_QUOTA_AUTO_RESUME: "1", BUZZ_HOST_QUOTA_BACKUP_RUNTIME: undefined, BUZZ_HOST_QUOTA_BACKUP_MODEL: undefined, BUZZ_HOST_QUOTA_BACKUP_PROFILE: undefined }, "unset → on");
+  assert.equal(quotaRecoveryEnv({ autoResume: false }).BUZZ_HOST_QUOTA_AUTO_RESUME, "0", "the opt-out is written");
+  assert.equal(loadConfig({ BUZZ_HOST_QUOTA_AUTO_RESUME: "0" }).quotaRecovery.autoResume, false);
+  assert.equal(loadConfig({ BUZZ_HOST_QUOTA_AUTO_RESUME: "1" }).quotaRecovery.autoResume, true);
   const env = quotaRecoveryEnv({ autoResume: true, backupRuntime: "hermes", backupModel: "opencode-go:x", backupProfile: "work" });
   assert.deepEqual(env, { BUZZ_HOST_QUOTA_AUTO_RESUME: "1", BUZZ_HOST_QUOTA_BACKUP_RUNTIME: "hermes", BUZZ_HOST_QUOTA_BACKUP_MODEL: "opencode-go:x", BUZZ_HOST_QUOTA_BACKUP_PROFILE: "work" });
   const config = loadConfig({ BUZZ_HOST_RUNTIME: "claude", ...env });
   assert.deepEqual(config.quotaRecovery, { autoResume: true, backupRuntime: "hermes", backupModel: "opencode-go:x", backupProfile: "work", graceSecs: 30 });
   assert.equal(loadConfig({ BUZZ_HOST_RUNTIME: "hermes", BUZZ_HOST_QUOTA_BACKUP_RUNTIME: "hermes" }).quotaRecovery.backupRuntime, "", "the runner drops a backup equal to its primary");
-  assert.deepEqual(loadConfig({}).quotaRecovery, { autoResume: false, backupRuntime: "", backupModel: "", backupProfile: "", graceSecs: 30 });
+  assert.deepEqual(loadConfig({}).quotaRecovery, { autoResume: true, backupRuntime: "", backupModel: "", backupProfile: "", graceSecs: 30 }, "a runtime.env with no line (written before the default) → on");
   assert.equal(loadConfig({ BUZZ_HOST_QUOTA_GRACE_SECS: "2" }).quotaRecovery.graceSecs, 30, "below the 5s minimum");
 });
 
@@ -80,7 +88,7 @@ test("guest tokens: a backup only among the token's runtimes; never a host Herme
   assert.throws(() => enforceGuestSettings(session, { ...base, quotaRecovery: { autoResume: true, backupRuntime: "antigravity", backupModel: "", backupProfile: "" } }), /Backup runtime "antigravity" is not enabled/);
   const ok = enforceGuestSettings(session, { ...base, quotaRecovery: { autoResume: true, backupRuntime: "hermes", backupModel: "", backupProfile: "work" } });
   assert.deepEqual(ok.quotaRecovery, { autoResume: true, backupRuntime: "hermes", backupModel: "", backupProfile: "" });
-  assert.deepEqual(enforceGuestQuotaRecovery(undefined, session.limits), { autoResume: false, backupRuntime: "", backupModel: "", backupProfile: "" });
+  assert.deepEqual(enforceGuestQuotaRecovery(undefined, session.limits), { autoResume: true, backupRuntime: "", backupModel: "", backupProfile: "" });
   // The recovery RPCs are owner methods (ownership is checked per agent), not admin-only.
   for (const method of ["recovery.status", "recovery.cancel", "recovery.releaseHold"]) {
     assert.equal(ADMIN_ONLY_METHODS.has(method), false, method);
@@ -116,6 +124,8 @@ test("sandbox env: the native runner in a container gets the settings (no host p
   assert.doesNotMatch(native, /BUZZ_HOST_QUOTA_BACKUP_PROFILE/);
   const acp = await read({ runtime: "claude", harness: "acp", community: "wss://r", owner: "a".repeat(64), quotaRecovery });
   assert.doesNotMatch(acp, /BUZZ_HOST_QUOTA_/);
+  assert.match(await read({ runtime: "claude", harness: "native", community: "wss://r", owner: "a".repeat(64) }), /^BUZZ_HOST_QUOTA_AUTO_RESUME=1$/m, "unset → on");
+  assert.match(await read({ runtime: "claude", harness: "native", community: "wss://r", owner: "a".repeat(64), quotaRecovery: { autoResume: false } }), /^BUZZ_HOST_QUOTA_AUTO_RESUME=0$/m, "explicit false → off");
 });
 
 test("recovery RPCs: the live runner answers; a stopped (or acp) runner falls back to the state file", async (t) => {
@@ -166,5 +176,6 @@ test("recovery RPCs: the live runner answers; a stopped (or acp) runner falls ba
   const sandboxed = createRecoveryRpc({ agentDir: "", proxy: async (_r, notRunning) => notRunning });
   assert.deepEqual((await sandboxed.status()).holds, []);
   assert.deepEqual(await sandboxed.cancel({ all: true }), { cancelledCount: 0 });
-  assert.deepEqual(storedQuotaRecovery(null), { autoResume: false, backupRuntime: "", backupModel: "", backupProfile: "" });
+  assert.deepEqual(storedQuotaRecovery(null), { autoResume: true, backupRuntime: "", backupModel: "", backupProfile: "" });
+  assert.equal(storedQuotaRecovery({ autoResume: false }).autoResume, false);
 });

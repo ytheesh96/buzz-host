@@ -32,15 +32,15 @@ export const CONCURRENCY_OPTIONS = CONCURRENCY_VALUES.map((n) => ({
   value: String(n),
   label: n === 1 ? "1 (sequential)" : n === DEFAULT_CONCURRENCY ? `${n} (default)` : `${n} parallel`,
 }));
-export const EMPTY_RECOVERY = { autoResume: false, backupRuntime: "", backupModel: "", backupProfile: "" };
+export const EMPTY_RECOVERY = { autoResume: true, backupRuntime: "", backupModel: "", backupProfile: "" };
 
-/** A draft's quota-recovery settings: off by default; a backup equal to the primary is cleared. */
+/** A draft's quota-recovery settings: auto-resume on unless explicitly false; a backup equal to the primary is cleared. */
 export function normalizeRecoveryDraft(raw, primaryRuntime = "") {
   const value = raw && typeof raw === "object" ? raw : {};
   let backupRuntime = typeof value.backupRuntime === "string" ? value.backupRuntime : "";
   if (backupRuntime && backupRuntime === primaryRuntime) backupRuntime = "";
   return {
-    autoResume: value.autoResume === true,
+    autoResume: value.autoResume !== false,
     backupRuntime,
     backupModel: backupRuntime && typeof value.backupModel === "string" ? value.backupModel : "",
     backupProfile: backupRuntime === "hermes" && typeof value.backupProfile === "string" ? value.backupProfile : "",
@@ -56,7 +56,7 @@ export const EMPTY = {
   runner: "host",
   respondTo: "owner-only",
   respondToAllowlist: [],
-  // Quota recovery (native harness): opt-in auto-resume and an optional backup runtime.
+  // Quota recovery (native harness): auto-resume (on by default) and an optional backup runtime.
   quotaRecovery: EMPTY_RECOVERY,
 };
 export const PROFILE_HINT = "Which Hermes home runs this agent: its config, memory, skills and provider.";

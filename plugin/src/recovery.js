@@ -1,4 +1,4 @@
-// Quota recovery in the Self-hosted Agents settings: opt-in auto-resume
+// Quota recovery in the Self-hosted Agents settings: auto-resume (on by default)
 // after a usage-limit reset, an optional backup runtime (failover with
 // automatic switchback), and a live status card with "Try primary now" and
 // "Cancel auto-resume". The native runner does the work (server/runner/recovery).
@@ -100,7 +100,7 @@ export function summarizeRecoveryStatus(status, now = Date.now()) {
   } else if (pending.length) {
     tone = "info";
     label = `Auto-resume queued (${pending.length})`;
-  } else if (!settings.autoResume && !settings.backupRuntime) {
+  } else if (settings.autoResume === false && !settings.backupRuntime) {
     tone = "muted";
     label = "Off";
   }

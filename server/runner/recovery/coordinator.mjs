@@ -1,7 +1,7 @@
 // Quota recovery for the native runner: a hold ledger per quota meter,
-// opt-in auto-resume once a quota resets, and opt-in failover to a backup
-// runtime with automatic switchback. Both features are off unless the
-// agent's settings turn them on (BUZZ_HOST_QUOTA_*), and both give way to
+// auto-resume once a quota resets, and opt-in failover to a backup runtime
+// with automatic switchback. Each runs only when its setting is on
+// (BUZZ_HOST_QUOTA_*; buzz-host turns auto-resume on by default), and both give way to
 // the owner: any message, /stop, /new, /runtime, /model, /profile, /effort,
 // composer pick or Stop click cancels a pending resume, and an explicit
 // runtime/model/effort choice ends a failover. Recovery never writes

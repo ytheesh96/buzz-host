@@ -156,7 +156,10 @@ export class SessionPool {
       // A chat that just moved to a runtime that can't start (not signed in) goes back and retries once,
       // resuming the session it had there unless this turn asked for a fresh one.
       if (!retried && !this.closed && typeof this.onOpenFailed === "function" && await this.onOpenFailed(scope, error, { target, state }).catch(() => false)) {
-        return this.ensureSession(state, scope, { fresh, consumeForceFresh: false, retried: true, target: override, model: modelOverride });
+        // The rolled-back chat's target comes from its settings again: an override naming the runtime
+        // that just failed (quota recovery passes the chat's primary as one) would retry that runtime.
+        const keep = override && override !== target;
+        return this.ensureSession(state, scope, { fresh, consumeForceFresh: false, retried: true, target: keep ? override : "", ...(keep ? { model: modelOverride } : {}) });
       }
       throw error;
     }
