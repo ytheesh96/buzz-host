@@ -85,6 +85,7 @@ function makeFixture(t) {
     "links-cli.mjs",
     "delegate-executor.mjs",
     "quota-recovery.mjs",
+    "harness-migration.mjs",
   ];
   for (const f of serverFiles) {
     const p = path.join(work, "server", f);

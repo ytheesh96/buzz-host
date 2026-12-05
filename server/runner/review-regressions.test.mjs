@@ -15,7 +15,7 @@ import { signEvent } from "../attention-relay.mjs";
 import { createRunner, wakeOutcome, EXIT_CONFIG, EXIT_TRANSIENT } from "./main.mjs";
 import { createMockDriver } from "./drivers/mock/driver.mjs";
 import { assertHarnessRunnable, hasNativeDriver } from "./drivers/registry.mjs";
-import { RelayClient, CHAT_KINDS } from "./relay/client.mjs";
+import { RelayClient, CHAT_KINDS, rateLimitRetryHintMs } from "./relay/client.mjs";
 import { ChannelDirectory, METADATA_RETRY_MS } from "./relay/channels.mjs";
 import { EventQueue, MAX_DELIVERED_IDS } from "./intake/queue.mjs";
 import { SessionPool } from "./session/pool.mjs";
@@ -367,6 +367,131 @@ test("relay reconnect resumes each subscription from max(original since, newest 
   assert.equal(reqs.get(busy).since, 1_995, "advanced to newest seen - 5");
   assert.equal(reqs.get(quiet).since, 900, "a subscription that saw nothing keeps its original since");
   await client.close();
+});
+
+test("relay CLOSED: a per-channel access denial drops that channel subscription (not replayed); other CLOSEDs keep theirs", async () => {
+  const sockets = [];
+  class FakeWS {
+    constructor() {
+      this.sent = [];
+      this.listeners = new Map();
+      sockets.push(this);
+      queueMicrotask(() => this.emit("open", {}));
+    }
+    addEventListener(type, fn) { (this.listeners.get(type) ?? this.listeners.set(type, []).get(type)).push(fn); }
+    emit(type, ev) { for (const fn of this.listeners.get(type) ?? []) fn(ev); }
+    send(raw) {
+      const frame = JSON.parse(raw);
+      this.sent.push(frame);
+      if (frame[0] === "AUTH") this.emit("message", { data: JSON.stringify(["OK", frame[1].id, true, ""]) });
+    }
+    close() { this.emit("close", {}); }
+  }
+  const closed = [];
+  const warnings = [];
+  const client = new RelayClient({ url: "wss://x", privateKey: AGENT_SK, pubkey: AGENT_PK, WebSocketImpl: FakeWS, onClosed: (id, sub, reason) => closed.push({ id, channelId: sub.channelId, reason }), log: { warn: (m) => warnings.push(m) } });
+  const archived = client.subscribeChannel(CHANNEL, 1_000);
+  const other = client.subscribeChannel(SOLO, 1_000);
+  const dm = client.subscribeDirectMessages(1_000);
+  const connected = client.connect();
+  sockets[0].emit("message", { data: JSON.stringify(["AUTH", "challenge"]) });
+  await connected;
+  const relayCloses = (id, reason) => sockets[0].emit("message", { data: JSON.stringify(["CLOSED", id, reason]) });
+  relayCloses(archived, "restricted: channel access revoked");
+  relayCloses(other, "error: shutting down"); // not a per-channel denial
+  relayCloses(dm, "restricted: not a channel member"); // not a channel subscription
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(closed, [{ id: archived, channelId: CHANNEL, reason: "restricted: channel access revoked" }]);
+  assert.equal(client.subscriptions.has(archived), false);
+  assert.equal(client.subscriptions.has(other), true);
+  assert.equal(client.subscriptions.has(dm), true);
+  assert.equal(warnings.length, 2);
+
+  // refreshSubscription re-sends a live REQ under the same id; unknown ids are refused.
+  assert.equal(client.refreshSubscription(other), true);
+  assert.deepEqual(sockets[0].sent.at(-1), ["REQ", other, client.subscriptions.get(other).filter]);
+  assert.equal(client.refreshSubscription(archived), false);
+
+  // A reconnect does not replay the dropped subscription.
+  sockets[0].close();
+  clearTimeout(client.retryTimer);
+  client.retryTimer = null;
+  const reconnected = client.connect();
+  sockets[1].emit("message", { data: JSON.stringify(["AUTH", "challenge-2"]) });
+  await reconnected;
+  const reqIds = sockets[1].sent.filter((frame) => frame[0] === "REQ").map((frame) => frame[1]);
+  assert.equal(reqIds.includes(archived), false);
+  assert.equal(reqIds.includes(other), true);
+  await client.close();
+});
+
+test("relay CLOSED rate-limited: the subscription is re-sent after the relay's retry hint (jittered, doubling), not left dead", async (t) => {
+  const sockets = [];
+  class FakeWS {
+    constructor() {
+      this.sent = [];
+      this.listeners = new Map();
+      sockets.push(this);
+      queueMicrotask(() => this.emit("open", {}));
+    }
+    addEventListener(type, fn) { (this.listeners.get(type) ?? this.listeners.set(type, []).get(type)).push(fn); }
+    emit(type, ev) { for (const fn of this.listeners.get(type) ?? []) fn(ev); }
+    send(raw) {
+      const frame = JSON.parse(raw);
+      this.sent.push(frame);
+      if (frame[0] === "AUTH") this.emit("message", { data: JSON.stringify(["OK", frame[1].id, true, ""]) });
+    }
+    close() { this.emit("close", {}); }
+  }
+  assert.equal(rateLimitRetryHintMs("rate-limited: quota exceeded; retry in 4s"), 4_000);
+  assert.equal(rateLimitRetryHintMs("rate-limited: slow down; retry in 250ms"), 250);
+  assert.equal(rateLimitRetryHintMs("rate-limited: quota exceeded"), null);
+  assert.equal(rateLimitRetryHintMs("rate-limited: retry in 2 minutes"), 120_000);
+  assert.equal(rateLimitRetryHintMs("rate-limited: retry in 0s"), 0);
+  const closed = [];
+  const warnings = [];
+  const client = new RelayClient({ url: "wss://x", privateKey: AGENT_SK, pubkey: AGENT_PK, WebSocketImpl: FakeWS, random: () => 0.5, onClosed: (id) => closed.push(id), log: { warn: (m) => warnings.push(m) } });
+  const channel = client.subscribeChannel(CHANNEL, 1_000);
+  const notices = client.subscribeMembershipNotices();
+  const gone = client.subscribeDirectMessages(1_000);
+  const connected = client.connect();
+  sockets[0].emit("message", { data: JSON.stringify(["AUTH", "challenge"]) });
+  await connected;
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const relayCloses = (id, reason) => sockets[0].emit("message", { data: JSON.stringify(["CLOSED", id, reason]) });
+  const reqsFor = (id) => sockets[0].sent.filter((frame) => frame[0] === "REQ" && frame[1] === id).length;
+  relayCloses(channel, "rate-limited: quota exceeded; retry in 4s");
+  relayCloses(notices, "rate-limited: quota exceeded");
+  relayCloses(gone, "rate-limited: quota exceeded; retry in 4s");
+  client.closeSubscription(gone); // closed locally meanwhile: never re-sent
+  assert.deepEqual(closed, [], "a rate limit is not an access denial");
+  assert.equal(client.subscriptions.has(channel), true);
+  assert.equal(reqsFor(channel), 1);
+  t.mock.timers.tick(5_999);
+  assert.equal(reqsFor(channel), 1, "not before the hint x jitter (4s x 1.5)");
+  t.mock.timers.tick(1);
+  assert.equal(reqsFor(channel), 2, "re-sent under the same id");
+  assert.equal(reqsFor(gone), 1);
+  t.mock.timers.tick(1_500);
+  assert.equal(reqsFor(notices), 2, "no hint: the 5s default x 1.5");
+  // Limited again: the delay doubles (4s x 2 x 1.5).
+  relayCloses(channel, "rate-limited: quota exceeded; retry in 4s");
+  t.mock.timers.tick(11_999);
+  assert.equal(reqsFor(channel), 2);
+  t.mock.timers.tick(1);
+  assert.equal(reqsFor(channel), 3);
+  assert.ok(warnings.some((w) => w.includes("re-subscribing in 6000ms")), warnings.join("\n"));
+  // "retry in 0s" still waits the 500ms floor instead of looping on the round trip.
+  relayCloses(notices, "rate-limited: quota exceeded; retry in 0s");
+  t.mock.timers.tick(499);
+  assert.equal(reqsFor(notices), 2);
+  t.mock.timers.tick(1);
+  assert.equal(reqsFor(notices), 3);
+  // close() cancels pending retries.
+  relayCloses(channel, "rate-limited: quota exceeded; retry in 4s");
+  await client.close();
+  t.mock.timers.tick(60_000);
+  assert.equal(reqsFor(channel), 3);
 });
 
 // --- Should-fix 7: native harness guard ------------------------------------

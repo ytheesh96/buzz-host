@@ -4,7 +4,9 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 
-import { classify } from "./intake/admission.mjs";
+import { classify, turnRoute } from "./intake/admission.mjs";
+import { createSiblingResolver, ownerAttests } from "./intake/siblings.mjs";
+import { bytesToHex, hexToBytes, schnorr, sha256 } from "../noble.mjs";
 import { consumeFreshMarker, scopeFor, threadRoot, isValidConversation } from "./intake/scope.mjs";
 import { EventQueue } from "./intake/queue.mjs";
 import { ChannelDirectory } from "./relay/channels.mjs";
@@ -66,6 +68,33 @@ test("admission matrix: owner-only, allowlist, anyone, self, edits, mentions, DM
   const threaded = ev({ tags: [["h", CHANNEL], ["e", ROOT, "", "root"], ["p", AGENT]] });
   assert.equal(classify(threaded, { ...base, inFlight: true, inFlightRoute: ROOT, steerable: true }).type, "steer");
   assert.equal(classify(threaded, { ...base, inFlight: true, inFlightRoute: "other", steerable: true }).type, "wait");
+});
+
+test("admission: a Solo chat or DM is one conversation, so a second top-level message steers the running turn", () => {
+  const base = { agentPubkey: AGENT, agentNpub: bech32Npub(AGENT), ownerPubkey: OWNER, respondTo: "owner-only" };
+  const first = ev({ id: "1".repeat(64), tags: [["h", CHANNEL]] });
+  const second = ev({ id: "2".repeat(64), tags: [["h", CHANNEL]], content: "stop at the next number" });
+  for (const channelInfo of [{ labels: ["buzz.solo"] }, { solo: true }, { type: "dm" }]) {
+    const route = turnRoute(first, channelInfo);
+    assert.equal(route, "conversation", JSON.stringify(channelInfo));
+    assert.equal(turnRoute(second, channelInfo), route, "every top-level message shares the route");
+    assert.equal(classify(second, { ...base, channelInfo, inFlight: true, inFlightRoute: route, steerable: true }).type, "steer", JSON.stringify(channelInfo));
+  }
+  // An ordinary channel: each top-level mention is its own turn; a thread reply follows its root.
+  const mention = ev({ id: "3".repeat(64) });
+  assert.equal(turnRoute(mention, {}), mention.id);
+  assert.equal(classify(ev({ id: "4".repeat(64) }), { ...base, inFlight: true, inFlightRoute: mention.id, steerable: true }).type, "wait");
+  assert.equal(turnRoute(ev({ tags: [["h", CHANNEL], ["e", ROOT, "", "root"]] }), { labels: ["buzz.solo"] }), ROOT);
+});
+
+test("admission: the orchestrator's visible brief is ignored (the wake delivers it), even from a sibling in a Solo chat", () => {
+  const base = { agentPubkey: AGENT, agentNpub: bech32Npub(AGENT), ownerPubkey: OWNER, respondTo: "owner-only", channelInfo: { labels: ["buzz.solo"] } };
+  const brief = ev({ pubkey: GUEST, tags: [["h", CHANNEL], ["t", "buzz.orch.prompt"]], content: "Run hostname" });
+  assert.equal(classify(brief, { ...base, senderIsOwnerSibling: true }).reason, "orch-prompt");
+  assert.equal(classify(brief, { ...base, senderIsOwnerSibling: true, inFlight: true, inFlightRoute: "conversation" }).reason, "orch-prompt");
+  // The same sibling's ordinary Solo message, and orch's nudge mention, are still admitted.
+  assert.equal(classify(ev({ pubkey: GUEST, tags: [["h", CHANNEL]] }), { ...base, senderIsOwnerSibling: true }).type, "answer");
+  assert.equal(classify(ev({ pubkey: GUEST, tags: [["h", CHANNEL], ["p", AGENT], ["t", "buzz.orch.nudge"]] }), { ...base, senderIsOwnerSibling: true }).type, "answer");
 });
 
 test("scope: thread vs channel, mention-marked e-tag ignored, Solo/DM conversation-scoped, fresh markers", async (t) => {
@@ -186,4 +215,342 @@ test("channel directory: buzz.solo labels update dynamically and kind:39002 repl
   assert.equal(subs.length, 1);
   assert.equal(subs[0].channelId, CHANNEL);
   assert.equal(subs[0].since, 1_700_000_040);
+});
+
+test("channel directory: kind:44100/44101 notices re-check kind:39002; concurrent duplicates query once; failed reads retry; non-members change nothing", async () => {
+  const subs = [];
+  const closed = [];
+  const queries = [];
+  const refreshed = [];
+  const lists = new Map();
+  let failNext = 0;
+  let release;
+  let gate = null;
+  const fakeRelay = {
+    async connect() {},
+    subscribeChannel(channelId, since) { subs.push({ channelId, since }); return `sub-${subs.length}`; },
+    subscribeDirectMessages() { return "dm-1"; },
+    subscribeChannelMetadata() { return "meta-1"; },
+    subscribeMemberships() { return "mem-1"; },
+    subscribeMembershipNotices(since) { subs.push({ notices: true, since }); return "notice-1"; },
+    closeSubscription(id) { closed.push(id); },
+    refreshSubscription(id) { refreshed.push(id); return true; },
+    async query(filter) {
+      queries.push(filter);
+      if (gate) await gate;
+      if (failNext > 0) { failNext--; throw new Error("relay read timed out"); }
+      // Written after every notice below, so each read is current (stale lists: next test).
+      if (filter.kinds?.includes(39002)) return (lists.get(filter["#d"]?.[0]) ? [{ kind: 39002, created_at: 1_700_000_200, tags: [["d", filter["#d"][0]], ...lists.get(filter["#d"][0]).map((p) => ["p", p])] }] : []);
+      return [];
+    },
+  };
+  const warnings = [];
+  const dir = new ChannelDirectory({ relay: fakeRelay, agentPubkey: AGENT, clock: () => 1_700_000_000_000, membershipRetryDelaysMs: [1, 1], log: { warn: (m) => warnings.push(m), log() {} } });
+  await dir.start({ channelIds: [] });
+  assert.deepEqual(subs[0], { notices: true, since: 1_700_000_000 - 60 });
+  const notice = (kind, channel, created_at = 1_700_000_100) => ({ kind, created_at, tags: [["p", AGENT], ["h", channel], ["t", "stream"]] });
+  const channelSubs = (id) => subs.filter((s) => s.channelId === id);
+
+  // Not listed by kind:39002: ignored.
+  lists.set(CHANNEL, [OWNER]);
+  await dir.handleEvent(notice(44100, CHANNEL), { type: "membership-notice" });
+  assert.equal(channelSubs(CHANNEL).length, 0);
+
+  // kind:39002 reads that keep failing: one try plus the bounded retries, then nothing is subscribed.
+  lists.set(CHANNEL, [OWNER, AGENT]);
+  failNext = 3;
+  const beforeFailures = queries.length;
+  await dir.handleEvent(notice(44100, CHANNEL), { type: "membership-notice" });
+  assert.equal(queries.length - beforeFailures, 3);
+  assert.equal(channelSubs(CHANNEL).length, 0);
+  assert.match(warnings.join("\n"), /channel membership 11111111: relay read timed out; retrying in 1ms/);
+  assert.match(warnings.at(-1), /channel membership 11111111: relay read timed out$/);
+
+  // Two notices racing: one kind:39002 read, one subscription from created_at - 60.
+  const before = queries.length;
+  gate = new Promise((resolve) => { release = resolve; });
+  const first = dir.handleEvent(notice(44100, CHANNEL), { type: "membership-notice" });
+  const second = dir.handleEvent(notice(44100, CHANNEL, 1_700_000_101), { type: "membership-notice" });
+  release();
+  gate = null;
+  await Promise.all([first, second]);
+  assert.equal(queries.length - before, 1);
+  assert.deepEqual(channelSubs(CHANNEL), [{ channelId: CHANNEL, since: 1_700_000_040 }]);
+  assert.equal(dir.memberships.has(CHANNEL), true);
+  assert.deepEqual(refreshed, [dir.subscriptions.get(CHANNEL)], "the second notice found it subscribed and only refreshed the REQ");
+  refreshed.length = 0;
+
+  // 44101 while kind:39002 still lists the agent (removed then re-added): kept.
+  await dir.handleEvent(notice(44101, CHANNEL), { type: "membership-notice" });
+  assert.equal(dir.subscriptions.has(CHANNEL), true);
+  // 44101 once it doesn't: unsubscribed.
+  lists.set(CHANNEL, [OWNER]);
+  await dir.handleEvent(notice(44101, CHANNEL), { type: "membership-notice" });
+  assert.equal(dir.subscriptions.has(CHANNEL), false);
+  assert.equal(dir.memberships.has(CHANNEL), false);
+  // A 44101 for a channel not subscribed costs no query; one without a valid channel `h` tag is dropped.
+  const afterRemoval = queries.length;
+  await dir.handleEvent(notice(44101, CHANNEL), { type: "membership-notice" });
+  await dir.handleEvent({ kind: 44100, created_at: 1, tags: [["p", AGENT]] }, { type: "membership-notice" });
+  await dir.handleEvent(notice(44100, "not-a-channel"), { type: "membership-notice" });
+  assert.equal(queries.length, afterRemoval);
+
+  // One failed read, then the retry succeeds; the `h` tag is normalized to the lowercase channel id.
+  const MIXED = "ABCDEF01-2345-4678-89AB-CDEF01234567";
+  const mixed = MIXED.toLowerCase();
+  lists.set(mixed, [AGENT]);
+  failNext = 1;
+  await dir.handleEvent(notice(44100, MIXED), { type: "membership-notice" });
+  assert.deepEqual(channelSubs(mixed), [{ channelId: mixed, since: 1_700_000_040 }]);
+  assert.equal(channelSubs(MIXED).length, 0);
+
+  // A 44100 for an already-subscribed channel re-sends its REQ (a stale local
+  // entry after a missed CLOSED) without a kind:39002 read.
+  const beforeRefresh = queries.length;
+  await dir.handleEvent(notice(44100, mixed), { type: "membership-notice" });
+  assert.equal(queries.length, beforeRefresh);
+  assert.deepEqual(refreshed, [dir.subscriptions.get(mixed)]);
+
+  // Leaving forgets the channel's cached kind:39000 metadata and its negative cache.
+  await dir.handleEvent({ kind: 39000, tags: [["d", mixed], ["name", "Old name"]] });
+  dir.metaFailures.set(mixed, Number.MAX_SAFE_INTEGER);
+  lists.set(mixed, []);
+  await dir.handleEvent(notice(44101, mixed), { type: "membership-notice" });
+  assert.equal(dir.subscriptions.has(mixed), false);
+  assert.equal(dir.channelInfo(mixed), null);
+  assert.equal(dir.metaFailures.has(mixed), false);
+});
+
+test("channel directory: a kind:39002 that disagrees with a notice and is not newer is re-read (the relay sends 44100/44101 before it rewrites 39002)", async () => {
+  const subs = [];
+  const reads = [];
+  // Each read returns the next list; the last one repeats.
+  let script = [];
+  const fakeRelay = {
+    async connect() {},
+    subscribeChannel(channelId, since) { subs.push({ channelId, since }); return `ch-${subs.length}`; },
+    subscribeChannelMetadata(ids) { return ids?.length ? `meta-${ids[0]}` : "meta-start"; },
+    closeSubscription() {},
+    async query(filter) {
+      const next = script.length > 1 ? script.shift() : script[0];
+      reads.push(next);
+      return next ? [{ kind: 39002, created_at: next.created_at, tags: [["d", filter["#d"][0]], ...next.members.map((p) => ["p", p])] }] : [];
+    },
+  };
+  const warnings = [];
+  const dir = new ChannelDirectory({ relay: fakeRelay, agentPubkey: AGENT, staleMemberListRetryDelaysMs: [1, 1, 1], log: { warn: (m) => warnings.push(m), log() {} } });
+  await dir.start({ channelIds: [] });
+  const notice = (kind, created_at) => ({ kind, created_at, tags: [["p", AGENT], ["h", CHANNEL]] });
+
+  // Live order on the relay: 44100 at t=963, then the 39002 read still returns the t=958 list; it is updated a moment later.
+  script = [{ created_at: 958, members: [OWNER] }, { created_at: 958, members: [OWNER] }, { created_at: 963, members: [OWNER, AGENT] }];
+  await dir.handleEvent(notice(44100, 963), { type: "membership-notice" });
+  assert.equal(reads.length, 3);
+  assert.deepEqual(subs, [{ channelId: CHANNEL, since: 903 }]);
+
+  // 44101 with an older list that still lists the agent: re-read until it doesn't.
+  reads.length = 0;
+  script = [{ created_at: 963, members: [OWNER, AGENT] }, { created_at: 970, members: [OWNER] }];
+  await dir.handleEvent(notice(44101, 970), { type: "membership-notice" });
+  assert.equal(reads.length, 2);
+  assert.equal(dir.subscriptions.has(CHANNEL), false);
+
+  // Same second (created_at has 1 s resolution; seen live on m1): still re-read.
+  reads.length = 0;
+  script = [{ created_at: 972, members: [OWNER] }, { created_at: 972, members: [OWNER, AGENT] }];
+  await dir.handleEvent(notice(44100, 972), { type: "membership-notice" });
+  assert.equal(reads.length, 2);
+  assert.equal(dir.subscriptions.has(CHANNEL), true);
+  script = [{ created_at: 973, members: [OWNER] }];
+  await dir.handleEvent(notice(44101, 973), { type: "membership-notice" });
+  assert.equal(dir.subscriptions.has(CHANNEL), false);
+
+  // A list newer than the notice decides at once, even when it disagrees (removed again since).
+  reads.length = 0;
+  script = [{ created_at: 980, members: [OWNER] }];
+  await dir.handleEvent(notice(44100, 975), { type: "membership-notice" });
+  assert.equal(reads.length, 1);
+  assert.equal(dir.subscriptions.has(CHANNEL), false);
+
+  // A list that never catches up: bounded re-reads, a warning, and the notice is ignored.
+  reads.length = 0;
+  script = [{ created_at: 980, members: [OWNER] }];
+  await dir.handleEvent(notice(44100, 990), { type: "membership-notice" });
+  assert.equal(reads.length, 4);
+  assert.equal(dir.subscriptions.has(CHANNEL), false);
+  assert.match(warnings.at(-1), /channel 11111111: kind:39002 \(created_at 980\) still disagrees with the kind:44100 notice \(created_at 990\); ignoring the notice/);
+
+  // No readable list (no 39002 yet) on a 44100 counts as stale too.
+  reads.length = 0;
+  script = [null, { created_at: 995, members: [AGENT] }];
+  await dir.handleEvent(notice(44100, 995), { type: "membership-notice" });
+  assert.equal(reads.length, 2);
+  assert.equal(dir.subscriptions.has(CHANNEL), true);
+});
+
+test("channel directory: a relay CLOSED for lost access drops the channel without a CLOSE; the next 44100 re-admits it", async () => {
+  const subs = [];
+  const closed = [];
+  const fakeRelay = {
+    async connect() {},
+    subscribeChannel(channelId, since) { subs.push({ channelId, since }); return `ch-${subs.length}`; },
+    subscribeChannelMetadata(ids) { return ids?.length ? `meta-${ids[0]}` : "meta-start"; },
+    closeSubscription(id) { closed.push(id); },
+    async query(filter) { return [{ kind: 39002, created_at: 1, tags: [["d", filter["#d"][0]], ["p", AGENT]] }]; },
+  };
+  const dir = new ChannelDirectory({ relay: fakeRelay, agentPubkey: AGENT, log: { warn() {}, log() {} } });
+  await dir.start({ channelIds: [] });
+  await dir.handleEvent({ kind: 44100, created_at: 1_700_000_100, tags: [["p", AGENT], ["h", CHANNEL]] }, { type: "membership-notice" });
+  const subId = dir.subscriptions.get(CHANNEL);
+  await dir.handleEvent({ kind: 39000, tags: [["d", CHANNEL], ["name", "Archived"]] });
+
+  assert.equal(dir.handleSubscriptionClosed("ch-unknown", "restricted: channel access revoked"), false);
+  assert.equal(dir.handleSubscriptionClosed(subId, "restricted: channel access revoked"), true);
+  assert.equal(dir.subscriptions.has(CHANNEL), false);
+  assert.equal(dir.memberships.has(CHANNEL), false);
+  assert.equal(dir.channelInfo(CHANNEL), null);
+  assert.deepEqual(closed, [`meta-${CHANNEL}`], "the relay already closed the channel sub; only the metadata sub is closed");
+
+  await dir.handleEvent({ kind: 44100, created_at: 1_700_000_200, tags: [["p", AGENT], ["h", CHANNEL]] }, { type: "membership-notice" });
+  assert.deepEqual(subs.map((s) => s.since), [1_700_000_040, 1_700_000_140]);
+  assert.notEqual(dir.subscriptions.get(CHANNEL), subId);
+});
+
+test("admission: same-owner sibling agents count as the owner; DMs admit only the owner side (buzz-acp author gate)", () => {
+  const SIBLING = "5".repeat(64);
+  const base = { agentPubkey: AGENT, ownerPubkey: OWNER, respondTo: "owner-only" };
+  assert.equal(classify(ev({ pubkey: SIBLING }), base).reason, "owner-only");
+  assert.equal(classify(ev({ pubkey: SIBLING }), { ...base, senderIsOwnerSibling: true }).type, "answer");
+  assert.equal(classify(ev({ pubkey: SIBLING }), { ...base, respondTo: "allowlist", respondToAllowlist: [GUEST], senderIsOwnerSibling: true }).type, "answer");
+  const dm = { channelInfo: { type: "dm" } };
+  assert.equal(classify(ev({ pubkey: STRANGER }), { ...base, ...dm, respondTo: "anyone" }).reason, "dm-not-owner");
+  assert.equal(classify(ev({ pubkey: GUEST }), { ...base, ...dm, respondTo: "allowlist", respondToAllowlist: [GUEST] }).reason, "dm-not-owner");
+  assert.equal(classify(ev({ pubkey: SIBLING }), { ...base, ...dm, respondTo: "anyone", senderIsOwnerSibling: true }).type, "answer");
+  assert.equal(classify(ev(), { ...base, ...dm, respondTo: "anyone" }).type, "answer");
+  assert.equal(classify(ev({ pubkey: STRANGER }), { ...base, respondTo: "anyone" }).type, "answer", "anyone still applies outside DMs");
+});
+
+function siblingFixture() {
+  const ownerKey = schnorr.utils.randomSecretKey();
+  const owner = bytesToHex(schnorr.getPublicKey(ownerKey));
+  const newKey = () => bytesToHex(schnorr.getPublicKey(schnorr.utils.randomSecretKey()));
+  const attest = (agent) => ["auth", owner, "", bytesToHex(schnorr.sign(sha256(new TextEncoder().encode(`nostr:agent-auth:${agent}:`)), ownerKey))];
+  const profiles = {};
+  const relay = { queries: 0, failing: false, async query(filter) { relay.queries += 1; if (relay.failing) throw new Error("relay read timed out"); return profiles[filter.authors[0]] ?? []; } };
+  const clock = { ms: 1_000_000 };
+  const resolver = (extra = {}) => createSiblingResolver({ relay, ownerPubkey: owner, log: {}, now: () => clock.ms, ...extra });
+  return { owner, newKey, attest, profiles, relay, clock, resolver };
+}
+
+test("sibling resolver: verifies the owner's NIP-OA tag on the author's kind:0, caches, fails closed", async () => {
+  const { owner, newKey, attest, profiles, relay, clock, resolver } = siblingFixture();
+  const sibling = newKey();
+  const other = newKey();
+  assert.equal(ownerAttests(sibling, attest(sibling), owner), true);
+  assert.equal(ownerAttests(other, attest(sibling), owner), false, "an attestation is bound to its agent");
+  assert.equal(ownerAttests(sibling, attest(sibling), STRANGER), false, "and to our owner");
+  profiles[sibling] = [{ pubkey: sibling, kind: 0, tags: [attest(sibling)] }];
+  profiles[other] = [{ pubkey: other, kind: 0, tags: [attest(sibling)] }];
+  const isSibling = resolver();
+  assert.equal(await isSibling(sibling), true);
+  assert.equal(await isSibling(sibling), true);
+  assert.equal(relay.queries, 1, "cached per author");
+  assert.equal(await isSibling(other), false, "a copied tag doesn't make another key a sibling");
+  relay.failing = true;
+  const fresh = newKey();
+  assert.equal(await isSibling(fresh), false, "fails closed");
+  relay.failing = false;
+  profiles[fresh] = [{ pubkey: fresh, kind: 0, tags: [attest(fresh)] }];
+  clock.ms += 5_000;
+  assert.equal(await isSibling(fresh), true, "a failed lookup isn't cached");
+  assert.equal(await createSiblingResolver({ relay, ownerPubkey: "" })(sibling), false, "no owner, no siblings");
+});
+
+test("sibling resolver: no profile is indeterminate, so a profile published later is admitted without a restart", async () => {
+  const { newKey, attest, profiles, relay, clock, resolver } = siblingFixture();
+  const isSibling = resolver();
+  const late = newKey();
+  assert.equal(await isSibling(late), false, "no kind:0 yet: fail closed");
+  assert.equal(relay.queries, 1);
+  profiles[late] = [{ pubkey: late, kind: 0, tags: [attest(late)] }];
+  clock.ms += 5_000;
+  assert.equal(await isSibling(late), true, "the profile that shows up later is picked up");
+  assert.equal(relay.queries, 2);
+  clock.ms += 3_600_000;
+  assert.equal(await isSibling(late), true);
+  assert.equal(relay.queries, 2, "and the positive answer is cached");
+  const spoofed = newKey();
+  profiles[spoofed] = [{ pubkey: newKey(), kind: 0, tags: [attest(spoofed)] }];
+  assert.equal(await isSibling(spoofed), false, "a relay answer for another author is no profile, not a verdict");
+  clock.ms += 5_000;
+  profiles[spoofed] = [{ pubkey: spoofed, kind: 0, tags: [attest(spoofed)] }];
+  assert.equal(await isSibling(spoofed), true);
+});
+
+test("sibling resolver: indeterminate lookups back off per author (5s doubling to 60s); errors aren't cached for good", async () => {
+  const { newKey, attest, profiles, relay, clock, resolver } = siblingFixture();
+  const isSibling = resolver();
+  const chatty = newKey();
+  relay.failing = true;
+  assert.equal(await isSibling(chatty), false);
+  assert.equal(relay.queries, 1);
+  for (let i = 0; i < 20; i += 1) assert.equal(await isSibling(chatty), false);
+  assert.equal(relay.queries, 1, "inside the backoff window: answered false with no query");
+  const bystander = newKey();
+  assert.equal(await isSibling(bystander), false);
+  assert.equal(relay.queries, 2, "backoff is per author");
+  // The windows double: 5s, 10s, 20s, 40s, then stay at 60s.
+  const windows = [5_000, 10_000, 20_000, 40_000, 60_000, 60_000];
+  for (const windowMs of windows) {
+    const before = relay.queries;
+    clock.ms += windowMs - 1;
+    assert.equal(await isSibling(chatty), false);
+    assert.equal(relay.queries, before, `still backing off ${windowMs - 1}ms into a ${windowMs}ms window`);
+    clock.ms += 1;
+    assert.equal(await isSibling(chatty), false);
+    assert.equal(relay.queries, before + 1, `retried once the ${windowMs}ms window ends`);
+  }
+  relay.failing = false;
+  profiles[chatty] = [{ pubkey: chatty, kind: 0, tags: [attest(chatty)] }];
+  clock.ms += 60_000;
+  assert.equal(await isSibling(chatty), true, "an error is never a permanent answer");
+  const queries = relay.queries;
+  assert.equal(await isSibling(chatty), true);
+  assert.equal(relay.queries, queries, "the definitive answer is cached and the backoff is gone");
+});
+
+test("sibling resolver: a profile without our owner's attestation is a cached definitive no", async () => {
+  const { newKey, attest, profiles, relay, clock, resolver } = siblingFixture();
+  const isSibling = resolver();
+  const stranger = newKey();
+  profiles[stranger] = [{ pubkey: stranger, kind: 0, tags: [["auth", STRANGER, "", "0".repeat(128)], attest(newKey())] }];
+  assert.equal(await isSibling(stranger), false);
+  clock.ms += 3_600_000;
+  profiles[stranger] = [{ pubkey: stranger, kind: 0, tags: [attest(stranger)] }];
+  assert.equal(await isSibling(stranger), false, "cached: not re-queried");
+  assert.equal(relay.queries, 1);
+});
+
+test("sibling resolver: concurrent events share one lookup, and both caches stay bounded", async () => {
+  const { newKey, profiles, relay, clock, resolver } = siblingFixture();
+  const isSibling = resolver({ cacheCap: 3 });
+  const keys = Array.from({ length: 5 }, newKey);
+  for (const key of keys) profiles[key] = [{ pubkey: key, kind: 0, tags: [] }];
+  const burst = await Promise.all([isSibling(keys[0]), isSibling(keys[0]), isSibling(keys[0])]);
+  assert.deepEqual(burst, [false, false, false]);
+  assert.equal(relay.queries, 1, "one in-flight query per author");
+  for (const key of keys) await isSibling(key);
+  assert.equal(relay.queries, 5);
+  await isSibling(keys[0]);
+  assert.equal(relay.queries, 6, "the oldest verdict was evicted at the cap");
+  await isSibling(keys[4]);
+  assert.equal(relay.queries, 6, "a recent one wasn't");
+  relay.failing = true;
+  const flaky = Array.from({ length: 5 }, newKey);
+  for (const key of flaky) await isSibling(key);
+  const after = relay.queries;
+  await isSibling(flaky[0]);
+  assert.equal(relay.queries, after + 1, "the oldest backoff entry was evicted at the cap (worst case: one early retry)");
+  await isSibling(flaky[4]);
+  assert.equal(relay.queries, after + 1, "a recent one still backs off");
 });

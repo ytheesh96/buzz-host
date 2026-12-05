@@ -283,10 +283,12 @@ test("failover: primary limit → backup now (replay with handoff), stays quietl
 
   calls.length = 0;
   await h.advance(reset + AFTER_RESET_GRACE_MS - h.now);
-  await h.coordinator.execute({ scope, batch: msgBatch("e3"), primary: h.primary, run: run([() => ok()]) });
+  let noticedBeforeTurn = null;
+  await h.coordinator.execute({ scope, batch: msgBatch("e3"), primary: h.primary, run: run([() => { noticedBeforeTurn = h.notices.at(-1)?.text; return ok(); }]) });
   assert.deepEqual(calls.map((c) => [c.target.target, c.runtimeSwitch, c.historyNote]), [["claude", true, "switchback:antigravity->claude"]]);
   assert.deepEqual(h.coordinator.state.failovers, {});
-  assert.match(h.notices.at(-1).text, /back on Claude Code/);
+  assert.match(noticedBeforeTurn ?? "", /back on Claude Code/, "the switchback notice goes out before the turn's answer");
+  assert.equal(h.notices.length, 2);
   assert.equal(await fs.readFile(chatSettings, "utf8"), before, "chat-settings.json never touched");
 });
 
@@ -324,11 +326,29 @@ test("switchback re-rejected at the boundary: primary backs off, the turn comple
   const result = await h.coordinator.execute({ scope, batch: msgBatch("e2"), primary: h.primary, run: async (o) => { calls.push(o); return results.shift()(); } });
   assert.deepEqual(calls.map((c) => c.target.target), ["claude", "antigravity"]);
   assert.equal(result.text, "agy again");
+  assert.deepEqual(h.notices.slice(-2).map((n) => n.text), [
+    "Claude Code's usage limit has reset; this chat is back on Claude Code.",
+    "Claude Code is still at its usage limit; this chat stays on Antigravity for now.",
+  ], "the early switchback notice is corrected when the primary refuses again");
   assert.ok(h.coordinator.state.failovers.c1, "failover kept, original primary remembered");
   assert.equal(h.coordinator.state.failovers.c1.primary.target, "claude");
   const hold = h.coordinator.state.holds["claude:engine"];
   assert.equal(hold.boundaryAttempts, 1);
   assert.equal(hold.nextProbeAtMs, h.now + BOUNDARY_BACKOFF_MS[0]);
+});
+
+test("switchback turn that errors (no limit) retries without repeating the notice", async () => {
+  const h = harness({ settings: { backupRuntime: "antigravity" } });
+  await h.coordinator.start();
+  const reset = h.now + 30 * MIN;
+  const scope = scopeOf("c1");
+  await h.coordinator.execute({ scope, batch: msgBatch(), primary: h.primary, run: (() => { const r = [() => limited("claude", h.now, { resetMs: reset }), () => ok()]; return async () => r.shift()(); })() });
+  await h.advance(reset + AFTER_RESET_GRACE_MS - h.now);
+  await h.coordinator.execute({ scope, batch: msgBatch("e2"), primary: h.primary, run: async () => ({ stopReason: "error", text: "" }) });
+  assert.ok(h.coordinator.state.failovers.c1, "an errored switchback keeps the failover for the next try");
+  await h.coordinator.execute({ scope, batch: msgBatch("e3"), primary: h.primary, run: async () => ok() });
+  assert.deepEqual(h.coordinator.state.failovers, {});
+  assert.equal(h.notices.filter((n) => /back on Claude Code/.test(n.text)).length, 1);
 });
 
 test("double quota: backup also limited → one resume at the earliest reset, no ping-pong", async () => {

@@ -519,7 +519,7 @@ const byId = (j) => Object.fromEntries(j.checks.map((c) => [c.id, c]));
 
 test("doctor on a healthy machine: all ok, exit 0", async (t) => {
   const { host, io } = await setup(t, { units: { "buzz-host.service": "active" } });
-  await installFake(host, { runtimes: [".local/lib/buzz-host/npm/node_modules/.bin/claude-agent-acp", ".claude/.credentials.json"] });
+  await installFake(host, { runtimes: [".local/bin/claude", ".claude/.credentials.json"] });
   assert.equal(await runDoctor(["--json"], host, io), 0);
   const j = io.json();
   assert.equal(j.ok, true);
@@ -535,8 +535,20 @@ test("doctor on a healthy machine: all ok, exit 0", async (t) => {
   assert.match(c["runtime-claude"].message, /signed in/);
   assert.equal(c["runtime-codex"].status, "info");
   assert.equal(c.python.status, "ok");
+  assert.equal(c["legacy-harness"].status, "ok");
   assert.equal(c["public-url"].status, "info");
   assert.ok(!("hint" in c.linger));
+});
+
+test("doctor: a Codex agent (acp harness) needs buzz-acp, acp-proxy and python3", async (t) => {
+  const { host, io } = await setup(t, { agents: ["Cody:codex", "Alice:claude"], units: { "buzz-host.service": "active" } });
+  await installFake(host, { bins: ["buzz"], runtimes: [".local/bin/claude", ".claude/.credentials.json"] });
+  assert.equal(await runDoctor(["--json"], host, io), 1);
+  const c = byId(io.json());
+  assert.equal(c.binaries.status, "ok");
+  assert.equal(c["legacy-harness"].status, "fail");
+  assert.match(c["legacy-harness"].message, /buzz-acp, acp-proxy; needed by Cody \(acp harness\)/);
+  assert.doesNotMatch(c["legacy-harness"].message, /Alice/, "a Claude agent runs on the native harness");
 });
 
 test("doctor: a stopped, half-installed machine fails with hints", async (t) => {
@@ -549,7 +561,9 @@ test("doctor: a stopped, half-installed machine fails with hints", async (t) => 
   const c = byId(j);
   assert.equal(c.linger.status, "warn");
   assert.match(c.linger.hint, /enable-linger tester/);
-  for (const id of ["install", "config", "server", "binaries", "python"]) assert.equal(c[id].status, "fail", id);
+  for (const id of ["install", "config", "server", "binaries"]) assert.equal(c[id].status, "fail", id);
+  // No agent on the legacy acp harness: buzz-acp, acp-proxy and python3 are optional.
+  for (const id of ["legacy-harness", "python"]) assert.equal(c[id].status, "info", id);
   assert.match(c.install.hint, /buzz-host up/);
   assert.equal(c.runtimes.status, "warn");
   assert.equal(c["port-token"], undefined, "no port check while buzz-host is down");

@@ -46,7 +46,7 @@ export const COMMANDS = {
   pair: managed("Print the URL, token and pairing URL for connecting a device (--qr for a QR code)", runPair),
   tokens: managed("Manage access tokens: create | create-admin | create-delegate | list | revoke", runTokensCommand),
   links: managed("Manage peer host links for cross-machine delegation: add | list | test | update | remove", runLinksCommand),
-  harness: managed("Inspect or switch an agent's execution harness (acp | native)", runHarness),
+  harness: managed("Inspect, switch, migrate or roll back an agent's harness (native | acp)", runHarness),
   logs: managed("Show buzz-host's log, or one agent's", runLogs),
   doctor: managed("Check runtimes, sign-ins, ports, linger and install state", runDoctor),
   version: {
