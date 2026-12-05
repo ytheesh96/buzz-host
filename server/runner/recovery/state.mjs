@@ -17,7 +17,8 @@ export const MAX_PENDING_RESUMES = 100;
 export const MAX_FAILOVERS = 200;
 /** A resume's stored batch (mode "replay") may not exceed this; larger ones fall back to "continue". */
 export const MAX_REPLAY_BYTES = 32 * 1024;
-const REPLAY_FIELDS = ["id", "pubkey", "kind", "created_at", "content", "tags", "name", "promptTag"];
+// trust/hop: a replayed agent-started turn keeps its owner-agent framing.
+const REPLAY_FIELDS = ["id", "pubkey", "kind", "created_at", "content", "tags", "name", "promptTag", "trust", "hop"];
 
 export function statePath(agentDir) {
   return path.join(agentDir, STATE_FILE);

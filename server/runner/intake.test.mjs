@@ -95,8 +95,17 @@ test("admission: the orchestrator's visible brief is ignored (the wake delivers 
   const agents = { ...base, respondTo: "owner-agents", senderIsOwnerSibling: true, agentGuard: { ok: true, hop: 1 } };
   assert.equal(classify(brief, agents).reason, "orch-prompt");
   assert.equal(classify(brief, { ...agents, inFlight: true, inFlightRoute: "conversation" }).reason, "orch-prompt");
-  // orch's nudge mention is orchestration: admitted as the owner side, even under owner-only.
-  assert.equal(classify(ev({ pubkey: GUEST, tags: [["h", CHANNEL], ["p", AGENT], ["t", "buzz.orch.nudge"]] }), { ...base, senderIsOwnerSibling: true }).type, "answer");
+  // orch's nudge mention in a delegated worker chat is orchestration: admitted as the owner side,
+  // even under owner-only.
+  const nudge = ev({ pubkey: GUEST, tags: [["h", CHANNEL], ["p", AGENT], ["t", "buzz.orch.nudge"]] });
+  assert.equal(classify(nudge, { ...base, senderIsOwnerSibling: true, workerChat: true }).type, "answer");
+  // The tag is easy to add, so a sibling can't use it to skip the agent rules anywhere else: not
+  // outside a worker chat, not without a p-tag, not in a DM, and it never steers a running turn.
+  assert.equal(classify(nudge, { ...base, senderIsOwnerSibling: true }).reason, "owner-only");
+  assert.equal(classify(nudge, { ...base, respondTo: "owner-agents", senderIsOwnerSibling: true, agentGuard: { ok: false, reason: "agent-hop-cap" } }).reason, "agent-hop-cap");
+  assert.equal(classify(ev({ pubkey: GUEST, tags: [["h", CHANNEL], ["t", "buzz.orch.nudge"]] }), { ...base, senderIsOwnerSibling: true, workerChat: true }).reason, "owner-only");
+  assert.equal(classify(nudge, { ...base, senderIsOwnerSibling: true, workerChat: true, channelInfo: { type: "dm" } }).reason, "dm-agent");
+  assert.equal(classify(nudge, { ...base, senderIsOwnerSibling: true, workerChat: true, inFlight: true, inFlightRoute: "conversation" }).type, "wait");
   // The same sibling's ordinary message is agent-to-agent: not under owner-only, and never Solo auto-wake.
   assert.equal(classify(ev({ pubkey: GUEST, tags: [["h", CHANNEL]] }), { ...base, senderIsOwnerSibling: true }).reason, "owner-only");
   assert.equal(classify(ev({ pubkey: GUEST, tags: [["h", CHANNEL]] }), { ...base, respondTo: "owner-agents", senderIsOwnerSibling: true, agentGuard: { ok: true, hop: 1 } }).reason, "agent-not-mentioned");

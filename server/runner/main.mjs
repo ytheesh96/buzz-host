@@ -8,7 +8,7 @@ import { loadConfig } from "./config.mjs";
 import { gitEnv, loadIdentity } from "./identity.mjs";
 import { RelayClient } from "./relay/client.mjs";
 import { ChannelDirectory } from "./relay/channels.mjs";
-import { classify, KIND_EDIT, MENTION_KINDS, turnRoute } from "./intake/admission.mjs";
+import { classify, isOrchNudge, KIND_EDIT, MENTION_KINDS, turnRoute } from "./intake/admission.mjs";
 import { createSiblingResolver } from "./intake/siblings.mjs";
 import { createAgentGuard } from "./intake/agent-guard.mjs";
 import { scopeFor, threadRoot } from "./intake/scope.mjs";
@@ -260,6 +260,14 @@ export async function createRunner(options = {}) {
   });
   // Same-owner agents: admitted (with agentGuard's limits) only under owner-agents/allowlist/anyone.
   const agentGuard = options.agentGuard ?? createAgentGuard({ hopCap: config.agentHopCap });
+  const channelOrder = new Map(); // channelId -> tail of its guard bookkeeping chain
+  const inChannelOrder = (channelId, fn) => {
+    const run = (channelOrder.get(channelId) ?? Promise.resolve()).then(fn, fn);
+    const tail = run.catch(() => {});
+    channelOrder.set(channelId, tail);
+    void tail.then(() => { if (channelOrder.get(channelId) === tail) channelOrder.delete(channelId); });
+    return run;
+  };
   const isOwnerSibling = options.isOwnerSibling ?? createSiblingResolver({ relay, ownerPubkey: identity.ownerPubkey, log: options.log ?? console });
   const settingsProvider = options.settingsProvider ?? (async () => (config.agentDir ? readChatSettings(config.agentDir) : {}));
   const log = options.log ?? console;
@@ -517,22 +525,25 @@ export async function createRunner(options = {}) {
     const qState = handlers.scopes.get(scope.key);
     const wakeInFlight = Boolean(qState?.active?.wake || wakeScanner?.isWakeScope(scope.key));
     const sender = String(event.pubkey ?? "").toLowerCase();
-    const senderIsOwnerSibling = MENTION_KINDS.includes(Number(event.kind))
-      && sender !== String(identity.ownerPubkey ?? "").toLowerCase()
-      && sender !== String(identity.agentPubkey ?? "").toLowerCase()
-      && await isOwnerSibling(sender);
-    // Agent-to-agent guards (hop cap, ping-pong, cooldown): checked before this event is
-    // counted, then every chat event in the channel is counted, addressed to us or not.
-    const owner = String(identity.ownerPubkey ?? "").toLowerCase();
-    const isChat = MENTION_KINDS.includes(Number(event.kind));
-    const agentGuardVerdict = senderIsOwnerSibling ? agentGuard.check(event, { channelId, agentPubkey: identity.agentPubkey }) : undefined;
-    if (isChat) {
-      const role = sender === owner ? "owner" : senderIsOwnerSibling || sender === String(identity.agentPubkey ?? "").toLowerCase() ? "agent" : "other";
-      agentGuard.observe(event, { channelId, role });
-    }
+    // Agent-to-agent guards (hop cap, ping-pong, cooldown): in arrival order per channel (the
+    // NIP-OA lookup is async), each event is checked before it is counted, and every chat event
+    // in the channel is counted, addressed to us or not.
+    const { senderIsOwnerSibling, agentGuardVerdict } = await inChannelOrder(channelId, async () => {
+      const owner = String(identity.ownerPubkey ?? "").toLowerCase();
+      const isChat = MENTION_KINDS.includes(Number(event.kind));
+      const sibling = isChat && sender !== owner && sender !== String(identity.agentPubkey ?? "").toLowerCase() && await isOwnerSibling(sender);
+      const verdict = sibling ? agentGuard.check(event, { channelId, agentPubkey: identity.agentPubkey }) : undefined;
+      if (isChat) agentGuard.observe(event, { channelId, role: sender === owner ? "owner" : "agent" });
+      return { senderIsOwnerSibling: sibling, agentGuardVerdict: verdict };
+    });
+    // The orchestrator's nudge counts only in a delegated worker chat.
+    const workerChat = senderIsOwnerSibling && isOrchNudge(event)
+      ? config.noOrchestrate || wantedFor(await settingsProvider(scope), scope.key, channelId).noOrchestrate === true
+      : false;
     const decision = classify(event, {
       senderIsOwnerSibling,
       agentGuard: agentGuardVerdict,
+      workerChat,
       agentPubkey: identity.agentPubkey,
       ownerPubkey: identity.ownerPubkey,
       respondTo: config.respondTo,

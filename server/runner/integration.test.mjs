@@ -804,3 +804,48 @@ test("owner-agents end-to-end: a sibling's mention runs one owner-agent turn; un
   assert.equal(turnsDone(), 2);
   assert.equal(await latestAuthor(), OWNER_PK);
 });
+
+test("owner-agents end-to-end: guard bookkeeping keeps arrival order even when a sibling lookup is slow", async (t) => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "runner-owner-agents-order-"));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const SIB_A_SK = "44".repeat(32);
+  const SIB_A = bytesToHex(schnorr.getPublicKey(hexToBytes(SIB_A_SK)));
+  const SIB_B_SK = "55".repeat(32);
+  const SIB_B = bytesToHex(schnorr.getPublicKey(hexToBytes(SIB_B_SK)));
+  const fakeRelay = createFakeRelay({ memberships: [CHANNEL] });
+  const driver = createMockDriver({ script: [{ text: "should not run" }] });
+  const hostEvents = [];
+  const logs = [];
+  const runner = await createRunner({
+    env: {
+      HOME: dir, BUZZ_HOST_HARNESS: "native", BUZZ_HOST_AGENT: AGENT_PK, BUZZ_ACP_AGENT_OWNER: OWNER_PK, BUZZ_PRIVATE_KEY: AGENT_SK,
+      BUZZ_AUTH_TAG: JSON.stringify(["auth", OWNER_PK, "", "0".repeat(128)]), BUZZ_RELAY_URL: "wss://relay.local", BUZZ_HOST_AGENT_DIR: dir,
+      BUZZ_HOST_CONTROL_DIR: path.join(dir, "ctl.d"), BUZZ_ACP_WAKE_DIR: path.join(dir, "wake"), BUZZ_ACP_FRESH_SESSION_DIR: path.join(dir, "fresh"),
+      BUZZ_ACP_BATCH_WINDOW_MS: "15", BUZZ_ACP_NO_PRESENCE: "true", BUZZ_ACP_RESPOND_TO: "owner-agents",
+    },
+    WebSocketImpl: fakeRelay.WebSocketImpl,
+    driverFactory: async () => driver,
+    // A's verdict takes a while (an uncached kind:0 read); B's is instant.
+    isOwnerSibling: async (pk) => {
+      if (pk === SIB_A) await new Promise((r) => setTimeout(r, 120));
+      return pk === SIB_A || pk === SIB_B;
+    },
+    notifyHost: async (name, args) => { hostEvents.push({ name, args }); },
+    replyFallback: async () => true,
+    batchWindowMs: 15,
+    log: { warn() {}, error() {}, log(line) { logs.push(line); }, debug() {} },
+  });
+  t.after(() => runner.stop());
+  await runner.start();
+  fakeRelay.deliver(signEvent(OWNER_SK, { kind: 39000, tags: [["d", CHANNEL], ["name", "Shared"]], content: "" }));
+  await new Promise((r) => setTimeout(r, 30));
+  const say = (sk, content, mentions) => fakeRelay.deliver(signEvent(sk, { kind: 9, tags: [["h", CHANNEL], ...mentions.map((pk) => ["p", pk])], content }));
+  // Back to back: the owner asks A, A asks B, B passes it on to this agent (hop 2).
+  say(OWNER_SK, "ask A", [SIB_A]);
+  say(SIB_A_SK, "B, ask the third agent", [SIB_B]);
+  say(SIB_B_SK, "ping on A's behalf", [AGENT_PK]);
+  for (let i = 0; i < 50 && !logs.some((l) => /agent-hop-cap/.test(String(l))); i++) await new Promise((r) => setTimeout(r, 20));
+  await new Promise((r) => setTimeout(r, 80));
+  assert.equal(hostEvents.filter((e) => e.name === "_acp_turn_done").length, 0, "B's hop-2 mention ran no turn");
+  assert.ok(logs.some((l) => /dropped .*agent-hop-cap \(hop 2\)/.test(String(l))), logs.join("\n"));
+});

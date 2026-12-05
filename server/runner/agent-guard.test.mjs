@@ -181,3 +181,11 @@ test("server: owner-agents is a valid mode, owner-only to people (NIP-AP, guest 
   assert.equal(loadConfig({ BUZZ_HOST_AGENT_HOP_CAP: "5" }).agentHopCap, 2);
   assert.equal(loadConfig({}).agentHopCap, 1);
 });
+
+test("agent guard: a sender whose NIP-OA lookup failed still counts as an agent hop (fails closed)", () => {
+  const { guard } = harness();
+  guard.observe(msg(OWNER, [A]), { channelId: CH, role: "owner" });
+  // A's lookup failed on this runner, so main.mjs still observes it as an agent, never as the owner.
+  guard.observe(msg(A, [B]), { channelId: CH, role: "agent" });
+  assert.equal(guard.check(msg(B, [ME]), { channelId: CH, agentPubkey: ME }).reason, "agent-hop-cap");
+});
