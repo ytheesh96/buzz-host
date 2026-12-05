@@ -21,6 +21,7 @@ import {
   desktopTicketTokenAllowed,
   enforceGuestSettings,
   findIdleGuestDesktops,
+  guestRuntimeLimit,
   hashToken,
   isTokenExpired,
   isValidDesktopTicket,
@@ -116,7 +117,9 @@ test("access control enforces per-owner isolation, guest method restrictions, an
   assert.doesNotThrow(() => assertMethodAllowed(admin, "tokens.create"));
   assert.doesNotThrow(() => assertMethodAllowed(guestA, "provision"));
   assert.throws(() => assertMethodAllowed(guestA, "desktop.status"), /not permitted for guest/);
-  assert.throws(() => assertMethodAllowed(guestA, "orchestrator.set"), /not permitted for guest/);
+  // Orchestrator is open to guests; buzz-host checks they own the agent.
+  for (const m of ["orchestrator.set", "orchestrator.tasks", "orchestrator.cancel"])
+    assert.doesNotThrow(() => assertMethodAllowed(guestA, m));
   assert.throws(() => assertMethodAllowed(guestA, "tokens.create"), /not permitted for guest/);
 
   // Guest settings caps.
@@ -307,7 +310,7 @@ test("trusted guest tokens allow the host runner (shared or not) and desktop.* m
     assert.doesNotThrow(() => assertMethodAllowed(trustedSession, m));
     assert.throws(() => assertMethodAllowed(stdSession, m), /not permitted for guest/);
   }
-  for (const m of ["orchestrator.set", "hermes.profiles", "tokens.create", "tokens.list", "tokens.revoke"]) {
+  for (const m of ["hermes.profiles", "tokens.create", "tokens.list", "tokens.revoke"]) {
     assert.throws(() => assertMethodAllowed(trustedSession, m), /not permitted for guest/);
   }
 
@@ -473,7 +476,7 @@ test("guest tokens can never escalate to admin", async (t) => {
 
   // Guest sessions keep every guest restriction whatever the token's flags.
   const session = { authenticated: true, role: "guest", tokenId: guest.record.id, limits: guestView };
-  for (const m of ["tokens.create", "tokens.list", "tokens.revoke", "orchestrator.set", "hermes.profiles"]) {
+  for (const m of ["tokens.create", "tokens.list", "tokens.revoke", "hermes.profiles"]) {
     assert.throws(() => assertMethodAllowed(session, m), /not permitted for guest/);
   }
   assert.equal(canAccessAgent(session, { owner: OWNER_B, activated: true }), false);
@@ -556,7 +559,7 @@ test("sandboxed-desktop guests: desktop methods only for their sandboxed agents,
   };
   for (const m of ["desktop.status", "desktop.set", "desktop.start", "desktop.view", "desktop.lease"])
     assert.doesNotThrow(() => assertMethodAllowed(guest, m));
-  assert.throws(() => assertMethodAllowed(guest, "orchestrator.set"), /not permitted for guest/);
+  assert.throws(() => assertMethodAllowed(guest, "hermes.profiles"), /not permitted for guest/);
   // Their agents are still forced into Docker.
   const s = enforceGuestSettings(guest, {
     runtime: "claude",
@@ -836,4 +839,36 @@ test("sharing from Buzz: sandboxed guests only, with limits the admin can change
   await assert.rejects(store.update(admin.record.id, { maxAgents: 2 }), /Only guest tokens/);
   await store.revoke(record.id);
   await assert.rejects(store.update(record.id, { maxAgents: 2 }), /revoked/);
+});
+
+test("guestRuntimeLimit: a guest's agent keeps its token's runtime limit even without createdByTokenId", async (t) => {
+  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "buzz-auth-test-"));
+  t.after(() => fs.rm(tmp, { recursive: true, force: true }));
+  const store = createTokenStore({ filePath: path.join(tmp, "tokens.json") });
+  const { record: guest } = await store.create({ label: "Guest", ownerPubkey: OWNER_B, allowedRuntimes: ["claude"] });
+  const { record: admin } = await store.createAdmin({ label: "Admin", ownerPubkey: OWNER_A });
+  const sandboxed = (extra) => ({ pubkey: "c".repeat(64), runner: "docker", ...extra });
+
+  // Made with the guest token.
+  assert.deepEqual(guestRuntimeLimit(await store.list(), sandboxed({ owner: OWNER_B, createdByTokenId: guest.id })), ["claude"]);
+  // The admin made it for the guest, or gave it to her: still the guest token's limit.
+  assert.deepEqual(guestRuntimeLimit(await store.list(), sandboxed({ owner: OWNER_B })), ["claude"]);
+  assert.deepEqual(guestRuntimeLimit(await store.list(), sandboxed({ owner: OWNER_B.toUpperCase() })), ["claude"]);
+  // The host owner's own sandboxed agent: no guest token, no extra limit.
+  assert.equal(guestRuntimeLimit(await store.list(), sandboxed({ owner: OWNER_A })), null);
+  assert.equal(guestRuntimeLimit(await store.list(), sandboxed({ owner: OWNER_A, createdByTokenId: undefined })), null);
+  assert.ok(admin.id);
+  // An unknown or missing creating token allows nothing.
+  assert.deepEqual(guestRuntimeLimit(await store.list(), sandboxed({ owner: OWNER_B, createdByTokenId: "tok_000000000000" })), []);
+
+  // A second live guest token for the same person adds its runtimes.
+  const { record: second } = await store.create({ label: "Guest 2", ownerPubkey: OWNER_B, allowedRuntimes: ["hermes"] });
+  assert.deepEqual(guestRuntimeLimit(await store.list(), sandboxed({ owner: OWNER_B })).sort(), ["claude", "hermes"]);
+
+  // Once every token bound to the guest is revoked, her agents run nothing.
+  await store.revoke(guest.id);
+  assert.deepEqual(guestRuntimeLimit(await store.list(), sandboxed({ owner: OWNER_B })), ["hermes"]);
+  assert.deepEqual(guestRuntimeLimit(await store.list(), sandboxed({ owner: OWNER_B, createdByTokenId: guest.id })), []);
+  await store.revoke(second.id);
+  assert.deepEqual(guestRuntimeLimit(await store.list(), sandboxed({ owner: OWNER_B })), []);
 });

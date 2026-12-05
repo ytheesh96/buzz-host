@@ -11,11 +11,18 @@
 //      - Computer tools (cua-driver's, desktop/computer.mjs) only while the
 //        agent has a desktop; that desktop runs in its own sidecar container
 //        (sandbox/desktop-sidecar.mjs), never on the host's displays
-//   3. Explicitly blocks orchestrator and host-profile tools
+//      - Orchestrator tools (orch_*) only while the owner has Orchestrator on;
+//        orchestrator.mjs limits a sandboxed orchestrator to its owner's other
+//        sandboxed agents on this host
+//      - The runner's turn notices (_acp_turn_start, _acp_turn_done), which
+//        tell the orchestrator a sandboxed worker's turn began or ended; the
+//        orchestrator only accepts them for this agent's own worker chats
+//   3. Blocks host-profile tools and everything else
 //
 // Wire format, one JSON line each way: {name, args} -> {result} | {error}.
 // Computer tools: {op: "computer.tools"} -> {result: {tools, instructions}},
 // and {name, args, chat} -> {computer: <MCP tools/call result>}.
+// Orchestrator tools: {op: "orch.tools"} -> {result: {tools}} (empty while off).
 
 import { createServer } from "node:net";
 import fs from "node:fs/promises";
@@ -37,10 +44,15 @@ const ATTENTION_TOOL_NAMES = new Set([
   "watch_remove",
 ]);
 
-export function isAllowedSandboxTool(name, { attentionEnabled = false } = {}) {
+const TURN_NOTICE_NAMES = new Set(["_acp_turn_start", "_acp_turn_done"]);
+const ORCH_TOOL = /^orch_[a-z_]+$/;
+
+export function isAllowedSandboxTool(name, { attentionEnabled = false, orchestrateEnabled = false } = {}) {
   if (typeof name !== "string") return false;
   if (MEMORY_TOOL_NAMES.has(name)) return true;
+  if (TURN_NOTICE_NAMES.has(name)) return true;
   if (attentionEnabled && ATTENTION_TOOL_NAMES.has(name)) return true;
+  if (orchestrateEnabled && ORCH_TOOL.test(name)) return true;
   return false;
 }
 
@@ -54,8 +66,12 @@ export function createSandboxMcpBridge({
   computerModule = null,
   // pubkey -> host dir mounted at the sidecar desktop's /workspace (optional).
   workspaceDirFor = null,
+  isOrchestrateEnabled = null,
+  orchestratorTools = [],
   log = console,
 }) {
+  const orchNames = new Set(orchestratorTools.map((t) => t.name));
+  const orchestrateOn = async (pubkey) => (isOrchestrateEnabled ? (await isOrchestrateEnabled(pubkey)) === true : false);
   /** pubkey -> { server, sockPath } */
   const servers = new Map();
   /** pubkey -> { computer, instructions, names } — one desktop client per agent, shared by its sessions. */
@@ -92,7 +108,7 @@ export function createSandboxMcpBridge({
     if (req?.op === "computer.tools") return { result: await computerTools(pubkey) };
     const name = req?.name;
     if (typeof name !== "string" || !computerModule || !isDesktopEnabled) return null;
-    if (MEMORY_TOOL_NAMES.has(name) || ATTENTION_TOOL_NAMES.has(name)) return null;
+    if (MEMORY_TOOL_NAMES.has(name) || ATTENTION_TOOL_NAMES.has(name) || TURN_NOTICE_NAMES.has(name) || ORCH_TOOL.test(name)) return null;
     if (!(await isDesktopEnabled(pubkey))) return null;
     const entry = await computerFor(pubkey);
     if (!entry.names) await computerTools(pubkey);
@@ -126,6 +142,11 @@ export function createSandboxMcpBridge({
           let reply;
           try {
             const req = JSON.parse(line);
+            if (req?.op === "orch.tools") {
+              const on = await orchestrateOn(pubkey);
+              if (!socket.destroyed) socket.write(`${JSON.stringify({ result: { tools: on ? orchestratorTools : [] } })}\n`);
+              continue;
+            }
             const viaComputer = await handleComputer(pubkey, req);
             if (viaComputer) {
               if (!socket.destroyed) socket.write(`${JSON.stringify(viaComputer)}\n`);
@@ -134,7 +155,8 @@ export function createSandboxMcpBridge({
             const name = req?.name;
             const args = req?.args && typeof req.args === "object" ? req.args : {};
             const attentionEnabled = isAttentionEnabled ? await isAttentionEnabled(pubkey) : false;
-            if (!isAllowedSandboxTool(name, { attentionEnabled })) {
+            const orchestrateEnabled = typeof name === "string" && orchNames.has(name) && (await orchestrateOn(pubkey));
+            if (!isAllowedSandboxTool(name, { attentionEnabled, orchestrateEnabled })) {
               throw new Error(`Tool "${name}" is not permitted in a sandboxed agent`);
             }
             // Pin pubkey to this socket's owner regardless of req.pubkey.

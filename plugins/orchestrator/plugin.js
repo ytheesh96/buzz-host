@@ -60,38 +60,6 @@ function ui(React) {
 		control
 	};
 }
-function useServerInfo(React, client, machineId = "") {
-	const snap = React.useSyncExternalStore(client.subscribe, client.snapshot);
-	const key = `${machineId || snap.url}#${snap.epoch ?? 0}`;
-	const initialSession = (machineId ? client.sessionFor?.(machineId) : snap.session) ?? null;
-	const [state, setState] = React.useState(() => ({
-		key,
-		info: initialSession ? { ...initialSession } : void 0,
-		error: ""
-	}));
-	React.useEffect(() => {
-		const controller = new AbortController();
-		client.call("hello", {}, {
-			signal: controller.signal,
-			timeoutMs: 2e4,
-			...machineId ? { machineId } : {}
-		}).then((info) => !controller.signal.aborted && setState({
-			key,
-			info,
-			error: ""
-		}), (e) => !controller.signal.aborted && setState({
-			key,
-			info: void 0,
-			error: String(e.message ?? e)
-		}));
-		return () => controller.abort();
-	}, [client, key]);
-	return state.key === key ? state : {
-		key,
-		info: initialSession ? { ...initialSession } : void 0,
-		error: ""
-	};
-}
 
 //#endregion
 //#region plugin/src/config.js
@@ -178,12 +146,6 @@ function orchestratorCalls(client, pubkey) {
 		cancel,
 		stopAll
 	};
-}
-/** Why Orchestrator can't run for this agent, or "" when it can. */
-function unavailableReason({ serverInfo, settings, name = "the agent" }) {
-	if (serverInfo?.role === "guest") return "Orchestrator is available only to this machine's admin.";
-	if (settings && (settings.runner || "host") !== "host") return `Orchestrator runs only for agents on the host runner; ${name} runs in a sandbox.`;
-	return "";
 }
 /** One line describing a worker task: status, harness, model, error. */
 function taskSubtitle(task) {
@@ -322,31 +284,10 @@ function createOrchestrator({ React, client, uiKit, agentUi }) {
 	}
 	function OrchestratorTab({ agent }) {
 		const ui = agentUi?.();
-		const pubkey = agent.pubkey;
-		const name = agent.name || "the agent";
-		const machineId = client.machineFor?.(pubkey)?.id ?? "";
-		const { info: serverInfo } = useServerInfo(React, client, machineId);
-		const [settings, setSettings] = React.useState();
-		const [error, setError] = React.useState("");
-		React.useEffect(() => {
-			const controller = new AbortController();
-			setError("");
-			client.call("settings.get", { pubkey }, {
-				signal: controller.signal,
-				timeoutMs: 3e4
-			}).then((s) => !controller.signal.aborted && setSettings(s ?? {}), (e) => !controller.signal.aborted && setError(String(e.message ?? e)));
-			return () => controller.abort();
-		}, [pubkey]);
-		const reason = unavailableReason({
-			serverInfo,
-			settings,
-			name
-		});
-		const body = error ? h(Note, { tone: "error" }, error) : !settings ? h(Note, null, "Reading from buzz-host…") : reason ? h(Note, null, reason) : h(OrchestratorSettings, {
+		return h("div", { className: "grid gap-4 [container-type:inline-size]" }, h(OrchestratorSettings, {
 			ui,
 			agent
-		});
-		return h("div", { className: "grid gap-4 [container-type:inline-size]" }, body);
+		}));
 	}
 	return {
 		OrchestratorSettings,

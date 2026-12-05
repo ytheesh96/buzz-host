@@ -12,6 +12,7 @@ import { fileURLToPath } from "node:url";
 import { signEvent } from "./attention-relay.mjs";
 import { isTokenExpired, tokenRole } from "./auth.mjs";
 import { proxyControl } from "./control.mjs";
+import { assertNoSymlinkBelow } from "./file-lock.mjs";
 import { machineName as resolveMachineName, readRoutes, validAuthTag } from "./discovery.mjs";
 import { pruneExpiredChatSettingsInPlace, updateChatSettings } from "./runner/session/chat-settings.mjs";
 import { bytesToHex, hexToBytes, schnorr, sha256 } from "./noble.mjs";
@@ -434,10 +435,14 @@ export function createDelegateExecutor({
   const taskKey = (tokenId, ref) => `${tokenId}:${ref}`;
   const tokenFile = (tokenId) => path.join(stateDir, `${tokenId}.json`);
   const agentMetaFile = (pubkey) => path.join(dataDir, pubkey, "meta.json");
-  const chatSettingsFile = (pubkey, meta) =>
-    isSandboxed(meta)
-      ? path.join(runDir, "sandbox", pubkey.slice(0, 16), "agent", "chat-settings.json")
-      : path.join(dataDir, pubkey, "chat-settings.json");
+  // A sandboxed agent's container can write <runDir>/sandbox/<pubkey16>; refuse
+  // a swapped-in symlink for `agent` before the host writes through it.
+  const chatSettingsFile = async (pubkey, meta) => {
+    if (!isSandboxed(meta)) return path.join(dataDir, pubkey, "chat-settings.json");
+    const root = path.join(runDir, "sandbox", pubkey.slice(0, 16));
+    await assertNoSymlinkBelow(root, path.join(root, "agent"));
+    return path.join(root, "agent", "chat-settings.json");
+  };
 
   const wakeWorker =
     customWakeWorker ??
@@ -585,7 +590,8 @@ export function createDelegateExecutor({
   async function clearChatSetting(workerPubkey, channelId, tokenId) {
     const m = await readJson(agentMetaFile(workerPubkey), null);
     if (!m) return;
-    const file = chatSettingsFile(workerPubkey, m);
+    const file = await chatSettingsFile(workerPubkey, m).catch(() => null);
+    if (!file) return;
     await updateChatSettings(file, (data) => {
       const entry = data?.[channelId];
       if (entry && entry.delegatedBy === tokenId) {
@@ -882,7 +888,7 @@ export function createDelegateExecutor({
     // Write chat-settings.json (noOrchestrate: true, delegatedBy: token.id).
     const acceptedAt = now();
     const expiresAt = soloTtlSecs > 0 ? acceptedAt + soloTtlSecs * 1000 : 0;
-    await updateChatSettings(chatSettingsFile(workerPubkey, m), (data) => {
+    await updateChatSettings(await chatSettingsFile(workerPubkey, m), (data) => {
       pruneExpiredChatSettingsInPlace(data, acceptedAt);
       const entry = {
         runtime,
