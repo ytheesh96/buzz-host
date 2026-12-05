@@ -126,7 +126,9 @@ export function createClaudeDriver({
     if (!resume) return spawnSession(handle, { resume: false });
     if (!(await sessionExists(handle.sessionId))) return startFresh(handle);
     try {
-      return await spawnSession(handle, { resume: true });
+      const child = await spawnSession(handle, { resume: true });
+      handle.resumed = true;
+      return child;
     } catch (error) {
       // A resume Claude cannot load never answers `initialize`: an init timeout on a resume is a miss too.
       if (!error?.resumeMiss && !error?.initTimeout) throw error;
@@ -145,6 +147,7 @@ export function createClaudeDriver({
   function startFresh(handle) {
     log.warn?.(`claude: resume-miss for ${handle.sessionId}; starting a new session`);
     handle.resumeMiss = handle.sessionId;
+    handle.resumed = false;
     handle.sessionId = randomUUID();
     handle.started = false;
     handle.resumeRequested = false;
@@ -176,6 +179,8 @@ export function createClaudeDriver({
         restarts: 0,
         closed: false,
         resumeMiss: false,
+        /** The saved session was resumed (it already holds this chat's earlier turns). */
+        resumed: false,
         /** The model/effort last set on the session ("" = its own), re-applied after a respawn. */
         pickedModel: "",
         pickedEffort: "",
@@ -185,7 +190,7 @@ export function createClaudeDriver({
       return handle;
     },
 
-    async prompt(handle, blocks, { onEvent } = {}) {
+    async prompt(handle, blocks, { onEvent, onResumeMiss } = {}) {
       if (handle.closed) return { stopReason: "error", error: "Claude session is closed", sessionId: handle.sessionId };
       let child;
       try {
@@ -200,7 +205,9 @@ export function createClaudeDriver({
       if (settled.resumeMiss && !handle.started) {
         try {
           child = await startFresh(handle);
-          settled = await child.send(text, { onEvent });
+          // The caller may rebuild the prompt for a new session (it was written for a resumed one).
+          const rebuilt = typeof onResumeMiss === "function" ? await Promise.resolve(onResumeMiss()).catch(() => "") : "";
+          settled = await child.send(rebuilt || text, { onEvent });
         } catch (error) {
           return { stopReason: "error", error: error.message, sessionId: handle.sessionId, ...takeResumeMiss(handle) };
         }

@@ -19,7 +19,7 @@ import { createRunner } from "../../main.mjs";
 import { createMockDriver } from "../mock/driver.mjs";
 import { SessionPool } from "../../session/pool.mjs";
 import { applyModelEffortToSession } from "../../session/picks.mjs";
-import { readChatSettings, readModelRestore, setChatSetting } from "../../session/chat-settings.mjs";
+import { forgetSessionChats, latestSessionFor, readChatSettings, readModelRestore, readSessionChats, setChatSetting, touchSessionChat, writeSessionChat } from "../../session/chat-settings.mjs";
 import { chatTarget, effectiveTarget, historyLines, switchChatRuntime, takeChatHandoff } from "../../session/runtimes.mjs";
 import { createAcpDriver, mcpServersFor } from "./driver.mjs";
 import { answerAdapterRequest, maskSecrets } from "./process.mjs";
@@ -490,7 +490,17 @@ test("runtimes: chat targets (thread inherits channel), switch + handoff + model
   assert.equal(entry.profile, "career-lead");
   assert.equal(entry.model, undefined);
   assert.equal(entry.handoff.from, "claude");
-  assert.ok(await fs.stat(path.join(dir, "fresh", SOLO)).then(() => true, () => false));
+  assert.ok(!(await fs.stat(path.join(dir, "fresh", SOLO)).then(() => true, () => false)), "no fresh marker: the new runtime's saved session may resume");
+  // Saved sessions: newest per runtime; a reopen keeps its last-turn time; `/new` forgets every runtime's.
+  await writeSessionChat(dir, "s-claude", { key: SOLO, runtime: "claude", at: 1 });
+  await writeSessionChat(dir, "s-hermes", { key: SOLO, runtime: "hermes:career-lead", at: 2 });
+  await touchSessionChat(dir, "s-claude", 5_000);
+  await writeSessionChat(dir, "s-claude", { key: SOLO, runtime: "claude", at: 3 });
+  assert.equal((await readSessionChats(dir))["s-claude"].lastTurnAt, 5_000);
+  assert.equal(await latestSessionFor(dir, SOLO, "claude"), "s-claude");
+  assert.equal(await latestSessionFor(dir, SOLO, "hermes:career-lead"), "s-hermes");
+  await forgetSessionChats(dir, SOLO);
+  assert.equal(await latestSessionFor(dir, SOLO, "hermes:career-lead"), "");
   // A thread's handoff is found on its channel's entry, once.
   const handoff = await takeChatHandoff(dir, `${SOLO}_${"c".repeat(64)}`);
   assert.equal(handoff.from, "claude");
@@ -597,6 +607,70 @@ test("runner: /runtime claude → hermes opens a Hermes session with the standin
   const second = (await readLog(log)).filter((e) => e.message?.method === "session/prompt").map((e) => e.message.params.prompt[0].text)[1];
   assert.ok(!second.includes("<conversation-history>"), "the history note is given once");
   assert.ok(!second.includes("<base>"), "the standing context only opens a session");
+});
+
+test("runner: switching back (claude → hermes → claude) resumes the chat's Claude session with only the messages it missed", async (t) => {
+  const { runner, done, replies, relay, claude } = await makeRunner(t);
+  const filters = [];
+  const hermesReply = signEvent(AGENT_SK, { kind: 9, tags: [["h", SOLO]], content: "Hermes did the parser part" });
+  const older = signEvent(OWNER_SK, { kind: 9, tags: [["h", SOLO]], content: "an older message the Claude session already saw" });
+  relay.query = async (filter) => { filters.push(filter); return filter.since ? [hermesReply] : [older]; };
+  await runner.handleEvent(ownerMessage("hello"), { channelId: SOLO, channelInfo: SOLO_INFO });
+  assert.ok(await until(() => done.length === 1));
+  const first = claude.calls.find((c) => c.method === "open");
+
+  await runner.handleEvent(ownerMessage("/runtime hermes"), { channelId: SOLO, channelInfo: SOLO_INFO });
+  assert.match(replies.at(-1), /starts a fresh Hermes session/);
+  await runner.handleEvent(ownerMessage("[[tool]] carry on"), { channelId: SOLO, channelInfo: SOLO_INFO });
+  assert.ok(await until(() => done.length === 2));
+  assert.equal(done[1].runtime, "hermes");
+
+  await runner.handleEvent(ownerMessage("/runtime claude"), { channelId: SOLO, channelInfo: SOLO_INFO });
+  assert.match(replies.at(-1), /resumes this chat's earlier Claude Code session, given only the messages it missed/);
+  filters.length = 0;
+  await runner.handleEvent(ownerMessage("back to you"), { channelId: SOLO, channelInfo: SOLO_INFO });
+  assert.ok(await until(() => done.length === 3));
+  assert.equal(done[2].runtime, "claude");
+  const opens = claude.calls.filter((c) => c.method === "open");
+  assert.equal(opens.length, 2);
+  assert.equal(opens[1].options.resumeSessionId, first.sessionId, "Claude's own saved session for this chat is resumed");
+  const prompt = claude.calls.filter((c) => c.method === "prompt").at(-1).blocks.join("\n");
+  assert.match(prompt, /This chat is back on Claude Code after Hermes; this is your earlier Claude Code session for it, resumed\./);
+  assert.match(prompt, /Hermes did the parser part/, "the other runtime's part of the chat is included");
+  assert.ok(!prompt.includes("an older message the Claude session already saw"), "nothing the session already holds is sent again");
+  assert.ok(filters.some((f) => f.since > 0), "the context query asks only for messages since the session's last turn");
+});
+
+test("runner: a switch back whose saved session is gone at the first message gets a new session's full prompt", async (t) => {
+  const { runner, done, relay, claude } = await makeRunner(t, { claudeScript: [{ text: "hi" }, { resumeMiss: true, text: "fresh" }] });
+  const older = signEvent(OWNER_SK, { kind: 9, tags: [["h", SOLO]], content: "an older message the lost session had" });
+  relay.query = async (filter) => (filter.since ? [] : [older]);
+  await runner.handleEvent(ownerMessage("hello"), { channelId: SOLO, channelInfo: SOLO_INFO });
+  assert.ok(await until(() => done.length === 1));
+  await runner.handleEvent(ownerMessage("/runtime hermes"), { channelId: SOLO, channelInfo: SOLO_INFO });
+  await runner.handleEvent(ownerMessage("[[tool]] carry on"), { channelId: SOLO, channelInfo: SOLO_INFO });
+  assert.ok(await until(() => done.length === 2));
+  await runner.handleEvent(ownerMessage("/runtime claude"), { channelId: SOLO, channelInfo: SOLO_INFO });
+  await runner.handleEvent(ownerMessage("back to you"), { channelId: SOLO, channelInfo: SOLO_INFO });
+  assert.ok(await until(() => done.length === 3));
+  const prompt = claude.calls.filter((c) => c.method === "prompt").at(-1).blocks.join("\n");
+  assert.match(prompt, /an older message the lost session had/);
+  assert.match(prompt, /This chat moved from Hermes to Claude Code, so this session is new\./);
+});
+
+test("runner: a first visit to a runtime gets the recent context once, not again in the handoff note", async (t) => {
+  const { runner, done, relay, log } = await makeRunner(t);
+  const older = signEvent(OWNER_SK, { kind: 9, tags: [["h", SOLO]], content: "please refactor the parser" });
+  relay.query = async () => [older];
+  await runner.handleEvent(ownerMessage("hello"), { channelId: SOLO, channelInfo: SOLO_INFO });
+  assert.ok(await until(() => done.length === 1));
+  await runner.handleEvent(ownerMessage("/runtime hermes"), { channelId: SOLO, channelInfo: SOLO_INFO });
+  await runner.handleEvent(ownerMessage("[[tool]] carry on"), { channelId: SOLO, channelInfo: SOLO_INFO });
+  assert.ok(await until(() => done.length === 2));
+  const prompt = (await readLog(log)).filter((e) => e.message?.method === "session/prompt").map((e) => e.message.params.prompt[0].text)[0];
+  assert.match(prompt, /This chat moved from Claude Code to Hermes, so this session is new\.\nThe recent conversation is in the context section above/);
+  assert.equal(prompt.split("please refactor the parser").length - 1, 1, "the recent messages appear once");
+  assert.ok(!prompt.includes("--limit 20"), "no request to fetch the same messages again");
 });
 
 test("runner: a composer pick on another runtime moves the chat (hermes → antigravity) and applies its model", async (t) => {

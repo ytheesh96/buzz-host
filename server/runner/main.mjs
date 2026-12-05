@@ -26,7 +26,7 @@ import { serveControl } from "./session/control.mjs";
 import { WakeScanner } from "./session/wake.mjs";
 import { commandOf, runCommand } from "./session/commands.mjs";
 import { applyTurnPicks, picksOf } from "./session/picks.mjs";
-import { readChatSettings, readSessionChats, setChatSetting, wantedFor } from "./session/chat-settings.mjs";
+import { latestSessionFor, readChatSettings, readSessionChats, setChatSetting, wantedFor } from "./session/chat-settings.mjs";
 import { chatTarget, effectiveTarget, fetchHistoryRows, handoffNoteBody, historyLines, rollbackSwitch, switchChatRuntime, takeChatHandoff } from "./session/runtimes.mjs";
 import { createReplyFallback } from "./session/fallback.mjs";
 import { createWorkspaceProvider } from "./session/workspace.mjs";
@@ -171,19 +171,7 @@ function defaultDriverFactory(config, env, { identity, log = console, driverSet,
   };
 }
 
-/** The newest saved session for a scope on `runtime` (session-chats.json), for `--resume` after a restart. */
-export async function latestSessionFor(agentDir, key, runtime) {
-  if (!agentDir || !key) return "";
-  const sessions = await readSessionChats(agentDir).catch(() => ({}));
-  let best = "";
-  let bestAt = -Infinity;
-  for (const [sid, entry] of Object.entries(sessions ?? {})) {
-    if (entry?.key !== key || (runtime && entry?.runtime !== runtime)) continue;
-    const at = Number(entry?.at ?? 0);
-    if (at > bestAt) { best = sid; bestAt = at; }
-  }
-  return best;
-}
+export { latestSessionFor };
 
 /** cwd + extra folders: the chat's first existing folder (else the agent workspace); the rest and the agent workspace as extra dirs. */
 export function sessionFolders(workspace = {}, agentWorkspace = "") {
@@ -198,7 +186,7 @@ function displayName(event) {
 }
 
 /** Best-effort recent history for a brand-new session (thread replies and DM/Solo conversations). */
-async function fetchConversationContext({ relay, scope, events, limit }) {
+async function fetchConversationContext({ relay, scope, events, limit, since = 0 }) {
   if (typeof relay?.query !== "function" || !scope?.channelId) return null;
   const last = events?.at(-1);
   const root = last ? threadRoot(last) : "";
@@ -207,14 +195,15 @@ async function fetchConversationContext({ relay, scope, events, limit }) {
   let type;
   if (root) {
     type = "thread";
+    // `since` (a resumed session): only the replies after its last turn; it already has the root.
     const [rootEvents, replies] = await Promise.all([
-      relay.query({ ids: [root], limit: 1 }, CONTEXT_QUERY_TIMEOUT_MS),
-      relay.query({ kinds: [9, KIND_EDIT], "#h": [scope.channelId], "#e": [root], limit: limit + 1 }, CONTEXT_QUERY_TIMEOUT_MS),
+      since ? [] : relay.query({ ids: [root], limit: 1 }, CONTEXT_QUERY_TIMEOUT_MS),
+      relay.query({ kinds: [9, KIND_EDIT], "#h": [scope.channelId], "#e": [root], limit: limit + 1, ...(since ? { since } : {}) }, CONTEXT_QUERY_TIMEOUT_MS),
     ]);
     records = [...rootEvents, ...replies];
   } else if (scope.kind === "channel" && last) {
     type = "conversation";
-    records = await relay.query({ kinds: [9], "#h": [scope.channelId], until: Number(last.created_at ?? 0), limit: limit + 1 }, CONTEXT_QUERY_TIMEOUT_MS);
+    records = await relay.query({ kinds: [9], "#h": [scope.channelId], until: Number(last.created_at ?? 0), limit: limit + 1, ...(since ? { since } : {}) }, CONTEXT_QUERY_TIMEOUT_MS);
   } else {
     return null;
   }
@@ -410,13 +399,35 @@ export async function createRunner(options = {}) {
     }),
     promptBuilder: async (batch, { scope, session, sessionId, firstTurn, options: turnOptions, driver }) => {
       const injected = await notes({ scope, sessionId, key: scope.key });
+      // A switch that ended where the live session already was (A → B → A with no turn between)
+      // keeps that session: no switch note then.
+      const move = turnOptions.runtimeSwitch === true && firstTurn ? switches.get(scope?.key) : null;
+      // Back on a runtime whose own session for this chat was resumed: it already holds the earlier
+      // turns, so it is given only the messages posted since its last turn (the other runtime's part).
+      const resumedSwitch = Boolean(move && !move.rolledBack && session?.resumed === true);
+      let since = 0;
+      if (resumedSwitch && sessionId && config.agentDir) {
+        since = Number((await readSessionChats(config.agentDir).catch(() => ({})))?.[sessionId]?.lastTurnAt ?? 0);
+      }
       let conversationContext = batch.conversationContext;
       if (!conversationContext && firstTurn && batch.events?.length) {
         try {
-          conversationContext = await (options.conversationContext ?? fetchConversationContext)({ relay, scope, events: batch.events, limit: config.contextMessageLimit, batch });
+          conversationContext = await (options.conversationContext ?? fetchConversationContext)({ relay, scope, events: batch.events, limit: config.contextMessageLimit, batch, ...(since ? { since: Math.floor(since / 1000) } : {}) });
         } catch (error) {
           (options.log ?? console).warn?.(`conversation context: ${error.message}`);
         }
+      }
+      let historyNote = turnOptions.historyNote;
+      if (move && !move.rolledBack && !historyNote) {
+        historyNote = handoffNoteBody({
+          key: scope.key,
+          from: move.from,
+          to: move.to,
+          resumed: resumedSwitch,
+          missed: resumedSwitch ? (conversationContext?.included ?? 0) : 0,
+          contextIncluded: Boolean(conversationContext?.included),
+          lines: resumedSwitch || conversationContext?.included ? [] : historyLines(await fetchHistoryRows(relay, scope.key), { ownerPubkey: identity.ownerPubkey, agentPubkey: identity.agentPubkey, exclude: (batch.events ?? []).map((ev) => ev.id) }),
+        });
       }
       // Runtimes without a system prompt (Hermes, Antigravity) get the standing context in a new
       // session's first prompt, as buzz-acp sends it to such adapters; a resumed session already has it.
@@ -431,8 +442,8 @@ export async function createRunner(options = {}) {
         ...(standingContext?.length ? { standingContext } : {}),
         startedByAttention: turnOptions.wake === true,
         wakePrompt: batch.wakePrompt ?? batch.wake?.prompt,
-        runtimeSwitch: turnOptions.runtimeSwitch === true && !rolledBack,
-        historyNote: rolledBack ? "" : turnOptions.historyNote,
+        runtimeSwitch: turnOptions.runtimeSwitch === true && !rolledBack && (firstTurn || Boolean(turnOptions.historyNote)),
+        historyNote: rolledBack ? "" : historyNote,
         basePrompt: turnOptions.basePrompt,
         systemPrompt: turnOptions.systemPrompt,
       });
@@ -574,14 +585,9 @@ export async function createRunner(options = {}) {
       if (handoff) {
         const to = await targetFor(scope);
         switches.set(scope.key, { from: handoff.from || defaultTarget, to, settingsKey: handoff.key || settingsKey, rolledBack: false });
-        historyNote = options.historyProvider
-          ? (await options.historyProvider(scope, handoff) ?? "")
-          : handoffNoteBody({
-            key: scope.key,
-            from: handoff.from || defaultTarget,
-            to,
-            lines: historyLines(await fetchHistoryRows(relay, scope.key), { ownerPubkey: identity.ownerPubkey, agentPubkey: identity.agentPubkey, exclude: (batch.events ?? []).map((ev) => ev.id) }),
-          });
+        // A custom provider's note is final; otherwise the prompt builder writes it once it knows
+        // whether `to`'s own session for this chat was resumed (and what context it is given).
+        historyNote = options.historyProvider ? (await options.historyProvider(scope, handoff) ?? "") : "";
       }
       try {
         return await runRecoverable({
@@ -596,7 +602,6 @@ export async function createRunner(options = {}) {
             picks: pickResult,
             runtimeSwitch: Boolean(handoff),
             historyNote,
-            ...(handoff ? { fresh: true } : {}),
           },
         });
       } finally {
