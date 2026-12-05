@@ -57,6 +57,7 @@ import { acquire as leaseAcquire, release as leaseRelease, publicView } from "./
 import { acceptUpgrade, bridge as rfbBridge } from "./desktop/rfb-bridge.mjs";
 import { snapshot as desktopSnapshot } from "./desktop/snapshot.mjs";
 import {
+  acpRespondTo,
   agentWorkspaceDir,
   assertSandboxRestrictions,
   createRunnerManager,
@@ -468,7 +469,7 @@ async function writeRuntimeEnv(pubkey, m) {
     BUZZ_ACP_AGENT_COMMAND: runtime.command,
     BUZZ_ACP_AGENTS: String(concurrency),
     BUZZ_ACP_MODEL: m.model || undefined,
-    BUZZ_ACP_RESPOND_TO: respondTo,
+    BUZZ_ACP_RESPOND_TO: harness === "native" ? respondTo : acpRespondTo(respondTo),
     BUZZ_ACP_RESPOND_TO_ALLOWLIST: allowlist.length ? allowlist.join(",") : undefined,
     // The Hermes profile: hermes-acp and its gateway session use this home.
     HERMES_HOME: profile ? hermesHome(profile) : undefined,

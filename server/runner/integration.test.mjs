@@ -718,3 +718,89 @@ test("host plumbing: deploy.sh --local copies runner/ (excluding tests) and inst
   assert.match(signed.stdout, /^-----BEGIN SIGNED MESSAGE-----/);
   assert.match(signed.stderr, new RegExp(`SIG_CREATED D 8 1 00 \\d+ ${AGENT_PK}`));
 });
+
+test("owner-agents end-to-end: a sibling's mention runs one owner-agent turn; unattested keys, hop-2 chains and the reply loop are dropped", async (t) => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "runner-owner-agents-"));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const SIB_A_SK = "44".repeat(32);
+  const SIB_A = bytesToHex(schnorr.getPublicKey(hexToBytes(SIB_A_SK)));
+  const SIB_B_SK = "55".repeat(32);
+  const SIB_B = bytesToHex(schnorr.getPublicKey(hexToBytes(SIB_B_SK)));
+  const STRANGER = bytesToHex(schnorr.getPublicKey(hexToBytes(STRANGER_SK)));
+  const fakeRelay = createFakeRelay({ memberships: [CHANNEL] });
+  const driver = createMockDriver({ script: [{ text: "pong" }, { text: "owner turn" }] });
+  const hostEvents = [];
+  const logs = [];
+  const runner = await createRunner({
+    env: {
+      HOME: dir,
+      BUZZ_HOST_HARNESS: "native",
+      BUZZ_HOST_AGENT: AGENT_PK,
+      BUZZ_ACP_AGENT_OWNER: OWNER_PK,
+      BUZZ_PRIVATE_KEY: AGENT_SK,
+      BUZZ_AUTH_TAG: JSON.stringify(["auth", OWNER_PK, "", "0".repeat(128)]),
+      BUZZ_RELAY_URL: "wss://relay.local",
+      BUZZ_HOST_AGENT_DIR: dir,
+      BUZZ_HOST_CONTROL_DIR: path.join(dir, "ctl.d"),
+      BUZZ_ACP_WAKE_DIR: path.join(dir, "wake"),
+      BUZZ_ACP_FRESH_SESSION_DIR: path.join(dir, "fresh"),
+      BUZZ_ACP_BATCH_WINDOW_MS: "15",
+      BUZZ_ACP_NO_PRESENCE: "true",
+      BUZZ_ACP_RESPOND_TO: "owner-agents",
+    },
+    WebSocketImpl: fakeRelay.WebSocketImpl,
+    driverFactory: async () => driver,
+    // The NIP-OA lookup itself is covered by the sibling resolver tests.
+    isOwnerSibling: async (pk) => pk === SIB_A || pk === SIB_B,
+    notifyHost: async (name, args) => { hostEvents.push({ name, args }); },
+    replyFallback: async () => true,
+    batchWindowMs: 15,
+    log: { warn() {}, error() {}, log(line) { logs.push(line); }, debug() {} },
+  });
+  t.after(() => runner.stop());
+  await runner.start();
+  fakeRelay.deliver(signEvent(OWNER_SK, { kind: 39000, tags: [["d", CHANNEL], ["name", "Shared"]], content: "" }));
+
+  const turnsDone = () => hostEvents.filter((e) => e.name === "_acp_turn_done").length;
+  const settle = async (n) => {
+    for (let i = 0; i < 100 && turnsDone() < n; i++) await new Promise((r) => setTimeout(r, 20));
+    await new Promise((r) => setTimeout(r, 60));
+  };
+  // Spaced like real messages: intake resolves an agent sender asynchronously (NIP-OA lookup).
+  const say = async (sk, content, mentions) => {
+    fakeRelay.deliver(signEvent(sk, { kind: 9, tags: [["h", CHANNEL], ...mentions.map((pk) => ["p", pk])], content }));
+    await new Promise((r) => setTimeout(r, 30));
+  };
+
+  // An unattested key's mention gets nothing.
+  await say(STRANGER_SK, "ping from a stranger", [AGENT_PK]);
+  // The owner asks agent A; A mentions this agent: one turn, framed as owner-agent.
+  await say(OWNER_SK, "ask the other agent", [SIB_A]);
+  await say(SIB_A_SK, "ping", [AGENT_PK]);
+  await settle(1);
+  assert.equal(turnsDone(), 1);
+  const prompt = driver.calls.find((c) => c.method === "prompt");
+  const text = JSON.stringify(prompt.blocks);
+  assert.match(text, /trust=\\"owner-agent\\"/);
+  assert.match(text, /ping/);
+  assert.doesNotMatch(text, /stranger/);
+  const latestAuthor = async () => Object.values(JSON.parse(await fs.readFile(path.join(dir, "turn-authors.json"), "utf8"))).sort((a, b) => b.at - a.at)[0].author;
+  assert.equal(await latestAuthor(), SIB_A, "orch_delegate sees an agent-initiated chat");
+
+  // This agent's reply mentions A back; A's answer to that would be hop 3 here: dropped.
+  await say(AGENT_SK, "pong", [SIB_A]);
+  await say(SIB_A_SK, "ping again", [AGENT_PK]);
+  // A asks B, and B passes it on to this agent (hop 2): dropped.
+  await say(OWNER_SK, "ask B", [SIB_A]);
+  await say(SIB_A_SK, "B, ask the third agent", [SIB_B]);
+  await say(SIB_B_SK, "ping on A's behalf", [AGENT_PK]);
+  await new Promise((r) => setTimeout(r, 150));
+  assert.equal(turnsDone(), 1, "no second agent turn");
+  assert.equal(logs.filter((l) => /dropped .*agent-hop-cap/.test(String(l))).length, 2, logs.join("\n"));
+
+  // The owner still gets answered.
+  await say(OWNER_SK, "status?", [AGENT_PK]);
+  await settle(2);
+  assert.equal(turnsDone(), 2);
+  assert.equal(await latestAuthor(), OWNER_PK);
+});

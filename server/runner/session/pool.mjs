@@ -237,7 +237,7 @@ export class SessionPool {
       // Before the prompt, as acp-proxy does: buzz-host's owner-initiated chat
       // check (orch_delegate) reads this during the turn.
       if (this.agentDir && Array.isArray(batch?.events) && batch.events.length) {
-        await recordTurnAuthor(this.agentDir, state.key, batch.events, this.agentPubkey, this.clock());
+        await recordTurnAuthor(this.agentDir, state.key, batch.events, this.agentPubkey, this.clock(), this.ownerPubkey);
       }
       const active = { turnId, driver: state.driver, session, wake: options.wake === true, compacting: false, route: options.route ?? "", startedAt: startedAtMs };
       state.active = active;

@@ -20,9 +20,12 @@ export const RUNNERS = [
 ];
 export const RESPOND_TO_OPTIONS = [
   { value: "owner-only", label: "Only me" },
+  { value: "owner-agents", label: "Me and my agents" },
   { value: "allowlist", label: "Specific people" },
   { value: "anyone", label: "Everyone in this community" },
 ];
+/** True when people other than the owner can start this agent's turns. */
+export const sharedWithPeople = (respondTo) => respondTo === "allowlist" || respondTo === "anyone";
 /** Shown wherever a host agent is shared: informational, it blocks nothing. */
 export const HOST_SHARED_NOTE =
   "This agent runs on the host: people you share it with can run commands on this computer as you.";

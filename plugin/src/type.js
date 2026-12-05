@@ -7,6 +7,7 @@ import {
   HOST_SHARED_NOTE,
   PROFILE_HINT,
   RESPOND_TO_OPTIONS,
+  sharedWithPeople,
   RUNNERS,
   RUNTIMES,
   applyGuestConstraints,
@@ -209,7 +210,7 @@ export function createType({
           disabled: disabled || !canUseHost,
           ...(!canUseHost
             ? { description: "Guest accounts always run agents in an isolated Docker sandbox." }
-            : respondTo !== "owner-only" && (effective.runner || "host") === "host"
+            : sharedWithPeople(respondTo) && (effective.runner || "host") === "host"
               ? { description: HOST_SHARED_NOTE }
               : {}),
           groups: one(runnerChoices),
@@ -449,7 +450,7 @@ export function createType({
           label: "Sandbox runner",
           hint: !canUseHost
             ? "Guest accounts always run agents in an isolated Docker sandbox."
-            : (draft.respondTo || "owner-only") !== "owner-only" && (draft.runner || "host") === "host"
+            : sharedWithPeople(draft.respondTo) && (draft.runner || "host") === "host"
               ? HOST_SHARED_NOTE
               : "Choose Docker sandbox to isolate this agent from host files and keys.",
         },
@@ -993,7 +994,7 @@ export function createType({
           label: "Sandbox runner",
           hint: isGuest
             ? "Guest accounts always run agents in an isolated Docker sandbox."
-            : (draft.respondTo || "owner-only") !== "owner-only" && (draft.runner || "host") === "host"
+            : sharedWithPeople(draft.respondTo) && (draft.runner || "host") === "host"
               ? HOST_SHARED_NOTE
               : "Choose Docker sandbox to isolate this agent from host files and keys.",
         },

@@ -8,6 +8,8 @@ export const KIND_REMINDER = 40007;
 export const KIND_WORKFLOW_APPROVAL = 46010;
 export const MENTION_KINDS = Object.freeze([9, KIND_EDIT, KIND_REMINDER, KIND_WORKFLOW_APPROVAL]);
 const CHAT_KINDS = new Set(MENTION_KINDS);
+/** Who may start a turn: the owner; + the owner's own agents; + listed people; + anyone. */
+export const RESPOND_TO_MODES = Object.freeze(["owner-only", "owner-agents", "allowlist", "anyone"]);
 const HEX64 = /^[0-9a-f]{64}$/i;
 
 function hasPubkeyMention(event, pubkey) {
@@ -31,6 +33,11 @@ function isSoloChannel(channelInfo = {}) {
 /** The orchestrator's visible brief/follow-up in a worker chat; the wake file is what delivers it. */
 export function isOrchPrompt(event) {
   return (event?.tags ?? []).some((tag) => Array.isArray(tag) && tag[0] === "t" && tag[1] === "buzz.orch.prompt");
+}
+
+/** The orchestrator's wake nudge to a sleeping worker (orchestrator.mjs nudgeSleepingWorker). */
+export function isOrchNudge(event) {
+  return (event?.tags ?? []).some((tag) => Array.isArray(tag) && tag[0] === "t" && tag[1] === "buzz.orch.nudge");
 }
 
 /**
@@ -63,22 +70,40 @@ export function classify(event, context = {}) {
   // Fail closed: an unknown owner must never widen owner-only/allowlist admission.
   if (!HEX64.test(owner)) return { type: "ignore", reason: "no-owner" };
   const allowlist = new Set((context.respondToAllowlist ?? []).map((item) => String(item).toLowerCase()));
-  // buzz-acp's author gate: the owner and same-owner sibling agents (an owner-signed
-  // NIP-OA auth tag on their profile, resolved by the caller) count as the owner.
-  const ownerSide = sender === owner || context.senderIsOwnerSibling === true;
-  if (respondTo !== "owner-only" && respondTo !== "allowlist" && respondTo !== "anyone") {
-    return { type: "ignore", reason: "invalid-policy" };
-  }
+  if (!RESPOND_TO_MODES.includes(respondTo)) return { type: "ignore", reason: "invalid-policy" };
+  const isOwner = sender === owner;
+  // A same-owner agent (an owner-signed NIP-OA auth tag on its profile, resolved by the caller).
+  const sibling = !isOwner && context.senderIsOwnerSibling === true;
+  // The orchestrator's wake nudge in a worker chat is signed by the delegating sibling; it is
+  // orchestration, not one agent talking to another, so it is admitted as the owner side.
+  const orchestration = sibling && isOrchNudge(event);
+  const fromAgent = sibling && !orchestration;
+  const ownerSide = isOwner || orchestration;
   // DM hardening (buzz-acp author_allowed): clients p-tag every DM participant, so in a
-  // DM only the owner side may fire a turn; the allowlist and "anyone" don't apply.
-  if (isDm && !ownerSide) return { type: "ignore", reason: "dm-not-owner" };
-  if (respondTo === "owner-only" && !ownerSide) return { type: "ignore", reason: "owner-only" };
-  if (respondTo === "allowlist" && !allowlist.has(sender) && !ownerSide) return { type: "ignore", reason: "not-allowlisted" };
-  // A delegated worker gets its brief and follow-ups from the orchestrator's wake file. The
-  // visible copy in the Solo chat comes from the delegating sibling (owner side), so answering
-  // it too would run every task twice.
+  // DM only the owner side may fire a turn; the allowlist, "anyone" and other agents don't.
+  if (isDm && !ownerSide) return { type: "ignore", reason: fromAgent ? "dm-agent" : "dm-not-owner" };
+  if (fromAgent) {
+    // The owner's other agents are admitted only in modes that let anyone but the owner in.
+    if (respondTo === "owner-only") return { type: "ignore", reason: "owner-only" };
+  } else if (!ownerSide) {
+    if (respondTo === "owner-only") return { type: "ignore", reason: "owner-only" };
+    if (respondTo === "owner-agents") return { type: "ignore", reason: "owner-agents" };
+    if (respondTo === "allowlist" && !allowlist.has(sender)) return { type: "ignore", reason: "not-allowlisted" };
+  }
   if (isOrchPrompt(event)) return { type: "ignore", reason: "orch-prompt" };
 
+  if (fromAgent) {
+    // Another agent wakes this one only with an explicit p-tag mention: no Solo/reply/no-filter
+    // auto-wake, no npub in the text. Then the hop, loop and rate guards (agent-guard.mjs).
+    if (!agent || !hasPubkeyMention(event, agent)) return { type: "ignore", reason: "agent-not-mentioned" };
+    const guard = context.agentGuard ?? { ok: false, reason: "agent-guard-missing" };
+    if (!guard.ok) return { type: "ignore", reason: guard.reason || "agent-guard", hop: guard.hop };
+    const base = { channelId, mentioned: true, directMention: true, fromAgent: true, trust: "owner-agent", hop: guard.hop };
+    if (context.wakeInFlight) return { type: "wait", reason: "wake-in-flight", ...base };
+    // Never steered into a running turn: that turn may be the owner's, with the owner's tools.
+    if (context.inFlight) return { type: "wait", reason: "agent-no-steer", ...base };
+    return { type: "answer", ...base };
+  }
   const directMention = Boolean(agent) && (hasPubkeyMention(event, agent) || hasTextMention(event, agent, context.agentNpub));
   const mentioned = context.noMentionFilter === true || isDm || isSolo || directMention;
   const repliesToAgent = Boolean(context.replyToPubkey && String(context.replyToPubkey).toLowerCase() === agent && threadRoot(event));

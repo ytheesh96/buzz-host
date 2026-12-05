@@ -40,6 +40,10 @@ const RESPOND_TO_OPTIONS = [
 		label: "Only me"
 	},
 	{
+		value: "owner-agents",
+		label: "Me and my agents"
+	},
+	{
 		value: "allowlist",
 		label: "Specific people"
 	},
@@ -48,6 +52,8 @@ const RESPOND_TO_OPTIONS = [
 		label: "Everyone in this community"
 	}
 ];
+/** True when people other than the owner can start this agent's turns. */
+const sharedWithPeople = (respondTo) => respondTo === "allowlist" || respondTo === "anyone";
 /** Shown wherever a host agent is shared: informational, it blocks nothing. */
 const HOST_SHARED_NOTE = "This agent runs on the host: people you share it with can run commands on this computer as you.";
 const DEFAULT_CONCURRENCY = 4;
@@ -2478,7 +2484,7 @@ function createType({ React, client, ctx, uiKit, invalidateCatalog, ActivityTab,
 			variant: "preference",
 			value: effective.runner || (canUseHost ? "host" : "docker"),
 			disabled: disabled || !canUseHost,
-			...!canUseHost ? { description: "Guest accounts always run agents in an isolated Docker sandbox." } : respondTo !== "owner-only" && (effective.runner || "host") === "host" ? { description: "This agent runs on the host: people you share it with can run commands on this computer as you." } : {},
+			...!canUseHost ? { description: "Guest accounts always run agents in an isolated Docker sandbox." } : sharedWithPeople(respondTo) && (effective.runner || "host") === "host" ? { description: "This agent runs on the host: people you share it with can run commands on this computer as you." } : {},
 			groups: one(runnerChoices),
 			onValueChange: (nextRunner) => onChange(applyRunnerChange(effective, nextRunner))
 		}));
@@ -2704,7 +2710,7 @@ function createType({ React, client, ctx, uiKit, invalidateCatalog, ActivityTab,
 			disabled
 		}), h(Row, {
 			label: "Sandbox runner",
-			hint: !canUseHost ? "Guest accounts always run agents in an isolated Docker sandbox." : (draft.respondTo || "owner-only") !== "owner-only" && (draft.runner || "host") === "host" ? HOST_SHARED_NOTE : "Choose Docker sandbox to isolate this agent from host files and keys."
+			hint: !canUseHost ? "Guest accounts always run agents in an isolated Docker sandbox." : sharedWithPeople(draft.respondTo) && (draft.runner || "host") === "host" ? HOST_SHARED_NOTE : "Choose Docker sandbox to isolate this agent from host files and keys."
 		}, h(Select, {
 			value: draft.runner || (canUseHost ? "host" : "docker"),
 			disabled: disabled || !canUseHost,
@@ -3198,7 +3204,7 @@ function createType({ React, client, ctx, uiKit, invalidateCatalog, ActivityTab,
 			})
 		}), h(OwnRecoveryCard, { pubkey }), h(Row, {
 			label: "Sandbox runner",
-			hint: isGuest ? "Guest accounts always run agents in an isolated Docker sandbox." : (draft.respondTo || "owner-only") !== "owner-only" && (draft.runner || "host") === "host" ? HOST_SHARED_NOTE : "Choose Docker sandbox to isolate this agent from host files and keys."
+			hint: isGuest ? "Guest accounts always run agents in an isolated Docker sandbox." : sharedWithPeople(draft.respondTo) && (draft.runner || "host") === "host" ? HOST_SHARED_NOTE : "Choose Docker sandbox to isolate this agent from host files and keys."
 		}, h(Select, {
 			value: draft.runner || (isGuest ? "docker" : "host"),
 			disabled: !!busy || isGuest,
