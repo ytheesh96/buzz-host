@@ -8,7 +8,7 @@ import { loadConfig } from "./config.mjs";
 import { gitEnv, loadIdentity } from "./identity.mjs";
 import { RelayClient } from "./relay/client.mjs";
 import { ChannelDirectory } from "./relay/channels.mjs";
-import { classify, KIND_EDIT, MENTION_KINDS } from "./intake/admission.mjs";
+import { classify, KIND_EDIT, MENTION_KINDS, turnRoute } from "./intake/admission.mjs";
 import { createSiblingResolver } from "./intake/siblings.mjs";
 import { scopeFor, threadRoot } from "./intake/scope.mjs";
 import { EventQueue } from "./intake/queue.mjs";
@@ -621,8 +621,7 @@ export async function createRunner(options = {}) {
       if (!st?.driver?.steer || !st?.session || st.driver.capabilities?.steer === false) return false;
       return st.driver.steer(st.session, formatSteerMessage(ev, channelInfo), ctx);
     };
-    const isDm = channelInfo.type === "dm" || channelInfo.channel_type === "dm";
-    const route = isDm ? (threadRoot(event) || "conversation") : (threadRoot(event) || event.id);
+    const route = turnRoute(event, channelInfo);
     const queued = await handlers.enqueue(scope.key, promptEvent, { handler: batchHandler, route, steer: decision.type === "steer", scope });
     return { ...decision, queue: queued, scope };
   }

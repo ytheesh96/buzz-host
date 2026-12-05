@@ -4,7 +4,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 
-import { classify } from "./intake/admission.mjs";
+import { classify, turnRoute } from "./intake/admission.mjs";
 import { createSiblingResolver, ownerAttests } from "./intake/siblings.mjs";
 import { bytesToHex, hexToBytes, schnorr, sha256 } from "../noble.mjs";
 import { consumeFreshMarker, scopeFor, threadRoot, isValidConversation } from "./intake/scope.mjs";
@@ -68,6 +68,33 @@ test("admission matrix: owner-only, allowlist, anyone, self, edits, mentions, DM
   const threaded = ev({ tags: [["h", CHANNEL], ["e", ROOT, "", "root"], ["p", AGENT]] });
   assert.equal(classify(threaded, { ...base, inFlight: true, inFlightRoute: ROOT, steerable: true }).type, "steer");
   assert.equal(classify(threaded, { ...base, inFlight: true, inFlightRoute: "other", steerable: true }).type, "wait");
+});
+
+test("admission: a Solo chat or DM is one conversation, so a second top-level message steers the running turn", () => {
+  const base = { agentPubkey: AGENT, agentNpub: bech32Npub(AGENT), ownerPubkey: OWNER, respondTo: "owner-only" };
+  const first = ev({ id: "1".repeat(64), tags: [["h", CHANNEL]] });
+  const second = ev({ id: "2".repeat(64), tags: [["h", CHANNEL]], content: "stop at the next number" });
+  for (const channelInfo of [{ labels: ["buzz.solo"] }, { solo: true }, { type: "dm" }]) {
+    const route = turnRoute(first, channelInfo);
+    assert.equal(route, "conversation", JSON.stringify(channelInfo));
+    assert.equal(turnRoute(second, channelInfo), route, "every top-level message shares the route");
+    assert.equal(classify(second, { ...base, channelInfo, inFlight: true, inFlightRoute: route, steerable: true }).type, "steer", JSON.stringify(channelInfo));
+  }
+  // An ordinary channel: each top-level mention is its own turn; a thread reply follows its root.
+  const mention = ev({ id: "3".repeat(64) });
+  assert.equal(turnRoute(mention, {}), mention.id);
+  assert.equal(classify(ev({ id: "4".repeat(64) }), { ...base, inFlight: true, inFlightRoute: mention.id, steerable: true }).type, "wait");
+  assert.equal(turnRoute(ev({ tags: [["h", CHANNEL], ["e", ROOT, "", "root"]] }), { labels: ["buzz.solo"] }), ROOT);
+});
+
+test("admission: the orchestrator's visible brief is ignored (the wake delivers it), even from a sibling in a Solo chat", () => {
+  const base = { agentPubkey: AGENT, agentNpub: bech32Npub(AGENT), ownerPubkey: OWNER, respondTo: "owner-only", channelInfo: { labels: ["buzz.solo"] } };
+  const brief = ev({ pubkey: GUEST, tags: [["h", CHANNEL], ["t", "buzz.orch.prompt"]], content: "Run hostname" });
+  assert.equal(classify(brief, { ...base, senderIsOwnerSibling: true }).reason, "orch-prompt");
+  assert.equal(classify(brief, { ...base, senderIsOwnerSibling: true, inFlight: true, inFlightRoute: "conversation" }).reason, "orch-prompt");
+  // The same sibling's ordinary Solo message, and orch's nudge mention, are still admitted.
+  assert.equal(classify(ev({ pubkey: GUEST, tags: [["h", CHANNEL]] }), { ...base, senderIsOwnerSibling: true }).type, "answer");
+  assert.equal(classify(ev({ pubkey: GUEST, tags: [["h", CHANNEL], ["p", AGENT], ["t", "buzz.orch.nudge"]] }), { ...base, senderIsOwnerSibling: true }).type, "answer");
 });
 
 test("scope: thread vs channel, mention-marked e-tag ignored, Solo/DM conversation-scoped, fresh markers", async (t) => {
