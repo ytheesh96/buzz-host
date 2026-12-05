@@ -1,4 +1,5 @@
 import { BACKUP_RUNTIMES } from "./recovery/coordinator.mjs";
+import { normalizeHopCap } from "./intake/agent-guard.mjs";
 
 const TRUE = new Set(["1", "true", "yes", "on"]);
 const FALSE = new Set(["0", "false", "no", "off"]);
@@ -39,6 +40,8 @@ export function loadConfig(env = process.env) {
     sessionPolicy: env.BUZZ_ACP_SESSION_POLICY === "channel" ? "channel" : "thread",
     respondTo: env.BUZZ_ACP_RESPOND_TO || "owner-only",
     respondToAllowlist: String(env.BUZZ_ACP_RESPOND_TO_ALLOWLIST || "").split(",").map((x) => x.trim()).filter(Boolean),
+    // owner-agents: how many agent hops a chain of agent mentions may take (1, at most 2).
+    agentHopCap: normalizeHopCap(env.BUZZ_HOST_AGENT_HOP_CAP),
     concurrency,
     lazyPool: bool(env.BUZZ_ACP_LAZY_POOL, true),
     idlePoolSleepMs: integer(env.BUZZ_ACP_IDLE_POOL_SLEEP, 300, 0, 86_400) * 1000,

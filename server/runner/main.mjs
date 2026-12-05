@@ -8,8 +8,9 @@ import { loadConfig } from "./config.mjs";
 import { gitEnv, loadIdentity } from "./identity.mjs";
 import { RelayClient } from "./relay/client.mjs";
 import { ChannelDirectory } from "./relay/channels.mjs";
-import { classify, KIND_EDIT, MENTION_KINDS, turnRoute } from "./intake/admission.mjs";
+import { classify, isOrchNudge, KIND_EDIT, MENTION_KINDS, turnRoute } from "./intake/admission.mjs";
 import { createSiblingResolver } from "./intake/siblings.mjs";
+import { createAgentGuard } from "./intake/agent-guard.mjs";
 import { scopeFor, threadRoot } from "./intake/scope.mjs";
 import { EventQueue } from "./intake/queue.mjs";
 import { formatPrompt, formatSteerMessage, formatTimestamp, bech32Npub } from "./prompt/format.mjs";
@@ -257,7 +258,16 @@ export async function createRunner(options = {}) {
     maxConcurrent: config.concurrency,
     onError: (error) => (options.log ?? console).warn?.(`queue: ${error.message}`),
   });
-  // Same-owner agents count as the owner for admission, as in buzz-acp.
+  // Same-owner agents: admitted (with agentGuard's limits) only under owner-agents/allowlist/anyone.
+  const agentGuard = options.agentGuard ?? createAgentGuard({ hopCap: config.agentHopCap });
+  const channelOrder = new Map(); // channelId -> tail of its guard bookkeeping chain
+  const inChannelOrder = (channelId, fn) => {
+    const run = (channelOrder.get(channelId) ?? Promise.resolve()).then(fn, fn);
+    const tail = run.catch(() => {});
+    channelOrder.set(channelId, tail);
+    void tail.then(() => { if (channelOrder.get(channelId) === tail) channelOrder.delete(channelId); });
+    return run;
+  };
   const isOwnerSibling = options.isOwnerSibling ?? createSiblingResolver({ relay, ownerPubkey: identity.ownerPubkey, log: options.log ?? console });
   const settingsProvider = options.settingsProvider ?? (async () => (config.agentDir ? readChatSettings(config.agentDir) : {}));
   const log = options.log ?? console;
@@ -515,12 +525,25 @@ export async function createRunner(options = {}) {
     const qState = handlers.scopes.get(scope.key);
     const wakeInFlight = Boolean(qState?.active?.wake || wakeScanner?.isWakeScope(scope.key));
     const sender = String(event.pubkey ?? "").toLowerCase();
-    const senderIsOwnerSibling = MENTION_KINDS.includes(Number(event.kind))
-      && sender !== String(identity.ownerPubkey ?? "").toLowerCase()
-      && sender !== String(identity.agentPubkey ?? "").toLowerCase()
-      && await isOwnerSibling(sender);
+    // Agent-to-agent guards (hop cap, ping-pong, cooldown): in arrival order per channel (the
+    // NIP-OA lookup is async), each event is checked before it is counted, and every chat event
+    // in the channel is counted, addressed to us or not.
+    const { senderIsOwnerSibling, agentGuardVerdict } = await inChannelOrder(channelId, async () => {
+      const owner = String(identity.ownerPubkey ?? "").toLowerCase();
+      const isChat = MENTION_KINDS.includes(Number(event.kind));
+      const sibling = isChat && sender !== owner && sender !== String(identity.agentPubkey ?? "").toLowerCase() && await isOwnerSibling(sender);
+      const verdict = sibling ? agentGuard.check(event, { channelId, agentPubkey: identity.agentPubkey }) : undefined;
+      if (isChat) agentGuard.observe(event, { channelId, role: sender === owner ? "owner" : "agent" });
+      return { senderIsOwnerSibling: sibling, agentGuardVerdict: verdict };
+    });
+    // The orchestrator's nudge counts only in a delegated worker chat.
+    const workerChat = senderIsOwnerSibling && isOrchNudge(event)
+      ? config.noOrchestrate || wantedFor(await settingsProvider(scope), scope.key, channelId).noOrchestrate === true
+      : false;
     const decision = classify(event, {
       senderIsOwnerSibling,
+      agentGuard: agentGuardVerdict,
+      workerChat,
       agentPubkey: identity.agentPubkey,
       ownerPubkey: identity.ownerPubkey,
       respondTo: config.respondTo,
@@ -533,14 +556,20 @@ export async function createRunner(options = {}) {
       inFlightRoute: qState?.active?.route ?? "",
       steerable: qState?.active?.steerable ?? true,
     });
-    if (!["answer", "steer", "wait"].includes(decision.type)) return decision;
+    if (!["answer", "steer", "wait"].includes(decision.type)) {
+      if (senderIsOwnerSibling && String(decision.reason ?? "").startsWith("agent-")) log.log?.(`intake: dropped ${sender.slice(0, 8)}'s message ${String(event.id).slice(0, 8)} in ${String(channelId).slice(0, 8)}: ${decision.reason}${decision.hop ? ` (hop ${decision.hop})` : ""}`);
+      return decision;
+    }
+    if (decision.fromAgent) agentGuard.admit(event, { channelId });
     // Quota recovery: a new message to this conversation cancels its armed auto-resume
     // (and an explicit runtime/model pick ends a failover).
-    if (recovery.enabled) await recovery.onOwnerMessage(scope.key, { picked: picksOf([event], identity.agentPubkey, identity.ownerPubkey) }).catch((error) => log.warn?.(`recovery: ${error.message}`));
+    if (recovery.enabled && !decision.fromAgent) await recovery.onOwnerMessage(scope.key, { picked: picksOf([event], identity.agentPubkey, identity.ownerPubkey) }).catch((error) => log.warn?.(`recovery: ${error.message}`));
     const editOf = event.kind === KIND_EDIT ? event.tags?.find((tag) => tag?.[0] === "e" && /^[0-9a-f]{64}$/i.test(tag?.[1] ?? ""))?.[1] : undefined;
     const promptEvent = {
       ...event,
       promptTag: decision.directMention ? "@mention" : "message",
+      // Another of the owner's agents, not the owner: the prompt says so (format.mjs).
+      ...(decision.fromAgent ? { trust: "owner-agent", hop: decision.hop } : {}),
       ...(editOf ? { editOf } : {}),
     };
     const topLevel = !threadRoot(event);

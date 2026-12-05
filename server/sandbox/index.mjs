@@ -31,7 +31,7 @@ import { GUEST_TOKEN_ID, guestSandboxDir } from "../fs.mjs";
 const HEX64 = /^[0-9a-f]{64}$/;
 export const MAX_ALLOWLIST = 200;
 
-export const RESPOND_TO_MODES = new Set(["owner-only", "allowlist", "anyone"]);
+export const RESPOND_TO_MODES = new Set(["owner-only", "owner-agents", "allowlist", "anyone"]);
 
 export const RUNNERS = {
   host: { id: "host", title: "Host", sandboxed: false },
@@ -43,7 +43,7 @@ export function normalizeRespondTo(value, fallback = "owner-only") {
   if (value === undefined || value === null || value === "") return fallback;
   const clean = String(value).trim().toLowerCase();
   if (!RESPOND_TO_MODES.has(clean)) {
-    throw new Error(`Invalid respondTo mode "${value}" (expected owner-only, allowlist, or anyone)`);
+    throw new Error(`Invalid respondTo mode "${value}" (expected owner-only, owner-agents, allowlist, or anyone)`);
   }
   return clean;
 }
@@ -76,6 +76,12 @@ export function normalizeAllowlist(value, fallback = []) {
   return out;
 }
 
+/** BUZZ_ACP_RESPOND_TO for the legacy buzz-acp harness, which has no owner-agents mode:
+ *  its owner-only already admits the owner's sibling agents (without the native guards). */
+export function acpRespondTo(respondTo) {
+  return respondTo === "owner-agents" ? "owner-only" : respondTo;
+}
+
 /** Validate and normalize a runner. respondTo is accepted (and validated) for
  *  callers that pass both, but no longer constrains the runner. */
 export function normalizeRunner(value, respondTo = "owner-only", fallback = "host") {
@@ -105,6 +111,7 @@ export function agentRecordFields(meta) {
       const list = normalizeAllowlist(meta?.respondToAllowlist, []).filter((pk) => pk !== owner);
       if (list.length) return { respond_to: "allowlist", respond_to_allowlist: list };
     }
+    // owner-agents is owner-only to people: NIP-AP has no word for the owner's own agents.
     return { respond_to: "owner-only" };
   } catch {
     return null;
@@ -135,7 +142,7 @@ export function agentWorkspaceDir(pubkey, meta, { homeDir = os.homedir(), workDi
     isSandboxed(meta) &&
     typeof meta?.createdByTokenId === "string" &&
     GUEST_TOKEN_ID.test(meta.createdByTokenId) &&
-    respondTo === "owner-only"
+    (respondTo === "owner-only" || respondTo === "owner-agents")
   ) {
     return guestSandboxDir(meta.createdByTokenId, homeDir);
   }

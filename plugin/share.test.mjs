@@ -23,6 +23,28 @@ test("shareParams", () => {
     respondTo: "owner-only",
     respondToAllowlist: [],
   });
+  // ...unless the agent was on "Me and my agents", which the dialog can't show: kept.
+  assert.deepEqual(shareParams(AGENT, "allowlist", [], { owner: OWNER, agent: AGENT, previous: "owner-agents" }), {
+    pubkey: AGENT,
+    respondTo: "owner-agents",
+    respondToAllowlist: [],
+  });
+});
+
+test("shareAccess: saving Private on an owner-agents agent keeps owner-agents", async () => {
+  let settings = { respondTo: "owner-agents", respondToAllowlist: [], runner: "host" };
+  const client = {
+    async call(method, params) {
+      if (method === "settings.get") return settings;
+      settings = { ...settings, ...params };
+      return {};
+    },
+  };
+  const { shareAccess } = createShareAccess({ client });
+  await shareAccess.write({ pubkey: AGENT, owner: OWNER }, { access: "people", people: [] });
+  assert.equal(settings.respondTo, "owner-agents");
+  await shareAccess.write({ pubkey: AGENT, owner: OWNER }, { access: "people", people: [ALEX] });
+  assert.equal(settings.respondTo, "allowlist");
 });
 
 
