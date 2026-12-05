@@ -612,6 +612,40 @@ test("reply fallback: posts an addressed turn's text only when the agent didn't 
   assert.equal(addressesAgent({ pubkey: OWNER.toUpperCase(), tags: [["p", AGENT.toUpperCase()]] }, AGENT), true);
 });
 
+test("reply fallback: a rate-limited read is retried after the relay's hint, then posts anyway (#42)", async () => {
+  const posts = [];
+  const sleeps = [];
+  let refusals = 0;
+  let relayEvents = [];
+  const limited = new Error("relay refused query: rate-limited: quota exceeded; retry in 3s");
+  const relay = { async query() { if (refusals > 0) { refusals--; throw limited; } return relayEvents; } };
+  const warns = [];
+  const fallback = createReplyFallback({ relay, agentPubkey: AGENT, post: async (...args) => { posts.push(args); }, log: { warn(line) { warns.push(line); }, log() {} }, sleep: async (ms) => { sleeps.push(ms); } });
+  const scope = { kind: "channel", channelId: CHANNEL, key: CHANNEL, replyTo: "" };
+  const batch = { events: [{ pubkey: OWNER, tags: [["p", AGENT]] }] };
+  const startedAtMs = 1_796_000_000_000;
+  const result = { text: "Noted" };
+
+  refusals = 2;
+  assert.equal(await fallback({ scope, batch, result, startedAtMs }), true, "posts once the relay answers");
+  assert.deepEqual(sleeps, [3000, 3000], "waits the relay's hint between tries");
+  assert.deepEqual(posts.pop(), [CHANNEL, "Noted", ""]);
+
+  sleeps.length = 0;
+  refusals = 1;
+  relayEvents = [{ pubkey: AGENT, created_at: 1_796_000_005, tags: [] }];
+  assert.equal(await fallback({ scope, batch, result, startedAtMs }), false, "a retried read that finds the reply doesn't post");
+  assert.equal(posts.length, 0);
+
+  sleeps.length = 0;
+  refusals = 1000;
+  relayEvents = [];
+  assert.equal(await fallback({ scope, batch, result, startedAtMs }), true, "still rate-limited after the budget: post anyway");
+  assert.equal(sleeps.reduce((a, b) => a + b, 0), 30_000, "stays within the 30 s budget");
+  assert.match(warns.at(-1), /still rate-limited/);
+  assert.deepEqual(posts.pop(), [CHANNEL, "Noted", ""]);
+});
+
 test("workspace provider: /workspace setting wins over the Canvas; laptop paths map home; missing folders; TTL cache; disappeared", async (t) => {
   const home = await fs.mkdtemp(path.join(os.tmpdir(), "runner-ws-home-"));
   t.after(() => fs.rm(home, { recursive: true, force: true }));
