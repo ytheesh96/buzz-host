@@ -173,10 +173,14 @@ export function gcSessionChatsInPlace(sessions, chatSettings = {}, now = Date.no
   return sessions;
 }
 
-export async function recordTurnAuthor(agentDirOrFile, key, events, agentPubkey, now = Date.now()) {
+export async function recordTurnAuthor(agentDirOrFile, key, events, agentPubkey, now = Date.now(), ownerPubkey = "") {
   const file = agentDirOrFile.endsWith(".json") ? agentDirOrFile : path.join(agentDirOrFile, "turn-authors.json");
-  const last = [...(events ?? [])].reverse().find((event) =>
+  const authored = [...(events ?? [])].reverse().filter((event) =>
     typeof event?.pubkey === "string" && event.pubkey.toLowerCase() !== String(agentPubkey).toLowerCase());
+  // A turn with anyone but the owner in its batch (e.g. another agent's mention queued behind
+  // an owner message) is not owner-initiated: record that author, so orch_delegate refuses it.
+  const owner = String(ownerPubkey ?? "").toLowerCase();
+  const last = (owner && authored.find((event) => event.pubkey.toLowerCase() !== owner)) || authored[0];
   if (!last) return readJsonObject(file);
   return updateJsonLocked(file, (records) => {
     records[key] = { author: last.pubkey, eventId: last.id, at: now };

@@ -90,11 +90,18 @@ test("admission: a Solo chat or DM is one conversation, so a second top-level me
 test("admission: the orchestrator's visible brief is ignored (the wake delivers it), even from a sibling in a Solo chat", () => {
   const base = { agentPubkey: AGENT, agentNpub: bech32Npub(AGENT), ownerPubkey: OWNER, respondTo: "owner-only", channelInfo: { labels: ["buzz.solo"] } };
   const brief = ev({ pubkey: GUEST, tags: [["h", CHANNEL], ["t", "buzz.orch.prompt"]], content: "Run hostname" });
-  assert.equal(classify(brief, { ...base, senderIsOwnerSibling: true }).reason, "orch-prompt");
-  assert.equal(classify(brief, { ...base, senderIsOwnerSibling: true, inFlight: true, inFlightRoute: "conversation" }).reason, "orch-prompt");
-  // The same sibling's ordinary Solo message, and orch's nudge mention, are still admitted.
-  assert.equal(classify(ev({ pubkey: GUEST, tags: [["h", CHANNEL]] }), { ...base, senderIsOwnerSibling: true }).type, "answer");
+  // owner-only ignores another agent outright; owner-agents still never answers the brief copy.
+  assert.equal(classify(brief, { ...base, senderIsOwnerSibling: true }).type, "ignore");
+  const agents = { ...base, respondTo: "owner-agents", senderIsOwnerSibling: true, agentGuard: { ok: true, hop: 1 } };
+  assert.equal(classify(brief, agents).reason, "orch-prompt");
+  assert.equal(classify(brief, { ...agents, inFlight: true, inFlightRoute: "conversation" }).reason, "orch-prompt");
+  // orch's nudge mention is orchestration: admitted as the owner side, even under owner-only.
   assert.equal(classify(ev({ pubkey: GUEST, tags: [["h", CHANNEL], ["p", AGENT], ["t", "buzz.orch.nudge"]] }), { ...base, senderIsOwnerSibling: true }).type, "answer");
+  // The same sibling's ordinary message is agent-to-agent: not under owner-only, and never Solo auto-wake.
+  assert.equal(classify(ev({ pubkey: GUEST, tags: [["h", CHANNEL]] }), { ...base, senderIsOwnerSibling: true }).reason, "owner-only");
+  assert.equal(classify(ev({ pubkey: GUEST, tags: [["h", CHANNEL]] }), { ...base, respondTo: "owner-agents", senderIsOwnerSibling: true, agentGuard: { ok: true, hop: 1 } }).reason, "agent-not-mentioned");
+  // A nudge tag from a non-sibling is nothing special.
+  assert.equal(classify(ev({ pubkey: GUEST, tags: [["h", CHANNEL], ["p", AGENT], ["t", "buzz.orch.nudge"]] }), base).reason, "owner-only");
 });
 
 test("scope: thread vs channel, mention-marked e-tag ignored, Solo/DM conversation-scoped, fresh markers", async (t) => {
@@ -416,18 +423,56 @@ test("channel directory: a relay CLOSED for lost access drops the channel withou
   assert.notEqual(dir.subscriptions.get(CHANNEL), subId);
 });
 
-test("admission: same-owner sibling agents count as the owner; DMs admit only the owner side (buzz-acp author gate)", () => {
+test("admission: owner-agents admits the owner and same-owner agents only; agents need an explicit p-tag and pass the guard", () => {
   const SIBLING = "5".repeat(64);
+  const ok = { ok: true, hop: 1 };
+  const base = { agentPubkey: AGENT, agentNpub: bech32Npub(AGENT), ownerPubkey: OWNER, respondTo: "owner-agents" };
+  // The owner as always; a sibling with a p-tag mention, framed as owner-agent.
+  assert.equal(classify(ev(), base).type, "answer");
+  const answered = classify(ev({ pubkey: SIBLING }), { ...base, senderIsOwnerSibling: true, agentGuard: ok });
+  assert.equal(answered.type, "answer");
+  assert.equal(answered.fromAgent, true);
+  assert.equal(answered.trust, "owner-agent");
+  assert.equal(answered.hop, 1);
+  assert.equal(classify(ev(), base).fromAgent, undefined, "the owner is not an agent turn");
+  // An unattested key (the resolver said no) is dropped, mention or not.
+  assert.equal(classify(ev({ pubkey: STRANGER }), { ...base, senderIsOwnerSibling: false, agentGuard: ok }).reason, "owner-agents");
+  // Only an explicit p-tag: not the npub in the text, not a Solo chat, not the no-mention filter.
+  const textOnly = ev({ pubkey: SIBLING, tags: [["h", CHANNEL]], content: `hey ${bech32Npub(AGENT)}` });
+  assert.equal(classify(textOnly, { ...base, senderIsOwnerSibling: true, agentGuard: ok }).reason, "agent-not-mentioned");
+  assert.equal(classify(ev({ pubkey: SIBLING, tags: [["h", CHANNEL]] }), { ...base, senderIsOwnerSibling: true, agentGuard: ok, channelInfo: { labels: ["buzz.solo"] } }).reason, "agent-not-mentioned");
+  assert.equal(classify(ev({ pubkey: SIBLING, tags: [["h", CHANNEL]] }), { ...base, senderIsOwnerSibling: true, agentGuard: ok, noMentionFilter: true }).reason, "agent-not-mentioned");
+  assert.equal(classify(ev({ pubkey: SIBLING, tags: [["h", CHANNEL], ["e", ROOT, "", "root"]] }), { ...base, senderIsOwnerSibling: true, agentGuard: ok, replyToPubkey: AGENT }).reason, "agent-not-mentioned", "no reply auto-wake");
+  // Never in a DM.
+  assert.equal(classify(ev({ pubkey: SIBLING }), { ...base, senderIsOwnerSibling: true, agentGuard: ok, channelInfo: { type: "dm" } }).reason, "dm-agent");
+  // The guard's verdict decides, and a missing verdict fails closed.
+  assert.equal(classify(ev({ pubkey: SIBLING }), { ...base, senderIsOwnerSibling: true, agentGuard: { ok: false, reason: "agent-hop-cap", hop: 2 } }).reason, "agent-hop-cap");
+  assert.equal(classify(ev({ pubkey: SIBLING }), { ...base, senderIsOwnerSibling: true }).reason, "agent-guard-missing");
+  // An agent's message never steers a running turn (it may be the owner's); it waits.
+  const busy = { ...base, senderIsOwnerSibling: true, agentGuard: ok, inFlight: true, inFlightRoute: "d".repeat(64), steerable: true };
+  assert.equal(classify(ev({ pubkey: SIBLING }), busy).type, "wait");
+  assert.equal(classify(ev(), { ...busy, senderIsOwnerSibling: false }).type, "steer", "the owner still steers");
+  // The orchestrator's brief copy is still ignored.
+  assert.equal(classify(ev({ pubkey: SIBLING, tags: [["h", CHANNEL], ["p", AGENT], ["t", "buzz.orch.prompt"]] }), { ...base, senderIsOwnerSibling: true, agentGuard: ok }).reason, "orch-prompt");
+});
+
+test("admission: owner-only no longer admits sibling agents; allowlist/anyone admit them with the agent rules; DMs stay owner-side", () => {
+  const SIBLING = "5".repeat(64);
+  const ok = { ok: true, hop: 1 };
   const base = { agentPubkey: AGENT, ownerPubkey: OWNER, respondTo: "owner-only" };
   assert.equal(classify(ev({ pubkey: SIBLING }), base).reason, "owner-only");
-  assert.equal(classify(ev({ pubkey: SIBLING }), { ...base, senderIsOwnerSibling: true }).type, "answer");
-  assert.equal(classify(ev({ pubkey: SIBLING }), { ...base, respondTo: "allowlist", respondToAllowlist: [GUEST], senderIsOwnerSibling: true }).type, "answer");
+  assert.equal(classify(ev({ pubkey: SIBLING }), { ...base, senderIsOwnerSibling: true, agentGuard: ok }).reason, "owner-only");
+  const listed = classify(ev({ pubkey: SIBLING }), { ...base, respondTo: "allowlist", respondToAllowlist: [GUEST], senderIsOwnerSibling: true, agentGuard: ok });
+  assert.equal(listed.type, "answer");
+  assert.equal(listed.trust, "owner-agent");
+  assert.equal(classify(ev({ pubkey: SIBLING, tags: [["h", CHANNEL]] }), { ...base, respondTo: "anyone", senderIsOwnerSibling: true, agentGuard: ok, channelInfo: { labels: ["buzz.solo"] } }).reason, "agent-not-mentioned");
   const dm = { channelInfo: { type: "dm" } };
   assert.equal(classify(ev({ pubkey: STRANGER }), { ...base, ...dm, respondTo: "anyone" }).reason, "dm-not-owner");
   assert.equal(classify(ev({ pubkey: GUEST }), { ...base, ...dm, respondTo: "allowlist", respondToAllowlist: [GUEST] }).reason, "dm-not-owner");
-  assert.equal(classify(ev({ pubkey: SIBLING }), { ...base, ...dm, respondTo: "anyone", senderIsOwnerSibling: true }).type, "answer");
+  assert.equal(classify(ev({ pubkey: SIBLING }), { ...base, ...dm, respondTo: "anyone", senderIsOwnerSibling: true, agentGuard: ok }).reason, "dm-agent");
   assert.equal(classify(ev(), { ...base, ...dm, respondTo: "anyone" }).type, "answer");
   assert.equal(classify(ev({ pubkey: STRANGER }), { ...base, respondTo: "anyone" }).type, "answer", "anyone still applies outside DMs");
+  assert.equal(classify(ev(), { ...base, respondTo: "everyone" }).reason, "invalid-policy");
 });
 
 function siblingFixture() {
