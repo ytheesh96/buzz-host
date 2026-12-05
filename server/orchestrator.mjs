@@ -911,9 +911,12 @@ export function createOrchestrator({
         };
         // A remote task outlives this host's restart: the peer keeps its worker running (for
         // its lease, 10 min) and replays what we missed (delegate.sync). Re-attach to it.
-        const remote = Boolean(rec.host?.linkId && rec.remoteRef && links);
+        // Only records saved with a remoteSeq (this version on): an older one would replay
+        // its whole event history, earlier turns' turn_done included.
+        const remote = Boolean(rec.host?.linkId && rec.remoteRef && links && typeof rec.remoteSeq === "number");
         if (remote && rec.status === "queued") {
-          requeued.push(rec.taskId);
+          requeued.push(rec);
+          if (Number(rec.timeoutMs) > 0) taskTimeouts.set(rec.taskId, Number(rec.timeoutMs));
         } else if (remote && LIVE_STATUSES.has(rec.status) && rec.workerChannelId) {
           appendTranscript(rec, "status", `buzz-host restarted; resyncing with ${rec.host.name || "the remote host"}.`);
           rec.updatedAt = now;
@@ -934,7 +937,9 @@ export function createOrchestrator({
         tasks.set(rec.taskId, rec);
         order.push(rec.taskId);
       }
-      const state = { tasks, order, queue: requeued };
+      // FIFO, as they were queued (the file lists tasks newest first).
+      const queue = requeued.sort((a, b) => (Number(a.createdAt) || 0) - (Number(b.createdAt) || 0)).map((t) => t.taskId);
+      const state = { tasks, order, queue };
       if (dirty) await persistNow(pubkey, state);
       for (const item of interruptedRemote) {
         void releaseRemoteRef(item.linkId, item.ref);
@@ -2335,7 +2340,10 @@ export function createOrchestrator({
 
   /** Re-attach a remote task that was live when this host restarted (see loadAgent). */
   async function resumeRemoteTask(pubkey, state, task) {
-    if (closed || TERMINAL_STATUSES.has(task.status)) return;
+    if (closed || TERMINAL_STATUSES.has(task.status)) {
+      startingCancelled.delete(task.taskId);
+      return;
+    }
     const link = await links.resolveHost(task.host.linkId).catch(() => null);
     if (!link || link.status === "revoked" || link.status === "expired") {
       await finishTask(pubkey, state, task, {
@@ -2363,7 +2371,7 @@ export function createOrchestrator({
       const pubkey = name.endsWith(".json") ? name.slice(0, -5).toLowerCase() : "";
       if (!HEX64.test(pubkey)) continue;
       const saved = await readJson(agentFile(pubkey), null);
-      const live = (Array.isArray(saved?.tasks) ? saved.tasks : []).some((t) => t?.host?.linkId && t.remoteRef && ACTIVE_STATUSES.has(t.status));
+      const live = (Array.isArray(saved?.tasks) ? saved.tasks : []).some((t) => t?.host?.linkId && t.remoteRef && typeof t.remoteSeq === "number" && ACTIVE_STATUSES.has(t.status));
       if (!live) continue;
       await loadAgent(pubkey).catch((error) => log.warn?.(`orchestrator: resume ${pubkey.slice(0, 8)}: ${error.message}`));
       resumed += 1;
@@ -2373,7 +2381,7 @@ export function createOrchestrator({
 
   /** wakeOnDone: tell the parent chat its task ended, unless the parent is already in orch_wait for it. */
   async function wakeParentOnDone(task) {
-    if (!task.wakeOnDone || !task.channelId || !HEX64.test(String(task.agentPubkey ?? ""))) return;
+    if (!task.wakeOnDone || task.cancelRequested || !task.channelId || !HEX64.test(String(task.agentPubkey ?? ""))) return;
     if (waiters.get(task.taskId)?.size) return;
     const where = task.host?.name ? ` on ${task.host.name}` : "";
     const result = task.result?.text ? `\n\nResult:\n${clipBytes(task.result.text, 4_000)}` : "";
@@ -2989,6 +2997,8 @@ export function createOrchestrator({
     const task = state.tasks.get(taskId);
     if (!task) throw new Error(`Unknown taskId: ${taskId}`);
     if (TERMINAL_STATUSES.has(task.status)) return toFullView(task, { includeTranscript: false });
+    // The parent asked for this end: no wakeOnDone wake for it.
+    task.cancelRequested = true;
     if (task.status === "queued") {
       const idx = state.queue.indexOf(taskId);
       if (idx >= 0) state.queue.splice(idx, 1);
@@ -2999,9 +3009,16 @@ export function createOrchestrator({
     if (driver) {
       await driver.cancel();
     } else {
-      // Task is mid-setup inside startSoloWorker (before driver registration).
+      // Task is mid-setup inside startSoloWorker (before driver registration), or a remote
+      // task waiting to be re-attached after a restart: stop its worker on the peer too.
       startingCancelled.add(taskId);
       await finishTask(pubkey, state, task, { status: "cancelled", stopReason: "cancelled" });
+      if (task.host?.linkId && task.remoteRef && links) {
+        // links.call connects on demand (after a restart nothing else may have).
+        void links.call(task.host.linkId, "delegate.cancel", { ref: task.remoteRef })
+          .then(() => links.untrackRef(task.host.linkId, task.remoteRef))
+          .catch(() => queuePendingRemoteOp(pendingRemoteCancels, task.host.linkId, task.remoteRef));
+      }
     }
     return toFullView(task, { includeTranscript: false });
   }
@@ -3128,15 +3145,22 @@ export function createOrchestrator({
       if (evt.type === "turn_done" || evt.type === "ended") pumpAllLoaded();
       return;
     }
-    driver.noteSeq?.(evt.seq);
+    // The seq a resume replays after is saved only once its event is fully applied: if this
+    // host stops mid-way (closed), the peer replays that event to the next run.
+    const applied = () => {
+      if (!closed) driver.noteSeq?.(evt.seq);
+    };
     if (evt.type === "turn_start") {
       driver.onTurnStart(evt);
+      applied();
     } else if (evt.type === "turn_done") {
-      void driver.onTurnDone(evt).finally(() => pumpAllLoaded());
+      void driver.onTurnDone(evt).then(applied, () => {}).finally(() => pumpAllLoaded());
     } else if (evt.type === "ended") {
-      void driver.onRemoteEnded(evt).finally(() => pumpAllLoaded());
+      void driver.onRemoteEnded(evt).then(applied, () => {}).finally(() => pumpAllLoaded());
     } else if (evt.type === "wake_unclaimed") {
-      void driver.onWakeUnclaimed?.(evt);
+      void Promise.resolve(driver.onWakeUnclaimed?.(evt)).then(applied, () => {});
+    } else {
+      applied();
     }
   }
 

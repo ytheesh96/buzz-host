@@ -461,16 +461,14 @@ async function setupTwoHosts(
     linkManagerA,
     orchA,
     wakesA,
-    get orchANow() {
-      return orchA;
-    },
     // Host A (the orchestrator's buzz-host) stops and starts again from its files.
-    restartA: async ({ beforeStart } = {}) => {
+    restartA: async ({ beforeStart, afterCreate } = {}) => {
       await orchA.close();
       await linkManagerA.close();
       await beforeStart?.();
       linkManagerA = makeLinkManagerA();
       orchA = makeOrchA();
+      await afterCreate?.();
       return orchA.resumeRemoteTasks();
     },
     getExecutorB: () => executorB,
@@ -708,6 +706,67 @@ test("A restart: a follow-up queued with orch_steer before the restart is still 
   const waited = await h.callA("orch_wait", { taskId: task.taskId, timeoutMs: 5_000 });
   assert.equal(waited.task.status, "completed");
   assert.match(waited.task.result.text, /Part one done[\s\S]*Part two done/);
+});
+
+test("A restart: a task saved before remoteSeq existed is interrupted as before (no whole-history replay)", async (t) => {
+  const h = await setupTwoHosts(t, { access: "host" });
+  const task = await h.callA("orch_delegate", { host: "m1", agent: "M1Host", runtime: "claude", prompt: "Old record" });
+  h.getExecutorB().onProxyTurnEvent(h.workerHost.pubkey, "_acp_turn_start", { channel: task.workerChannelId });
+  for (let i = 0; i < 40 && (await h.callA("orch_status", { taskId: task.taskId })).task.status !== "running"; i++) await new Promise((r) => setTimeout(r, 25));
+  await h.restartA({
+    beforeStart: async () => {
+      const file = path.join(h.dirA, "orchestrator", `${h.orchAgent.pubkey}.json`);
+      const saved = JSON.parse(await fs.readFile(file, "utf8"));
+      for (const rec of saved.tasks) delete rec.remoteSeq;
+      await fs.writeFile(file, JSON.stringify(saved));
+    },
+  });
+  const st = await h.callA("orch_status", { taskId: task.taskId });
+  assert.equal(st.task.status, "interrupted");
+});
+
+test("cancel: a remote task cancelled before its resume re-attaches is stopped on the peer, and wakeOnDone stays quiet", async (t) => {
+  const h = await setupTwoHosts(t, { access: "host" });
+  const task = await h.callA("orch_delegate", { host: "m1", agent: "M1Host", runtime: "claude", prompt: "Cancel during resume", wakeOnDone: true });
+  h.getExecutorB().onProxyTurnEvent(h.workerHost.pubkey, "_acp_turn_start", { channel: task.workerChannelId });
+  for (let i = 0; i < 40 && (await h.callA("orch_status", { taskId: task.taskId })).task.status !== "running"; i++) await new Promise((r) => setTimeout(r, 25));
+  // Cancel as the new orchestrator loads the task, before its resume re-attaches a driver.
+  let cancelled;
+  await h.restartA({ afterCreate: async () => { cancelled = await h.callA("orch_cancel", { taskId: task.taskId }); } });
+  assert.equal(cancelled.status, "cancelled");
+  for (let i = 0; i < 80 && !h.cancelsB.some((c) => c.channelId === task.workerChannelId); i++) await new Promise((r) => setTimeout(r, 25));
+  assert.ok(h.cancelsB.some((c) => c.channelId === task.workerChannelId), "B stopped the worker");
+  await new Promise((r) => setTimeout(r, 50));
+  assert.equal(h.wakesA.length, 0, "the parent's own cancel wakes nobody");
+});
+
+test("A restart while a turn_done is still being handled: the peer replays it, so the result isn't lost", async (t) => {
+  const h = await setupTwoHosts(t, { access: "host" });
+  const task = await h.callA("orch_delegate", { host: "m1", agent: "M1Host", runtime: "claude", prompt: "Restart mid-handling" });
+  const exB = h.getExecutorB();
+  exB.onProxyTurnEvent(h.workerHost.pubkey, "_acp_turn_start", { channel: task.workerChannelId });
+  for (let i = 0; i < 40 && (await h.callA("orch_status", { taskId: task.taskId })).task.status !== "running"; i++) await new Promise((r) => setTimeout(r, 25));
+  // The worker's reply is on the relay but A's watch missed it, so handling turn_done reads it
+  // back, and that read is slow the first time.
+  h.relay.chats.get(task.workerChannelId).messages.push({
+    id: bytesToHex(randomBytes(32)), pubkey: h.workerHost.pubkey, kind: 9, created_at: Math.floor(Date.now() / 1000),
+    tags: [["h", task.workerChannelId]], content: "Reply read back after the restart",
+  });
+  const realGet = h.relay.getMessages;
+  let slow = true;
+  h.relay.getMessages = async (args) => {
+    if (slow) {
+      slow = false;
+      await new Promise((r) => setTimeout(r, 300));
+    }
+    return realGet(args);
+  };
+  exB.onProxyTurnEvent(h.workerHost.pubkey, "_acp_turn_done", { channel: task.workerChannelId, stopReason: "end_turn" });
+  await new Promise((r) => setTimeout(r, 60)); // A is inside onTurnDone's slow read
+  await h.restartA();
+  const waited = await h.callA("orch_wait", { taskId: task.taskId, timeoutMs: 5_000 });
+  assert.equal(waited.task.status, "completed");
+  assert.match(waited.task.result.text, /Reply read back after the restart/);
 });
 
 test("wakeOnDone: no wake while the parent is already in orch_wait for the task", async (t) => {
