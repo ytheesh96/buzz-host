@@ -4197,12 +4197,12 @@ const HEX64$1 = /^[0-9a-f]{64}$/;
 const HOST_NOTE = HOST_SHARED_NOTE;
 const SAVE_NOTE = "Saving restarts the agent.";
 /** The settings.set params for a picked mode and people (owner and agent left out). */
-function shareParams(pubkey, respondTo, picked, { owner = "", agent = "" } = {}) {
+function shareParams(pubkey, respondTo, picked, { owner = "", agent = "", previous = "" } = {}) {
 	const drop = /* @__PURE__ */ new Set([String(owner).toLowerCase(), String(agent).toLowerCase()]);
 	const list = respondTo === "allowlist" ? [...new Set(picked.map((pk) => String(pk).toLowerCase()))].filter((pk) => HEX64$1.test(pk) && !drop.has(pk)) : [];
 	if (respondTo === "allowlist" && !list.length) return {
 		pubkey,
-		respondTo: "owner-only",
+		respondTo: previous === "owner-agents" ? "owner-agents" : "owner-only",
 		respondToAllowlist: []
 	};
 	return {
@@ -4229,9 +4229,11 @@ function createShareAccess({ client }) {
 		},
 		async write(agent, next) {
 			const respondTo = next.access === "anyone" ? "anyone" : "allowlist";
+			const previous = respondTo === "allowlist" && !(next.people ?? []).length ? (await client.call("settings.get", { pubkey: agent.pubkey }).catch(() => null))?.respondTo ?? "" : "";
 			await client.call("settings.set", shareParams(agent.pubkey, respondTo, next.people ?? [], {
 				owner: agent.owner,
-				agent: agent.pubkey
+				agent: agent.pubkey,
+				previous
 			}));
 		}
 	} };

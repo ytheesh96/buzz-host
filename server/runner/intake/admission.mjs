@@ -74,9 +74,10 @@ export function classify(event, context = {}) {
   const isOwner = sender === owner;
   // A same-owner agent (an owner-signed NIP-OA auth tag on its profile, resolved by the caller).
   const sibling = !isOwner && context.senderIsOwnerSibling === true;
-  // The orchestrator's wake nudge in a worker chat is signed by the delegating sibling; it is
-  // orchestration, not one agent talking to another, so it is admitted as the owner side.
-  const orchestration = sibling && isOrchNudge(event);
+  // The orchestrator's wake nudge in a delegated worker chat is signed by the delegating sibling;
+  // it is orchestration, not one agent talking to another, so it is admitted as the owner side.
+  // Only there, and only as a p-tag mention outside a DM: the tag is easy to add to any event.
+  const orchestration = sibling && isOrchNudge(event) && context.workerChat === true && !isDm && Boolean(agent) && hasPubkeyMention(event, agent);
   const fromAgent = sibling && !orchestration;
   const ownerSide = isOwner || orchestration;
   // DM hardening (buzz-acp author_allowed): clients p-tag every DM participant, so in a
@@ -111,7 +112,8 @@ export function classify(event, context = {}) {
   if (context.wakeInFlight) return { type: "wait", reason: "wake-in-flight", channelId, mentioned, directMention };
   if (context.inFlight) {
     const routeKey = turnRoute(event, channelInfo, context);
-    if (context.steerable !== false && context.inFlightRoute === routeKey) {
+    // A nudge is a poke from another agent's key: it starts a turn, never steers one.
+    if (!orchestration && context.steerable !== false && context.inFlightRoute === routeKey) {
       return { type: "steer", reason: "same-route", channelId, mentioned, directMention };
     }
     return { type: "wait", reason: "different-route", channelId, mentioned, directMention };

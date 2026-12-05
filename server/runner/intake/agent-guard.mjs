@@ -3,8 +3,8 @@
 // A message from one of the owner's own agents (a NIP-OA "sibling") may wake
 // this agent only within these limits, all checked here:
 //
-// - Hop cap. Every chat message has a hop: the owner's (and any other
-//   person's) messages are hop 0, and an agent's message is one more than the
+// - Hop cap. Every chat message has a hop: the owner's messages are hop 0,
+//   and anyone else's (an agent's, or a person's) is one more than the
 //   hop of the latest message that addressed (p-tagged) that agent in the
 //   channel since the owner last spoke there (the highest one), else 1. A `["buzz.hop", n]` tag
 //   on the event can only raise it: an agent can't lower its own hop. With the
@@ -78,8 +78,10 @@ export function createAgentGuard({
     return state;
   }
 
+  // Only the owner's messages are hop 0. Anyone else counts as an agent here, so a sender whose
+  // NIP-OA lookup failed (or a guest relaying an agent's ask) can't reset a chain's hop.
   function hopOf(event, channelId, role) {
-    if (role !== "agent") return 0;
+    if (role === "owner") return 0;
     const sender = String(event.pubkey ?? "").toLowerCase();
     const inferred = (channels.get(channelId)?.addressed.get(sender) ?? 0) + 1;
     return Math.max(inferred, taggedHop(event));
