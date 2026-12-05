@@ -22,7 +22,7 @@ import { signEvent } from "./attention-relay.mjs";
 import { proxyControl } from "./control.mjs";
 import { buildDelegateAuthEvent } from "./delegate-executor.mjs";
 import { isSandboxed } from "./sandbox/index.mjs";
-import { readJsonObjectSafe } from "./file-lock.mjs";
+import { assertNoSymlinkBelow, readJsonObjectSafe } from "./file-lock.mjs";
 import { pruneExpiredChatSettingsInPlace, updateChatSettings } from "./runner/session/chat-settings.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -788,8 +788,15 @@ export function createOrchestrator({
   // /run/buzz-sandbox/agent (the host's <runDir>/sandbox/<pubkey16>/agent).
   const agentStateDir = (pubkey, meta) =>
     meta && isSandboxed(meta) ? path.join(runDir, "sandbox", pubkey.slice(0, 16), "agent") : path.join(dataDir, pubkey);
-  const turnAuthorsFile = (pubkey, meta) => path.join(agentStateDir(pubkey, meta), "turn-authors.json");
-  const chatSettingsFile = (pubkey, meta) => path.join(agentStateDir(pubkey, meta), "chat-settings.json");
+  // The container can write <runDir>/sandbox/<pubkey16>, so check that `agent`
+  // is still a plain folder before the host reads or writes through it.
+  const stateFile = async (pubkey, meta, name) => {
+    const dir = agentStateDir(pubkey, meta);
+    if (meta && isSandboxed(meta)) await assertNoSymlinkBelow(path.join(runDir, "sandbox", pubkey.slice(0, 16)), dir);
+    return path.join(dir, name);
+  };
+  const turnAuthorsFile = (pubkey, meta) => stateFile(pubkey, meta, "turn-authors.json");
+  const chatSettingsFile = (pubkey, meta) => stateFile(pubkey, meta, "chat-settings.json");
 
   /** Runtimes a sandboxed agent may run: SANDBOX_RUNTIMES within its guest token's limits. */
   async function allowedSandboxRuntimes(meta) {
@@ -1090,11 +1097,11 @@ export function createOrchestrator({
     if (soloByChannel.has(channelId) || soloByChannel.has(key)) {
       throw new Error("Workers inside a delegated Solo chat cannot delegate further (MAX_DEPTH = 1).");
     }
-    const chatSettings = await readJsonObjectSafe(chatSettingsFile(pubkey, meta), {});
+    const chatSettings = await readJsonObjectSafe(await chatSettingsFile(pubkey, meta), {});
     if (chatSettings?.[channelId]?.noOrchestrate === true || chatSettings?.[key]?.noOrchestrate === true) {
       throw new Error("Workers inside a delegated Solo chat cannot delegate further (MAX_DEPTH = 1).");
     }
-    const authors = await readJsonObjectSafe(turnAuthorsFile(pubkey, meta), {});
+    const authors = await readJsonObjectSafe(await turnAuthorsFile(pubkey, meta), {});
     const entry = authors[key];
     if (!entry || typeof entry !== "object" || String(entry.author ?? "").toLowerCase() !== owner) {
       throw new Error("Orchestration is only allowed in owner-initiated chats.");
@@ -1241,7 +1248,7 @@ export function createOrchestrator({
     //    chat-settings.json does not grow unbounded over time.
     const nowMs = Date.now();
     const expiresAt = soloTtlSecs > 0 ? nowMs + soloTtlSecs * 1000 : 0;
-    await updateChatSettings(chatSettingsFile(worker.pubkey, worker.meta), (data) => {
+    await updateChatSettings(await chatSettingsFile(worker.pubkey, worker.meta), (data) => {
       pruneExpiredChatSettingsInPlace(data, nowMs);
       const entry = {
         runtime: task.runtime,
