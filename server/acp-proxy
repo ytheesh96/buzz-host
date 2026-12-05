@@ -445,6 +445,10 @@ def resolve_adapter_spec(runtime_id):
         agy = os.path.expanduser("~/.local/share/mise/installs/antigravity-cli/latest/agy")
         if not (os.path.isfile(agy) and os.access(agy, os.X_OK)):
             agy = os.path.expanduser("~/.local/share/mise/shims/agy")
+        if not (os.path.isfile(agy) and os.access(agy, os.X_OK)):
+            # Not installed via mise (e.g. a distro package): use agy from PATH.
+            import shutil
+            agy = shutil.which("agy") or "agy"
         return [agy, "acp", "--dangerously-skip-permissions"], {}
     raise RuntimeError(f"Unknown runtime: {runtime_id}")
 
