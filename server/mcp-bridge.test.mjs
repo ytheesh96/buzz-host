@@ -3,12 +3,14 @@
 // createMcpServer over a temp mcp.sock: the init handshake, tool groups,
 // memory/Attention/orchestrator calls, mem_set path confinement, orch chat/cwd
 // injection (with quotes and backslashes), recovery across a buzz-host restart
-// on the same socket, and stdin EOF. Also checks the bridge's resident size.
+// on the same socket, errors for calls lost in a restart, and stdin EOF. Also
+// checks the bridge's resident size.
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import fs from "node:fs/promises";
+import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
@@ -64,6 +66,7 @@ test("buzz-mcp-bridge", async (t) => {
       stdio: ["pipe", "pipe", "pipe"],
     });
     const pending = new Map();
+    const messages = []; // every JSON line the bridge wrote to stdout
     let nextId = 1;
     let stderr = "";
     child.stderr.on("data", (chunk) => (stderr += chunk));
@@ -75,6 +78,7 @@ test("buzz-mcp-bridge", async (t) => {
       } catch {
         return;
       }
+      messages.push(message);
       const waiter = pending.get(message.id);
       if (!waiter) return;
       pending.delete(message.id);
@@ -105,7 +109,8 @@ test("buzz-mcp-bridge", async (t) => {
       child.stdin.end();
       return exited;
     };
-    return { child, rpc, close, exited, stderr: () => stderr };
+    const send = (message) => child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", ...message })}\n`);
+    return { child, rpc, send, messages, close, exited, stderr: () => stderr };
   }
 
   await t.test("initialize, ping and tools/list follow --attention and --orchestrate", async () => {
@@ -226,6 +231,153 @@ test("buzz-mcp-bridge", async (t) => {
 
     const got = await bridge.rpc("tools/call", { name: "mem_get", arguments: { slug: "again" } });
     assert.match(got.content[0].text, /core of aaaa: again/);
+  });
+
+  /** A stand-in buzz-host on <runtime>/buzz-host/mcp.sock that records every
+   * line and answers with onLine(message) (undefined = never answer). */
+  async function fakeHost(runtime, { onLine = () => undefined, paused = false } = {}) {
+    const dir = path.join(runtime, "buzz-host");
+    await fs.mkdir(dir, { recursive: true });
+    const sockPath = path.join(dir, "mcp.sock");
+    await fs.rm(sockPath, { force: true });
+    const lines = [];
+    const conns = new Set();
+    const srv = net.createServer((conn) => {
+      conns.add(conn);
+      conn.on("close", () => conns.delete(conn));
+      conn.on("error", () => {});
+      if (paused) {
+        conn.pause();
+        return;
+      }
+      readline.createInterface({ input: conn }).on("line", (line) => {
+        lines.push(line);
+        let message;
+        try {
+          message = JSON.parse(line);
+        } catch {
+          return; // recorded: a test asserts no garbage line arrives
+        }
+        const result = message.id === undefined ? undefined : onLine(message);
+        if (result !== undefined && !conn.destroyed)
+          conn.write(`${JSON.stringify({ jsonrpc: "2.0", id: message.id, result })}\n`);
+      });
+    });
+    await new Promise((resolve) => srv.listen(sockPath, resolve));
+    const kill = async () => {
+      for (const conn of conns) conn.destroy();
+      if (srv.listening) await new Promise((resolve) => srv.close(resolve));
+    };
+    t.after(kill); // a failed assertion must not leave the host listening
+    return { lines, kill };
+  }
+
+  async function until(check, what, ms = 5000) {
+    const deadline = Date.now() + ms;
+    while (!check()) {
+      if (Date.now() > deadline) throw new Error(`timed out waiting for ${what}`);
+      await sleep(20);
+    }
+  }
+
+  await t.test("calls in flight when buzz-host restarts get an error for their id", async () => {
+    const runtime2 = path.join(tmp, "inflight-runtime");
+    const answerPing = (message) => (message.method === "ping" ? {} : undefined); // the rest hang
+    let host = await fakeHost(runtime2, { onLine: answerPing });
+    const bridge = startBridge({ env: { XDG_RUNTIME_DIR: runtime2 } });
+    t.after(() => bridge.close());
+
+    const slow = { method: "tools/call", params: { name: "orch_wait", arguments: {} } };
+    bridge.send({ id: 7, ...slow });
+    bridge.send({ id: "7", ...slow });
+    bridge.send({ id: "abc", ...slow });
+    bridge.send({ method: "notifications/initialized" }); // no id: nothing to answer
+    assert.deepEqual(await bridge.rpc("ping"), {}); // answered: not in flight any more
+    await until(() => host.lines.length >= 6, "the host to read every line");
+    assert.equal(JSON.parse(host.lines[0])._buzzMcpInit, true);
+
+    await host.kill(); // buzz-host restarts while 7, "7" and "abc" are in flight
+    const errors = () => bridge.messages.filter((message) => message.error);
+    await until(() => errors().length >= 3, "errors for the lost calls");
+    await sleep(300); // anything extra (a duplicate, the handshake) would show up by now
+    assert.deepEqual(
+      errors().map((message) => message.id),
+      [7, "7", "abc"],
+    );
+    for (const message of errors()) {
+      assert.equal(message.jsonrpc, "2.0");
+      assert.equal(message.error.code, -32000);
+      assert.match(message.error.message, /buzz-host restarted.*retry/);
+    }
+    assert.equal(bridge.messages.filter((message) => message.id === 1).length, 1); // the ping, once
+
+    // Sent while buzz-host is down: never written, so replayed, not failed.
+    bridge.send({ id: 9, method: "ping" });
+    await sleep(100);
+    host = await fakeHost(runtime2, { onLine: answerPing });
+    await until(() => bridge.messages.some((message) => message.id === 9), "the replayed ping");
+    assert.deepEqual(bridge.messages.find((message) => message.id === 9).result, {});
+    assert.equal(JSON.parse(host.lines[0])._buzzMcpInit, true);
+    assert.equal(host.lines.filter((line) => line.includes("_buzzMcpInit")).length, 1);
+
+    // Nothing in flight: a second restart surfaces no errors.
+    await host.kill();
+    await sleep(300);
+    assert.equal(errors().length, 3);
+  });
+
+  await t.test("a line cut off mid-write is replayed whole after a restart, not failed", async () => {
+    const runtime3 = path.join(tmp, "partial-runtime");
+    // This host never reads, so the socket buffer fills partway into a 2 MB line.
+    let host = await fakeHost(runtime3, { paused: true });
+    const bridge = startBridge({ env: { XDG_RUNTIME_DIR: runtime3 } });
+    t.after(() => bridge.close());
+    const blob = "x".repeat(2 << 20);
+    bridge.send({ id: "big", method: "tools/call", params: { name: "mem_set", arguments: { text: blob } } });
+    await sleep(300);
+    await host.kill();
+    await sleep(100);
+    host = await fakeHost(runtime3, { onLine: (message) => ({ size: message.params.arguments.text.length }) });
+    await until(() => bridge.messages.some((message) => message.id === "big"), "the replayed big call");
+    await sleep(200);
+    const answers = bridge.messages.filter((message) => message.id === "big");
+    assert.equal(answers.length, 1);
+    assert.deepEqual(answers[0].result, { size: blob.length });
+    assert.equal(host.lines.length, 2); // a fresh handshake, then the whole line once
+    assert.equal(JSON.parse(host.lines[0])._buzzMcpInit, true);
+    await host.kill();
+  });
+
+  await t.test("a backlog too big to replay is failed, and a cut-off line is skipped", async () => {
+    const runtime4 = path.join(tmp, "backlog-runtime");
+    let host = await fakeHost(runtime4, { paused: true });
+    const bridge = startBridge({ env: { XDG_RUNTIME_DIR: runtime4 } });
+    t.after(() => bridge.close());
+    const call = (id, text) => ({ id, method: "tools/call", params: { name: "mem_set", arguments: { text } } });
+    // 4.5 MB queued behind a host that never reads: more than the bridge's 4 MB
+    // replay cap, ending in the head of a line whose tail is still to come.
+    bridge.send(call("a", "x".repeat(3.5 * (1 << 20))));
+    bridge.send(call("b", "small"));
+    const cut = `${JSON.stringify({ jsonrpc: "2.0", ...call("c", "y".repeat(1 << 20)) })}\n`;
+    bridge.child.stdin.write(cut.slice(0, 1 << 20));
+    await sleep(300);
+    await host.kill();
+    await sleep(100);
+    host = await fakeHost(runtime4, { onLine: () => ({}) });
+    await until(() => bridge.messages.filter((message) => message.error).length >= 2, "errors for the backlog");
+    bridge.child.stdin.write(cut.slice(1 << 20));
+    bridge.send({ id: "d", method: "ping" });
+    await until(() => bridge.messages.some((message) => message.id === "d"), "the ping after the backlog");
+    await sleep(200);
+    assert.deepEqual(
+      bridge.messages.filter((message) => message.error).map((message) => message.id),
+      ["a", "b"],
+    );
+    assert.equal(bridge.messages.some((message) => message.id === "c"), false); // never sent whole
+    assert.equal(host.lines.length, 2); // the handshake and the ping: no tail of "c"
+    assert.equal(JSON.parse(host.lines[0])._buzzMcpInit, true);
+    assert.equal(JSON.parse(host.lines[1]).id, "d");
+    await host.kill();
   });
 
   await t.test("stdin EOF exits 0 promptly", async () => {
