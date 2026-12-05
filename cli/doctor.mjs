@@ -76,7 +76,8 @@ function runtimeSpecs(host) {
         path.join(h, ".local/share/mise/installs/antigravity-cli/latest/agy"),
         path.join(h, ".local/share/mise/shims/agy"),
       ],
-      installHint: "install the Antigravity CLI (agy) with mise",
+      onPath: "agy",
+      installHint: "install the Antigravity CLI (agy), with mise or a package",
       signedIn: [path.join(h, ".gemini/google_accounts.json")],
       envKeys: [],
       loginHint: "run `agy` once and sign in",
@@ -182,6 +183,7 @@ export async function runChecks(host) {
     const adapters = [spec.adapter].flat();
     let found = null;
     for (const file of adapters) if (!found && (await exists(fs, file))) found = file;
+    if (!found && spec.onPath) found = await onPath(fs, spec.onPath, env);
     if (!found) {
       add(`runtime-${spec.id}`, "info", `${spec.id}: not installed`, spec.installHint);
       continue;

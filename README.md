@@ -535,4 +535,4 @@ temporary HOME with fake `systemctl`/`launchctl`).
 - Buzz's composer picker and session buttons need the owner's patched Buzz (patch 0006, see above); the chat commands (`@agent /help`) still work everywhere, the phone included.
 - Saving instructions or runtime restarts the agent, as does turning its desktop on or off.
 - Runtimes use the server's own sign-ins: `claude` login, `codex login` (ChatGPT) or
-  an API key, `hermes model`, and `~/.local/share/mise/shims/agy acp --login` for Antigravity.
+  an API key, `hermes model`, and `agy acp --login` for Antigravity.
