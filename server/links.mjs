@@ -727,7 +727,7 @@ export function createLinkManager({
       }
       await store.update(link.id, patch).catch(() => {});
 
-      const dispatchEvent = (evt) => {
+      const dispatchEvent = (s.dispatch = (evt) => {
         if (!evt || typeof evt !== "object" || typeof evt.ref !== "string") return;
         const seq = Number(evt.seq) || 0;
         if (s.activeRefs.has(evt.ref)) {
@@ -740,7 +740,7 @@ export function createLinkManager({
         } catch (error) {
           log.warn?.(`links: delegate.event handler error: ${error.message}`);
         }
-      };
+      });
 
       ws.addEventListener("message", (event) => {
         let msg;
@@ -842,6 +842,25 @@ export function createLinkManager({
     return res;
   }
 
+  /**
+   * Track `refs` (ref -> last seq seen) and replay what the peer has after those seqs
+   * (delegate.sync), through the same dedupe and handler as live events. For tasks this
+   * side knew about before its own restart, when no session was open to sync on reconnect.
+   */
+  async function resync(linkId, after = {}, { timeoutMs = rpcTimeoutMs } = {}) {
+    const refs = Object.keys(after);
+    for (const ref of refs) trackRef(linkId, ref, Number(after[ref]) || 0);
+    const s = await ensureConnected(linkId, { timeoutMs: Math.min(timeoutMs, connectTimeoutMs) });
+    if (!s.ws || !s.ready) throw new Error("Link is not connected");
+    const floor = Object.fromEntries(refs.map((ref) => [ref, s.activeRefs.get(ref) ?? (Number(after[ref]) || 0)]));
+    const synced = await rawRpc(s.ws, s.pending, "delegate.sync", { refs, after: floor }, timeoutMs);
+    for (const item of Array.isArray(synced?.tasks) ? synced.tasks : []) {
+      for (const evt of Array.isArray(item.events) ? item.events : []) s.dispatch?.({ ref: item.ref, ...evt });
+    }
+    armIdleTimer(s);
+    return synced;
+  }
+
   function trackRef(linkId, ref, lastSeq = 0) {
     const s = getSession(linkId);
     clearIdleTimer(s);
@@ -927,6 +946,7 @@ export function createLinkManager({
     hello,
     trackRef,
     untrackRef,
+    resync,
     isConnected,
     close,
   };
