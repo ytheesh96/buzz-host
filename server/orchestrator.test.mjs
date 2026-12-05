@@ -806,6 +806,22 @@ test("sandboxed orchestrator: only its owner's sandboxed agents, sandbox runtime
     await fs.mkdir(sandboxState(HORSE), { recursive: true });
     await fs.symlink(secret, path.join(sandboxState(HORSE), "chat-settings.json"));
 
+    // Swapping the whole agent/ folder for a symlink (O_NOFOLLOW only guards the last
+    // component) is refused, and the link's target folder is never touched.
+    const victimDir = path.join(tmp, "victim-agent");
+    await fs.mkdir(victimDir, { recursive: true });
+    await fs.writeFile(path.join(victimDir, "chat-settings.json"), JSON.stringify({ keep: 1 }));
+    await fs.rename(sandboxState(HORSE), `${sandboxState(HORSE)}.real`);
+    await fs.symlink(victimDir, sandboxState(HORSE));
+    await assert.rejects(
+      () => call("orch_delegate", { runtime: "claude", agent: "Horse", prompt: "hi", chat: CHAT }),
+      /not a plain directory/,
+    );
+    assert.deepEqual(await fs.readdir(victimDir), ["chat-settings.json"], "no lock or temp file in the link target");
+    assert.deepEqual(JSON.parse(await fs.readFile(path.join(victimDir, "chat-settings.json"), "utf8")), { keep: 1 });
+    await fs.unlink(sandboxState(HORSE));
+    await fs.rename(`${sandboxState(HORSE)}.real`, sandboxState(HORSE));
+
     for (const agent of [BARN, UNOWNED, GIRAFFE, CONDUCTOR]) {
       await assert.rejects(
         () => call("orch_delegate", { runtime: "claude", agent, prompt: "hi", chat: CHAT }),

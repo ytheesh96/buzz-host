@@ -55,7 +55,12 @@ fi
 bridge="$(docker network inspect -f '{{index .Options "com.docker.network.bridge.name"}}' "$network")"
 [[ "$bridge" == "buzzsbx0" ]] || { echo "docker network $network must use bridge buzzsbx0 (got '$bridge')" >&2; exit 78; }
 
+# The container can write $sandbox_run, so a previous run may have left a
+# symlink in place of agent/. Drop it; the folder is bind-mounted below so the
+# container can't replace it again (a mount point can't be renamed or removed).
+if [[ -L "$sandbox_run/agent" ]]; then rm -f "$sandbox_run/agent"; fi
 mkdir -p -m 700 "$control_dir" "$agent_dir/fresh" "$agent_dir/wake/results" "$agent_dir/sandbox-home" "$sandbox_run/agent"
+[[ -d "$sandbox_run/agent" && ! -L "$sandbox_run/agent" ]] || { echo "$sandbox_run/agent must be a plain directory" >&2; exit 78; }
 if [[ "$work_dir" == "$default_work_dir" ]]; then
   mkdir -p "$work_dir"
 else
@@ -93,6 +98,7 @@ args=(
   -v "$agent_dir/sandbox-home:/home/agent:rw"
   -v "$sandbox_run:/run/buzz-sandbox:rw"
   -v "$control_dir:/run/buzz-sandbox/control:rw"
+  -v "$sandbox_run/agent:/run/buzz-sandbox/agent:rw"
   -v "$agent_dir/fresh:/run/buzz-sandbox/fresh:rw"
   -v "$agent_dir/wake:/run/buzz-sandbox/wake:rw"
   -v "$lib_dir:/opt/buzz-host:ro"

@@ -130,6 +130,29 @@ export async function withFileLock(
 const MAX_JSON_BYTES = 4 * 1024 * 1024;
 
 /**
+ * Throw unless every path component of `dir` below `root` is a real directory
+ * (or does not exist yet). O_NOFOLLOW only guards the last component, so a
+ * container that can write inside `root` could otherwise swap a parent folder
+ * for a symlink and send host reads and writes to another agent's files.
+ */
+export async function assertNoSymlinkBelow(root, dir) {
+  const rel = path.relative(root, dir);
+  if (rel.startsWith("..") || path.isAbsolute(rel)) throw new Error(`${dir} is not inside ${root}`);
+  let cur = root;
+  for (const part of rel ? rel.split(path.sep) : []) {
+    cur = path.join(cur, part);
+    let st;
+    try {
+      st = await fs.lstat(cur);
+    } catch (error) {
+      if (error?.code === "ENOENT") return;
+      throw error;
+    }
+    if (!st.isDirectory()) throw new Error(`refusing to use ${cur}: not a plain directory`);
+  }
+}
+
+/**
  * Read a JSON object without following a symlink or blocking on a FIFO: a
  * sandboxed agent can write the folders some of these files live in
  * (<runDir>/sandbox/<pk16>/agent), so the host must never read through a
@@ -162,8 +185,10 @@ export async function updateJsonLocked(filePath, mutator, options = {}) {
       const next = await mutator(current);
       if (next === undefined) return current;
       const tmp = `${filePath}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
+      // O_EXCL creates the file 0600 (umask only clears bits). No chmod after:
+      // in a sandbox-writable folder the temp name could be swapped for a
+      // symlink between write and chmod, and chmod would follow it.
       await fs.writeFile(tmp, `${JSON.stringify(next, null, 2)}\n`, { mode: 0o600, flag: "wx" });
-      await fs.chmod(tmp, 0o600);
       await fs.rename(tmp, filePath);
       return next;
     },
