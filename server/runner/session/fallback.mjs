@@ -5,11 +5,21 @@
 // chat's turn, ends normally with text after its last tool call, and the
 // relay shows the agent posted nothing in that chat since the turn started,
 // that text is posted for it where its reply would go. Turns nobody
-// addressed, and turns the relay can't be asked about, are left alone.
+// addressed, and turns the relay can't be asked about, are left alone; a
+// rate-limited read is retried, then the text is posted anyway (#42).
+import { rateLimitRetryHintMs } from "../relay/client.mjs";
+
 const HEX64 = /^[0-9a-f]{64}$/i;
 /** Characters of a fallback reply. */
 export const REPLY_LIMIT = 30_000;
 const POSTED_QUERY_TIMEOUT_MS = 10_000;
+// A relay that refuses the "did it post?" read with `rate-limited: … retry in Ns` is asked
+// again after its hint, for up to RATE_LIMIT_BUDGET_MS. The agent's own activity updates
+// can use up the quota at the end of a turn, and skipping then lost the reply (#42).
+const RATE_LIMIT_BUDGET_MS = 30_000;
+const RATE_LIMIT_MIN_WAIT_MS = 500;
+const RATE_LIMIT_DEFAULT_WAIT_MS = 3_000;
+const isRateLimited = (error) => /^rate-limited:|rate-limited: /i.test(String(error?.message ?? ""));
 
 /** A person's event that tags this agent (a mention, or a Solo chat / DM message). */
 export function addressesAgent(event, agentPubkey) {
@@ -37,7 +47,22 @@ export async function agentPosted(relay, { channelId, agentPubkey, sinceSec }) {
  * `post(channelId, text, replyTo)` sends as the agent; `isWorkerChat(scope)`
  * marks delegated worker chats (their wake-driven turns still get a reply).
  */
-export function createReplyFallback({ relay, agentPubkey, post, isWorkerChat = async () => false, log = console } = {}) {
+export function createReplyFallback({ relay, agentPubkey, post, isWorkerChat = async () => false, log = console, sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)), rateLimitBudgetMs = RATE_LIMIT_BUDGET_MS } = {}) {
+  /** true/false from the relay; "rate-limited" once the retry budget is spent. Other errors throw. */
+  async function postedWithRetry(query) {
+    let waited = 0;
+    for (;;) {
+      try {
+        return await agentPosted(relay, query);
+      } catch (error) {
+        if (!isRateLimited(error)) throw error;
+        const wait = Math.max(RATE_LIMIT_MIN_WAIT_MS, rateLimitRetryHintMs(error.message) ?? RATE_LIMIT_DEFAULT_WAIT_MS);
+        if (waited + wait > rateLimitBudgetMs) return "rate-limited";
+        await sleep(wait);
+        waited += wait;
+      }
+    }
+  }
   return async function replyFallback({ scope, batch, result, startedAtMs } = {}) {
     const text = String(result?.text ?? "").trim();
     const channelId = scope?.channelId;
@@ -47,7 +72,10 @@ export function createReplyFallback({ relay, agentPubkey, post, isWorkerChat = a
     if (!asked && !(await isWorkerChat(scope).catch(() => false))) return false;
     const sinceSec = Math.floor(Number(startedAtMs ?? Date.now()) / 1000);
     try {
-      if (await agentPosted(relay, { channelId, agentPubkey, sinceSec })) return false;
+      const posted = await postedWithRetry({ channelId, agentPubkey, sinceSec });
+      if (posted === true) return false;
+      // Still rate-limited: post anyway. A rare duplicate beats a reply nobody sees.
+      if (posted === "rate-limited") log.warn?.(`${channelId}: relay still rate-limited after ${Math.round(rateLimitBudgetMs / 1000)}s; posting the final text without the replied check`);
     } catch (error) {
       log.warn?.(`${channelId}: reply fallback skipped, can't tell whether the agent replied: ${error.message}`);
       return false;
