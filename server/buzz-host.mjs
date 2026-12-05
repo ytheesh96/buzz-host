@@ -78,6 +78,7 @@ import {
   desktopTicketTokenAllowed,
   enforceGuestSettings,
   findIdleGuestDesktops,
+  guestRuntimeLimit,
   isTokenExpired,
   isValidDesktopTicket,
   parseListenerConfig,
@@ -1996,13 +1997,13 @@ orchestrator = createOrchestrator({
   links: linkManager,
   catalog: (runtime) => runtimeCatalog(runtime),
   ensureHermes: (profile) => ensureSessionEnv(profile || ""),
-  // A guest's sandboxed agent runs only the runtimes its access token allows
-  // (none once the token is revoked or gone).
+  // A guest's sandboxed agent runs only the runtimes its guest token allows,
+  // including agents the admin made for or gave to that guest (see guestRuntimeLimit).
+  // If the tokens can't be read, allow none.
   sandboxRuntimes: async (m) => {
-    if (!m?.createdByTokenId) return null;
-    const token = await tokenStore.getById(m.createdByTokenId).catch(() => null);
-    if (!token || token.revokedAt) return [];
-    return Array.isArray(token.allowedRuntimes) ? token.allowedRuntimes : [];
+    const tokens = await tokenStore.list().catch(() => null);
+    if (!tokens) return [];
+    return guestRuntimeLimit(tokens, m);
   },
 });
 // Route _acp_turn_start / _acp_turn_done to delegateExecutor first for channels

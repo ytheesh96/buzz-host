@@ -21,6 +21,7 @@ import {
   desktopTicketTokenAllowed,
   enforceGuestSettings,
   findIdleGuestDesktops,
+  guestRuntimeLimit,
   hashToken,
   isTokenExpired,
   isValidDesktopTicket,
@@ -838,4 +839,36 @@ test("sharing from Buzz: sandboxed guests only, with limits the admin can change
   await assert.rejects(store.update(admin.record.id, { maxAgents: 2 }), /Only guest tokens/);
   await store.revoke(record.id);
   await assert.rejects(store.update(record.id, { maxAgents: 2 }), /revoked/);
+});
+
+test("guestRuntimeLimit: a guest's agent keeps its token's runtime limit even without createdByTokenId", async (t) => {
+  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "buzz-auth-test-"));
+  t.after(() => fs.rm(tmp, { recursive: true, force: true }));
+  const store = createTokenStore({ filePath: path.join(tmp, "tokens.json") });
+  const { record: guest } = await store.create({ label: "Guest", ownerPubkey: OWNER_B, allowedRuntimes: ["claude"] });
+  const { record: admin } = await store.createAdmin({ label: "Admin", ownerPubkey: OWNER_A });
+  const sandboxed = (extra) => ({ pubkey: "c".repeat(64), runner: "docker", ...extra });
+
+  // Made with the guest token.
+  assert.deepEqual(guestRuntimeLimit(await store.list(), sandboxed({ owner: OWNER_B, createdByTokenId: guest.id })), ["claude"]);
+  // The admin made it for the guest, or gave it to her: still the guest token's limit.
+  assert.deepEqual(guestRuntimeLimit(await store.list(), sandboxed({ owner: OWNER_B })), ["claude"]);
+  assert.deepEqual(guestRuntimeLimit(await store.list(), sandboxed({ owner: OWNER_B.toUpperCase() })), ["claude"]);
+  // The host owner's own sandboxed agent: no guest token, no extra limit.
+  assert.equal(guestRuntimeLimit(await store.list(), sandboxed({ owner: OWNER_A })), null);
+  assert.equal(guestRuntimeLimit(await store.list(), sandboxed({ owner: OWNER_A, createdByTokenId: undefined })), null);
+  assert.ok(admin.id);
+  // An unknown or missing creating token allows nothing.
+  assert.deepEqual(guestRuntimeLimit(await store.list(), sandboxed({ owner: OWNER_B, createdByTokenId: "tok_000000000000" })), []);
+
+  // A second live guest token for the same person adds its runtimes.
+  const { record: second } = await store.create({ label: "Guest 2", ownerPubkey: OWNER_B, allowedRuntimes: ["hermes"] });
+  assert.deepEqual(guestRuntimeLimit(await store.list(), sandboxed({ owner: OWNER_B })).sort(), ["claude", "hermes"]);
+
+  // Once every token bound to the guest is revoked, her agents run nothing.
+  await store.revoke(guest.id);
+  assert.deepEqual(guestRuntimeLimit(await store.list(), sandboxed({ owner: OWNER_B })), ["hermes"]);
+  assert.deepEqual(guestRuntimeLimit(await store.list(), sandboxed({ owner: OWNER_B, createdByTokenId: guest.id })), []);
+  await store.revoke(second.id);
+  assert.deepEqual(guestRuntimeLimit(await store.list(), sandboxed({ owner: OWNER_B })), []);
 });

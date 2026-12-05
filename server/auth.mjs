@@ -240,6 +240,29 @@ export function tokenRole(record) {
   return null;
 }
 
+/**
+ * Runtimes a sandboxed agent's guest token allows, or null when no guest token
+ * covers the agent (the host owner's own agents: no extra limit).
+ * - Made with a guest token (`createdByTokenId`): that token's list; none once
+ *   it is revoked or deleted.
+ * - Otherwise (the admin made it or gave it to a guest): every guest token bound
+ *   to the agent's owner. The live ones' lists combined; none if all are revoked.
+ * `tokens` is the token store's list() output.
+ */
+export function guestRuntimeLimit(tokens, meta) {
+  const guests = (Array.isArray(tokens) ? tokens : []).filter((t) => t && tokenRole(t) === "guest");
+  const allowed = (t) => (Array.isArray(t.allowedRuntimes) ? t.allowedRuntimes : []);
+  if (meta?.createdByTokenId) {
+    const token = guests.find((t) => t.id === meta.createdByTokenId);
+    return token && !token.revokedAt ? [...allowed(token)] : [];
+  }
+  const owner = String(meta?.owner ?? "").toLowerCase();
+  if (!owner) return null;
+  const bound = guests.filter((t) => String(t.ownerPubkey ?? "").toLowerCase() === owner);
+  if (!bound.length) return null;
+  return [...new Set(bound.filter((t) => !t.revokedAt).flatMap(allowed))];
+}
+
 export function publicTokenView(record) {
   const role = tokenRole(record);
   if (role === "admin") {
