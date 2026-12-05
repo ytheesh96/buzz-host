@@ -28,12 +28,17 @@ const NOW = Date.parse("2026-11-30T12:00:00Z");
 const app = process.env.BUZZ_APP ?? path.join(os.homedir(), "Work/buzz-app");
 const hasReact = fs.existsSync(path.join(app, "node_modules/react-dom")) && fs.existsSync(path.join(app, "node_modules/jsdom"));
 
-test("config: quotaRecovery defaults off; asConfig normalizes; a backup equal to the primary is dropped", () => {
-  assert.deepEqual(EMPTY.quotaRecovery, { autoResume: false, backupRuntime: "", backupModel: "", backupProfile: "" });
+test("config: auto-resume defaults on (only an explicit false is off); asConfig normalizes; a backup equal to the primary is dropped", () => {
+  assert.deepEqual(EMPTY.quotaRecovery, { autoResume: true, backupRuntime: "", backupModel: "", backupProfile: "" });
   assert.deepEqual(asConfig({ runtime: "claude", quotaRecovery: { autoResume: true, backupRuntime: "claude", backupModel: "x" } }).quotaRecovery, { autoResume: true, backupRuntime: "", backupModel: "", backupProfile: "" });
-  assert.deepEqual(normalizeRecoveryDraft({ backupRuntime: "antigravity", backupProfile: "work", backupModel: "g" }, "claude"), { autoResume: false, backupRuntime: "antigravity", backupModel: "g", backupProfile: "" });
+  assert.deepEqual(normalizeRecoveryDraft({ backupRuntime: "antigravity", backupProfile: "work", backupModel: "g" }, "claude"), { autoResume: true, backupRuntime: "antigravity", backupModel: "g", backupProfile: "" });
   assert.deepEqual(normalizeRecoveryDraft({ backupRuntime: "hermes", backupProfile: "work" }, "claude").backupProfile, "work");
+  assert.equal(normalizeRecoveryDraft(undefined).autoResume, true, "unset → on");
+  assert.equal(normalizeRecoveryDraft({ autoResume: false }).autoResume, false, "explicit false → off");
+  assert.equal(asConfig({ runtime: "claude", quotaRecovery: { autoResume: false } }).quotaRecovery.autoResume, false);
+  assert.equal(asConfig({ runtime: "claude" }).quotaRecovery.autoResume, true);
   assert.equal(recoveryChanged({ autoResume: true }, { autoResume: false }), true);
+  assert.equal(recoveryChanged({}, { autoResume: true }), false, "unset and on are the same setting");
   assert.equal(recoveryChanged({ backupRuntime: "hermes", backupModel: " m " }, { backupRuntime: "hermes", backupModel: "m" }), false);
   assert.equal(recoveryChanged(undefined, EMPTY.quotaRecovery), false);
 });
@@ -43,7 +48,7 @@ test("guest constraints: the backup must be one of the token's runtimes; no host
   const draft = { ...EMPTY, runtime: "claude", quotaRecovery: { autoResume: true, backupRuntime: "antigravity", backupModel: "g", backupProfile: "" } };
   assert.deepEqual(applyGuestConstraints(draft, guest).quotaRecovery, { autoResume: true, backupRuntime: "", backupModel: "", backupProfile: "" });
   const hermes = applyGuestConstraints({ ...draft, quotaRecovery: { backupRuntime: "hermes", backupProfile: "work" } }, guest);
-  assert.deepEqual(hermes.quotaRecovery, { autoResume: false, backupRuntime: "hermes", backupModel: "", backupProfile: "" });
+  assert.deepEqual(hermes.quotaRecovery, { autoResume: true, backupRuntime: "hermes", backupModel: "", backupProfile: "" });
   assert.deepEqual(backupOptions({ primary: "claude", serverInfo: guest }).map((o) => o.value), ["", "hermes"]);
   assert.deepEqual(backupOptions({ primary: "claude" }).map((o) => o.value), ["", "hermes", "antigravity"], "never Codex");
   assert.deepEqual(backupOptions({ primary: "hermes", harness: "acp" }).map((o) => o.value), ["", "claude", "antigravity"], "no Codex under the ACP harness either");
@@ -51,7 +56,8 @@ test("guest constraints: the backup must be one of the token's runtimes; no host
 });
 
 test("summarizeRecoveryStatus: Off / Ready / On hold / Failed over / Auto-resume queued", () => {
-  assert.equal(summarizeRecoveryStatus({ settings: {}, holds: [], pendingResumes: [], failovers: [] }, NOW).label, "Off");
+  assert.equal(summarizeRecoveryStatus({ settings: { autoResume: false }, holds: [], pendingResumes: [], failovers: [] }, NOW).label, "Off");
+  assert.equal(summarizeRecoveryStatus({ settings: {}, holds: [], pendingResumes: [], failovers: [] }, NOW).label, "Ready", "unset auto-resume is on");
   assert.equal(summarizeRecoveryStatus({ settings: { autoResume: true }, holds: [], pendingResumes: [], failovers: [] }, NOW).label, "Ready");
   const reset = NOW + 2 * 3_600_000 + 15 * 60_000;
   const hold = { holdKey: "claude:engine", runtime: "claude", resetsAtMs: reset, nextProbeAtMs: reset + 30_000, active: true };
@@ -164,9 +170,12 @@ test("rendered: Quota recovery rows toggle auto-resume, pick a backup (not the p
   }
   await r.render(r.React.createElement(Host));
   const sw = r.container.querySelector('[role="switch"]');
-  assert.equal(sw.getAttribute("aria-checked"), "false");
+  assert.equal(sw.getAttribute("aria-checked"), "true", "on by default");
   assert.doesNotMatch(r.text(), /Backup model/);
   assert.equal(client.calls.length, 0, "no model list until a backup is chosen");
+  await r.click("Auto-resume after quota reset");
+  assert.equal(r.container.querySelector('[role="switch"]').getAttribute("aria-checked"), "false");
+  assert.deepEqual(changes.at(-1), { autoResume: false, backupRuntime: "", backupModel: "", backupProfile: "" }, "the opt-out is an explicit false");
   await r.click("Auto-resume after quota reset");
   assert.equal(r.container.querySelector('[role="switch"]').getAttribute("aria-checked"), "true");
   const options = [...r.container.querySelectorAll('select[aria-label="Backup runtime on quota hold"] option')].map((o) => o.value);

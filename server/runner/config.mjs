@@ -57,7 +57,8 @@ export function loadConfig(env = process.env) {
     profile: env.BUZZ_HOST_HERMES_PROFILE || "",
     runtime: env.BUZZ_HOST_RUNTIME || "",
     noOrchestrate: env.BUZZHOST_NO_ORCHESTRATE === "1",
-    // Quota recovery: both features off unless buzz-host writes them (meta.json quotaRecovery).
+    // Quota recovery (meta.json quotaRecovery): auto-resume on unless BUZZ_HOST_QUOTA_AUTO_RESUME=0
+    // (an agent whose runtime.env predates the default has no line: on); backup off unless set.
     quotaRecovery: Object.freeze(quotaRecoveryFrom(env, env.BUZZ_HOST_RUNTIME || "")),
   });
 }
@@ -70,7 +71,7 @@ export function quotaRecoveryFrom(env = process.env, runtime = "") {
   const raw = String(env.BUZZ_HOST_QUOTA_BACKUP_RUNTIME ?? "").trim().toLowerCase();
   const backupRuntime = BACKUP_RUNTIMES.includes(raw) && raw !== runtime ? raw : "";
   return {
-    autoResume: bool(env.BUZZ_HOST_QUOTA_AUTO_RESUME, false),
+    autoResume: bool(env.BUZZ_HOST_QUOTA_AUTO_RESUME, true),
     backupRuntime,
     backupModel: backupRuntime ? String(env.BUZZ_HOST_QUOTA_BACKUP_MODEL ?? "").trim() : "",
     backupProfile: backupRuntime === "hermes" ? String(env.BUZZ_HOST_QUOTA_BACKUP_PROFILE ?? "").trim() : "",

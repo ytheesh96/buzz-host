@@ -73,11 +73,14 @@ bytes, skipping `/runtime` noise. If the new runtime cannot open a session
 told, and the turn runs on the previous runtime. Worker chats
 (`noOrchestrate`) refuse moves.
 
-## Quota recovery (opt-in)
+## Quota recovery
 
 Two per-agent settings in Self-hosted Agents → Settings (meta.json
-`quotaRecovery`, passed to the runner as `BUZZ_HOST_QUOTA_*`). Both are off
-by default, and both apply only under the native harness.
+`quotaRecovery`, passed to the runner as `BUZZ_HOST_QUOTA_*`). Both apply
+only under the native harness. Auto-resume is on by default: an unset
+`autoResume` means on, and only an explicit `false` (the toggle switched
+off) turns it off (`BUZZ_HOST_QUOTA_AUTO_RESUME=0`; a runtime.env with no
+such line also means on). The backup runtime is off unless one is chosen.
 
 - **Auto-resume after quota reset.** When a turn hits a usage limit that
   names its reset time, the runner arms a resume at the reset plus 30 s.

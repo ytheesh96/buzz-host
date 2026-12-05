@@ -65,18 +65,18 @@ const CONCURRENCY_OPTIONS = CONCURRENCY_VALUES.map((n) => ({
 	label: n === 1 ? "1 (sequential)" : n === 4 ? `${n} (default)` : `${n} parallel`
 }));
 const EMPTY_RECOVERY = {
-	autoResume: false,
+	autoResume: true,
 	backupRuntime: "",
 	backupModel: "",
 	backupProfile: ""
 };
-/** A draft's quota-recovery settings: off by default; a backup equal to the primary is cleared. */
+/** A draft's quota-recovery settings: auto-resume on unless explicitly false; a backup equal to the primary is cleared. */
 function normalizeRecoveryDraft(raw, primaryRuntime = "") {
 	const value = raw && typeof raw === "object" ? raw : {};
 	let backupRuntime = typeof value.backupRuntime === "string" ? value.backupRuntime : "";
 	if (backupRuntime && backupRuntime === primaryRuntime) backupRuntime = "";
 	return {
-		autoResume: value.autoResume === true,
+		autoResume: value.autoResume !== false,
 		backupRuntime,
 		backupModel: backupRuntime && typeof value.backupModel === "string" ? value.backupModel : "",
 		backupProfile: backupRuntime === "hermes" && typeof value.backupProfile === "string" ? value.backupProfile : ""
@@ -1997,7 +1997,7 @@ function summarizeRecoveryStatus(status, now = Date.now()) {
 	} else if (pending.length) {
 		tone = "info";
 		label = `Auto-resume queued (${pending.length})`;
-	} else if (!settings.autoResume && !settings.backupRuntime) {
+	} else if (settings.autoResume === false && !settings.backupRuntime) {
 		tone = "muted";
 		label = "Off";
 	}

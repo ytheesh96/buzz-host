@@ -205,10 +205,15 @@ test("control socket: recovery_status / recovery_cancel / recovery_release_hold 
   assert.deepEqual([after.holds, after.pendingResumes], [[], []]);
 });
 
-test("recovery off (the default): the banner is posted as before and nothing is written", async (t) => {
+test("auto-resume is on when runtime.env has no BUZZ_HOST_QUOTA_AUTO_RESUME line (the default)", async (t) => {
+  const { runner } = await makeRunner(t, { dir: await tmp(t), runtime: "claude", quota: {}, drivers: { claude: createMockDriver({ id: "claude", script: [] }) } });
+  assert.equal(runner.recovery.enabled, true);
+});
+
+test("recovery off (BUZZ_HOST_QUOTA_AUTO_RESUME=0, the opt-out): the banner is posted as before and nothing is written", async (t) => {
   const dir = await tmp(t);
   const agy = createMockDriver({ id: "antigravity", script: [{ text: "⚠ Individual quota reached. Resets in 5m." }] });
-  const { runner, done, fallback } = await makeRunner(t, { dir, runtime: "antigravity", quota: {}, drivers: { antigravity: agy } });
+  const { runner, done, fallback } = await makeRunner(t, { dir, runtime: "antigravity", quota: { BUZZ_HOST_QUOTA_AUTO_RESUME: "0" }, drivers: { antigravity: agy } });
   assert.equal(runner.recovery.enabled, false);
   await runner.handleEvent(ownerMessage("hi"), { channelId: SOLO, channelInfo: SOLO_INFO });
   assert.ok(await until(() => done.length === 1));
