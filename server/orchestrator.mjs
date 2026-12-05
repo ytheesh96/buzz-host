@@ -112,7 +112,7 @@ export const ORCHESTRATOR_TOOLS = [
   ),
   tool(
     "orch_delegate",
-    "Delegate work to a real Solo-chat worker on another runtime (claude, codex, hermes, antigravity). Runs on yourself by default, on any other local Omarchy agent named by `agent`, or on a paired remote machine named by `host` (name, machineId, or linkId from orch_capabilities.hosts). The worker sees no parent chat history: `prompt` must be a self-contained brief, and `context` (optional) carries background such as decisions, constraints, or findings so far. The worker chat links back to the owner's message here. Returns workerChannelId and a buzz://message link you can share in chat, then call orch_wait for the answer. The worker is already started: don't post in or @mention it in its Solo chat yourself (that runs a duplicate turn); use orch_steer for follow-ups.",
+    "Delegate work to a real Solo-chat worker on another runtime (claude, codex, hermes, antigravity). Runs on yourself by default, on any other local Omarchy agent named by `agent`, or on a paired remote machine named by `host` (name, machineId, or linkId from orch_capabilities.hosts). The worker sees no parent chat history: `prompt` must be a self-contained brief, and `context` (optional) carries background such as decisions, constraints, or findings so far. The worker chat links back to the owner's message here. Returns workerChannelId and a buzz://message link you can share in chat, then call orch_wait for the answer (or pass wakeOnDone: true to be woken in this chat when the task ends, instead of waiting). The worker is already started: don't post in or @mention it in its Solo chat yourself (that runs a duplicate turn); use orch_steer for follow-ups.",
     {
       runtime: str,
       prompt: str,
@@ -124,6 +124,7 @@ export const ORCHESTRATOR_TOOLS = [
       workspace: str,
       label: str,
       timeoutMs: { type: "number" },
+      wakeOnDone: { type: "boolean" },
     },
     ["runtime", "prompt"],
   ),
@@ -737,7 +738,7 @@ export function createOrchestrator({
   const relay = customRelay ?? createRelayTransport({ dataDir, log });
   const wakeWorker =
     customWakeWorker ??
-    (async ({ workerPubkey, wakeId, channelId, prompt }) => {
+    (async ({ workerPubkey, wakeId, channelId, root, prompt }) => {
       const wakeDir = path.join(dataDir, workerPubkey, "wake");
       await fs.mkdir(path.join(wakeDir, "results"), { recursive: true, mode: 0o700 });
       const cleanId = String(wakeId || "orch-wake")
@@ -745,7 +746,7 @@ export function createOrchestrator({
         .slice(0, 128);
       const finalPath = path.join(wakeDir, `${cleanId}.json`);
       const tmpPath = path.join(wakeDir, `.${cleanId}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`);
-      await fs.writeFile(tmpPath, `${JSON.stringify({ id: cleanId, channel: channelId, prompt })}\n`, {
+      await fs.writeFile(tmpPath, `${JSON.stringify({ id: cleanId, channel: channelId, ...(root ? { root } : {}), prompt })}\n`, {
         mode: 0o600,
       });
       await fs.chmod(tmpPath, 0o600);
@@ -896,6 +897,8 @@ export function createOrchestrator({
       const order = [];
       let dirty = false;
       const interruptedRemote = [];
+      const resumeRemote = [];
+      const requeued = [];
       const now = Date.now();
       for (const raw of Array.isArray(saved?.tasks) ? saved.tasks : []) {
         if (!raw || typeof raw.taskId !== "string") continue;
@@ -906,7 +909,17 @@ export function createOrchestrator({
           transcript: Array.isArray(raw.transcript) ? raw.transcript : [],
           steerQueued: Number(raw.steerQueued) || 0,
         };
-        if (ACTIVE_STATUSES.has(rec.status)) {
+        // A remote task outlives this host's restart: the peer keeps its worker running (for
+        // its lease, 10 min) and replays what we missed (delegate.sync). Re-attach to it.
+        const remote = Boolean(rec.host?.linkId && rec.remoteRef && links);
+        if (remote && rec.status === "queued") {
+          requeued.push(rec.taskId);
+        } else if (remote && LIVE_STATUSES.has(rec.status) && rec.workerChannelId) {
+          appendTranscript(rec, "status", `buzz-host restarted; resyncing with ${rec.host.name || "the remote host"}.`);
+          rec.updatedAt = now;
+          resumeRemote.push(rec);
+          dirty = true;
+        } else if (ACTIVE_STATUSES.has(rec.status)) {
           rec.status = "interrupted";
           rec.endedAt = rec.updatedAt || now;
           rec.updatedAt = now;
@@ -921,10 +934,17 @@ export function createOrchestrator({
         tasks.set(rec.taskId, rec);
         order.push(rec.taskId);
       }
-      const state = { tasks, order, queue: [] };
+      const state = { tasks, order, queue: requeued };
       if (dirty) await persistNow(pubkey, state);
       for (const item of interruptedRemote) {
         void releaseRemoteRef(item.linkId, item.ref);
+      }
+      // After loadAgent resolves: resuming uses the loaded state.
+      if (resumeRemote.length || requeued.length) {
+        setImmediate(() => {
+          for (const task of resumeRemote) void resumeRemoteTask(pubkey, state, task);
+          if (requeued.length) void pumpQueue(pubkey);
+        });
       }
       return state;
     })().catch((err) => {
@@ -1477,6 +1497,7 @@ export function createOrchestrator({
 
     const postVisiblePrompt = async (promptText) => {
       turnStartedSec = Math.floor(Date.now() / 1000);
+      task.turnStartedSec = turnStartedSec;
       turnMessages = [];
       const sent = await relay.postMessage({
         pubkey,
@@ -1761,7 +1782,7 @@ export function createOrchestrator({
     }
   }
 
-  async function startRemoteWorker(pubkey, orchMeta, link, worker, state, task) {
+  async function startRemoteWorker(pubkey, orchMeta, link, worker, state, task, { resume = false } = {}) {
     const owner = String(orchMeta.owner ?? "").toLowerCase();
     const channelId = task.workerChannelId || randomUUID();
     const chatTitle = soloChatName(task.label, task.runtime);
@@ -1798,7 +1819,9 @@ export function createOrchestrator({
       appendTranscript(task, "status", `Opened Solo chat "${chatTitle}" with ${worker.name} on ${link.name}.`);
     }
 
-    const promptQueue = [];
+    // Follow-ups, finished turns' text and the current turn's start are kept on the task
+    // record too, so a resumed task (resume: true, after this host restarted) carries on.
+    const promptQueue = resume && Array.isArray(task.steerPrompts) ? [...task.steerPrompts] : [];
     const seenMessageIds = new Set();
     if (task.promptEventId) seenMessageIds.add(task.promptEventId);
     let turnTimer = null;
@@ -1807,12 +1830,17 @@ export function createOrchestrator({
     let timedOut = false;
     let finished = false;
     let settlePromise = null;
-    let turnStartedSec = Math.floor(Date.now() / 1000);
+    let turnStartedSec = resume && Number(task.turnStartedSec) > 0 ? Number(task.turnStartedSec) : Math.floor(Date.now() / 1000);
     let turnMessages = [];
-    let allOutputs = [];
+    let allOutputs = resume && Array.isArray(task.turnOutputs) ? [...task.turnOutputs] : [];
     let unwatch = () => {};
-    let followSeq = 0;
+    let followSeq = resume ? Number(task.followSeq) || 0 : 0;
     const nudgedWakes = new Set();
+    const saveQueue = () => {
+      task.steerPrompts = [...promptQueue];
+      task.steerQueued = promptQueue.length;
+    };
+    if (resume) task.steerQueued = promptQueue.length;
 
     const clearTimers = () => {
       if (turnTimer) {
@@ -1920,6 +1948,7 @@ export function createOrchestrator({
 
     const postVisiblePrompt = async (promptText) => {
       turnStartedSec = Math.floor(Date.now() / 1000);
+      task.turnStartedSec = turnStartedSec;
       turnMessages = [];
       const sent = await relay.postMessage({
         pubkey,
@@ -2039,15 +2068,17 @@ export function createOrchestrator({
         }
 
         if (turnText) allOutputs.push(turnText);
+        task.turnOutputs = [...allOutputs];
         turnMessages = [];
 
         if (promptQueue.length > 0) {
           const nextPrompt = promptQueue.shift();
-          task.steerQueued = promptQueue.length;
+          saveQueue();
           try {
             await postVisiblePrompt(nextPrompt);
             if (finished || cancelling || timedOut) return;
-            await links.call(link.id, "delegate.followup", { ref, prompt: nextPrompt, seq: ++followSeq });
+            task.followSeq = ++followSeq;
+            await links.call(link.id, "delegate.followup", { ref, prompt: nextPrompt, seq: followSeq });
             if (!finished && !cancelling && !timedOut) resetTurnTimer();
           } catch (err) {
             await settle({ status: "failed", error: `Failed to send remote follow-up: ${err.message ?? err}` });
@@ -2124,13 +2155,21 @@ export function createOrchestrator({
         persistSoon(pubkey, state);
       },
 
+      // The last peer event seq applied, so a resume after our restart replays only the rest.
+      noteSeq(seq) {
+        const n = Number(seq) || 0;
+        if (n <= (Number(task.remoteSeq) || 0)) return;
+        task.remoteSeq = n;
+        persistSoon(pubkey, state);
+      },
+
       steer(nextPrompt) {
         if (finished || cancelling) throw new Error("Cannot steer a task that is ending or finished.");
         if (promptQueue.length >= maxSteers) {
           throw new Error(`Steer queue is full (max ${maxSteers} follow-ups per task).`);
         }
         promptQueue.push(nextPrompt);
-        task.steerQueued = promptQueue.length;
+        saveQueue();
         task.updatedAt = Date.now();
         void persistNow(pubkey, state);
       },
@@ -2213,6 +2252,14 @@ export function createOrchestrator({
         return { requeued: false };
       }
 
+      if (resume) {
+        // Already started on the peer: replay what it sent while we were down. Its
+        // turn_done/ended settle the task through this driver, as live events would.
+        resetTurnTimer();
+        await resyncRemote(link, task, driver, state);
+        return { requeued: false };
+      }
+
       const auth = await createSignedStartAuth({
         pubkey,
         targetMachineId: link.machineId,
@@ -2260,6 +2307,85 @@ export function createOrchestrator({
     }
   }
 
+  const RESYNC_RETRY_MS = 15_000;
+  const RESYNC_GIVE_UP_MS = 15 * 60_000; // past the peer's 10-min lease, it has dropped the task
+
+  /** Replay a resumed remote task's missed events; retry while the peer is unreachable. */
+  async function resyncRemote(link, task, driver, state, startedAt = Date.now()) {
+    if (TERMINAL_STATUSES.has(task.status) || remoteByRef.get(task.remoteRef) !== driver) return;
+    try {
+      const synced = await links.resync(link.id, { [task.remoteRef]: Number(task.remoteSeq) || 0 });
+      const item = (synced?.tasks ?? []).find((t) => t?.ref === task.remoteRef);
+      if (!TERMINAL_STATUSES.has(task.status)) {
+        appendTranscript(task, "status", `Resynced with ${link.name} (${item?.phase || "unknown"}); waiting for the result.`);
+        task.updatedAt = Date.now();
+        persistSoon(task.agentPubkey, state);
+      }
+    } catch (error) {
+      if (TERMINAL_STATUSES.has(task.status) || remoteByRef.get(task.remoteRef) !== driver) return;
+      if (Date.now() - startedAt >= RESYNC_GIVE_UP_MS) {
+        await driver.onRemoteEnded({ reason: "interrupted", error: `buzz-host restarted and couldn't reach ${link.name} again: ${error?.message || error}` });
+        return;
+      }
+      log.warn?.(`orchestrator: resync of ${task.taskId} with ${link.name} failed (${error?.message || error}); retrying`);
+      const timer = setTimeout(() => void resyncRemote(link, task, driver, state, startedAt), RESYNC_RETRY_MS);
+      timer.unref?.();
+    }
+  }
+
+  /** Re-attach a remote task that was live when this host restarted (see loadAgent). */
+  async function resumeRemoteTask(pubkey, state, task) {
+    if (closed || TERMINAL_STATUSES.has(task.status)) return;
+    const link = await links.resolveHost(task.host.linkId).catch(() => null);
+    if (!link || link.status === "revoked" || link.status === "expired") {
+      await finishTask(pubkey, state, task, {
+        status: "interrupted",
+        error: link ? `Host ${link.name} delegate token ${link.status}.` : `Peer link "${task.host.name}" was removed.`,
+      });
+      return;
+    }
+    const orchMeta = await readJson(agentMetaFile(pubkey), null);
+    taskTimeouts.set(task.taskId, Number(task.timeoutMs) > 0 ? Number(task.timeoutMs) : defaultTimeoutMs);
+    try {
+      await startRemoteWorker(pubkey, orchMeta ?? {}, link, { pubkey: task.workerPubkey, name: task.workerName }, state, task, { resume: true });
+    } catch (error) {
+      await finishTask(pubkey, state, task, { status: "interrupted", error: `Resume after restart failed: ${error?.message || error}` });
+      void releaseRemoteRef(link.id, task.remoteRef);
+    }
+  }
+
+  /** At startup: load every agent with a live remote task, so its tasks resync without waiting for an orch_* call. */
+  async function resumeRemoteTasks() {
+    if (!links) return 0;
+    const files = await fs.readdir(stateDir).catch(() => []);
+    let resumed = 0;
+    for (const name of files) {
+      const pubkey = name.endsWith(".json") ? name.slice(0, -5).toLowerCase() : "";
+      if (!HEX64.test(pubkey)) continue;
+      const saved = await readJson(agentFile(pubkey), null);
+      const live = (Array.isArray(saved?.tasks) ? saved.tasks : []).some((t) => t?.host?.linkId && t.remoteRef && ACTIVE_STATUSES.has(t.status));
+      if (!live) continue;
+      await loadAgent(pubkey).catch((error) => log.warn?.(`orchestrator: resume ${pubkey.slice(0, 8)}: ${error.message}`));
+      resumed += 1;
+    }
+    return resumed;
+  }
+
+  /** wakeOnDone: tell the parent chat its task ended, unless the parent is already in orch_wait for it. */
+  async function wakeParentOnDone(task) {
+    if (!task.wakeOnDone || !task.channelId || !HEX64.test(String(task.agentPubkey ?? ""))) return;
+    if (waiters.get(task.taskId)?.size) return;
+    const where = task.host?.name ? ` on ${task.host.name}` : "";
+    const result = task.result?.text ? `\n\nResult:\n${clipBytes(task.result.text, 4_000)}` : "";
+    const error = task.error ? `\nError: ${task.error}` : "";
+    const prompt = `Delegated task "${task.label}" (${task.taskId}${where}) ended: ${task.status}.${error}${result}\n\nUse orch_status ${task.taskId} for the full transcript, then carry on with the work it was for.`;
+    try {
+      await wakeWorker({ workerPubkey: task.agentPubkey, wakeId: `orch-done-${task.taskId}`, channelId: task.channelId, root: task.threadRootId || "", prompt });
+    } catch (error) {
+      log.warn?.(`orchestrator: completion wake for ${task.taskId} failed: ${error?.message || error}`);
+    }
+  }
+
   async function finishTask(pubkey, state, task, { status, stopReason, error, output, outputBytes }) {
     if (TERMINAL_STATUSES.has(task.status)) return;
     drivers.delete(task.taskId);
@@ -2287,7 +2413,10 @@ export function createOrchestrator({
           : `Ended (${status}).`,
     );
     await persistNow(pubkey, state);
+    // Checked before notifyWaiters clears them: an orch_wait in progress already gets the result.
+    const waited = Boolean(waiters.get(task.taskId)?.size);
     notifyWaiters(task.taskId, { closed: false });
+    if (!waited) void wakeParentOnDone(task);
     void pumpQueue(pubkey);
   }
 
@@ -2625,6 +2754,9 @@ export function createOrchestrator({
         error: "",
         result: null,
         transcript: [],
+        timeoutMs,
+        wakeOnDone: args.wakeOnDone === true,
+        remoteSeq: 0,
       };
 
       taskTimeouts.set(taskId, timeoutMs);
@@ -2737,6 +2869,8 @@ export function createOrchestrator({
       error: "",
       result: null,
       transcript: [],
+      timeoutMs,
+      wakeOnDone: args.wakeOnDone === true,
     };
 
     taskTimeouts.set(taskId, timeoutMs);
@@ -2956,9 +3090,16 @@ export function createOrchestrator({
   }
 
   async function close() {
-    closed = true;
+    // Flush debounced saves first (a restart resumes remote tasks from this file: their
+    // status and last peer seq), then stop.
+    const pendingSaves = [...saveTimers.keys()];
     for (const t of saveTimers.values()) clearTimeout(t);
     saveTimers.clear();
+    await Promise.all(pendingSaves.map(async (pk) => {
+      const state = await loaded.get(pk)?.catch(() => null);
+      if (state) await persistNow(pk, state).catch(() => {});
+    }));
+    closed = true;
     const closingDrivers = [...drivers.values()];
     drivers.clear();
     soloByChannel.clear();
@@ -2987,6 +3128,7 @@ export function createOrchestrator({
       if (evt.type === "turn_done" || evt.type === "ended") pumpAllLoaded();
       return;
     }
+    driver.noteSeq?.(evt.seq);
     if (evt.type === "turn_start") {
       driver.onTurnStart(evt);
     } else if (evt.type === "turn_done") {
@@ -3070,6 +3212,7 @@ export function createOrchestrator({
       return JSON.stringify(await table[name]());
     },
     handleDelegateEvent,
+    resumeRemoteTasks,
     handleLinkDisconnect,
     handleLinkReconnect,
     handleLinkRevoked,
