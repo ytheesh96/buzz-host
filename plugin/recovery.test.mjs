@@ -284,3 +284,61 @@ test("rendered: Identity (agentUi) keeps Harness/Model/Instructions + hold banne
   assert.equal(saved.respondTo, "owner-only");
   for (const key of ["runtime", "model", "profile"]) assert.equal(key in saved, false, `Settings never sends ${key}`);
 });
+
+test("rendered: an agent's Identity and Settings tabs ask the agent's own machine for models, Hermes profiles and hello, not the active one", { skip: !hasReact && "no buzz-app react/jsdom" }, async (t) => {
+  const { MACHINES_KEY, AGENT_HOSTS_KEY } = await import("./src/config.js");
+  const pubkey = "e".repeat(64);
+  const mem = new Map([
+    [MACHINES_KEY, JSON.stringify([
+      { id: "m-m1", name: "m1", url: "wss://m1.example" },
+      { id: "m-omarchy", name: "omarchy", url: "wss://omarchy.example" },
+    ])],
+    [AGENT_HOSTS_KEY, JSON.stringify({ [pubkey]: "m-omarchy" })],
+  ]);
+  const prev = globalThis.localStorage;
+  globalThis.localStorage = { getItem: (k) => (mem.has(k) ? mem.get(k) : null), setItem: (k, v) => mem.set(k, String(v)), removeItem: (k) => mem.delete(k) };
+  t.after(() => {
+    if (prev === undefined) delete globalThis.localStorage;
+    else globalThis.localStorage = prev;
+  });
+  const { createType } = await import("./src/type.js");
+  const r = await renderer(t);
+  const h = r.React.createElement;
+  const agentUi = {
+    version: 1,
+    ...fakeAgentUi(r.React),
+    AgentInstructions: () => null,
+    AgentSaveButton: () => null,
+  };
+  const answers = {
+    hello: { role: "admin" },
+    "settings.get": { runtime: "hermes", model: "", profile: "", concurrency: 4, runner: "host", harness: "native", respondTo: "owner-only", respondToAllowlist: [], quotaRecovery: { autoResume: true, backupRuntime: "hermes", backupModel: "", backupProfile: "" }, status: "active" },
+    "instructions.get": { instructions: "" },
+    "recovery.status": { live: true, settings: {}, holds: [], pendingResumes: [], failovers: [] },
+    models: { models: [] },
+    "hermes.profiles": { profiles: [{ name: "default", model: "" }] },
+  };
+  const snap = { status: "ready", url: "wss://m1.example", machineId: "m-m1", session: { role: "admin" }, epoch: 0 };
+  const client = {
+    calls: [],
+    async call(method, params = {}, options = {}) { this.calls.push({ method, params, machineId: options.machineId }); return answers[method]; },
+    snapshot: () => snap,
+    subscribe: () => () => {},
+    sessionFor: () => null,
+    machineFor: () => undefined,
+  };
+  const ctx = { reflect: { get: (key) => (key === "agentUi" ? agentUi : undefined) }, agents: { register() {} } };
+  const { SettingsTab } = createType({ React: r.React, client, ctx, uiKit: uiKitOf(r.React), invalidateCatalog() {}, ActivityTab: () => null, hostedModels: {}, hostedSessions: {} });
+  const agentless = () => client.calls.filter((c) => ["models", "hermes.profiles", "hello"].includes(c.method));
+
+  await r.render(h(SettingsTab, { agent: { pubkey, name: "Giraffe" } }));
+  assert.ok(agentless().some((c) => c.method === "hermes.profiles"), "Identity lists Hermes profiles");
+  assert.ok(agentless().some((c) => c.method === "models"), "Identity lists models");
+  assert.deepEqual(agentless().filter((c) => c.machineId !== "m-omarchy"), [], "Identity: every list call goes to the agent's machine");
+
+  client.calls.length = 0;
+  answers["settings.get"] = { ...answers["settings.get"], runtime: "claude" };
+  await r.render(h(SettingsTab, { key: "runtime", agent: { pubkey, name: "Giraffe" }, settingsSection: "runtime" }));
+  assert.ok(agentless().some((c) => c.method === "hermes.profiles"), "Settings lists the backup's Hermes profiles");
+  assert.deepEqual(agentless().filter((c) => c.machineId !== "m-omarchy"), [], "Settings: every list call goes to the agent's machine");
+});
