@@ -67,10 +67,13 @@ resolve_health_url() {
     printf '%s' "$BUZZ_HOST_HEALTH_URL"
     return
   fi
+  # Mirror buzz-host's listeners (auth.mjs parseListenerConfig): the tailnet
+  # listener on `port` exists only when allowLogins is non-empty. Token-only
+  # hosts (e.g. m1) serve /health on the guest listener (guestPort, default 8467).
   local port=8457
   if [ -f "$CONFIG_PATH" ] && command -v node >/dev/null 2>&1; then
     local parsed
-    parsed="$(node -e 'try { const c = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")); if (Number.isInteger(c.port)) console.log(c.port); } catch {}' "$CONFIG_PATH" 2>/dev/null || true)"
+    parsed="$(node -e 'try { const c = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")); const tailnet = Array.isArray(c.allowLogins) && c.allowLogins.length > 0; if (tailnet) { console.log(Number.isInteger(c.port) ? c.port : 8457); } else { console.log(Number.isInteger(c.guestPort) && c.guestPort > 0 ? c.guestPort : 8467); } } catch {}' "$CONFIG_PATH" 2>/dev/null || true)"
     if [ -n "$parsed" ]; then
       port="$parsed"
     fi

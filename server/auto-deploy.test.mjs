@@ -460,3 +460,26 @@ test("auto-deploy: a restart still waiting from an earlier deploy is paused duri
   assert.equal(fx.countLines(pauseLog), 2);
   assert.equal(fx.countLines(fx.agentRestartLog), 2);
 });
+
+test("health URL follows buzz-host's listeners: tailnet port with allowLogins, else the guest port", (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "buzz-health-url-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const fn = fs.readFileSync(AUTO_DEPLOY, "utf8").match(/^resolve_health_url\(\) \{[\s\S]*?^\}$/m)[0];
+  const url = (config, env = {}) => {
+    const cfg = path.join(dir, "config.json");
+    if (config === null) fs.rmSync(cfg, { force: true });
+    else fs.writeFileSync(cfg, JSON.stringify(config));
+    return execFileSync("bash", ["-c", `${fn}\nresolve_health_url`], {
+      encoding: "utf8",
+      env: { ...process.env, CONFIG_PATH: cfg, ...env },
+    });
+  };
+  assert.equal(url({ port: 9001, allowLogins: ["me@example.com"] }), "http://127.0.0.1:9001/health");
+  assert.equal(url({ allowLogins: ["me@example.com"] }), "http://127.0.0.1:8457/health");
+  // Token-only hosts (m1): nothing listens on `port`, so probe the guest listener.
+  assert.equal(url({ port: 8457, guestPort: 8467 }), "http://127.0.0.1:8467/health");
+  assert.equal(url({ port: 8457, allowLogins: [] }), "http://127.0.0.1:8467/health");
+  assert.equal(url({ allowLogins: [], guestPort: 9100 }), "http://127.0.0.1:9100/health");
+  assert.equal(url(null), "http://127.0.0.1:8457/health");
+  assert.equal(url({}, { BUZZ_HOST_HEALTH_URL: "http://x/health" }), "http://x/health");
+});
