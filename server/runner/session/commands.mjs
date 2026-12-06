@@ -56,6 +56,21 @@ export function commandOf(ownerEvent, { ownerPubkey, agentName, agentPubkey } = 
   return { name: cmdName, args, event: ownerEvent };
 }
 
+/**
+ * True when a command event is addressed to someone other than this agent: it p-tags a
+ * pubkey that is neither this agent nor the owner, and not this agent. In a chat with
+ * several agents, the owner's `/runtime` meant for one of them must not run on the others.
+ */
+export function commandForOther(event, { ownerPubkey, agentPubkey } = {}) {
+  const me = String(agentPubkey ?? "").toLowerCase();
+  const owner = String(ownerPubkey ?? "").toLowerCase();
+  const tagged = (event?.tags ?? [])
+    .filter((tag) => Array.isArray(tag) && tag[0] === "p" && /^[0-9a-f]{64}$/i.test(String(tag[1] ?? "")))
+    .map((tag) => String(tag[1]).toLowerCase());
+  if (!me || tagged.includes(me)) return false;
+  return tagged.some((pubkey) => pubkey !== owner);
+}
+
 export function commandFromEvents(events, options = {}) {
   const lastOwnerEvent = [...(events ?? [])].reverse().find((event) =>
     String(event?.pubkey ?? "").toLowerCase() === String(options.ownerPubkey ?? "").toLowerCase());
@@ -167,6 +182,7 @@ async function profileCommand({ args, key, agentDir, freshDir, noOrchestrate, ru
 export async function runCommand({ events, ownerPubkey, agentPubkey, agentName, key, agentDir, freshDir = "", control = {}, reply = async () => {}, catalog = async () => ({}), workspace = {}, runtimes = {}, recovery = null }) {
   const command = commandFromEvents(events, { ownerPubkey, agentPubkey, agentName });
   if (!command) return { handled: false, continueTurn: true };
+  if (commandForOther(command.event, { ownerPubkey, agentPubkey })) return { handled: true, command: command.name, continueTurn: false, response: "", forOther: true };
   const { name, args } = command;
   const settingsFile = path.join(agentDir, "chat-settings.json");
   const currentSettings = await readChatSettings(settingsFile);
