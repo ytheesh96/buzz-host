@@ -676,8 +676,10 @@ test("runner prompt: @mention tag, steered messages framed, conversation context
 
 test("activity: a failed turn's start names its request and its turn_error carries the reason", async (t) => {
   const { runner, relay, done } = await makeRunner(t, { script: [{ stopReason: "error", error: "Claude isn't signed in on box: run `claude auth login` there" }] });
-  const request = chat(OWNER_SK, { content: "hello?" });
-  await runner.handleEvent(request, { channelId: SOLO, channelInfo: SOLO_INFO });
+  // A top-level channel request: its session is rooted at it, but it is not in a thread,
+  // so Buzz shows the outcome under the message in the channel.
+  const request = chat(OWNER_SK, { channel: CHANNEL, content: "hello?", tags: [["h", CHANNEL], ["p", AGENT_PK]] });
+  await runner.handleEvent(request, { channelId: CHANNEL, channelInfo: { id: CHANNEL, name: "Engineering" } });
   assert.ok(await until(() => done.length === 1));
   await tick(20);
   const ownerKey = getConversationKey(hexToBytes(OWNER_SK), AGENT_PK);

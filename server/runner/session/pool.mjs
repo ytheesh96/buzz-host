@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { forgetSessionChats, moveModelRestore, recordTurnAuthor, requestFresh, touchSessionChat, writeSessionChat } from "./chat-settings.mjs";
 import { applyModelEffortToSession } from "./picks.mjs";
 import { UsageTracker, usageOfTurn } from "../activity/usage.mjs";
-import { consumeFreshMarker } from "../intake/scope.mjs";
+import { consumeFreshMarker, threadRoot } from "../intake/scope.mjs";
 
 function normalizeStopReason(result) {
   if (result?.error || result?.stopReason === "error") return "error";
@@ -248,7 +248,10 @@ export class SessionPool {
       await this.bestEffort("host turn start", () => this.notifyHost("_acp_turn_start", { channel: scope?.channelId, root: scope?.root, runtime: state.runtime, model: state.model, effort: state.effort, turnId, startedAt }));
       const triggers = {
         triggeringEventIds: (Array.isArray(batch?.events) ? batch.events : []).map((event) => event?.id),
-        threadRootEventId: scope?.root,
+        // Only a real thread (the request replies under a root). A top-level
+        // request also gets a thread-scoped session rooted at itself, but its
+        // outcome belongs under it in the channel, not inside a thread.
+        threadRootEventId: threadRoot(batch?.events?.[0]),
       };
       await this.bestEffort("activity turnStarted", () => this.activity?.turnStarted?.(context, triggers));
       const text = typeof this.promptBuilder === "function"
