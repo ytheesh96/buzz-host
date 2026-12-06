@@ -247,7 +247,7 @@ export function plainUi(React, uiKit) {
 }
 
 /** The same fields with this plugin's own controls (a Buzz without agentUi). */
-export function OwnQuotaRecoveryRows({ React, uiKit, client, draft, onChange, disabled, serverInfo, harness = "acp" }) {
+export function OwnQuotaRecoveryRows({ React, uiKit, client, draft, onChange, disabled, serverInfo, harness = "acp", machineId = "" }) {
   const { h, Row, Select, Note } = uiKit;
   const value = normalizeRecoveryDraft(draft.quotaRecovery, draft.runtime);
   const isGuest = serverInfo?.role === "guest";
@@ -267,9 +267,9 @@ export function OwnQuotaRecoveryRows({ React, uiKit, client, draft, onChange, di
       h(Select, { value: value.backupRuntime, disabled, options: backupOptions({ primary: draft.runtime, serverInfo }), onChange: (backupRuntime) => set({ backupRuntime, backupModel: "", backupProfile: "" }) }),
     ),
     hermesBackup &&
-      h(Row, { label: "Backup Hermes profile" }, h(ProfileField, { React, client, value: value.backupProfile, disabled, onChange: (backupProfile) => set({ backupProfile, backupModel: "" }) })),
+      h(Row, { label: "Backup Hermes profile" }, h(ProfileField, { React, client, machineId, value: value.backupProfile, disabled, onChange: (backupProfile) => set({ backupProfile, backupModel: "" }) })),
     value.backupRuntime &&
-      h(Row, { label: "Backup model" }, h(ModelField, { React, client, runtime: value.backupRuntime, profile: hermesBackup ? value.backupProfile : "", value: value.backupModel, disabled, onChange: (backupModel) => set({ backupModel }) })),
+      h(Row, { label: "Backup model" }, h(ModelField, { React, client, machineId, runtime: value.backupRuntime, profile: hermesBackup ? value.backupProfile : "", value: value.backupModel, disabled, onChange: (backupModel) => set({ backupModel }) })),
     harness !== "native" && h(Note, null, HARNESS_HINT),
   );
 }

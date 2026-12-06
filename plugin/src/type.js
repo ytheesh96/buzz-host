@@ -526,7 +526,8 @@ export function createType({
   function NativeSettings({ ui, agent, settingsSection, settingsContent, settingsHost }) {
     const pubkey = agent.pubkey;
     const form = React.useId();
-    const { info: serverInfo } = useServerInfo(React, client);
+    const machineId = agentMachineId(agent);
+    const { info: serverInfo } = useServerInfo(React, client, machineId);
     const { loaded, setLoaded, error: loadError, retry } = useHosted(pubkey);
     const [draft, setDraft] = React.useState();
     const [busy, setBusy] = React.useState("");
@@ -697,7 +698,7 @@ export function createType({
           h(
             ui.SettingsGroup,
             null,
-            h(RuntimeRows, { ui, draft, part: "operations", disabled: !!busy, onChange: setDraft, serverInfo }),
+            h(RuntimeRows, { ui, draft, part: "operations", disabled: !!busy, onChange: setDraft, serverInfo, machineId }),
           ),
           h(AllowlistField, { draft, disabled: !!busy, onChange: setDraft }),
           heading("Usage limits"),
@@ -712,6 +713,7 @@ export function createType({
               draft,
               disabled: !!busy,
               serverInfo,
+              machineId,
               harness: loaded.harness,
               onChange: (quotaRecovery) => setDraft({ ...draft, quotaRecovery }),
             }),
@@ -779,7 +781,7 @@ export function createType({
         ui.SettingsGroup,
         null,
         settingsHost?.typeControl?.(dirty),
-        h(RuntimeRows, { ui, draft, part: "identity", disabled: !!busy, onChange: setDraft, serverInfo }),
+        h(RuntimeRows, { ui, draft, part: "identity", disabled: !!busy, onChange: setDraft, serverInfo, machineId }),
       ),
       h(ui.AgentInstructions, {
         value: draft.instructions,
@@ -809,7 +811,8 @@ export function createType({
   /** This plugin's own settings form, for a Buzz without agentUi. */
   function OwnSettings({ agent, settingsSection, settingsContent }) {
     if (settingsSection === "runtime") return settingsContent ?? null;
-    const { info: serverInfo } = useServerInfo(React, client);
+    const machineId = agentMachineId(agent);
+    const { info: serverInfo } = useServerInfo(React, client, machineId);
     const isGuest = serverInfo?.role === "guest";
     const [loaded, setLoaded] = React.useState();
     const [draft, setDraft] = React.useState();
@@ -963,6 +966,7 @@ export function createType({
           h(ProfileField, {
             React,
             client,
+            machineId,
             value: draft.profile,
             disabled: !!busy,
             onChange: (profile) => setDraft({ ...draft, profile }),
@@ -974,6 +978,7 @@ export function createType({
         h(ModelField, {
           React,
           client,
+          machineId,
           runtime: draft.runtime,
           profile: !isGuest && (draft.runner || "host") === "host" ? draft.profile : "",
           value: draft.model,
@@ -1014,6 +1019,7 @@ export function createType({
         draft,
         disabled: !!busy,
         serverInfo,
+        machineId,
         harness: loaded.harness,
         onChange: (quotaRecovery) => setDraft({ ...draft, quotaRecovery }),
       }),
@@ -1112,6 +1118,14 @@ export function createType({
         ),
       !settingsSection && settingsContent,
     );
+  }
+
+  // The machine an existing agent runs on: the one it was created on
+  // (config.machineId), else the one whose list returned it. Calls that name
+  // no agent (models, Hermes profiles, hello) must go there, not to the
+  // active machine, or another machine's runtimes show up in its settings.
+  function agentMachineId(agent) {
+    return (machineById(agent?.config?.machineId) ?? machineForAgent(agent?.pubkey))?.id ?? "";
   }
 
   // "Runs on <machine>" for the agent card: the machine the agent was created on
