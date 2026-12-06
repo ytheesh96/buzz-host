@@ -57,6 +57,11 @@ export const DELEGATE_ALLOWED_METHODS = new Set([
   "delegate.sync",
 ]);
 
+// Automatic same-owner pairing (pairing.mjs): callable before `auth`. They
+// check the caller's owner-attested machine key themselves and only ever mint
+// a delegate token.
+export const PUBLIC_PAIRING_METHODS = new Set(["pair.challenge", "pair.request"]);
+
 export const DESKTOP_METHODS = new Set([
   "desktop.status",
   "desktop.set",
@@ -84,6 +89,9 @@ export const ADMIN_ONLY_METHODS = new Set([
   "links.update",
   "links.remove",
   "links.test",
+  "links.pair",
+  "pairing.status",
+  "pairing.set",
   "host.update.status",
   "host.update.start",
 ]);
@@ -285,6 +293,12 @@ export function publicTokenView(record) {
       ownerPubkey: record.ownerPubkey,
       role: "delegate",
       peerMachineId: record.peerMachineId || null,
+      // Automatic pairing (pairing.mjs): the peer's machine key, the token
+      // that replaced this one on re-pair, and whether the owner cleared the
+      // re-pair block a hand revoke sets.
+      pairedMachinePubkey: record.pairedMachinePubkey || null,
+      supersededBy: record.supersededBy || null,
+      pairBlockCleared: record.pairBlockCleared === true,
       agents: record.agents === "all" ? "all" : [...(record.agents || [])],
       allowedRuntimes: [...(record.allowedRuntimes || [])],
       access: record.access || "sandboxed",
@@ -443,6 +457,7 @@ export function createTokenStore({ filePath }) {
     label,
     ownerPubkey,
     peerMachineId,
+    pairedMachinePubkey,
     agents = "all",
     allowedRuntimes,
     access = "sandboxed",
@@ -456,6 +471,7 @@ export function createTokenStore({ filePath }) {
     const cleanOwner = checkOptionalPubkey(ownerPubkey);
     if (!cleanOwner) throw new Error("ownerPubkey is required for delegate tokens");
     const cleanPeer = checkOptionalMachineId(peerMachineId);
+    const cleanPairedKey = checkOptionalPubkey(pairedMachinePubkey);
     const cleanAgents = checkDelegateAgents(agents);
     const cleanRuntimes = checkAllowedRuntimes(allowedRuntimes, DEFAULT_DELEGATE_RUNTIMES);
     const cleanAccess = checkDelegateAccess(access);
@@ -472,6 +488,7 @@ export function createTokenStore({ filePath }) {
       ownerPubkey: cleanOwner,
       role: "delegate",
       peerMachineId: cleanPeer,
+      ...(cleanPairedKey ? { pairedMachinePubkey: cleanPairedKey } : {}),
       agents: cleanAgents,
       allowedRuntimes: cleanRuntimes,
       access: cleanAccess,
@@ -582,7 +599,53 @@ export function createTokenStore({ filePath }) {
     });
   }
 
-  return { create, createAdmin, createDelegate, verify, getById, bindOwner, list, update, revoke };
+  /** Re-pair: revoke `machinePubkey`'s other live auto-pair tokens, marked as
+   * replaced by `keepId` (so they don't block pairing). Returns them. */
+  async function supersedePaired(machinePubkey, keepId) {
+    const pk = checkOptionalPubkey(machinePubkey);
+    if (!pk) throw new Error("machine pubkey is required");
+    return mutate((tokens) => {
+      const at = new Date().toISOString();
+      const hits = tokens.filter(
+        (t) => tokenRole(t) === "delegate" && t.pairedMachinePubkey === pk && t.id !== keepId && !t.revokedAt,
+      );
+      for (const t of hits) {
+        t.revokedAt = at;
+        t.supersededBy = keepId;
+      }
+      return hits.map(publicTokenView);
+    });
+  }
+
+  /** Let a machine whose auto-pair token the owner revoked pair again. Returns how many records changed. */
+  async function clearPairBlock(machinePubkey) {
+    const pk = checkOptionalPubkey(machinePubkey);
+    if (!pk) throw new Error("machine pubkey is required");
+    return mutate((tokens) => {
+      let n = 0;
+      for (const t of tokens) {
+        if (tokenRole(t) === "delegate" && t.pairedMachinePubkey === pk && t.revokedAt && !t.supersededBy && !t.pairBlockCleared) {
+          t.pairBlockCleared = true;
+          n++;
+        }
+      }
+      return n;
+    });
+  }
+
+  return {
+    create,
+    createAdmin,
+    createDelegate,
+    verify,
+    getById,
+    bindOwner,
+    list,
+    update,
+    revoke,
+    supersedePaired,
+    clearPairBlock,
+  };
 }
 
 /**
@@ -620,6 +683,7 @@ export function assertAgentAccess(session, m) {
 }
 
 export function assertMethodAllowed(session, methodName) {
+  if (PUBLIC_PAIRING_METHODS.has(methodName)) return;
   if (!session?.authenticated) {
     throw new Error("Authentication required");
   }
