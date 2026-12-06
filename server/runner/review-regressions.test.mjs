@@ -661,6 +661,33 @@ test("runner prompt: @mention tag, steered messages framed, conversation context
   assert.ok(steerCall.text.startsWith('<buzz-event type="@mention">'));
   assert.ok(steerCall.text.includes(`Event ID: ${steer.id}`));
   assert.ok(steerCall.text.includes("Content: also this"));
+
+  // Buzz attaches the turn's bubble and outcome to the exact messages it answers
+  // (buzz-acp parity): the start names the request and thread, the steer joins it.
+  const ownerKey = getConversationKey(hexToBytes(OWNER_SK), AGENT_PK);
+  const frames = relay.published.filter((event) => event.kind === 24200).map((event) => JSON.parse(decrypt(event.content, ownerKey)));
+  const started = frames.find((frame) => frame.kind === "turn_started");
+  assert.deepEqual(started.payload, { triggeringEventIds: [reply.id], threadRootEventId: root.id });
+  assert.ok(await until(() => relay.published.filter((event) => event.kind === 24200).map((event) => JSON.parse(decrypt(event.content, ownerKey))).some((frame) => frame.kind === "turn_steered")));
+  const steeredFrame = relay.published.filter((event) => event.kind === 24200).map((event) => JSON.parse(decrypt(event.content, ownerKey))).find((frame) => frame.kind === "turn_steered");
+  assert.equal(steeredFrame.turnId, started.turnId);
+  assert.deepEqual(steeredFrame.payload, { triggeringEventIds: [steer.id] });
+});
+
+test("activity: a failed turn's start names its request and its turn_error carries the reason", async (t) => {
+  const { runner, relay, done } = await makeRunner(t, { script: [{ stopReason: "error", error: "Claude isn't signed in on box: run `claude auth login` there" }] });
+  const request = chat(OWNER_SK, { content: "hello?" });
+  await runner.handleEvent(request, { channelId: SOLO, channelInfo: SOLO_INFO });
+  assert.ok(await until(() => done.length === 1));
+  await tick(20);
+  const ownerKey = getConversationKey(hexToBytes(OWNER_SK), AGENT_PK);
+  const frames = relay.published.filter((event) => event.kind === 24200).map((event) => JSON.parse(decrypt(event.content, ownerKey)));
+  const started = frames.find((frame) => frame.kind === "turn_started");
+  assert.deepEqual(started.payload, { triggeringEventIds: [request.id] });
+  const failed = frames.find((frame) => frame.kind === "turn_error");
+  assert.equal(failed.turnId, started.turnId);
+  assert.match(failed.payload.error, /claude auth login/);
+  assert.equal(done[0].fallbackPosted, false, "a failure is never posted as the agent's reply");
 });
 
 // --- Should-fix 10: picks and heartbeat sessions ---------------------------

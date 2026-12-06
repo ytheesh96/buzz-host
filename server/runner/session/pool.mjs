@@ -246,7 +246,11 @@ export class SessionPool {
       state.active = active;
       void this.bestEffort("typing", () => this.relay?.publishTyping?.(scope?.channelId));
       await this.bestEffort("host turn start", () => this.notifyHost("_acp_turn_start", { channel: scope?.channelId, root: scope?.root, runtime: state.runtime, model: state.model, effort: state.effort, turnId, startedAt }));
-      await this.bestEffort("activity turnStarted", () => this.activity?.turnStarted?.(context));
+      const triggers = {
+        triggeringEventIds: (Array.isArray(batch?.events) ? batch.events : []).map((event) => event?.id),
+        threadRootEventId: scope?.root,
+      };
+      await this.bestEffort("activity turnStarted", () => this.activity?.turnStarted?.(context, triggers));
       const text = typeof this.promptBuilder === "function"
         ? await this.promptBuilder(batch, { scope, session, sessionId: state.sessionId, firstTurn: state.firstTurn, options, driver: state.driver, target: state.target })
         : Array.isArray(batch?.blocks) ? batch.blocks.join("\n") : String(batch?.prompt ?? batch?.content ?? "");
