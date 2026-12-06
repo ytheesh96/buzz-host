@@ -278,6 +278,33 @@ test("channels: an h-tagged event on the p-tag subscription is never classified 
   assert.equal(seen[0].channelInfo.name, "Engineering");
 });
 
+test("channels: a DM is known by the relay's `t dm` tag; a CLI-sent DM with no p-tag starts a DM-conversation turn (#44)", async (t) => {
+  const DM = "55555555-5555-4555-8555-555555555555";
+  // kind:39000 as the relay publishes it for `buzz dms open`: no `type` tag, the type is a `t` tag.
+  const dmMeta = { kind: 39000, tags: [["d", DM], ["name", "DM"], ["private"], ["restricted"], ["hidden"], ["p", AGENT_PK], ["p", OWNER_PK], ["closed"], ["t", "dm"], ["P", OWNER_PK], ["join_role", "member"]] };
+  const relay = stubRelay({ query: (filter) => (filter.kinds?.includes(39000) ? [dmMeta] : []) });
+  const { runner, driver, done } = await makeRunner(t, { relay, script: [{ text: "pong" }, { text: "pong again" }] });
+  assert.equal((await runner.channels.ensureChannelInfo(DM)).type, "dm");
+
+  // `buzz messages send --channel <dm>` signs a kind:9 with only the `h` tag.
+  await runner.channels.handleEvent(chat(OWNER_SK, { channel: DM, content: "ping from the CLI", tags: [["h", DM]] }), { channelId: DM });
+  assert.ok(await until(() => done.length === 1), "the CLI DM reaches the agent");
+  const prompt = driver.calls.find((c) => c.method === "prompt").blocks.join("\n");
+  assert.match(prompt, /ping from the CLI/);
+  assert.match(prompt, /Scope: dm/);
+  assert.equal(runner.pool.scopes.has(DM), true, "one DM conversation, keyed by the channel");
+
+  // The app's DM (p-tagged) joins the same conversation instead of opening a per-message thread scope.
+  const app = chat(OWNER_SK, { channel: DM, content: "ping from the app", tags: [["h", DM], ["p", AGENT_PK]] });
+  await runner.channels.handleEvent(app, { channelId: DM });
+  assert.ok(await until(() => done.length === 2));
+  assert.equal(runner.pool.scopes.has(`${DM}_${app.id}`), false);
+
+  // Another sender's DM is still refused: DM hardening is unchanged.
+  const decision = await runner.handleEvent(chat(STRANGER_SK, { channel: DM, content: "hi", tags: [["h", DM]] }), { channelId: DM, channelInfo: runner.channels.channelInfo(DM) });
+  assert.equal(decision.reason, "dm-not-owner");
+});
+
 // --- Blocker 5: startup failures and exit codes ----------------------------
 
 function runMain(env, args = [AGENT_PK], timeoutMs = 15_000) {

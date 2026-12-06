@@ -19,6 +19,7 @@ const GUEST = "9".repeat(64);
 const STRANGER = "e".repeat(64);
 const CHANNEL = "11111111-1111-4111-8111-111111111111";
 const ROOT = "c".repeat(64);
+const ROOT_CHANNEL = "22222222-2222-4222-8222-222222222222";
 
 function ev(overrides = {}) {
   return {
@@ -261,6 +262,11 @@ test("channel directory: buzz.solo labels update dynamically and kind:39002 repl
   assert.equal(dir.channelInfo(CHANNEL).solo, true);
   await dir.handleEvent({ kind: 39000, tags: [["d", CHANNEL], ["name", "Regular"]] });
   assert.equal(dir.channelInfo(CHANNEL).solo, false);
+  // The relay gives a channel's type as a `t` tag; `t dm` makes it a DM (#44).
+  await dir.handleEvent({ kind: 39000, tags: [["d", CHANNEL], ["name", "DM"], ["t", "dm"]] });
+  assert.equal(dir.channelInfo(CHANNEL).type, "dm");
+  await dir.handleEvent({ kind: 39000, tags: [["d", ROOT_CHANNEL], ["name", "Stream"], ["t", "stream"]] });
+  assert.notEqual(dir.channelInfo(ROOT_CHANNEL).type, "dm");
 
   // Patch 0002: membership notification subscribes from created_at - 60
   await dir.handleEvent({ kind: 39002, created_at: 1_700_000_100, tags: [["d", CHANNEL], ["p", AGENT]] });

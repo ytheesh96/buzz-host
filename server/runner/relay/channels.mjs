@@ -92,7 +92,10 @@ export class ChannelDirectory {
     if (!event || typeof event !== "object") return;
     if (event.kind === 39000) {
       const channelId = event.tags?.find((tag) => tag?.[0] === "d")?.[1];
-      const channelType = event.tags?.find((tag) => tag?.[0] === "type")?.[1];
+      // The relay marks the channel type with a `t` tag (`["t","dm"]`, `["t","stream"]`), not
+      // a `type` tag; a DM read only from `type` was never a DM (#44).
+      const channelType = event.tags?.find((tag) => tag?.[0] === "type")?.[1]
+        || ((event.tags ?? []).some((tag) => tag?.[0] === "t" && tag[1] === "dm") ? "dm" : undefined);
       const name = event.tags?.find((tag) => tag?.[0] === "name")?.[1];
       if (channelId) {
         this.recordLabels(channelId, event.tags, {
