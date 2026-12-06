@@ -27,9 +27,11 @@ async function harness(t, { env = {}, ...options } = {}) {
   await fs.mkdir(sessions);
   const logFile = path.join(dir, "fake.jsonl");
   const warnings = [];
+  // Hermetic: no CLAUDE_CODE_OAUTH_TOKEN from the test's own env, and no stored token unless a test writes one.
+  const { CLAUDE_CODE_OAUTH_TOKEN: _ignored, ...baseEnv } = process.env;
   const driver = createClaudeDriver({
     command: FAKE,
-    env: { ...process.env, CLAUDECODE: "1", CLAUDE_CODE_SESSION_ID: "parent", FAKE_CLAUDE_LOG: logFile, FAKE_CLAUDE_SESSIONS: sessions, FAKE_CLAUDE_TOOL_MS: "150", ...env },
+    env: { ...baseEnv, BUZZ_HOST_CLAUDE_TOKEN_FILE: path.join(dir, "claude-oauth-token"), CLAUDECODE: "1", CLAUDE_CODE_SESSION_ID: "parent", FAKE_CLAUDE_LOG: logFile, FAKE_CLAUDE_SESSIONS: sessions, FAKE_CLAUDE_TOOL_MS: "150", ...env },
     version: "2.1.332 (Claude Code)",
     sessionExists: async (id) => existsSync(path.join(sessions, id)),
     killGraceMs: 300,
@@ -66,6 +68,39 @@ const waitFor = async (predicate, ms = 3_000) => {
   while (Date.now() < deadline) { if (await predicate()) return true; await new Promise((r) => setTimeout(r, 20)); }
   return false;
 };
+
+// --- long-lived auth (`claude setup-token`) --------------------------------
+
+const FAKE_TOKEN = "sk-ant-oat01-FAKE-test-token-not-real-0000000000";
+
+test("launch: a stored setup-token reaches each new claude as CLAUDE_CODE_OAUTH_TOKEN, re-read per spawn", async (t) => {
+  const h = await harness(t);
+  const tokenFile = path.join(h.dir, "claude-oauth-token");
+  await h.open();
+  await fs.writeFile(tokenFile, `${FAKE_TOKEN}\n`, { mode: 0o600 });
+  await h.open();
+  await fs.writeFile(tokenFile, `${FAKE_TOKEN}-rotated\n`, { mode: 0o600 });
+  await h.open();
+  const launches = (await h.readLog()).filter((entry) => entry.argv);
+  assert.equal(launches.length, 3);
+  assert.equal(launches[0].env.CLAUDE_CODE_OAUTH_TOKEN, undefined, "nothing stored: Claude uses its own login");
+  assert.equal(launches[1].env.CLAUDE_CODE_OAUTH_TOKEN, FAKE_TOKEN);
+  assert.equal(launches[2].env.CLAUDE_CODE_OAUTH_TOKEN, `${FAKE_TOKEN}-rotated`, "a new token needs no runner restart");
+  for (const launch of launches) assert.ok(!launch.argv.join(" ").includes(FAKE_TOKEN), "never in argv");
+});
+
+test("launch: an explicit CLAUDE_CODE_OAUTH_TOKEN in the runner env wins over the stored one (sandbox proxy token)", async (t) => {
+  const h = await harness(t, { env: { CLAUDE_CODE_OAUTH_TOKEN: "bhs_explicit" } });
+  await fs.writeFile(path.join(h.dir, "claude-oauth-token"), `${FAKE_TOKEN}\n`, { mode: 0o600 });
+  await h.open();
+  const [launch] = (await h.readLog()).filter((entry) => entry.argv);
+  assert.equal(launch.env.CLAUDE_CODE_OAUTH_TOKEN, "bhs_explicit");
+});
+
+test("launch: the stored token never reaches the buzz MCP server's env", () => {
+  const config = mcpConfigFor({ command: "/x", env: { CLAUDE_CODE_OAUTH_TOKEN: FAKE_TOKEN, A: "1" } });
+  assert.deepEqual(config.mcpServers.buzz.env, { A: "1" });
+});
 
 // --- launch contract ------------------------------------------------------
 
@@ -374,6 +409,8 @@ test("usage limits: rejected rate_limit_event + limit text → structured limit 
   assert.equal(expired.errorCode, -32002);
   // What to do comes first; Claude's notice is never the reply text.
   assert.match(expired.error, /^Claude isn't signed in on \S+: run `claude auth login` there/);
+  // The long-lived option is named too.
+  assert.match(expired.error, /`claude setup-token`.*`buzz-host claude-token set`/);
   assert.match(expired.error, /Claude said: Failed to authenticate: this login reached its time limit/);
   assert.equal(expired.text, "");
   const plain = await h.driver.prompt(handle, ["[error] go"]);
@@ -729,7 +766,10 @@ test("catalog probe: stream-json initialize lists the models and their efforts, 
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), "claude-probe-"));
   t.after(() => fs.rm(dir, { recursive: true, force: true }));
   const logFile = path.join(dir, "fake.jsonl");
-  const probed = await probeClaudeCatalog({ command: FAKE, env: { ...process.env, CLAUDECODE: "1", FAKE_CLAUDE_LOG: logFile }, cwd: dir });
+  const tokenFile = path.join(dir, "claude-oauth-token");
+  await fs.writeFile(tokenFile, `${FAKE_TOKEN}\n`, { mode: 0o600 });
+  const { CLAUDE_CODE_OAUTH_TOKEN: _ignored, ...baseEnv } = process.env;
+  const probed = await probeClaudeCatalog({ command: FAKE, env: { ...baseEnv, BUZZ_HOST_CLAUDE_TOKEN_FILE: tokenFile, CLAUDECODE: "1", FAKE_CLAUDE_LOG: logFile }, cwd: dir });
   assert.deepEqual(probed.model.options.map((o) => o.value), ["default", "sonnet", "haiku"]);
   assert.equal(probed.model.options[0].name, "Default (Opus 5.5)", "the default alias names what it resolves to");
   assert.deepEqual(probed.efforts.haiku.options.map((o) => o.value), ["low", "medium", "high"]);
@@ -741,6 +781,7 @@ test("catalog probe: stream-json initialize lists the models and their efforts, 
   const launch = log.find((entry) => entry.argv && entry.argv.includes("--input-format"));
   assert.ok(launch.argv.includes("--print"));
   assert.equal(launch.env.CLAUDECODE, undefined, "a parent Claude session's markers are dropped");
+  assert.equal(launch.env.CLAUDE_CODE_OAUTH_TOKEN, FAKE_TOKEN, "the catalog probe signs in with the stored token too");
   assert.ok(log.some((entry) => entry.in?.request?.subtype === "initialize"), "initialize is sent");
   assert.ok(!log.some((entry) => entry.in?.type === "user"), "no prompt is sent");
 });

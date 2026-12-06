@@ -11,6 +11,7 @@ import path from "node:path";
 import { ClaudeSession, DEFAULT_HARD_TIMEOUT_MS, DEFAULT_IDLE_TIMEOUT_MS } from "./session.mjs";
 import { cliFeatures, launchArgs, launchEnv } from "./spawn.mjs";
 import { catalogModels, normalizeEffort, normalizeModel } from "./protocol.mjs";
+import { claudeTokenEnv } from "../../claude-token.mjs";
 
 export const CLAUDE_DRIVER_ID = "claude";
 
@@ -47,6 +48,7 @@ export async function claudeSessionExists(sessionId, env = process.env) {
  * @param {object|(() => object)} [options.extraEnv] e.g. git identity GIT_CONFIG_* pairs
  * @param {string|(() => string|Promise<string>)} [options.systemPrompt] appended system prompt (base + instructions)
  * @param {string} [options.version] skip the `--version` probe (tests)
+ * @param {(env: object) => object|Promise<object>} [options.tokenEnv] the stored `claude setup-token` token as env (read at each spawn, so a new token needs no restart)
  */
 export function createClaudeDriver({
   env = process.env,
@@ -62,6 +64,7 @@ export function createClaudeDriver({
   initTimeoutMs,
   callTimeoutMs,
   sessionExists = (sessionId) => claudeSessionExists(sessionId, env),
+  tokenEnv = claudeTokenEnv,
   log = console,
 } = {}) {
   let features;
@@ -90,7 +93,7 @@ export function createClaudeDriver({
       command,
       args,
       cwd: options.cwd || undefined,
-      env: launchEnv(env, await resolveValue(extraEnv, options)),
+      env: launchEnv(env, { ...(await tokenEnv(env)), ...(await resolveValue(extraEnv, options)) }),
       spawnImpl,
       sessionId,
       resuming: resume,
