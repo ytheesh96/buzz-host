@@ -206,6 +206,38 @@ After changing the plugin: `systemctl --user reload hermes-gateway` while it is 
 (`active_agents` 0 in `~/.hermes/gateway_state.json`). Backups: `~/.hermes/config.yaml.bak-buzz-host-*`,
 `~/.bash_profile.bak-buzz-host-fn-*`.
 
+## Claude sign-in that doesn't expire (`claude setup-token`)
+
+Claude agents normally use the host user's interactive Claude Code login
+(`~/.claude/.credentials.json`). That login has a hard maximum lifetime: when it runs out, every
+Claude agent's turns fail with "Failed to authenticate" (Buzz shows "Claude isn't signed in on
+<host>…") until someone runs `claude auth login` on the host again. `claude setup-token` prints a
+token that lasts about a year instead. Store it once for buzz-host:
+
+```bash
+claude setup-token              # sign in in the browser, copy the sk-ant-oat… token it prints
+buzz-host claude-token set      # paste it, then Enter (input is hidden; or pipe it in on stdin)
+buzz-host claude-token status   # set, where, mode, when (never prints the token)
+buzz-host claude-token clear    # back to the interactive login
+```
+
+- The token lives in `~/.config/buzz-host/claude-oauth-token` (mode 0600, dir 0700;
+  `BUZZ_HOST_CLAUDE_TOKEN_FILE` overrides the path). It is read from stdin, never argv, and is
+  never printed or logged.
+- **Host agents:** the native runner reads the file each time it starts a `claude` process and
+  passes it as `CLAUDE_CODE_OAUTH_TOKEN` (so does the model-catalog probe). New sessions pick up a
+  new or cleared token without a restart; `buzz-host restart --agents` switches sessions that are
+  already running. On the `acp` rollback harness, `agent-run` exports it for Claude agents at
+  start. A `CLAUDE_CODE_OAUTH_TOKEN` already set in an agent's environment (`runtime.env`) wins.
+  It is never passed to the agent's `buzz` MCP server.
+- **Sandboxed agents:** containers still get only their opaque per-agent proxy token. The host
+  credential proxy picks the real Claude credential per request, in this order:
+  `ANTHROPIC_API_KEY` → `CLAUDE_CODE_OAUTH_TOKEN` in buzz-host's env → the stored token →
+  the interactive login's access token.
+- `buzz-host doctor` counts a stored token as signed in for Claude, on macOS too.
+- If the stored token itself is revoked or expires, turns fail the same way; run
+  `claude setup-token` and `buzz-host claude-token set` again.
+
 ## Operating
 
 - Run and inspect it with the [`buzz-host` command](#the-buzz-host-command) (`status`, `logs`, `doctor`, `restart`…)
@@ -665,6 +697,7 @@ exits 2).
 | `pair [--new] [--label …] [--url wss://…] [--qr]` | URL, admin token, the 1-paste pairing URL and a `buzz://pair?url=…&name=…#token=…` link (`deepLink` in `--json`) that opens Buzz Desktop's Add machine form prefilled for you to confirm. Also the iroh node id, routes, discovery relays and the machine key / owner attestation state (PR #38). Prints the token `up` does (made if missing); `--new` mints a separate admin token for one device. `--qr` draws a QR code with `qrencode` when it's installed |
 | `tokens create \| create-admin \| list \| revoke` | The access-token commands, as in `buzz-host-tokens` |
 | `logs [agent] [-n 80] [-f]` | buzz-host's log, or one agent's: `journalctl --user` on Linux, `~/Library/Logs/buzz-host` on macOS |
+| `claude-token set \| clear \| status` | Store or remove the long-lived `claude setup-token` sign-in for Claude agents (read from stdin; see [Claude sign-in that doesn't expire](#claude-sign-in-that-doesnt-expire-claude-setup-token)) |
 | `doctor` | Read-only checks: user service manager and linger, installed files, config, buzz-host and its ports, iroh, runtimes installed and signed in (Claude, Codex, Hermes, Antigravity), Python, Docker, tokens. Prints a fix for each problem; exit 1 if a check fails |
 
 An `agent` is a name (case-insensitive) or a pubkey prefix of 4+ hex digits. `status --json` looks like:

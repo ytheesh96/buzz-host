@@ -9,7 +9,7 @@
 // the per-agent token, strips incoming auth headers, injects the real host credential,
 // and forwards only to strictly allowlisted upstream provider URLs:
 //   - /opencode-go/*  -> https://opencode.ai/zen/go/*        (Hermes + OpenCode Go)
-//   - /anthropic/*    -> https://api.anthropic.com/*         (Claude Code OAuth or API key)
+//   - /anthropic/*    -> https://api.anthropic.com/*         (API key, setup-token, or Claude Code OAuth)
 //   - /agy/token      -> synthetic OAuth token exchange      (Antigravity CLI)
 //   - /agy/cloudcode/* -> https://daily-cloudcode-pa.googleapis.com/* (Antigravity CLI)
 //   - /openai/*       -> https://chatgpt.com/backend-api/codex/* (Codex, host ChatGPT login)
@@ -21,6 +21,7 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import os from "node:os";
 import { Readable } from "node:stream";
+import { readClaudeToken } from "../runner/claude-token.mjs";
 
 const HEX64 = /^[0-9a-f]{64}$/;
 const DEFAULT_RATE_LIMIT = 120; // requests per minute per agent
@@ -141,8 +142,14 @@ export function createHostCredentialLoaders({
     return { apiKey };
   }
 
+  // Claude: ANTHROPIC_API_KEY, else a long-lived `claude setup-token` token
+  // (CLAUDE_CODE_OAUTH_TOKEN in buzz-host's env, else the one stored with
+  // `buzz-host claude-token set`), else the interactive login's access token.
   async function loadAnthropic() {
     if (env.ANTHROPIC_API_KEY) return { mode: "api-key", value: env.ANTHROPIC_API_KEY };
+    if (env.CLAUDE_CODE_OAUTH_TOKEN) return { mode: "oauth", value: env.CLAUDE_CODE_OAUTH_TOKEN };
+    const stored = await readClaudeToken({ env: { ...env, HOME: homeDir } });
+    if (stored) return { mode: "oauth", value: stored };
     const raw = await fs
       .readFile(path.join(homeDir, ".claude/.credentials.json"), "utf8")
       .catch(() => "");
@@ -151,7 +158,7 @@ export function createHostCredentialLoaders({
       const token = parsed?.claudeAiOauth?.accessToken;
       if (typeof token === "string" && token) return { mode: "oauth", value: token };
     }
-    throw new Error("Neither ANTHROPIC_API_KEY nor ~/.claude/.credentials.json is available on host");
+    throw new Error("No Claude credentials on host: set ANTHROPIC_API_KEY, run `buzz-host claude-token set` with a `claude setup-token` token, or sign in with `claude auth login`");
   }
 
   // Codex: OPENAI_API_KEY (env or ~/.codex/auth.json), else the host's ChatGPT login in

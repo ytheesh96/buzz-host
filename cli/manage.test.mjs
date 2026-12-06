@@ -12,6 +12,7 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { createTokenStore } from "../server/auth.mjs";
 import { bytesToHex, hexToBytes, schnorr, sha256 } from "../server/noble.mjs";
+import { runClaudeToken } from "./claude-token.mjs";
 import { runDoctor } from "./doctor.mjs";
 import { createHost, parseArgs, UsageError } from "./host.mjs";
 import { runDown, runRestart, runStatus } from "./lifecycle.mjs";
@@ -131,7 +132,7 @@ test("parseArgs: flags, values, short options and mistakes", () => {
 });
 
 test("the command table lists every management subcommand", () => {
-  for (const name of ["up", "down", "restart", "status", "pair", "tokens", "links", "logs", "doctor", "version"]) {
+  for (const name of ["up", "down", "restart", "status", "pair", "tokens", "links", "logs", "doctor", "claude-token", "version"]) {
     assert.ok(COMMANDS[name], name);
     assert.match(usage(), new RegExp(`^ {2}${name} {2}`, "m"));
   }
@@ -139,7 +140,7 @@ test("the command table lists every management subcommand", () => {
 
 test("every management subcommand has --help", async (t) => {
   const { host, io } = await setup(t);
-  for (const name of ["down", "restart", "status", "pair", "tokens", "links", "logs", "doctor"]) {
+  for (const name of ["down", "restart", "status", "pair", "tokens", "links", "logs", "doctor", "claude-token"]) {
     io.lines.length = 0;
     assert.equal(await COMMANDS[name].run(["--help"], { host, io }), 0, name);
     assert.match(io.text(), new RegExp(`Usage: buzz-host ${name}`), name);
@@ -671,4 +672,60 @@ test("bin/buzz-host runs status/tokens/doctor with real subprocesses and a fake 
   assert.equal(bad.code, 2);
   assert.match(bad.stderr, /unknown option --bogus/);
   assert.equal((await exec(["down", "nobody"])).code, 1);
+});
+
+// ---------- claude-token ----------
+
+const FAKE_SETUP_TOKEN = "sk-ant-oat01-FAKE-cli-test-token-not-real-00000";
+
+test("claude-token: set from stdin (0600, never echoed), status, clear", async (t) => {
+  const { host, io, home } = await setup(t);
+  const file = path.join(home, ".config/buzz-host/claude-oauth-token");
+  assert.equal(await runClaudeToken(["status"], host, io), 0);
+  assert.match(io.text(), /not set/);
+
+  io.lines.length = 0;
+  io.readSecret = async () => `${FAKE_SETUP_TOKEN}\n`;
+  assert.equal(await runClaudeToken(["set"], host, io), 0);
+  assert.equal((await fs.readFile(file, "utf8")).trim(), FAKE_SETUP_TOKEN);
+  assert.equal((await fs.stat(file)).mode & 0o777, 0o600);
+  assert.match(io.text(), /stored in .*claude-oauth-token \(mode 0600\)/);
+  assert.deepEqual(io.errs, [], "no shape warning for an sk-ant-oat token");
+
+  io.lines.length = 0;
+  assert.equal(await runClaudeToken(["status", "--json"], host, io), 0);
+  const status = io.json();
+  assert.equal(status.set, true);
+  assert.equal(status.mode, "0600");
+
+  io.lines.length = 0;
+  assert.equal(await runClaudeToken(["clear"], host, io), 0);
+  assert.match(io.text(), /cleared/);
+  await assert.rejects(fs.access(file));
+  for (const line of [...io.lines, ...io.errs]) assert.ok(!line.includes(FAKE_SETUP_TOKEN), "the token is never printed");
+});
+
+test("claude-token: refuses a token in argv and an empty paste; warns on an unexpected shape", async (t) => {
+  const { host, io } = await setup(t);
+  await assert.rejects(runClaudeToken(["set", FAKE_SETUP_TOKEN], host, io), (error) => error instanceof UsageError && /stdin, not argv/.test(error.message));
+  io.readSecret = async () => "\n";
+  await assert.rejects(runClaudeToken(["set"], host, io), (error) => error instanceof UsageError && /empty/.test(error.message));
+  io.readSecret = async () => "some-other-long-credential-value";
+  assert.equal(await runClaudeToken(["set"], host, io), 0);
+  assert.match(io.errs.join("\n"), /doesn't look like a `claude setup-token` token/);
+  await assert.rejects(runClaudeToken(["bogus"], host, io), UsageError);
+});
+
+test("doctor: a stored claude-token counts as signed in, even without a login file", async (t) => {
+  const { host, io, home } = await setup(t, { units: { "buzz-host.service": "active" } });
+  await installFake(host, { runtimes: [".local/bin/claude"] });
+  assert.equal(await runDoctor(["--json"], host, io), 0);
+  assert.equal(byId(io.json())["runtime-claude"].status, "warn");
+  assert.match(byId(io.json())["runtime-claude"].hint, /buzz-host claude-token set/);
+  await fs.writeFile(path.join(home, ".config/buzz-host/claude-oauth-token"), `${FAKE_SETUP_TOKEN}\n`, { mode: 0o600 });
+  io.lines.length = 0;
+  assert.equal(await runDoctor(["--json"], host, io), 0);
+  const c = byId(io.json())["runtime-claude"];
+  assert.equal(c.status, "ok");
+  assert.match(c.message, /signed in \(buzz-host claude-token\)/);
 });

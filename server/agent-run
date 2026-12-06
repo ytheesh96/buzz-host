@@ -126,5 +126,18 @@ if [[ "$_harness" == "native" ]]; then
   [[ -n "$_node_bin" ]] || { echo "agent-run: node not found for native harness" >&2; exit 78; }
   exec "$_node_bin" "$BUZZ_HOST_LIB/runner/main.mjs" "$pubkey"
 fi
-unset _harness _node_bin
+# Claude on the acp rollback harness (claude-agent-acp): hand it the long-lived
+# `claude setup-token` token stored with `buzz-host claude-token set`. The native
+# runner reads that file itself at each `claude` spawn. Only Claude agents get
+# it, and an explicit CLAUDE_CODE_OAUTH_TOKEN (runtime.env) wins.
+_claude_token_file="${BUZZ_HOST_CLAUDE_TOKEN_FILE:-$HOME/.config/buzz-host/claude-oauth-token}"
+if [[ -z "${CLAUDE_CODE_OAUTH_TOKEN:-}" && -s "$_claude_token_file" && -f "$d/meta.json" && -n "$_node_bin" ]]; then
+  _runtime="$("$_node_bin" -e 'try{const m=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"))||{};process.stdout.write(typeof m.runtime==="string"?m.runtime:"");}catch{}' "$d/meta.json" 2>/dev/null || true)"
+  if [[ "$_runtime" == "claude" ]]; then
+    _claude_token="$(tr -d '[:space:]' < "$_claude_token_file" || true)"
+    [[ -n "$_claude_token" ]] && export CLAUDE_CODE_OAUTH_TOKEN="$_claude_token"
+  fi
+  unset _runtime _claude_token
+fi
+unset _harness _node_bin _claude_token_file
 exec "$BUZZ_HOST_LIB/bin/buzz-acp"
