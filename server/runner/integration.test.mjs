@@ -31,7 +31,9 @@ const CHANNEL = "22222222-2222-4222-8222-222222222222";
 // subscriptions filtered by that channel (`#h`), never a bare `#p` one. The
 // relay's own membership notices (also `h`-tagged) still reach `#p` filters.
 const NOTICE_KINDS = [44100, 44101];
-function createFakeRelay({ memberships = [CHANNEL], hScoped = false } = {}) {
+// `failMembershipQueries`: how many kind:39002 queries the relay refuses (CLOSED) first, as a relay
+// that is still starting up or rate-limiting does right after a reboot.
+function createFakeRelay({ memberships = [CHANNEL], hScoped = false, failMembershipQueries = 0 } = {}) {
   const published = [];
   const queries = [];
   const authEvents = [];
@@ -69,7 +71,10 @@ function createFakeRelay({ memberships = [CHANNEL], hScoped = false } = {}) {
         if (!a.startsWith("q-")) {
           for (const event of stored.filter((e) => matches(b, e))) this.emit("message", { data: JSON.stringify(["EVENT", a, event]) });
         }
-        if (b?.kinds?.includes(39002) && a.startsWith("q-")) {
+        if (b?.kinds?.includes(39002) && a.startsWith("q-") && failMembershipQueries > 0) {
+          failMembershipQueries--;
+          this.emit("message", { data: JSON.stringify(["CLOSED", a, "rate-limited: quota exceeded; retry in 4s"]) });
+        } else if (b?.kinds?.includes(39002) && a.startsWith("q-")) {
           for (const ch of memberships.filter((id) => !b["#d"] || b["#d"].includes(id))) {
             const mem = signEvent(OWNER_SK, { kind: 39002, tags: [["d", ch], ["p", AGENT_PK]], content: "" });
             this.emit("message", { data: JSON.stringify(["EVENT", a, mem]) });
@@ -904,4 +909,79 @@ test("end-to-end: a blocked runtime-scheduler call in an owner's turn is logged,
   assert.equal(notices[0].channelId, CHANNEL);
   const saved = JSON.parse(await fs.readFile(path.join(dir, "scheduler-denials.json"), "utf8"));
   assert.equal(saved.tools.CronCreate.count, 2);
+});
+
+function startupRunnerEnv(dir) {
+  return {
+    HOME: dir,
+    BUZZ_HOST_HARNESS: "native",
+    BUZZ_HOST_AGENT: AGENT_PK,
+    BUZZ_ACP_AGENT_OWNER: OWNER_PK,
+    BUZZ_PRIVATE_KEY: AGENT_SK,
+    BUZZ_AUTH_TAG: JSON.stringify(["auth", OWNER_PK, "", "0".repeat(128)]),
+    BUZZ_RELAY_URL: "wss://relay.local",
+    BUZZ_HOST_AGENT_DIR: dir,
+    BUZZ_ACP_BATCH_WINDOW_MS: "15",
+    BUZZ_ACP_NO_PRESENCE: "true",
+  };
+}
+
+test("startup: a refused channel-membership query is retried, and the channels it finds start from now", async (t) => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "runner-startup-retry-"));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const fakeRelay = createFakeRelay({ memberships: [CHANNEL], failMembershipQueries: 2 });
+  const warnings = [];
+  const runner = await createRunner({
+    env: startupRunnerEnv(dir),
+    WebSocketImpl: fakeRelay.WebSocketImpl,
+    driverFactory: async () => createMockDriver({ script: [] }),
+    notifyHost: async () => {},
+    replyFallback: async () => false,
+    batchWindowMs: 15,
+    control: false,
+    membershipQueryRetryDelaysMs: [1, 1, 1],
+    log: { warn(line) { warnings.push(line); }, error() {}, log() {} },
+  });
+  t.after(() => runner.stop());
+  const before = Math.floor(Date.now() / 1000);
+  await runner.start();
+  assert.equal(fakeRelay.queries.filter((f) => f.kinds?.includes(39002) && f["#p"]?.includes(AGENT_PK)).length, 3, "asked again after each refusal");
+  assert.ok(!warnings.some((line) => line.includes("channel memberships unavailable")), warnings.join("\n"));
+  assert.ok(runner.channels.startupChannels.has(CHANNEL));
+  const sub = [...fakeRelay.subs.values()].find((f) => f["#h"]?.includes(CHANNEL) && f.kinds?.includes(9));
+  assert.ok(sub, "the startup channel is subscribed");
+  assert.ok(sub.since >= before - 6, `subscribed from about now, not history (since=${sub.since})`);
+});
+
+test("startup: when the membership query never succeeds, stored kind:39002 lists don't replay old history as new turns", async (t) => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "runner-startup-replay-"));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const fakeRelay = createFakeRelay({ memberships: [], failMembershipQueries: 99 });
+  const now = Math.floor(Date.now() / 1000);
+  const monthAgo = now - 30 * 86_400;
+  // The channel's member list was last written a month ago; an already-answered mention follows it.
+  fakeRelay.stored.push(signEvent(OWNER_SK, { kind: 39002, created_at: monthAgo, tags: [["d", CHANNEL], ["p", AGENT_PK]], content: "" }));
+  fakeRelay.stored.push(signEvent(OWNER_SK, { kind: 9, created_at: monthAgo + 60, tags: [["h", CHANNEL], ["p", AGENT_PK]], content: "answered weeks ago" }));
+  const hostEvents = [];
+  const warnings = [];
+  const runner = await createRunner({
+    env: startupRunnerEnv(dir),
+    WebSocketImpl: fakeRelay.WebSocketImpl,
+    driverFactory: async () => createMockDriver({ script: [{ text: "should not run" }] }),
+    notifyHost: async (name, args) => { hostEvents.push({ name, args }); },
+    replyFallback: async () => false,
+    batchWindowMs: 15,
+    control: false,
+    membershipQueryRetryDelaysMs: [1],
+    log: { warn(line) { warnings.push(line); }, error() {}, log() {} },
+  });
+  t.after(() => runner.stop());
+  await runner.start();
+  assert.ok(warnings.some((line) => line.includes("channel memberships unavailable")));
+  for (let i = 0; i < 50 && !runner.channels.memberships.has(CHANNEL); i++) await new Promise((r) => setTimeout(r, 10));
+  assert.ok(runner.channels.memberships.has(CHANNEL), "admitted from the stored member list");
+  const sub = [...fakeRelay.subs.values()].find((f) => f["#h"]?.includes(CHANNEL) && f.kinds?.includes(9));
+  assert.ok(sub.since >= now - 61, `not replayed from the member list's month-old created_at (since=${sub.since})`);
+  await new Promise((r) => setTimeout(r, 80));
+  assert.equal(hostEvents.filter((e) => e.name === "_acp_turn_done").length, 0, "no turn for the old mention");
 });

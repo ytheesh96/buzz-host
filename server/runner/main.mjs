@@ -45,6 +45,8 @@ export const EXIT_CONFIG = 78;
 /** Any other startup failure (relay outage, auth hiccup): systemd restarts it. */
 export const EXIT_TRANSIENT = 1;
 const CONTEXT_QUERY_TIMEOUT_MS = 5_000;
+/** Waits before re-asking for the agent's channels when startup's kind:39002 query fails. */
+export const STARTUP_MEMBERSHIP_RETRY_DELAYS_MS = Object.freeze([2_000, 5_000, 10_000]);
 
 /** Map a pool turn result to a wake result outcome (ok | cancelled | timeout | error). */
 export function wakeOutcome(result = {}) {
@@ -790,11 +792,21 @@ export async function createRunner(options = {}) {
     async start() {
       let channels = [];
       if (typeof relay.query === "function") {
-        try {
-          const records = await relay.query({ kinds: [39002], "#p": [identity.agentPubkey], limit: 500 });
-          channels = records.filter((event) => (event.tags ?? []).some((tag) => tag?.[0] === "p" && tag[1] === identity.agentPubkey))
-            .map((event) => event.tags?.find((tag) => tag?.[0] === "d")?.[1]).filter(Boolean);
-        } catch (error) { (options.log ?? console).warn?.(`channel memberships unavailable: ${error.message}`); }
+        // An unreachable relay fails here, as before (systemd restarts the runner). Once connected,
+        // a refused query is retried: right after a reboot the relay can rate-limit or drop for a few seconds.
+        await relay.connect?.();
+        const delays = options.membershipQueryRetryDelaysMs ?? STARTUP_MEMBERSHIP_RETRY_DELAYS_MS;
+        for (let attempt = 0; ; attempt++) {
+          try {
+            const records = await relay.query({ kinds: [39002], "#p": [identity.agentPubkey], limit: 500 });
+            channels = records.filter((event) => (event.tags ?? []).some((tag) => tag?.[0] === "p" && tag[1] === identity.agentPubkey))
+              .map((event) => event.tags?.find((tag) => tag?.[0] === "d")?.[1]).filter(Boolean);
+            break;
+          } catch (error) {
+            if (attempt >= delays.length) { (options.log ?? console).warn?.(`channel memberships unavailable: ${error.message}`); break; }
+            await new Promise((resolve) => setTimeout(resolve, delays[attempt]));
+          }
+        }
       }
       await channelDirectory.start({ channelIds: [...new Set(channels)], replayFloor: config.replayFloor });
       if (config.observerEnabled && identity.ownerPubkey && typeof activity.handleControl === "function") {

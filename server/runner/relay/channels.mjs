@@ -37,6 +37,7 @@ export class ChannelDirectory {
     this.membershipRetryDelaysMs = [...membershipRetryDelaysMs];
     this.staleMemberListRetryDelaysMs = [...staleMemberListRetryDelaysMs];
     this.retryTimers = new Set();
+    this.admitFloorSec = 0;
     this.stopped = false;
   }
 
@@ -131,12 +132,17 @@ export class ChannelDirectory {
     await this.onMessage(event, { ...subscription, type: subscription.type === "dm" ? "channel" : subscription.type, channelId, channelInfo });
   }
 
-  /** Subscribe to a channel the agent is a member of, replaying from 60s before `event` (patch 0002) so the first message is not missed. */
+  /**
+   * Subscribe to a channel the agent is a member of, replaying from 60s before `event` (patch 0002) so the first message is not missed.
+   * Never from before startup's floor: a stored kind:39002 from weeks ago (startup's own membership
+   * query failed, so the memberships subscription admits every channel) must not replay weeks of
+   * already-answered history as new turns.
+   */
   admit(channelId, event) {
     if (this.stopped) return;
     this.memberships.add(channelId);
     this.watchMetadata(channelId);
-    const since = Math.max(0, Number(event?.created_at ?? Math.floor(this.clock() / 1000)) - 60);
+    const since = Math.max(0, this.admitFloorSec, Number(event?.created_at ?? Math.floor(this.clock() / 1000)) - 60);
     this.subscribe(channelId, since);
     this.onMembership(channelId, event);
   }
@@ -279,6 +285,8 @@ export class ChannelDirectory {
     this.stopped = false;
     await this.relay.connect();
     for (const id of channelIds ?? []) this.startupChannels.add(id);
+    // Channels admitted from stored kind:39002 replay no further back than the startup channels do.
+    this.admitFloorSec = replayFloor || Math.max(0, Math.floor(this.clock() / 1000) - NOTICE_LOOKBACK_SECS);
     this.seedMemberships(channelIds, replayFloor || undefined);
     const dmSub = this.relay.subscribeDirectMessages?.(replayFloor || undefined);
     if (dmSub) this.controlSubIds.push(dmSub);

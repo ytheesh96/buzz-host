@@ -7,6 +7,10 @@
 // that text is posted for it where its reply would go. Turns nobody
 // addressed, and turns the relay can't be asked about, are left alone; a
 // rate-limited read is retried, then the text is posted anyway (#42).
+// "Since the turn started" reaches back to the newest addressed message when
+// that is older: a message the agent already answered (one replayed after a
+// restart) is not a missed reply, so the agent's note that it is skipping it
+// stays private.
 import { rateLimitRetryHintMs } from "../relay/client.mjs";
 
 const HEX64 = /^[0-9a-f]{64}$/i;
@@ -27,6 +31,16 @@ export function addressesAgent(event, agentPubkey) {
   const author = String(event?.pubkey ?? "").toLowerCase();
   if (!HEX64.test(agent) || !HEX64.test(author) || author === agent) return false;
   return (event.tags ?? []).some((tag) => Array.isArray(tag) && tag[0] === "p" && String(tag[1] ?? "").toLowerCase() === agent);
+}
+
+/** created_at of the newest event in `events` that addresses the agent; 0 when none has one. */
+function newestAskedAt(events, agentPubkey) {
+  let newest = 0;
+  for (const event of events ?? []) {
+    const at = Number(event?.created_at ?? 0);
+    if (addressesAgent(event, agentPubkey) && Number.isFinite(at) && at > newest) newest = Math.floor(at);
+  }
+  return newest;
 }
 
 /** The orchestrator's own visible prompt in a worker chat is not the agent's reply. */
@@ -70,7 +84,9 @@ export function createReplyFallback({ relay, agentPubkey, post, isWorkerChat = a
     // A quota-recovery continuation answers an earlier addressed message.
     const asked = Boolean(batch?.recoveryPrompt) || (batch?.events ?? []).some((event) => addressesAgent(event, agentPubkey));
     if (!asked && !(await isWorkerChat(scope).catch(() => false))) return false;
-    const sinceSec = Math.floor(Number(startedAtMs ?? Date.now()) / 1000);
+    const turnStartSec = Math.floor(Number(startedAtMs ?? Date.now()) / 1000);
+    const askedAtSec = newestAskedAt(batch?.events, agentPubkey);
+    const sinceSec = askedAtSec > 0 ? Math.min(turnStartSec, askedAtSec) : turnStartSec;
     try {
       const posted = await postedWithRetry({ channelId, agentPubkey, sinceSec });
       if (posted === true) return false;
