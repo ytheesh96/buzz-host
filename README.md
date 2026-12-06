@@ -193,7 +193,8 @@ The rules:
   needs the owner to name A's machine key on B first:
   `buzz-host tokens auto-pair allow-host <A's machine pubkey>` (`buzz-host
   tokens auto-pair status` on A prints it), then `buzz-host links pair <link> --access host` on A. An
-  attestation alone never grants host access.
+  attestation alone never grants host access. `deny-host` and `off` only stop
+  new pairings: revoke a token to cut an existing link off now.
 - **Only machine keys.** Agent keys carry attestations with no condition, so a
   leaked agent key can't pair; neither can a key another owner attested.
 - **Revoke still works per link.** `buzz-host tokens revoke <tok_…>` on B cuts
