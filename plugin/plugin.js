@@ -1127,9 +1127,9 @@ function useProfiles(React, client, enabled, machineId = "") {
 	return state;
 }
 /** Buzz's Hermes plugin's profile field: the default profile, then the others. */
-function ProfileField({ React, client, value, onChange, disabled }) {
+function ProfileField({ React, client, value, onChange, disabled, machineId = "" }) {
 	const { h, Select, Note } = ui(React);
-	const { profiles, error } = useProfiles(React, client, true);
+	const { profiles, error } = useProfiles(React, client, true, machineId);
 	const rows = (profiles ?? []).filter((row) => row.name !== "default");
 	const main = profiles?.find((row) => row.name === "default");
 	const label = (row, name) => row?.model ? `${name} (${row.model})` : name;
@@ -1215,9 +1215,9 @@ function profileOptions(profiles, value) {
 	});
 	return options;
 }
-function ModelField({ React, client, runtime, profile, value, onChange, disabled }) {
+function ModelField({ React, client, runtime, profile, value, onChange, disabled, machineId = "" }) {
 	const { h, Select, Text, Note } = ui(React);
-	const { models, error } = useModels(React, client, runtime, profile);
+	const { models, error } = useModels(React, client, runtime, profile, machineId);
 	const [typing, setTyping] = React.useState(false);
 	const [providerPick, setProviderPick] = React.useState("");
 	React.useEffect(() => {
@@ -2191,7 +2191,7 @@ function plainUi(React, uiKit) {
 	};
 }
 /** The same fields with this plugin's own controls (a Buzz without agentUi). */
-function OwnQuotaRecoveryRows({ React, uiKit, client, draft, onChange, disabled, serverInfo, harness = "acp" }) {
+function OwnQuotaRecoveryRows({ React, uiKit, client, draft, onChange, disabled, serverInfo, harness = "acp", machineId = "" }) {
 	const { h, Row, Select, Note } = uiKit;
 	const value = normalizeRecoveryDraft(draft.quotaRecovery, draft.runtime);
 	const isGuest = serverInfo?.role === "guest";
@@ -2227,6 +2227,7 @@ function OwnQuotaRecoveryRows({ React, uiKit, client, draft, onChange, disabled,
 	})), hermesBackup && h(Row, { label: "Backup Hermes profile" }, h(ProfileField, {
 		React,
 		client,
+		machineId,
 		value: value.backupProfile,
 		disabled,
 		onChange: (backupProfile) => set({
@@ -2236,6 +2237,7 @@ function OwnQuotaRecoveryRows({ React, uiKit, client, draft, onChange, disabled,
 	})), value.backupRuntime && h(Row, { label: "Backup model" }, h(ModelField, {
 		React,
 		client,
+		machineId,
 		runtime: value.backupRuntime,
 		profile: hermesBackup ? value.backupProfile : "",
 		value: value.backupModel,
@@ -2824,7 +2826,8 @@ function createType({ React, client, ctx, uiKit, invalidateCatalog, ActivityTab,
 	function NativeSettings({ ui, agent, settingsSection, settingsContent, settingsHost }) {
 		const pubkey = agent.pubkey;
 		const form = React.useId();
-		const { info: serverInfo } = useServerInfo(React, client);
+		const machineId = agentMachineId(agent);
+		const { info: serverInfo } = useServerInfo(React, client, machineId);
 		const { loaded, setLoaded, error: loadError, retry } = useHosted(pubkey);
 		const [draft, setDraft] = React.useState();
 		const [busy, setBusy] = React.useState("");
@@ -2973,7 +2976,8 @@ function createType({ React, client, ctx, uiKit, invalidateCatalog, ActivityTab,
 				part: "operations",
 				disabled: !!busy,
 				onChange: setDraft,
-				serverInfo
+				serverInfo,
+				machineId
 			})), h(AllowlistField, {
 				draft,
 				disabled: !!busy,
@@ -2985,6 +2989,7 @@ function createType({ React, client, ctx, uiKit, invalidateCatalog, ActivityTab,
 				draft,
 				disabled: !!busy,
 				serverInfo,
+				machineId,
 				harness: loaded.harness,
 				onChange: (quotaRecovery) => setDraft({
 					...draft,
@@ -3048,7 +3053,8 @@ function createType({ React, client, ctx, uiKit, invalidateCatalog, ActivityTab,
 			part: "identity",
 			disabled: !!busy,
 			onChange: setDraft,
-			serverInfo
+			serverInfo,
+			machineId
 		})), h(ui.AgentInstructions, {
 			value: draft.instructions,
 			disabled: !!busy,
@@ -3087,7 +3093,8 @@ function createType({ React, client, ctx, uiKit, invalidateCatalog, ActivityTab,
 	/** This plugin's own settings form, for a Buzz without agentUi. */
 	function OwnSettings({ agent, settingsSection, settingsContent }) {
 		if (settingsSection === "runtime") return settingsContent ?? null;
-		const { info: serverInfo } = useServerInfo(React, client);
+		const machineId = agentMachineId(agent);
+		const { info: serverInfo } = useServerInfo(React, client, machineId);
 		const isGuest = serverInfo?.role === "guest";
 		const [loaded, setLoaded] = React.useState();
 		const [draft, setDraft] = React.useState();
@@ -3218,6 +3225,7 @@ function createType({ React, client, ctx, uiKit, invalidateCatalog, ActivityTab,
 		}, h(ProfileField, {
 			React,
 			client,
+			machineId,
 			value: draft.profile,
 			disabled: !!busy,
 			onChange: (profile) => setDraft({
@@ -3227,6 +3235,7 @@ function createType({ React, client, ctx, uiKit, invalidateCatalog, ActivityTab,
 		})), h(Row, { label: "Model" }, h(ModelField, {
 			React,
 			client,
+			machineId,
 			runtime: draft.runtime,
 			profile: !isGuest && (draft.runner || "host") === "host" ? draft.profile : "",
 			value: draft.model,
@@ -3272,6 +3281,7 @@ function createType({ React, client, ctx, uiKit, invalidateCatalog, ActivityTab,
 			draft,
 			disabled: !!busy,
 			serverInfo,
+			machineId,
 			harness: loaded.harness,
 			onChange: (quotaRecovery) => setDraft({
 				...draft,
@@ -3351,6 +3361,9 @@ function createType({ React, client, ctx, uiKit, invalidateCatalog, ActivityTab,
 			whiteSpace: "pre-wrap",
 			wordBreak: "break-word"
 		} }, logs || "(no log lines)"), !settingsSection && settingsContent);
+	}
+	function agentMachineId(agent) {
+		return (machineById(agent?.config?.machineId) ?? machineForAgent(agent?.pubkey))?.id ?? "";
 	}
 	function machineLabel(agent) {
 		const machine = machineById(agent?.config?.machineId) ?? machineForAgent(agent?.pubkey);
