@@ -14,7 +14,7 @@ function normalizeStopReason(result) {
 const SHUTTING_DOWN = "The runner is shutting down";
 
 export class SessionPool {
-  constructor({ maxConcurrent = 4, idlePoolSleepMs = 0, agentDir = "", agentPubkey = "", ownerPubkey = "", driverFactory, promptBuilder, activity, usagePublisher, relay, freshDir = "", notifyHost = async () => {}, replyFallback = async () => false, settingsProvider = async () => ({}), sessionOptions = async () => ({}), workspace = async () => ({}), targetOf = null, onOpenFailed = null, onPicksApplied = null, classifyLimit = null, clock = Date.now, log = console } = {}) {
+  constructor({ maxConcurrent = 4, idlePoolSleepMs = 0, agentDir = "", agentPubkey = "", ownerPubkey = "", driverFactory, promptBuilder, activity, usagePublisher, relay, freshDir = "", notifyHost = async () => {}, replyFallback = async () => false, settingsProvider = async () => ({}), sessionOptions = async () => ({}), workspace = async () => ({}), targetOf = null, onOpenFailed = null, onPicksApplied = null, classifyLimit = null, onToolEvent = null, clock = Date.now, log = console } = {}) {
     this.maxConcurrent = Math.max(1, Math.min(16, Number(maxConcurrent) || 4));
     this.idlePoolSleepMs = Math.max(0, Number(idlePoolSleepMs) || 0);
     this.agentDir = agentDir;
@@ -40,6 +40,8 @@ export class SessionPool {
     // Quota recovery (set only while it is on): names the limit a finished turn hit, including a
     // runtime's short quota banner, so it is never posted as a normal reply.
     this.classifyLimit = classifyLimit;
+    // Each tool event of a turn (scheduler-denial telemetry); never blocks or breaks the turn.
+    this.onToolEvent = onToolEvent;
     this.clock = clock;
     this.log = log;
     this.scopes = new Map();
@@ -274,6 +276,11 @@ export class SessionPool {
           publishUpdate({ sessionUpdate: "tool_call_update", toolCallId: event.id, title: event.title, status: event.status, kind: event.kind });
         } else if (event?.type === "tool_result") {
           publishUpdate({ sessionUpdate: "tool_call_update", toolCallId: event.id ?? event.tool_use_id, status: event.is_error ? "failed" : "completed" });
+        }
+        if (this.onToolEvent && (event?.type === "tool_start" || event?.type === "tool_update")) {
+          try {
+            void Promise.resolve(this.onToolEvent(event, { scope, target: state.target, events: batch?.events ?? [], wake: options.wake === true })).catch((error) => this.log.warn?.(`tool event: ${error.message}`));
+          } catch (error) { this.log.warn?.(`tool event: ${error.message}`); }
         }
         state.driver?.onEvent?.(session, event);
       };

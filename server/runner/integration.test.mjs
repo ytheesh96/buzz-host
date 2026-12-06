@@ -851,3 +851,57 @@ test("owner-agents end-to-end: guard bookkeeping keeps arrival order even when a
   assert.equal(hostEvents.filter((e) => e.name === "_acp_turn_done").length, 0, "B's hop-2 mention ran no turn");
   assert.ok(logs.some((l) => /dropped .*agent-hop-cap \(hop 2\)/.test(String(l))), logs.join("\n"));
 });
+
+test("end-to-end: a blocked runtime-scheduler call in an owner's turn is logged, counted, and noticed once in that chat (#2)", async (t) => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "runner-sched-"));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const fakeRelay = createFakeRelay({ memberships: [CHANNEL] });
+  const attempt = (id) => (opts) => opts.onEvent?.({ type: "tool_start", id, name: "CronCreate", title: "CronCreate", kind: "other", input: { cron: "*/5 * * * *", prompt: "check CI" } });
+  const driver = createMockDriver({ script: [{ text: "Used Attention instead.", onStart: attempt("c1") }, { text: "Again.", onStart: attempt("c2") }] });
+  const hostEvents = [];
+  const warnings = [];
+  const replies = [];
+  const runner = await createRunner({
+    env: {
+      HOME: dir,
+      BUZZ_HOST_HARNESS: "native",
+      BUZZ_HOST_AGENT: AGENT_PK,
+      BUZZ_ACP_AGENT_OWNER: OWNER_PK,
+      BUZZ_PRIVATE_KEY: AGENT_SK,
+      BUZZ_AUTH_TAG: JSON.stringify(["auth", OWNER_PK, "", "0".repeat(128)]),
+      BUZZ_RELAY_URL: "wss://relay.local",
+      BUZZ_HOST_AGENT_DIR: dir,
+      BUZZ_HOST_RUNTIME: "claude",
+      BUZZ_ACP_BATCH_WINDOW_MS: "15",
+      BUZZ_ACP_NO_PRESENCE: "true",
+    },
+    WebSocketImpl: fakeRelay.WebSocketImpl,
+    driverFactory: async () => driver,
+    notifyHost: async (name, args) => { hostEvents.push({ name, args }); },
+    replyFallback: async () => true,
+    sendReply: async (text, where) => { replies.push({ text, ...where }); },
+    batchWindowMs: 15,
+    log: { warn: (line) => warnings.push(String(line)), error() {}, log() {} },
+  });
+  t.after(() => runner.stop());
+  await runner.start();
+  const turnsDone = async (n) => {
+    for (let i = 0; i < 100 && hostEvents.filter((e) => e.name === "_acp_turn_done").length < n; i++) await new Promise((r) => setTimeout(r, 20));
+  };
+  fakeRelay.deliver(signEvent(OWNER_SK, { kind: 9, tags: [["h", CHANNEL], ["p", AGENT_PK]], content: "remind me in 5 minutes" }));
+  await turnsDone(1);
+  fakeRelay.deliver(signEvent(OWNER_SK, { kind: 9, tags: [["h", CHANNEL], ["p", AGENT_PK]], content: "and again" }));
+  await turnsDone(2);
+  for (let i = 0; i < 50 && !replies.length; i++) await new Promise((r) => setTimeout(r, 20));
+  const logged = warnings.filter((line) => line.startsWith("scheduler-denied "));
+  assert.equal(logged.length, 1, "second attempt within a minute is suppressed in the log");
+  const line = JSON.parse(logged[0].slice("scheduler-denied ".length));
+  assert.equal(line.tool, "CronCreate");
+  assert.equal(line.runtime, "claude");
+  assert.equal(line.agent, AGENT_PK);
+  const notices = replies.filter((r) => r.text.includes("Blocked a runtime scheduler call"));
+  assert.equal(notices.length, 1, "one notice per tool per day");
+  assert.equal(notices[0].channelId, CHANNEL);
+  const saved = JSON.parse(await fs.readFile(path.join(dir, "scheduler-denials.json"), "utf8"));
+  assert.equal(saved.tools.CronCreate.count, 2);
+});

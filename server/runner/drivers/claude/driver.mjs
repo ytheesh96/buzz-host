@@ -9,7 +9,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { ClaudeSession, DEFAULT_HARD_TIMEOUT_MS, DEFAULT_IDLE_TIMEOUT_MS } from "./session.mjs";
-import { cliFeatures, launchArgs, launchEnv } from "./spawn.mjs";
+import { cliFeatures, disallowedToolsFor, launchArgs, launchEnv } from "./spawn.mjs";
 import { catalogModels, normalizeEffort, normalizeModel } from "./protocol.mjs";
 import { claudeTokenEnv } from "../../claude-token.mjs";
 
@@ -87,6 +87,7 @@ export function createClaudeDriver({
       sessionId: resume ? "" : sessionId,
       directories: options.additionalDirectories ?? options.directories ?? [],
       mcp: options.mcp ?? options.mcpServers ?? null,
+      disallowedTools: disallowedToolsFor(env),
       features: await featuresOf(),
     })];
     const child = new ClaudeSession({

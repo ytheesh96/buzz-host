@@ -319,6 +319,41 @@ buzz-host adds the switch and "Recent wakes on your server".
 - **Not yet (phase 3):** classifiers (saved, reported unavailable, events pass unchecked),
   source watches (saved, never run).
 
+### Runtime schedulers (off by default)
+
+Each runtime has its own scheduler: Claude's `CronCreate`/`ScheduleWakeup` (and `RemoteTrigger` for cloud agents), Antigravity's
+`schedule`, Hermes's `cronjob`. Buzz-hosted agents are denied them, so delayed and recurring work
+goes through Attention, where the owner can see, pause and cancel it. A runtime schedule is
+invisible in Buzz, and it dies with the runtime process (an agent restart, a lazy-pool sleep).
+
+- **Guards.** Native Claude launches with `--disallowed-tools CronCreate,CronDelete,CronList,ScheduleWakeup,RemoteTrigger`
+  (RemoteTrigger manages claude.ai cloud scheduled agents)
+  and `CLAUDE_CODE_DISABLE_CRON=1` (the legacy `acp-proxy` does the same through `_meta`).
+  Antigravity's `agy-plugin/buzz-host-guards` PreToolUse hook denies `schedule`. Hermes's
+  `buzz-host-session-env` plugin blocks the `cronjob` tools for buzz-host sessions. The turn notes
+  and wake prompts tell the agent to use Attention instead.
+- **Per-agent opt-in.** Settings → **Allow runtime schedulers** (`allowRuntimeSchedulers` in
+  `meta.json`, default `false`) lifts every guard for that agent only. Saving restarts the agent.
+  The prompt line becomes "prefer Attention" instead of "never use". Only the owner can turn it
+  on: guests can't, and sandboxed agents always block (their guards live in the container).
+  buzz-host passes the setting to the agent as `BUZZ_HOST_ALLOW_RUNTIME_SCHEDULERS=1` in
+  `runtime.env`. The Hermes plugin runs in the shared gateway, so it reads `meta.json` instead.
+- **Denial log.** The runner records every blocked attempt it sees in a turn's tool calls:
+  - **Journal line.** It writes `scheduler-denied {"event":"runtime_scheduler_denied","agent",…,"runtime","tool","ts","args"}`
+    to the agent's journal (`journalctl --user -u buzz-agent@<pubkey>`). `args` holds timing
+    fields and at most 40 characters of the prompt, with token-like strings redacted. Each tool
+    gets at most one line a minute; the next line carries `suppressed`, the number of attempts it
+    left out.
+  - **Daily counts.** It saves today's count per tool in `scheduler-denials.json`. The agent's
+    Settings show them ("Blocked today: CronCreate ×3").
+  - **Owner notice.** The first blocked attempt per tool per day posts a short notice in the
+    conversation, but only when the owner started that turn. Later attempts are counted, not
+    re-notified.
+
+  A Claude agent never sees its denied tools, so its attempts are rare. Agents whose owner
+  allowed runtime schedulers get no denial log, and neither do agents on the legacy `acp`
+  harness (rollback only): their guards still block, but nothing records the attempts.
+
 ## Memory
 
 Buzz's agent memory for remote agents (2026-11-17), so the owner sees it in the agent's

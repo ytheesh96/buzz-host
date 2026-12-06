@@ -92,6 +92,8 @@ import { assertHarnessRunnable as checkHarnessRunnable, defaultHarness, isLegacy
 import { legacyHarnessMissing, migrateAgents, migrationDisabled, pinLegacyAgents, withHarnessChoice } from "./harness-migration.mjs";
 import { probeClaudeCatalog } from "./runner/drivers/claude/probe.mjs";
 import { createRecoveryRpc, hostRecoveryDir, normalizeQuotaRecovery, quotaRecoveryEnv, storedQuotaRecovery } from "./quota-recovery.mjs";
+import { allowRuntimeSchedulersEnv, normalizeAllowRuntimeSchedulers, storedAllowRuntimeSchedulers } from "./runtime-schedulers.mjs";
+import { readDenialSummary } from "./runner/scheduler-denials.mjs";
 import { nativeRuntimeStatus, resolveTarget, targetEnv } from "./runner/drivers/acp/targets.mjs";
 import {
   clientIpFromForwardedFor,
@@ -134,6 +136,12 @@ const MAX_CONCURRENCY = 16;
 // Route one control request across all live acp-proxy workers for `pubkey`.
 function proxyControl(pubkey, request, timeoutMs = 10_000, notRunning = { cancelled: false }) {
   return routeControl(RUN_DIR, pubkey, request, timeoutMs, notRunning);
+}
+
+/** Where an agent's runner keeps scheduler-denials.json: a sandboxed runner's agent dir is
+ *  /run/buzz-sandbox/agent in its container, i.e. <run dir>/sandbox/<pk16>/agent here. */
+function denialsDir(pubkey, m) {
+  return isSandboxed(m) ? path.join(RUN_DIR, "sandbox", pubkey.slice(0, 16), "agent") : dir(pubkey);
 }
 
 /** The recovery.* RPCs for one agent (live runner over its control socket, else its state file). */
@@ -425,7 +433,15 @@ function settingsFrom(input, previous = {}) {
   const concurrency = checkConcurrency(input?.concurrency, previous.concurrency ?? DEFAULT_CONCURRENCY);
   // Quota recovery: auto-resume on unless explicitly false; backup off unless set; never the primary as backup.
   const quotaRecovery = normalizeQuotaRecovery(input?.quotaRecovery, previous.quotaRecovery, { runtime, runner, harness });
-  return { runtime, model, profile, concurrency, runner, harness, respondTo, respondToAllowlist, quotaRecovery };
+  // Runtime schedulers: denied unless the owner allows them for this host agent (#1). A sandboxed
+  // agent's guards are written into its container and always deny.
+  // A move to a sandbox drops a stored opt-in; asking for it there is refused.
+  let allowRuntimeSchedulers = normalizeAllowRuntimeSchedulers(input?.allowRuntimeSchedulers, previous.allowRuntimeSchedulers);
+  if (allowRuntimeSchedulers && runner !== "host") {
+    if (input?.allowRuntimeSchedulers === true) throw new Error("Runtime schedulers can only be allowed for agents that run on the host");
+    allowRuntimeSchedulers = false;
+  }
+  return { runtime, model, profile, concurrency, runner, harness, respondTo, respondToAllowlist, quotaRecovery, allowRuntimeSchedulers };
 }
 function checkInstructions(text) {
   if (typeof text !== "string") throw new Error("Instructions must be text");
@@ -479,6 +495,8 @@ async function writeRuntimeEnv(pubkey, m) {
     BUZZ_HOST_HERMES_PROFILE: profile || undefined,
     // Quota recovery (read by the native runner only): auto-resume always explicit (1/0), backup lines only when set.
     ...quotaRecoveryEnv(sandboxed ? { ...storedQuotaRecovery(m.quotaRecovery), backupProfile: "" } : m.quotaRecovery),
+    // Read by every scheduler guard (runner, acp-proxy, the Antigravity hook); absent = deny.
+    ...(sandboxed ? {} : allowRuntimeSchedulersEnv(m.allowRuntimeSchedulers)),
     BUZZ_ACP_SYSTEM_PROMPT_FILE: m.hasInstructions
       ? path.join(dir(pubkey), "instructions.md")
       : undefined,
@@ -1228,22 +1246,28 @@ const methods = {
       respondTo: normalizeRespondTo(m.respondTo, "owner-only"),
       respondToAllowlist: Array.isArray(m.respondToAllowlist) ? m.respondToAllowlist : [],
       quotaRecovery: storedQuotaRecovery(m.quotaRecovery),
+      allowRuntimeSchedulers: storedAllowRuntimeSchedulers(m.allowRuntimeSchedulers),
+      // Today's blocked runtime-scheduler attempts, by tool (#2).
+      schedulerDenials: await readDenialSummary(denialsDir(pubkey, m)).catch(() => ({ tools: {} })),
       status: await active(pubkey),
     };
   },
 
   async "settings.set"(
     config,
-    { pubkey, runtime, model, profile, concurrency, runner, harness, respondTo, respondToAllowlist, quotaRecovery },
+    { pubkey, runtime, model, profile, concurrency, runner, harness, respondTo, respondToAllowlist, quotaRecovery, allowRuntimeSchedulers },
     session,
   ) {
     const m = await ownedMeta(pubkey, session);
     if (session?.role === "guest" && harness !== undefined && normalizeHarness(harness, harnessOf(m)) !== harnessOf(m)) {
       throw new Error("Guest accounts cannot change the agent harness");
     }
+    if (session?.role === "guest" && allowRuntimeSchedulers === true) {
+      throw new Error("Guest accounts cannot allow runtime schedulers");
+    }
     const updated = enforceGuestSettings(
       session,
-      settingsFrom({ runtime, model, profile, concurrency, runner, harness, respondTo, respondToAllowlist, quotaRecovery }, m),
+      settingsFrom({ runtime, model, profile, concurrency, runner, harness, respondTo, respondToAllowlist, quotaRecovery, allowRuntimeSchedulers }, m),
     );
     const next = { ...m, ...updated };
     assertHarnessRunnable(next, m);
@@ -2052,6 +2076,11 @@ const hermesHostExtra = {
 const attention = createAttention({
   dataDir: DATA,
   runDir: RUN_DIR,
+  // Owner opt-in (#1): notes and wake prompts drop the "never use your runtime scheduler" line.
+  allowsRuntimeSchedulers: async (pubkey) => {
+    const m = await meta(pubkey).catch(() => ({}));
+    return storedAllowRuntimeSchedulers(m.allowRuntimeSchedulers) && !isSandboxed(m);
+  },
   extra: [memory, turnAndOrchExtra, hermesHostExtra],
 });
 const runnerManager = createRunnerManager({

@@ -26,7 +26,7 @@ Date.now = () => realNow() + offset;
 const advance = (secs) => (offset += secs * 1000);
 const quiet = { log() {}, warn() {} };
 
-async function setup() {
+async function setup({ allowsRuntimeSchedulers } = {}) {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "bh-attention-"));
   tmpDirs.push(root);
   const dataDir = path.join(root, "agents");
@@ -34,7 +34,7 @@ async function setup() {
   const runDir = path.join(xdg, "buzz-host");
   await fs.mkdir(path.join(dataDir, AGENT), { recursive: true });
   await fs.writeFile(path.join(dataDir, AGENT, "meta.json"), JSON.stringify({ pubkey: AGENT }));
-  const attention = createAttention({ dataDir, runDir, log: quiet });
+  const attention = createAttention({ dataDir, runDir, log: quiet, ...(allowsRuntimeSchedulers ? { allowsRuntimeSchedulers } : {}) });
   await attention.start();
   const agentDir = path.join(dataDir, AGENT);
   const tool = async (name, args) => JSON.parse(await attention.callTool(AGENT, name, args));
@@ -282,6 +282,29 @@ test("Buzz's own Attention tab: the record in Buzz's shape, Buzz's edits and per
   await assert.rejects(s.attention.ownerChange(AGENT, { attention: { "interest/news": null } }), /Remove or move the watches/);
   view = await s.attention.ownerChange(AGENT, { attention: { "watch/tick": null, "interest/news": null } });
   assert.deepEqual(view.record.attention, {});
+});
+
+test("an agent whose owner allowed runtime schedulers gets a prefer-Attention line, not the never-use guardrail (#1)", async (t) => {
+  let allowed = true;
+  const s = await setup({ allowsRuntimeSchedulers: async (pubkey) => pubkey === AGENT && allowed });
+  t.after(() => s.attention.stop());
+  await s.attention.setEnabled(AGENT, true);
+  const note = await fs.readFile(path.join(s.agentDir, "attention-note.txt"), "utf8");
+  assert.doesNotMatch(note, /built-in timer, cron, or background scheduler/);
+  assert.match(note, /Your owner has allowed your runtime's own scheduler/);
+  assert.match(note, /prefer Buzz Attention/);
+  await s.tool("interest_set", { id: "ci", instructions: "Watch CI.", expected_state: ABSENT });
+  await s.tool("watch_add", { interest: "ci", id: "poll", type: "timer", prompt: "Check CI.", interval_secs: 60, expected_state: ABSENT });
+  advance(61);
+  await s.attention.tick();
+  const wake = await s.takeWake();
+  assert.doesNotMatch(wake.prompt, /built-in timer, cron, or background scheduler/);
+  assert.match(wake.prompt, /prefer Buzz Attention/);
+  // Opting back out restores the guardrail at the next note sync (a settings save calls syncNotes).
+  allowed = false;
+  await s.attention.syncNotes([AGENT]);
+  const restored = await fs.readFile(path.join(s.agentDir, "attention-note.txt"), "utf8");
+  assert.match(restored, /built-in timer, cron, or background scheduler/);
 });
 
 test("attention-note.txt and wake prompts carry the no-runtime-scheduler guardrail both on and off", async (t) => {

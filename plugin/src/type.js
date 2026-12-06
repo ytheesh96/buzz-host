@@ -39,6 +39,12 @@ import {
   recoveryChanged,
   useRecoveryStatus,
 } from "./recovery.js";
+import { OwnRuntimeSchedulerRows, RuntimeSchedulerRows, schedulersOffered } from "./schedulers.js";
+
+/** What Settings sends for allowRuntimeSchedulers: nothing for guests; off whenever the agent can't use it. */
+const schedulersPatch = (draft, serverInfo) =>
+  serverInfo?.role === "guest" ? {} : { allowRuntimeSchedulers: schedulersOffered(draft, serverInfo) && draft.allowRuntimeSchedulers === true };
+const schedulersChanged = (draft, loaded) => (draft.allowRuntimeSchedulers === true) !== (loaded.allowRuntimeSchedulers === true);
 
 export function createType({
   React,
@@ -501,6 +507,8 @@ export function createType({
             allowlistText: formatAllowlistText(s.respondToAllowlist),
             harness: harnessFor(s),
             quotaRecovery: normalizeRecoveryDraft(s.quotaRecovery, s.runtime),
+            allowRuntimeSchedulers: s.allowRuntimeSchedulers === true,
+            schedulerDenials: s.schedulerDenials ?? null,
             instructions: i.instructions,
             status: s.status,
           }),
@@ -586,7 +594,8 @@ export function createType({
         (draft.runner || "host") !== (loaded.runner || "host") ||
         (draft.respondTo || "owner-only") !== (loaded.respondTo || "owner-only") ||
         draftAllowlist.join(",") !== loadedAllowlist.join(",") ||
-        recoveryChanged(draft.quotaRecovery, loaded.quotaRecovery);
+        recoveryChanged(draft.quotaRecovery, loaded.quotaRecovery) ||
+        schedulersChanged(draft, loaded);
       const qr = normalizeRecoveryDraft(draft.quotaRecovery, loaded.runtime);
       const savedRecovery = { ...qr, backupModel: qr.backupModel.trim(), backupProfile: (draft.runner || "host") === "host" ? qr.backupProfile : "" };
       const save = () =>
@@ -598,6 +607,7 @@ export function createType({
             respondTo: draft.respondTo || "owner-only",
             respondToAllowlist: draftAllowlist,
             quotaRecovery: savedRecovery,
+            ...schedulersPatch(draft, serverInfo),
           });
           invalidateCatalog(pubkey);
           // Sandboxing drops a host Hermes profile on the server too.
@@ -609,6 +619,7 @@ export function createType({
               respondToAllowlist: draftAllowlist,
               allowlistText: formatAllowlistText(draftAllowlist),
               quotaRecovery: savedRecovery,
+              allowRuntimeSchedulers: schedulersPatch(draft, serverInfo).allowRuntimeSchedulers ?? loaded.allowRuntimeSchedulers,
               ...((draft.runner || "host") !== "host" ? { profile: "" } : {}),
             },
             status,
@@ -703,6 +714,20 @@ export function createType({
               serverInfo,
               harness: loaded.harness,
               onChange: (quotaRecovery) => setDraft({ ...draft, quotaRecovery }),
+            }),
+          ),
+          heading("Runtime schedulers"),
+          h(
+            ui.SettingsGroup,
+            null,
+            h(RuntimeSchedulerRows, {
+              React,
+              ui,
+              draft,
+              disabled: !!busy,
+              serverInfo,
+              denials: loaded.schedulerDenials,
+              onChange: (allowRuntimeSchedulers) => setDraft({ ...draft, allowRuntimeSchedulers }),
             }),
           ),
           h(ui.AgentSaveButton, { form, saving: busy === "save", dirty, disabled: !dirty || !!busy }),
@@ -815,6 +840,8 @@ export function createType({
             allowlistText: formatAllowlistText(s.respondToAllowlist),
             harness: harnessFor(s),
             quotaRecovery: normalizeRecoveryDraft(s.quotaRecovery, s.runtime),
+            allowRuntimeSchedulers: s.allowRuntimeSchedulers === true,
+            schedulerDenials: s.schedulerDenials ?? null,
             instructions: i.instructions,
             status: s.status,
           };
@@ -855,7 +882,8 @@ export function createType({
       (draft.runner || "host") !== (loaded.runner || "host") ||
       (draft.respondTo || "owner-only") !== (loaded.respondTo || "owner-only") ||
       draftAllowlist.join(",") !== loadedAllowlist.join(",") ||
-      recoveryChanged(draft.quotaRecovery, loaded.quotaRecovery);
+      recoveryChanged(draft.quotaRecovery, loaded.quotaRecovery) ||
+      schedulersChanged(draft, loaded);
     const instructionsChanged = draft.instructions !== loaded.instructions;
     const dirty = runtimeChanged || instructionsChanged;
     const savedRecovery = (() => {
@@ -885,6 +913,7 @@ export function createType({
               respondTo: draft.respondTo || "owner-only",
               respondToAllowlist: draftAllowlist,
               quotaRecovery: savedRecovery,
+              ...schedulersPatch(draft, serverInfo),
             })
           ).status;
           invalidateCatalog(pubkey);
@@ -895,6 +924,7 @@ export function createType({
           respondToAllowlist: draftAllowlist,
           allowlistText: formatAllowlistText(draftAllowlist),
           quotaRecovery: savedRecovery,
+          allowRuntimeSchedulers: schedulersPatch(draft, serverInfo).allowRuntimeSchedulers ?? loaded.allowRuntimeSchedulers,
           status,
         };
         setLoaded(value);
@@ -988,6 +1018,14 @@ export function createType({
         onChange: (quotaRecovery) => setDraft({ ...draft, quotaRecovery }),
       }),
       h(OwnRecoveryCard, { pubkey }),
+      h(OwnRuntimeSchedulerRows, {
+        uiKit,
+        draft,
+        disabled: !!busy,
+        serverInfo,
+        denials: loaded.schedulerDenials,
+        onChange: (allowRuntimeSchedulers) => setDraft({ ...draft, allowRuntimeSchedulers }),
+      }),
       h(
         Row,
         {
