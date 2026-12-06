@@ -5,6 +5,7 @@
 import { constants } from "node:fs";
 import path from "node:path";
 import { parseListenerConfig } from "../server/auth.mjs";
+import { readClaudeToken } from "../server/runner/claude-token.mjs";
 import { resolvePublicUrl } from "../server/tokens-cli.mjs";
 import { listenerPorts, parseArgs, printJson } from "./host.mjs";
 
@@ -59,7 +60,9 @@ function runtimeSpecs(host) {
       installHint: "install Claude Code (the `claude` CLI) for this user",
       signedIn: mac ? null : [path.join(h, ".claude/.credentials.json")],
       envKeys: ["ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN"],
-      loginHint: "run `claude` once and sign in",
+      // `buzz-host claude-token set` (a long-lived `claude setup-token` token): checkable on macOS too.
+      storedToken: true,
+      loginHint: "run `claude` once and sign in, or store a long-lived `claude setup-token` token with `buzz-host claude-token set`",
     },
     {
       id: "codex",
@@ -205,7 +208,8 @@ export async function runChecks(host) {
       continue;
     }
     anyRuntime = true;
-    const viaEnv = spec.envKeys.find((k) => env[k]);
+    let viaEnv = spec.envKeys.find((k) => env[k]);
+    if (!viaEnv && spec.storedToken && (await readClaudeToken({ env: { ...env, HOME: host.home }, fs }))) viaEnv = "buzz-host claude-token";
     let signedIn = viaEnv ? true : null;
     if (signedIn === null && spec.signedIn) {
       signedIn = false;
