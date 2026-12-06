@@ -30,6 +30,23 @@ function isSoloChannel(channelInfo = {}) {
   return Boolean(channelInfo.solo === true || labels.includes?.("buzz.solo") || labels.some?.((tag) => Array.isArray(tag) && tag[0] === "t" && tag[1] === "buzz.solo"));
 }
 
+/** The Solo chat's creator: the `P` tag on its kind:39000 metadata, lowercased, or "". */
+export function soloCreator(channelInfo = {}) {
+  const tag = (channelInfo.tags ?? []).find((item) => Array.isArray(item) && item[0] === "P" && HEX64.test(String(item[1] ?? "")));
+  return tag ? String(tag[1]).toLowerCase() : "";
+}
+
+/**
+ * True when this agent created the Solo chat to host another agent: the orchestrator's
+ * delegated worker chat (orchestrator.mjs createSoloChat). The chat's own agent is the worker,
+ * so the creator answers there only when mentioned. A chat it delegated to itself is marked
+ * as its own worker chat (chat-settings noOrchestrate) and stays its own.
+ */
+export function hostsSoloChat(channelInfo = {}, context = {}) {
+  const agent = String(context.agentPubkey ?? "").toLowerCase();
+  return Boolean(agent) && isSoloChannel(channelInfo) && soloCreator(channelInfo) === agent && context.ownWorkerChat !== true;
+}
+
 /** The orchestrator's visible brief/follow-up in a worker chat; the wake file is what delivers it. */
 export function isOrchPrompt(event) {
   return (event?.tags ?? []).some((tag) => Array.isArray(tag) && tag[0] === "t" && tag[1] === "buzz.orch.prompt");
@@ -106,7 +123,9 @@ export function classify(event, context = {}) {
     return { type: "answer", ...base };
   }
   const directMention = Boolean(agent) && (hasPubkeyMention(event, agent) || hasTextMention(event, agent, context.agentNpub));
-  const mentioned = context.noMentionFilter === true || isDm || isSolo || directMention;
+  // In a Solo chat this agent created for another agent, only a mention addresses it.
+  const soloAddressed = isSolo && !hostsSoloChat(channelInfo, context);
+  const mentioned = context.noMentionFilter === true || isDm || soloAddressed || directMention;
   const repliesToAgent = Boolean(context.replyToPubkey && String(context.replyToPubkey).toLowerCase() === agent && threadRoot(event));
   if (!mentioned && !repliesToAgent) return { type: "ignore", reason: "not-addressed" };
   if (context.wakeInFlight) return { type: "wait", reason: "wake-in-flight", channelId, mentioned, directMention };
