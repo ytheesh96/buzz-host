@@ -2,7 +2,7 @@
 // A scripted stand-in for the `claude` CLI's stream-json mode (tests only).
 // Message shapes copy what `claude` 2.1.332 really emits (see protocol.mjs).
 // Behaviour is picked by markers in the user message text:
-//   [tool] [slow] [thinking] [limit] [weekly] [rate] [error] [auth] [crash]
+//   [tool] [slow] [thinking] [limit] [weekly] [rate] [error] [auth] [auth-expired] [crash]
 //   [crash-early] [host-request] [big] [junk] [hang] [max] [limit-chat]
 //   [silent] (with [tool]: no text after the tool) ; "/compact" compacts.
 // Env: FAKE_CLAUDE_LOG (JSON-lines log of argv + stdin), FAKE_CLAUDE_SESSIONS
@@ -137,6 +137,13 @@ async function runTurn(item) {
   }
   if (text.includes("[weekly]")) { result({ is_error: true, result: "Claude AI usage limit reached|1796094000" }); return; }
   if (text.includes("[rate]")) { result({ is_error: true, result: "API Error: 429 Too Many Requests", api_error_status: 429 }); return; }
+  if (text.includes("[auth-expired]")) {
+    // Claude Code 2.1.x on an expired OAuth login: a `<synthetic>` notice, then an error result with no HTTP status.
+    const said = "Failed to authenticate: this login reached its time limit and cannot be renewed. Run `claude auth login` to sign in again, or use `claude setup-token` and set CLAUDE_CODE_OAUTH_TOKEN for unattended jobs";
+    out({ type: "assistant", message: { model: "<synthetic>", id: randomUUID(), role: "assistant", content: [{ type: "text", text: said }], usage: { input_tokens: 0, output_tokens: 0 } }, error: "authentication_failed", parent_tool_use_id: null, ...base() });
+    result({ is_error: true, result: said, stop_reason: "stop_sequence", terminal_reason: "api_error" });
+    return;
+  }
   if (text.includes("[auth]")) { result({ is_error: true, result: "Invalid API key · Please run /login" }); return; }
   if (text.includes("[error]")) { result({ is_error: true, subtype: "error_during_execution", result: "API Error: 500 internal" }); return; }
   if (text.includes("[tool]") || text.includes("[slow]") || text.includes("[big]")) {

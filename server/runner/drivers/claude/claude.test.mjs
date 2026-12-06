@@ -368,6 +368,14 @@ test("usage limits: rejected rate_limit_event + limit text → structured limit 
   assert.equal(auth.usageLimited, undefined);
   assert.equal(auth.authFailed, true);
   assert.equal(auth.errorCode, -32002);
+  const expired = await h.driver.prompt(handle, ["[auth-expired] go"]);
+  assert.equal(expired.stopReason, "error");
+  assert.equal(expired.authFailed, true);
+  assert.equal(expired.errorCode, -32002);
+  // What to do comes first; Claude's notice is never the reply text.
+  assert.match(expired.error, /^Claude isn't signed in on \S+: run `claude auth login` there/);
+  assert.match(expired.error, /Claude said: Failed to authenticate: this login reached its time limit/);
+  assert.equal(expired.text, "");
   const plain = await h.driver.prompt(handle, ["[error] go"]);
   assert.equal(plain.stopReason, "error");
   assert.equal(plain.error, "API Error: 500 internal");
@@ -435,6 +443,8 @@ test("usage limits: detectLimit unit cases", () => {
   assert.equal(detectLimit({ text: "something else", rateLimitInfo: { status: "allowed_warning", resetsAt: 1 } }), null, "a warning is not a stop");
   assert.equal(isAuthFailure("Invalid API key · Please run /login"), true);
   assert.equal(isAuthFailure("all fine"), false);
+  assert.equal(isAuthFailure("Failed to authenticate: this login reached its time limit and cannot be renewed."), true);
+  assert.equal(isAuthFailure("Failed to authenticate. API Error: 401 OAuth access token is invalid."), true);
 });
 
 test("turn: pre-tool narration never becomes the reply text after a tool call (no fallback post)", async (t) => {
