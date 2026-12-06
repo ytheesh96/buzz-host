@@ -178,9 +178,9 @@ export function useProfiles(React, client, enabled, machineId = "") {
 }
 
 /** Buzz's Hermes plugin's profile field: the default profile, then the others. */
-export function ProfileField({ React, client, value, onChange, disabled }) {
+export function ProfileField({ React, client, value, onChange, disabled, machineId = "" }) {
   const { h, Select, Note } = ui(React);
-  const { profiles, error } = useProfiles(React, client, true);
+  const { profiles, error } = useProfiles(React, client, true, machineId);
   const rows = (profiles ?? []).filter((row) => row.name !== "default");
   const main = profiles?.find((row) => row.name === "default");
   const label = (row, name) => (row?.model ? `${name} (${row.model})` : name);
@@ -244,9 +244,9 @@ export function profileOptions(profiles, value) {
   return options;
 }
 
-export function ModelField({ React, client, runtime, profile, value, onChange, disabled }) {
+export function ModelField({ React, client, runtime, profile, value, onChange, disabled, machineId = "" }) {
   const { h, Select, Text, Note } = ui(React);
-  const { models, error } = useModels(React, client, runtime, profile);
+  const { models, error } = useModels(React, client, runtime, profile, machineId);
   const [typing, setTyping] = React.useState(false);
   const [providerPick, setProviderPick] = React.useState("");
   React.useEffect(() => {
