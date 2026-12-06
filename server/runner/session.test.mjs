@@ -685,3 +685,29 @@ test("workspace provider: /workspace setting wins over the Canvas; laptop paths 
   const none = createWorkspaceProvider({ settingsProvider: async () => ({}), readCanvas: async () => { throw new Error("relay down"); }, home, clock: () => 0, log: { warn() {} } });
   assert.deepEqual((await none({ scope, key: CHANNEL })).folders, []);
 });
+
+test("reply fallback: a replayed message the agent already answered doesn't post the agent's private note", async () => {
+  const posts = [];
+  const queries = [];
+  let relayEvents = [];
+  const relay = { async query(filter) { queries.push(filter); return relayEvents; } };
+  const fallback = createReplyFallback({ relay, agentPubkey: AGENT, post: async (...args) => { posts.push(args); }, log: { warn() {}, log() {} } });
+  const scope = { kind: "channel", channelId: CHANNEL, key: CHANNEL, replyTo: "" };
+  const startedAtMs = 1_796_000_000_000;
+  const weekAgo = 1_796_000_000 - 7 * 86_400;
+  const replayed = { events: [{ pubkey: OWNER, created_at: weekAgo, tags: [["p", AGENT]] }, { pubkey: STRANGER, created_at: weekAgo + 500, tags: [] }] };
+  const result = { text: "These are replays I already answered, so I'm not posting." };
+
+  relayEvents = [{ pubkey: AGENT, created_at: weekAgo + 30, tags: [] }];
+  assert.equal(await fallback({ scope, batch: replayed, result, startedAtMs }), false, "already answered: stays private");
+  assert.equal(queries.at(-1).since, weekAgo - 2, "looks back to the newest addressed message");
+  assert.equal(posts.length, 0);
+
+  relayEvents = [{ pubkey: AGENT, created_at: weekAgo - 30, tags: [] }];
+  assert.equal(await fallback({ scope, batch: replayed, result: { text: "the answer" }, startedAtMs }), true, "never answered: the reply still goes out");
+  assert.deepEqual(posts.pop(), [CHANNEL, "the answer", ""]);
+
+  // A fresh message still checks only from the turn's start.
+  await fallback({ scope, batch: { events: [{ pubkey: OWNER, created_at: 1_796_000_010, tags: [["p", AGENT]] }] }, result, startedAtMs });
+  assert.equal(queries.at(-1).since, 1_795_999_998);
+});
