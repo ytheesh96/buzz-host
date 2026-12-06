@@ -10,9 +10,18 @@
 #   5. Run the local server test suites before touching live files.
 #   6. Snapshot managed live files, atomically install via deploy.sh --local, restart,
 #      and verify service active + /health; roll back automatically on failure.
+#   7. When the deployed diff touches files the agents load (server/agent-files.mjs:
+#      the native runner and its imports, sandbox, acp-proxy, shims, agent-run, ...),
+#      start `buzz-host restart --when-idle` detached, so every agent restarts as
+#      soon as it has no turn in progress. Host-only changes leave agents alone.
+#
+# Overrides (environment, or ~/.config/buzz-host/auto-deploy.env via the unit):
+#   BUZZ_HOST_REPO_URL, BUZZ_HOST_BRANCH         what to track (default: public repo, main)
+#   BUZZ_HOST_AGENT_RESTART=off                  never restart agents (default: when-idle)
+#   BUZZ_HOST_AGENT_RESTART_MAX_WAIT=<min>       give up on a still-busy agent (default 360)
 set -euo pipefail
 
-REPO_URL="${BUZZ_HOST_REPO_URL:-git@github.com:ytheesh96/buzz-host.git}"
+REPO_URL="${BUZZ_HOST_REPO_URL:-https://github.com/ytheesh96/buzz-host.git}"
 BRANCH="${BUZZ_HOST_BRANCH:-main}"
 DEPLOY_REPO="${BUZZ_HOST_DEPLOY_REPO:-$HOME/.local/share/buzz-host-deploy/repo}"
 STATE_DIR="${BUZZ_HOST_DEPLOY_STATE:-$HOME/.local/state/buzz-host-deploy}"
@@ -22,6 +31,9 @@ HERMES_DIR="${BUZZ_HOST_HERMES_DIR:-$HOME/.hermes}"
 GEMINI_DIR="${BUZZ_HOST_GEMINI_DIR:-$HOME/.gemini}"
 CONFIG_PATH="${BUZZ_HOST_CONFIG:-$HOME/.config/buzz-host/config.json}"
 HEALTH_TIMEOUT="${BUZZ_HOST_HEALTH_TIMEOUT:-15}"
+AGENT_RESTART="${BUZZ_HOST_AGENT_RESTART:-when-idle}"
+AGENT_RESTART_MAX_WAIT="${BUZZ_HOST_AGENT_RESTART_MAX_WAIT:-360}"
+AGENT_RESTART_UNIT="${BUZZ_HOST_AGENT_RESTART_UNIT:-buzz-host-agent-restart}"
 
 SEED_ONLY=0
 if [ "${1:-}" = "--seed" ]; then
@@ -74,6 +86,22 @@ run_git() {
   fi
 }
 
+# Changed paths (stdin list in $1) that running agents load. Without node, any
+# server/ or agy-plugin/ change counts: an extra idle-safe restart beats agents
+# left on old code.
+agent_loaded_changes() {
+  local changed="$1" fallback=()
+  if [ ! -x "$LIB_DIR/bin/buzz-mcp-bridge" ]; then
+    fallback=(--mcp-fallback)
+  fi
+  if command -v node >/dev/null 2>&1 && [ -f "$DEPLOY_REPO/server/agent-files.mjs" ]; then
+    if printf '%s\n' "$changed" | node "$DEPLOY_REPO/server/agent-files.mjs" "${fallback[@]}" "$DEPLOY_REPO"; then
+      return 0
+    fi
+  fi
+  printf '%s\n' "$changed" | grep -E '^(server/|agy-plugin/)' || true
+}
+
 # 1. Ensure dedicated clean checkout and fetch latest origin/$BRANCH.
 if [ ! -d "$DEPLOY_REPO/.git" ]; then
   rm -rf "$DEPLOY_REPO"
@@ -122,11 +150,15 @@ short_new="${target_sha:0:7}"
 
 # 4. Path filter: skip restart when only plugins/docs changed.
 needs_deploy=1
+# Unknown base (first deploy, or deployed-sha no longer in history): assume the
+# agents' files changed too. `--seed` avoids that on a fresh setup.
+agent_changes="(no known base commit)"
 if [ -n "$deployed_sha" ] && git -C "$DEPLOY_REPO" cat-file -e "${deployed_sha}^{commit}" 2>/dev/null; then
   changed="$(git -C "$DEPLOY_REPO" diff --name-only "$deployed_sha" "$target_sha")"
   if ! printf '%s\n' "$changed" | grep -qE '^(server/|hermes-plugin/|agy-plugin/|deploy\.sh$)'; then
     needs_deploy=0
   fi
+  agent_changes="$(agent_loaded_changes "$changed")"
 fi
 
 if [ "$needs_deploy" -eq 0 ]; then
@@ -268,6 +300,34 @@ check_health() {
   return 1
 }
 
+# 8. Restart agents whose loaded files changed, each once it has no turn in
+# progress. Runs detached in its own transient unit: a busy agent can take
+# hours, and the next deploy must not wait for it (a newer deploy replaces a
+# still-waiting restart). Restarting an agent never touches buzz-host.
+restart_agents_when_idle() {
+  if [ "$AGENT_RESTART" = "off" ]; then
+    log "agent files changed; not restarting agents (BUZZ_HOST_AGENT_RESTART=off)"
+    return 0
+  fi
+  log "agent files changed ($(printf '%s\n' "$agent_changes" | head -3 | paste -sd ' ')$( [ "$(printf '%s\n' "$agent_changes" | wc -l)" -gt 3 ] && printf ' ...')); restarting agents when idle"
+  if [ -n "${BUZZ_HOST_AGENT_RESTART_CMD:-}" ]; then
+    bash -c "$BUZZ_HOST_AGENT_RESTART_CMD"
+    return $?
+  fi
+  local node_bin cli
+  node_bin="$(command -v node || true)"
+  cli="$DEPLOY_REPO/cli/main.mjs"
+  if [ -z "$node_bin" ] || [ ! -f "$cli" ]; then
+    err "node or $cli missing"
+    return 1
+  fi
+  systemctl --user stop "$AGENT_RESTART_UNIT.service" 2>/dev/null || true
+  systemctl --user reset-failed "$AGENT_RESTART_UNIT.service" 2>/dev/null || true
+  systemd-run --user --quiet --collect --unit="$AGENT_RESTART_UNIT" \
+    --description="buzz-host: restart agents when idle after deploy $short_new" \
+    "$node_bin" "$cli" restart --when-idle --max-wait "$AGENT_RESTART_MAX_WAIT"
+}
+
 backup_live
 
 # 7. Atomic install + restart + health check (rollback on any failure).
@@ -287,6 +347,12 @@ if [ "$deploy_ok" -eq 1 ]; then
   write_atomic "$STATE_DIR/deployed-sha" "$target_sha"
   rm -f "$STATE_DIR/last-failed-sha"
   log "deployed: $short_old -> $short_new"
+  if [ -n "$agent_changes" ]; then
+    if ! restart_agents_when_idle; then
+      err "could not start the agent restart; run \`buzz-host restart --when-idle\` by hand"
+      exit 1
+    fi
+  fi
   exit 0
 fi
 

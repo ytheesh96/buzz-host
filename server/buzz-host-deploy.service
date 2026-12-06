@@ -6,4 +6,6 @@ Wants=network-online.target
 [Service]
 Type=oneshot
 ExecStart=%h/.local/lib/buzz-host/auto-deploy.sh
+# Optional overrides (BUZZ_HOST_REPO_URL, BUZZ_HOST_AGENT_RESTART=off, ...); see auto-deploy.sh.
+EnvironmentFile=-%h/.config/buzz-host/auto-deploy.env
 Environment=PATH=%h/.local/share/mise/shims:%h/.local/bin:/usr/local/bin:/usr/bin:/bin

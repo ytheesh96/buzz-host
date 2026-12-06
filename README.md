@@ -685,8 +685,22 @@ temporary HOME with fake `systemctl`/`launchctl`).
 - **Manual deploy:** `./deploy.sh [host]` (default `omarchy`, over SSH) or `./deploy.sh --local` directly on the server (atomic temp-file + `mv` installs, preserving unmanaged binaries like `bin/buzz-acp` and `npm/`).
 - **Pull-based auto-deploy on merge (`buzz-host-deploy.timer`):**
   - Enable once on the server: `./server/enable-auto-deploy.sh --seed` (or without `--seed` to deploy immediately).
-  - Every 2 minutes `server/auto-deploy.sh` fetches `origin/main` into a dedicated clean checkout (`~/.local/share/buzz-host-deploy/repo`, separate from `~/Work/buzz-host`), skips restarting if no files under `server/`, `hermes-plugin/`, or `deploy.sh` changed, runs the local server test suites, snapshots managed files, installs atomically via `deploy.sh --local`, restarts `buzz-host.service`, and verifies `is-active` + `http://127.0.0.1:<port>/health` — rolling back automatically on failure.
+  - Every 2 minutes `server/auto-deploy.sh` fetches `origin/main` into a dedicated clean checkout (`~/.local/share/buzz-host-deploy/repo`, separate from `~/Work/buzz-host`; cloned from the public `https://github.com/ytheesh96/buzz-host.git` unless `BUZZ_HOST_REPO_URL` says otherwise), skips restarting if no files under `server/`, `hermes-plugin/`, `agy-plugin/` or `deploy.sh` changed, runs the local server test suites, snapshots managed files, installs atomically via `deploy.sh --local`, restarts `buzz-host.service`, and verifies `is-active` + `http://127.0.0.1:<port>/health` — rolling back automatically on failure.
+  - **Agents restart too when their code changed.** If the deployed diff touches a file the agent units load (`server/agent-files.mjs` decides: `server/runner/`, `server/sandbox/`, `server/shims/`, `agy-plugin/`, `agent-run`, `acp-proxy`, `buzz-agent@.service`, the MCP bridge, and every top-level module those import, e.g. `noble.mjs`; tests excluded), auto-deploy starts `buzz-host restart --when-idle` in a transient unit, `buzz-host-agent-restart.service`. Each running agent restarts as soon as it has no turn in progress, so no turn is cut off. A deploy that only changes host-side files (`buzz-host.mjs`, `orchestrator.mjs`, `catalog.mjs`, …) leaves the agents running, as before. A newer deploy replaces a restart that is still waiting on a busy agent. Watch it with `journalctl --user -u buzz-host-agent-restart`.
+  - Overrides go in `~/.config/buzz-host/auto-deploy.env` (read by `buzz-host-deploy.service`): `BUZZ_HOST_AGENT_RESTART=off` (never restart agents), `BUZZ_HOST_AGENT_RESTART_MAX_WAIT=<minutes>` (default 360: give up on an agent still mid-turn), `BUZZ_HOST_REPO_URL`, `BUZZ_HOST_BRANCH`.
   - Trigger on demand: `systemctl --user start buzz-host-deploy.service`; inspect logs with `journalctl --user -u buzz-host-deploy.service`.
+- **Auto-deploy on a second dev machine (m1, or any Linux host with systemd --user):** the machine deploys itself from its own clone; nothing is pushed from omarchy.
+  1. Requirements: `git`, `node`, `python3`, `flock`, `curl` (and a C compiler for the MCP bridge). Keep the user manager running when logged out: `loginctl enable-linger "$USER"`.
+  2. Clone and enable, on the machine itself:
+     ```sh
+     git clone https://github.com/ytheesh96/buzz-host.git ~/Work/buzz-host
+     ~/Work/buzz-host/server/enable-auto-deploy.sh            # first deploy of origin/main runs within ~2 min
+     # or, when ~/.local/lib/buzz-host already runs current main:
+     ~/Work/buzz-host/server/enable-auto-deploy.sh --seed     # just record it; deploy from the next merge
+     ```
+     Without `--seed`, the first run has no previous commit to diff against, so after buzz-host it also restarts the agents (when idle).
+  3. Check: `systemctl --user list-timers buzz-host-deploy.timer` and `journalctl --user -u buzz-host-deploy.service -n 20`.
+  4. From then on, stop deploying to that machine from elsewhere (`./deploy.sh m1`): the next merge to main would overwrite it anyway. To test a branch there, set `BUZZ_HOST_BRANCH` in `auto-deploy.env`, or stop the timer (`systemctl --user stop buzz-host-deploy.timer`) while you test.
 
 ## Limits
 
