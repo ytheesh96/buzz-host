@@ -22,6 +22,7 @@ import {
 import {
   ModelField,
   ProfileField,
+  effortOptions,
   modelChoices,
   profileOptions,
   useModels,
@@ -121,7 +122,7 @@ export function createType({
     const canUseHost = !isGuest || serverInfo?.limits?.allowHostDesktop === true;
     const effective = isGuest ? applyGuestConstraints(draft, serverInfo) : draft;
     const sandboxed = (effective.runner || (canUseHost ? "host" : "docker")) !== "host";
-    const { models, error } = useModels(
+    const { models, efforts, error } = useModels(
       React,
       client,
       effective.runtime,
@@ -157,7 +158,7 @@ export function createType({
           value: effective.runtime,
           disabled,
           groups: one(runtimeOptionsFor(serverInfo)),
-          onValueChange: (runtime) => onChange({ ...effective, runtime, model: "", profile: "" }),
+          onValueChange: (runtime) => onChange({ ...effective, runtime, model: "", effort: "", profile: "" }),
         }),
       showIdentity && !collapsible && profileRow,
       showIdentity &&
@@ -173,6 +174,17 @@ export function createType({
           disabled,
           ...(error ? { description: `Model list unavailable: ${error}` } : {}),
           onChange: (model) => onChange({ ...effective, model }),
+        }),
+      // Only for a harness that lists effort levels (or an agent that already has one saved).
+      showIdentity &&
+        (efforts?.length > 0 || Boolean(effective.effort)) &&
+        h(ui.Select, {
+          label: "Effort",
+          variant: "preference",
+          value: effective.effort || "",
+          disabled,
+          groups: one(effortOptions(efforts, effective.effort)),
+          onValueChange: (effort) => onChange({ ...effective, effort }),
         }),
       collapsible &&
         h(ui.PreferenceRow, {
@@ -499,6 +511,7 @@ export function createType({
           setLoaded({
             runtime: s.runtime,
             model: s.model ?? "",
+            effort: s.effort ?? "",
             profile: s.profile ?? "",
             concurrency: Number(s.concurrency) || DEFAULT_CONCURRENCY,
             runner: s.runner || "host",
@@ -738,7 +751,10 @@ export function createType({
       );
     }
     const runtimeChanged =
-      draft.runtime !== loaded.runtime || draft.model.trim() !== loaded.model || draft.profile !== loaded.profile;
+      draft.runtime !== loaded.runtime ||
+      draft.model.trim() !== loaded.model ||
+      (draft.effort || "") !== (loaded.effort || "") ||
+      draft.profile !== loaded.profile;
     const instructionsChanged = draft.instructions !== loaded.instructions;
     const dirty = runtimeChanged || instructionsChanged;
     const hostRunner = (loaded.runner || "host") === "host";
@@ -754,6 +770,7 @@ export function createType({
               pubkey,
               runtime: draft.runtime,
               model: draft.model.trim(),
+              effort: draft.effort || "",
               profile: hostRunner ? draft.profile : "",
             })
           ).status;
@@ -765,6 +782,7 @@ export function createType({
           {
             runtime: draft.runtime,
             model: draft.model.trim(),
+            effort: draft.effort || "",
             profile: hostRunner ? draft.profile : "",
             instructions: draft.instructions,
             quotaRecovery,
@@ -1175,6 +1193,7 @@ export function createType({
             config: {
               runtime: c.runtime,
               model: c.model.trim(),
+              effort: c.effort || "",
               profile: c.runtime === "hermes" && c.runner === "host" ? c.profile : "",
               concurrency: Number(c.concurrency) || DEFAULT_CONCURRENCY,
               runner: c.runner,
@@ -1202,6 +1221,7 @@ export function createType({
                   config: {
                     runtime: c.runtime,
                     model: c.model.trim(),
+                    effort: c.effort || "",
                     profile: c.runtime === "hermes" && c.runner === "host" ? c.profile : "",
                     concurrency: Number(c.concurrency) || DEFAULT_CONCURRENCY,
                     runner: c.runner,
