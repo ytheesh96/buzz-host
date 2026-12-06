@@ -656,7 +656,15 @@ export async function createRunner(options = {}) {
       const st = pool.scopes.get(scope.key);
       // A driver that can't fold a message into a running turn (ACP): the queue keeps it for the next turn.
       if (!st?.driver?.steer || !st?.session || st.driver.capabilities?.steer === false) return false;
-      return st.driver.steer(st.session, formatSteerMessage(ev, channelInfo), ctx);
+      const steered = await st.driver.steer(st.session, formatSteerMessage(ev, channelInfo), ctx);
+      // The folded message joins the running turn: Buzz shows that turn's bubble/outcome under it too.
+      const turnId = st.active?.turnId;
+      if (steered && turnId) {
+        void Promise.resolve()
+          .then(() => activity.turnSteered?.({ channelId: scope.channelId, sessionId: st.sessionId, turnId }, { triggeringEventIds: [ev?.id] }))
+          .catch((error) => log.warn?.(`activity turnSteered: ${error.message}`));
+      }
+      return steered;
     };
     const route = turnRoute(event, channelInfo);
     const queued = await handlers.enqueue(scope.key, promptEvent, { handler: batchHandler, route, steer: decision.type === "steer", scope });
@@ -742,7 +750,7 @@ export async function createRunner(options = {}) {
 
   const control = options.control === false || (!config.controlDir && !config.controlSock)
     ? null
-    : await serveControl({ pool, recovery, controlDir: config.controlDir, sockPath: config.controlSock, freshDir: config.freshDir, drivers: options.driverInfo ?? {}, build: options.build ?? "native" });
+    : await serveControl({ pool, recovery, controlDir: config.controlDir, sockPath: config.controlSock, freshDir: config.freshDir, drivers: options.driverInfo ?? {}, build: options.build ?? "native", busy: () => ({ keys: [...(pool.busyKeys?.() ?? []), ...handlers.busyKeys()], wakes: wakeScanner?.busyCount() ?? 0 }) });
 
   const observerSubIds = [];
   return {

@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  buzz-host's release updater on macOS (buzz-host-update.service + .timer on
+  Linux). `buzz-host up` fills in the placeholders and writes it to
+  ~/Library/LaunchAgents/com.buzz-host.update.plist. The schedule placeholder
+  becomes a daily StartCalendarInterval, or nothing with autoUpdate off (the
+  app's Update button still starts it: launchctl kickstart).
+-->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.buzz-host.update</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>__BUZZ_HOST__</string>
+    <string>update</string>
+    <string>--scheduled</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>__LIB__/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+    <key>HOME</key>
+    <string>__HOME__</string>
+    <key>XDG_RUNTIME_DIR</key>
+    <string>__RUNTIME_DIR__</string>
+    <!-- The job's own `up` must not reload this job (bootout would kill it). -->
+    <key>BUZZ_HOST_UPDATER</key>
+    <string>1</string>
+  </dict>
+  <key>RunAtLoad</key>
+  <false/>
+__SCHEDULE__  <key>Umask</key>
+  <integer>63</integer>
+  <key>StandardOutPath</key>
+  <string>__LOG_DIR__/update.log</string>
+  <key>StandardErrorPath</key>
+  <string>__LOG_DIR__/update.log</string>
+</dict>
+</plist>

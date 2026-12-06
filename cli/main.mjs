@@ -13,6 +13,7 @@ import { runLogs } from "./logs.mjs";
 import { runPair } from "./pair.mjs";
 import { runTokensCommand } from "./tokens.mjs";
 import { formatHuman, parseUpArgs, up, UP_USAGE } from "./up.mjs";
+import { runUpdate } from "./update.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -39,6 +40,10 @@ export const COMMANDS = {
       process.stdout.write(opts.json ? `${JSON.stringify(outcome.result)}\n` : formatHuman(outcome));
       return 0;
     },
+  },
+  update: {
+    summary: "Install the latest release, restart buzz-host, then each agent once idle (--check, --json)",
+    run: (argv) => runUpdate(argv),
   },
   down: managed("Stop buzz-host and its agents (or one agent)", runDown),
   restart: managed("Restart buzz-host (--agents: and every agent; or restart one agent)", runRestart),

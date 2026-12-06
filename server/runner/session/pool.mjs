@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { forgetSessionChats, moveModelRestore, recordTurnAuthor, requestFresh, touchSessionChat, writeSessionChat } from "./chat-settings.mjs";
 import { applyModelEffortToSession } from "./picks.mjs";
 import { UsageTracker, usageOfTurn } from "../activity/usage.mjs";
-import { consumeFreshMarker } from "../intake/scope.mjs";
+import { consumeFreshMarker, threadRoot } from "../intake/scope.mjs";
 
 function normalizeStopReason(result) {
   if (result?.error || result?.stopReason === "error") return "error";
@@ -246,7 +246,14 @@ export class SessionPool {
       state.active = active;
       void this.bestEffort("typing", () => this.relay?.publishTyping?.(scope?.channelId));
       await this.bestEffort("host turn start", () => this.notifyHost("_acp_turn_start", { channel: scope?.channelId, root: scope?.root, runtime: state.runtime, model: state.model, effort: state.effort, turnId, startedAt }));
-      await this.bestEffort("activity turnStarted", () => this.activity?.turnStarted?.(context));
+      const triggers = {
+        triggeringEventIds: (Array.isArray(batch?.events) ? batch.events : []).map((event) => event?.id),
+        // Only a real thread (the request replies under a root). A top-level
+        // request also gets a thread-scoped session rooted at itself, but its
+        // outcome belongs under it in the channel, not inside a thread.
+        threadRootEventId: threadRoot(batch?.events?.[0]),
+      };
+      await this.bestEffort("activity turnStarted", () => this.activity?.turnStarted?.(context, triggers));
       const text = typeof this.promptBuilder === "function"
         ? await this.promptBuilder(batch, { scope, session, sessionId: state.sessionId, firstTurn: state.firstTurn, options, driver: state.driver, target: state.target })
         : Array.isArray(batch?.blocks) ? batch.blocks.join("\n") : String(batch?.prompt ?? batch?.content ?? "");
@@ -351,6 +358,13 @@ export class SessionPool {
       await this.bestEffort("activity finish", () => this.activity?.finish?.({ turnId, channelId: scope?.channelId, sessionId: state.sessionId, startedAt, ...(finishError ? { error: finishError } : {}) }));
       this.releaseSlot();
     }
+  }
+
+  /** Conversations with a turn running or waiting for a slot. */
+  busyKeys() {
+    const keys = [];
+    for (const [key, state] of this.scopes) if (state.active || state.pendingTurns > 0) keys.push(key);
+    return keys;
   }
 
   getState(key) {
