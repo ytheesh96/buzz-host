@@ -263,7 +263,7 @@ test("rendered: Identity (agentUi) keeps Harness/Model/Instructions + hold banne
     assert.doesNotMatch(r.text(), moved, `${moved} moved to the Settings tab`);
   await r.select("Harness", "hermes");
   await submit();
-  assert.deepEqual(saved, { pubkey: "d".repeat(64), runtime: "hermes", model: "", profile: "" }, "Identity saves only harness/model/profile");
+  assert.deepEqual(saved, { pubkey: "d".repeat(64), runtime: "hermes", model: "", effort: "", profile: "" }, "Identity saves only harness/model/effort/profile");
 
   // Settings: access, sessions, the full recovery card and its rows.
   saved = undefined;
@@ -282,7 +282,48 @@ test("rendered: Identity (agentUi) keeps Harness/Model/Instructions + hold banne
   assert.deepEqual(saved?.quotaRecovery, { autoResume: true, backupRuntime: "hermes", backupModel: "", backupProfile: "" });
   assert.equal(saved.concurrency, 2);
   assert.equal(saved.respondTo, "owner-only");
-  for (const key of ["runtime", "model", "profile"]) assert.equal(key in saved, false, `Settings never sends ${key}`);
+  for (const key of ["runtime", "model", "effort", "profile"]) assert.equal(key in saved, false, `Settings never sends ${key}`);
+});
+
+test("rendered: Identity offers the harness's effort levels and saves the pick; a harness without levels shows no Effort row", { skip: !hasReact && "no buzz-app react/jsdom" }, async (t) => {
+  const { createType } = await import("./src/type.js");
+  const r = await renderer(t);
+  const h = r.React.createElement;
+  const agentUi = { version: 1, ...fakeAgentUi(r.React), AgentInstructions: () => null, AgentSaveButton: () => null };
+  let saved;
+  const efforts = { claude: [{ value: "low", name: "Low" }, { value: "high", name: "High" }], hermes: [] };
+  const answers = {
+    hello: { role: "admin" },
+    "settings.get": { runtime: "claude", model: "", effort: "", profile: "", concurrency: 4, runner: "host", harness: "native", respondTo: "owner-only", respondToAllowlist: [], quotaRecovery: { autoResume: true, backupRuntime: "", backupModel: "", backupProfile: "" }, status: "active" },
+    "instructions.get": { instructions: "" },
+    "recovery.status": { live: true, settings: {}, holds: [], pendingResumes: [], failovers: [] },
+    models: (p) => ({ models: [], efforts: efforts[p.runtime] ?? [] }),
+    "hermes.profiles": { profiles: [{ name: "default", model: "" }] },
+    "settings.set": (params) => ((saved = params), { status: "active" }),
+  };
+  const snap = { status: "ready", url: "wss://host.example", session: { role: "admin" }, epoch: 0 };
+  const client = {
+    async call(method, params = {}) { const a = answers[method]; return typeof a === "function" ? a(params) : a; },
+    snapshot: () => snap,
+    subscribe: () => () => {},
+    sessionFor: () => null,
+    machineFor: () => undefined,
+  };
+  const ctx = { reflect: { get: (key) => (key === "agentUi" ? agentUi : undefined) }, agents: { register() {} } };
+  const { SettingsTab } = createType({ React: r.React, client, ctx, uiKit: uiKitOf(r.React), invalidateCatalog() {}, ActivityTab: () => null, hostedModels: {}, hostedSessions: {} });
+  await r.render(h(SettingsTab, { agent: { pubkey: "d".repeat(64), name: "Po" } }));
+  const effortSelect = () => r.container.querySelector('select[aria-label="Effort"]');
+  assert.ok(effortSelect(), "Claude lists effort levels");
+  assert.deepEqual([...effortSelect().options].map((o) => o.value), ["", "low", "high"]);
+  await r.select("Effort", "high");
+  const form = r.container.querySelector("form");
+  await r.React.act(async () => form.dispatchEvent(new window.Event("submit", { bubbles: true, cancelable: true })));
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.deepEqual(saved, { pubkey: "d".repeat(64), runtime: "claude", model: "", effort: "high", profile: "" });
+
+  // A runtime change drops the level; Hermes here lists none, so the row goes away.
+  await r.select("Harness", "hermes");
+  assert.equal(effortSelect(), null, "no Effort row without levels");
 });
 
 test("rendered: an agent's Identity and Settings tabs ask the agent's own machine for models, Hermes profiles and hello, not the active one", { skip: !hasReact && "no buzz-app react/jsdom" }, async (t) => {

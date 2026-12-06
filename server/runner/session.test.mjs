@@ -711,3 +711,24 @@ test("reply fallback: a replayed message the agent already answered doesn't post
   await fallback({ scope, batch: { events: [{ pubkey: OWNER, created_at: 1_796_000_010, tags: [["p", AGENT]] }] }, result, startedAtMs });
   assert.equal(queries.at(-1).since, 1_795_999_998);
 });
+
+test("default effort: a new session gets the agent's effort through setEffort; a level the session refuses is dropped", async (t) => {
+  const mock = createMockDriver();
+  const calls = [];
+  let accept = true;
+  const driver = { ...mock, async setEffort(session, level) { calls.push(level); return accept; } };
+  const host = [];
+  const pool = new SessionPool({ driverFactory: async () => driver, sessionOptions: async () => ({ model: "", effort: "high" }), notifyHost: async (name, args) => { host.push({ name, args }); }, log: { warn() {} } });
+  t.after(() => pool.close());
+  await pool.runTurn({ kind: "channel", channelId: CHANNEL, key: CHANNEL }, { prompt: "hi" });
+  assert.deepEqual(calls, ["high"]);
+  assert.equal(pool.scopes.get(CHANNEL).effort, "high");
+  assert.equal(host.find((entry) => entry.name === "_acp_turn_start").args.effort, "high");
+
+  accept = false;
+  calls.length = 0;
+  const other = `${CHANNEL}-b`;
+  await pool.runTurn({ kind: "channel", channelId: other, key: other }, { prompt: "hi" });
+  assert.deepEqual(calls, ["high"]);
+  assert.equal(pool.scopes.get(other).effort, "", "a refused level isn't reported as the session's");
+});

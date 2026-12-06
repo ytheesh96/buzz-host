@@ -428,6 +428,8 @@ export async function createRunner(options = {}) {
         profile: parsedTarget?.profile ?? config.profile,
         // A quota-recovery backup turn names its own model ("" = that runtime's default).
         model: modelOverride !== undefined ? modelOverride : env.BUZZ_ACP_MODEL || "",
+        // The agent's default effort; a backup turn runs its own runtime's default.
+        effort: modelOverride !== undefined ? "" : env.BUZZ_ACP_EFFORT || "",
         mcp: config.mcpCommand ? { name: "buzz", command: config.mcpCommand, env: scrubMcpEnv(mcpEnv) } : null,
         // Read per session, so an instructions edit applies to the next new session.
         systemPrompt: framedSystemPrompt({ cwd, basePrompt: appendSessionModel(loadBasePrompt(env), config.sessionPolicy), instructions: loadInstructions(config.systemPromptFile) }),
@@ -704,7 +706,7 @@ export async function createRunner(options = {}) {
   async function runRecoverable({ scope, batch, kind, pickResult = null, baseOptions = {}, isWorker = false, resumeEntry = null }) {
     if (!recovery.enabled) return pool.runTurn(scope, batch, baseOptions);
     const primaryTarget = await targetFor(scope);
-    const primary = targetSpec(primaryTarget, { model: pickResult?.model || env.BUZZ_ACP_MODEL || "", effort: pickResult?.effort || "" });
+    const primary = targetSpec(primaryTarget, { model: pickResult?.model || env.BUZZ_ACP_MODEL || "", effort: pickResult?.effort || env.BUZZ_ACP_EFFORT || "" });
     let worker = isWorker;
     if (!worker && kind === "wake" && scope?.channelId) {
       const settings = await settingsProvider(scope).catch(() => ({}));

@@ -53,6 +53,8 @@ export function normalizeRecoveryDraft(raw, primaryRuntime = "") {
 export const EMPTY = {
   runtime: "claude",
   model: "",
+  // The agent's default effort level ("" = the runtime's default).
+  effort: "",
   instructions: "",
   profile: "",
   concurrency: DEFAULT_CONCURRENCY,

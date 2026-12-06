@@ -175,6 +175,8 @@ const RUNTIMES = {
 
 const HEX64 = /^[0-9a-f]{64}$/;
 const MODEL = /^[A-Za-z0-9._:/@+-]{0,200}$/;
+// An effort level as runtimes name them ("low", "high", "xhigh"); "" = the runtime's default.
+const EFFORT = /^[a-z0-9-]{0,32}$/;
 const MAX_INSTRUCTIONS = 64 * 1024;
 
 // ---------- Hermes profiles ----------
@@ -419,6 +421,10 @@ function settingsFrom(input, previous = {}) {
   if (!Object.hasOwn(RUNTIMES, runtime)) throw new Error("Unknown runtime");
   const model = String(input?.model ?? previous.model ?? "").trim();
   if (!MODEL.test(model)) throw new Error("Invalid model id");
+  // Effort levels belong to a runtime: a runtime change drops a stored level it didn't ask for.
+  let effort = String(input?.effort ?? (runtime === previous.runtime ? previous.effort ?? "" : "")).trim().toLowerCase();
+  if (effort === "default") effort = "";
+  if (!EFFORT.test(effort)) throw new Error("Invalid effort level");
   const respondTo = normalizeRespondTo(input?.respondTo, previous.respondTo ?? "owner-only");
   const respondToAllowlist =
     respondTo === "allowlist"
@@ -449,7 +455,7 @@ function settingsFrom(input, previous = {}) {
     if (input?.allowRuntimeSchedulers === true) throw new Error("Runtime schedulers can only be allowed for agents that run on the host");
     allowRuntimeSchedulers = false;
   }
-  return { runtime, model, profile, concurrency, runner, harness, respondTo, respondToAllowlist, quotaRecovery, allowRuntimeSchedulers };
+  return { runtime, model, effort, profile, concurrency, runner, harness, respondTo, respondToAllowlist, quotaRecovery, allowRuntimeSchedulers };
 }
 function checkInstructions(text) {
   if (typeof text !== "string") throw new Error("Instructions must be text");
@@ -496,6 +502,8 @@ async function writeRuntimeEnv(pubkey, m) {
     BUZZ_ACP_AGENT_COMMAND: runtime.command,
     BUZZ_ACP_AGENTS: String(concurrency),
     BUZZ_ACP_MODEL: m.model || undefined,
+    // The agent's default effort (native runner); a chat's /effort or a composer pick wins.
+    BUZZ_ACP_EFFORT: m.effort || undefined,
     BUZZ_ACP_RESPOND_TO: harness === "native" ? respondTo : acpRespondTo(respondTo),
     BUZZ_ACP_RESPOND_TO_ALLOWLIST: allowlist.length ? allowlist.join(",") : undefined,
     // The Hermes profile: hermes-acp and its gateway session use this home.
@@ -1249,6 +1257,7 @@ const methods = {
     return {
       runtime: m.runtime,
       model: m.model,
+      effort: m.effort || "",
       profile: m.profile || "",
       concurrency: checkConcurrency(m.concurrency, DEFAULT_CONCURRENCY),
       runner: m.runner || "host",
@@ -1265,7 +1274,7 @@ const methods = {
 
   async "settings.set"(
     config,
-    { pubkey, runtime, model, profile, concurrency, runner, harness, respondTo, respondToAllowlist, quotaRecovery, allowRuntimeSchedulers },
+    { pubkey, runtime, model, effort, profile, concurrency, runner, harness, respondTo, respondToAllowlist, quotaRecovery, allowRuntimeSchedulers },
     session,
   ) {
     const m = await ownedMeta(pubkey, session);
@@ -1277,7 +1286,7 @@ const methods = {
     }
     const updated = enforceGuestSettings(
       session,
-      settingsFrom({ runtime, model, profile, concurrency, runner, harness, respondTo, respondToAllowlist, quotaRecovery, allowRuntimeSchedulers }, m),
+      settingsFrom({ runtime, model, effort, profile, concurrency, runner, harness, respondTo, respondToAllowlist, quotaRecovery, allowRuntimeSchedulers }, m),
     );
     const next = { ...m, ...updated };
     assertHarnessRunnable(next, m);
