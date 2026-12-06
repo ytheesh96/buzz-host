@@ -1,6 +1,7 @@
 import fs from "node:fs/promises";
 import path from "node:path";
 import { escapeSemanticText, semanticSection } from "./framing.mjs";
+import { schedulerPolicyLine } from "../../runtime-schedulers.mjs";
 
 export const OWNER_REVIEW_DRAFTS_NOTE = `<owner-review-drafts>\nYour owner's Buzz desktop shows your agent drafts as review popups. Draft creation and edits are owner-reviewed and do not take effect until the owner saves them.\n</owner-review-drafts>`;
 
@@ -31,8 +32,9 @@ export function mapLaptopPath(value, home = process.env.HOME ?? "") {
   return candidate.startsWith(normalizedHome) ? `~${suffix}` : value;
 }
 
-export function attentionNote(text, enabled = true) {
-  const extra = enabled ? NO_SCHEDULER_ON : NO_SCHEDULER_OFF;
+/** `allowSchedulers`: the owner allowed runtime schedulers (#1), so no "do not use" line, still pointing at Attention. */
+export function attentionNote(text, enabled = true, { allowSchedulers = false } = {}) {
+  const extra = schedulerPolicyLine({ allowed: allowSchedulers, attentionEnabled: enabled, denyLine: enabled ? NO_SCHEDULER_ON : NO_SCHEDULER_OFF });
   const body = [String(text ?? "").trim(), extra].filter(Boolean).join("\n\n");
   return semanticSection("attention-note", escapeSemanticText(body));
 }
@@ -68,7 +70,7 @@ export function buildHandoffHistory(messages = [], { channelId = "", root = "", 
 }
 
 /** Build once-per-session memory notes plus per-turn workspace and Attention notes. */
-export function createTurnNotes({ agentDir = "", memoryCore = async () => "", workspace = async () => ({}), attentionEnabled = true, ownerReviewDrafts = OWNER_REVIEW_DRAFTS_NOTE } = {}) {
+export function createTurnNotes({ agentDir = "", memoryCore = async () => "", workspace = async () => ({}), attentionEnabled = true, allowSchedulers = false, ownerReviewDrafts = OWNER_REVIEW_DRAFTS_NOTE } = {}) {
   const initialized = new Set();
   return async function turnNotes({ scope, sessionId, key } = {}) {
     const id = sessionId || scope?.key || key || "default";
@@ -84,7 +86,7 @@ export function createTurnNotes({ agentDir = "", memoryCore = async () => "", wo
     if (note) notes.push(note);
     let attentionText = "";
     if (agentDir) attentionText = await fs.readFile(path.join(agentDir, "attention-note.txt"), "utf8").catch(() => "");
-    notes.push(attentionNote(attentionText, attentionEnabled));
+    notes.push(attentionNote(attentionText, attentionEnabled, { allowSchedulers }));
     return notes;
   };
 }

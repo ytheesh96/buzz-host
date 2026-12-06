@@ -5,6 +5,7 @@ import net from "node:net";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { loadConfig } from "./config.mjs";
+import { createSchedulerDenials } from "./scheduler-denials.mjs";
 import { gitEnv, loadIdentity } from "./identity.mjs";
 import { RelayClient } from "./relay/client.mjs";
 import { ChannelDirectory } from "./relay/channels.mjs";
@@ -308,6 +309,7 @@ export async function createRunner(options = {}) {
     },
     workspace: workspaceProvider,
     attentionEnabled: options.attentionEnabled ?? true,
+    allowSchedulers: config.allowRuntimeSchedulers === true,
   });
   // Multi-runtime: the agent's own target, one driver per target, and each chat's target from its settings.
   const defaultTarget = options.defaultTarget ?? defaultTargetOf(config);
@@ -352,6 +354,15 @@ export async function createRunner(options = {}) {
       return parsed ? classifyTurnLimit({ runtime: parsed.runtime, profile: parsed.profile ?? "", model, requestedModel, result, now }) : null;
     }
     : null;
+  // Blocked runtime-scheduler attempts (#2): journal line, today's count, one owner notice per tool per day.
+  const schedulerDenials = options.schedulerDenials ?? createSchedulerDenials({
+    agentPubkey: identity.agentPubkey,
+    agentDir: config.agentDir,
+    allowed: config.allowRuntimeSchedulers === true,
+    notify: (scope, text) => chatReply(scope, text),
+    clock: options.clock ?? Date.now,
+    log,
+  });
   const pool = options.pool ?? new SessionPool({
     maxConcurrent: config.concurrency,
     idlePoolSleepMs: config.lazyPool ? config.idlePoolSleepMs : 0,
@@ -361,6 +372,12 @@ export async function createRunner(options = {}) {
     driverFactory: options.driverFactory ?? defaultDriverFactory(config, env, { identity, log, driverSet, targetFor }),
     targetOf: options.driverFactory || mockDrivers ? null : targetFor,
     classifyLimit,
+    onToolEvent: (event, { scope, target, events, wake }) => schedulerDenials.observe(event, {
+      scope,
+      runtime: parseTarget(target)?.runtime ?? config.runtime,
+      // Only a turn the owner started gets the notice in its conversation.
+      ownerTurn: !wake && Boolean(identity.ownerPubkey) && (events ?? []).some((ev) => ev?.pubkey === identity.ownerPubkey),
+    }),
     // A chat that just moved to a runtime that can't start a session goes back, and says so.
     onOpenFailed: async (scope, error, { target } = {}) => {
       const move = switches.get(scope?.key);

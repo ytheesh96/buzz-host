@@ -132,6 +132,19 @@ RUNTIME_TITLES = {"claude": "Claude Code", "codex": "Codex", "hermes": "Hermes",
 # Claude Code built-in scheduler/cron tools blocked on every Buzz-hosted session
 # so delayed checks and recurring tasks always go through Buzz Attention.
 CLAUDE_DISALLOWED_TOOLS = ("CronCreate", "CronDelete", "CronList", "ScheduleWakeup")
+# The owner's per-agent opt-out (meta.json allowRuntimeSchedulers, issue #1):
+# buzz-host writes BUZZ_HOST_ALLOW_RUNTIME_SCHEDULERS=1 into runtime.env.
+ALLOW_RUNTIME_SCHEDULERS = os.environ.get("BUZZ_HOST_ALLOW_RUNTIME_SCHEDULERS") == "1"
+RUNTIME_SCHEDULERS_ALLOWED_ON = (
+    "Your owner has allowed your runtime's own scheduler for this agent, but prefer Buzz Attention "
+    "(`interest_set` + `watch_add`) for delayed checks and recurring work: runtime schedules are "
+    "invisible in Buzz and die with the runtime process."
+)
+RUNTIME_SCHEDULERS_ALLOWED_OFF = (
+    "Your owner has allowed your runtime's own scheduler for this agent, and Attention is off. "
+    "Tell your owner whenever you schedule something: runtime schedules are invisible in Buzz "
+    "and die with the runtime process."
+)
 NO_RUNTIME_SCHEDULER_ON = (
     "Never use your runtime's built-in timer, cron, or background scheduler "
     "(such as `schedule`, `CronCreate`, `ScheduleWakeup`, or `cronjob`) — those wake invisibly "
@@ -424,7 +437,7 @@ def resolve_adapter_spec(runtime_id):
         if rt == "hermes":
             base_env["HERMES_HOME"] = hermes_home(profile) if profile else None
         elif rt == "claude":
-            base_env["CLAUDE_CODE_DISABLE_CRON"] = os.environ.get("CLAUDE_CODE_DISABLE_CRON", "1")
+            base_env["CLAUDE_CODE_DISABLE_CRON"] = None if ALLOW_RUNTIME_SCHEDULERS else os.environ.get("CLAUDE_CODE_DISABLE_CRON", "1")
         if isinstance(entry, list) and entry:
             return [str(x) for x in entry], base_env
         if isinstance(entry, dict) and entry.get("cmd"):
@@ -432,7 +445,7 @@ def resolve_adapter_spec(runtime_id):
             return [str(x) for x in entry["cmd"]], base_env
     if rt == "claude":
         return [os.path.join(host_lib, "npm", "node_modules", ".bin", "claude-agent-acp")], {
-            "CLAUDE_CODE_DISABLE_CRON": os.environ.get("CLAUDE_CODE_DISABLE_CRON", "1"),
+            "CLAUDE_CODE_DISABLE_CRON": None if ALLOW_RUNTIME_SCHEDULERS else os.environ.get("CLAUDE_CODE_DISABLE_CRON", "1"),
         }
     if rt == "codex":
         return [os.path.join(host_lib, "npm", "node_modules", ".bin", "codex-acp")], {}
@@ -1888,7 +1901,7 @@ def apply_runtime_guards(params, runtime_id):
     """Apply runtime-specific tool guards on session/new, session/load, and session/resume.
     For Claude Code, disallows built-in cron/wakeup tools so all scheduled wakes
     flow through Buzz Attention (visible to the owner). Returns True if params changed."""
-    if base_runtime(runtime_id) != "claude":
+    if base_runtime(runtime_id) != "claude" or ALLOW_RUNTIME_SCHEDULERS:
         return False
     meta = params.get("_meta")
     if not isinstance(meta, dict):
@@ -2438,9 +2451,15 @@ def memory_note():
 
 
 def _with_scheduler_guard(note):
-    if "built-in timer, cron, or background scheduler" in note:
+    off = "Attention is off" in note
+    if ALLOW_RUNTIME_SCHEDULERS:
+        guard = RUNTIME_SCHEDULERS_ALLOWED_OFF if off else RUNTIME_SCHEDULERS_ALLOWED_ON
+        if guard in note:
+            return note
+    elif "built-in timer, cron, or background scheduler" in note:
         return note
-    guard = NO_RUNTIME_SCHEDULER_OFF if "Attention is off" in note else NO_RUNTIME_SCHEDULER_ON
+    else:
+        guard = NO_RUNTIME_SCHEDULER_OFF if off else NO_RUNTIME_SCHEDULER_ON
     close = "</attention>"
     if note.endswith(close):
         return f"{note[:-len(close)].rstrip()}\n{guard}\n{close}"

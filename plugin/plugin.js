@@ -2328,7 +2328,63 @@ function recoveryActions({ client, pubkey, recovery, setBusy, setError }) {
 }
 
 //#endregion
+//#region plugin/src/schedulers.js
+const SCHEDULERS_TITLE = "Allow runtime schedulers";
+const SCHEDULERS_WARNING = "Off by default. When on, this agent may use its runtime's own scheduler (Claude CronCreate/ScheduleWakeup, Antigravity schedule, Hermes cronjob). Those schedules are invisible in Buzz and die with the runtime process; Attention is the visible alternative. Saving restarts the agent.";
+/** Whether the switch is offered: never to guests, and only for host agents (sandboxed agents always block). */
+function schedulersOffered(draft, serverInfo) {
+	return serverInfo?.role !== "guest" && (draft?.runner || "host") === "host";
+}
+/** `settings.get`'s `schedulerDenials` as one line ("" when nothing was blocked today). */
+function formatDenials(summary) {
+	const tools = Object.entries(summary?.tools ?? {}).filter(([, slot]) => Number(slot?.count) > 0);
+	if (!tools.length) return "";
+	return `Blocked today: ${tools.map(([tool, slot]) => `${tool} ×${slot.count}`).join(", ")}.`;
+}
+const subtitleOf = (draft, denials) => [SCHEDULERS_WARNING, formatDenials(denials)].filter(Boolean).join(" ");
+/** Buzz agentUi rows. `draft.allowRuntimeSchedulers`; `onChange(boolean)`. */
+function RuntimeSchedulerRows({ React, ui, draft, onChange, disabled, serverInfo, denials }) {
+	const h = React.createElement;
+	if (!schedulersOffered(draft, serverInfo)) return formatDenials(denials) ? h(ui.PreferenceRow, {
+		title: "Runtime schedulers",
+		subtitle: formatDenials(denials)
+	}) : null;
+	return h(ui.PreferenceRow, {
+		title: SCHEDULERS_TITLE,
+		subtitle: subtitleOf(draft, denials),
+		trailing: h(Switch, {
+			h,
+			on: draft.allowRuntimeSchedulers === true,
+			label: SCHEDULERS_TITLE,
+			disabled,
+			onToggle: (on) => onChange(on)
+		})
+	});
+}
+/** The same row with this plugin's own controls (a Buzz without agentUi). */
+function OwnRuntimeSchedulerRows({ uiKit, draft, onChange, disabled, serverInfo, denials }) {
+	const { h, Row } = uiKit;
+	if (!schedulersOffered(draft, serverInfo)) return formatDenials(denials) ? h(Row, {
+		label: "Runtime schedulers",
+		hint: formatDenials(denials)
+	}) : null;
+	return h(Row, {
+		label: SCHEDULERS_TITLE,
+		hint: subtitleOf(draft, denials)
+	}, h("input", {
+		type: "checkbox",
+		checked: draft.allowRuntimeSchedulers === true,
+		disabled,
+		"aria-label": SCHEDULERS_TITLE,
+		onChange: (e) => onChange(e.target.checked)
+	}));
+}
+
+//#endregion
 //#region plugin/src/type.js
+/** What Settings sends for allowRuntimeSchedulers: nothing for guests; off whenever the agent can't use it. */
+const schedulersPatch = (draft, serverInfo) => serverInfo?.role === "guest" ? {} : { allowRuntimeSchedulers: schedulersOffered(draft, serverInfo) && draft.allowRuntimeSchedulers === true };
+const schedulersChanged = (draft, loaded) => draft.allowRuntimeSchedulers === true !== (loaded.allowRuntimeSchedulers === true);
 function createType({ React, client, ctx, uiKit, invalidateCatalog, ActivityTab, shareAccess, machineSharing, hostedModels, hostedSessions }) {
 	const { h, Row, Select, Area, Note, control } = uiKit;
 	const runtimeOptions = RUNTIMES.map((r) => ({
@@ -2751,6 +2807,8 @@ function createType({ React, client, ctx, uiKit, invalidateCatalog, ActivityTab,
 				allowlistText: formatAllowlistText(s.respondToAllowlist),
 				harness: harnessFor(s),
 				quotaRecovery: normalizeRecoveryDraft(s.quotaRecovery, s.runtime),
+				allowRuntimeSchedulers: s.allowRuntimeSchedulers === true,
+				schedulerDenials: s.schedulerDenials ?? null,
 				instructions: i.instructions,
 				status: s.status
 			}), (e) => !signal.aborted && setError(String(e.message ?? e)));
@@ -2834,7 +2892,7 @@ function createType({ React, client, ctx, uiKit, invalidateCatalog, ActivityTab,
 			const host = client.snapshot().url.replace(/^wss:\/\//, "").replace(/:\d+$/, "");
 			const draftAllowlist = parseAllowlistText(draft.allowlistText ?? draft.respondToAllowlist);
 			const loadedAllowlist = parseAllowlistText(loaded.respondToAllowlist);
-			const dirty = (draft.concurrency ?? 4) !== loaded.concurrency || (draft.runner || "host") !== (loaded.runner || "host") || (draft.respondTo || "owner-only") !== (loaded.respondTo || "owner-only") || draftAllowlist.join(",") !== loadedAllowlist.join(",") || recoveryChanged(draft.quotaRecovery, loaded.quotaRecovery);
+			const dirty = (draft.concurrency ?? 4) !== loaded.concurrency || (draft.runner || "host") !== (loaded.runner || "host") || (draft.respondTo || "owner-only") !== (loaded.respondTo || "owner-only") || draftAllowlist.join(",") !== loadedAllowlist.join(",") || recoveryChanged(draft.quotaRecovery, loaded.quotaRecovery) || schedulersChanged(draft, loaded);
 			const qr = normalizeRecoveryDraft(draft.quotaRecovery, loaded.runtime);
 			const savedRecovery = {
 				...qr,
@@ -2848,7 +2906,8 @@ function createType({ React, client, ctx, uiKit, invalidateCatalog, ActivityTab,
 					runner: draft.runner || "host",
 					respondTo: draft.respondTo || "owner-only",
 					respondToAllowlist: draftAllowlist,
-					quotaRecovery: savedRecovery
+					quotaRecovery: savedRecovery,
+					...schedulersPatch(draft, serverInfo)
 				});
 				invalidateCatalog(pubkey);
 				saved({
@@ -2858,6 +2917,7 @@ function createType({ React, client, ctx, uiKit, invalidateCatalog, ActivityTab,
 					respondToAllowlist: draftAllowlist,
 					allowlistText: formatAllowlistText(draftAllowlist),
 					quotaRecovery: savedRecovery,
+					allowRuntimeSchedulers: schedulersPatch(draft, serverInfo).allowRuntimeSchedulers ?? loaded.allowRuntimeSchedulers,
 					...(draft.runner || "host") !== "host" ? { profile: "" } : {}
 				}, status);
 			});
@@ -2929,6 +2989,17 @@ function createType({ React, client, ctx, uiKit, invalidateCatalog, ActivityTab,
 				onChange: (quotaRecovery) => setDraft({
 					...draft,
 					quotaRecovery
+				})
+			})), heading("Runtime schedulers"), h(ui.SettingsGroup, null, h(RuntimeSchedulerRows, {
+				React,
+				ui,
+				draft,
+				disabled: !!busy,
+				serverInfo,
+				denials: loaded.schedulerDenials,
+				onChange: (allowRuntimeSchedulers) => setDraft({
+					...draft,
+					allowRuntimeSchedulers
 				})
 			})), h(ui.AgentSaveButton, {
 				form,
@@ -3043,6 +3114,8 @@ function createType({ React, client, ctx, uiKit, invalidateCatalog, ActivityTab,
 					allowlistText: formatAllowlistText(s.respondToAllowlist),
 					harness: harnessFor(s),
 					quotaRecovery: normalizeRecoveryDraft(s.quotaRecovery, s.runtime),
+					allowRuntimeSchedulers: s.allowRuntimeSchedulers === true,
+					schedulerDenials: s.schedulerDenials ?? null,
 					instructions: i.instructions,
 					status: s.status
 				};
@@ -3072,7 +3145,7 @@ function createType({ React, client, ctx, uiKit, invalidateCatalog, ActivityTab,
 		}, "Retry"), !settingsSection && settingsContent);
 		const draftAllowlist = parseAllowlistText(draft.allowlistText ?? draft.respondToAllowlist);
 		const loadedAllowlist = parseAllowlistText(loaded.respondToAllowlist);
-		const runtimeChanged = draft.runtime !== loaded.runtime || draft.model.trim() !== loaded.model || draft.profile !== loaded.profile || (draft.concurrency ?? 4) !== loaded.concurrency || (draft.runner || "host") !== (loaded.runner || "host") || (draft.respondTo || "owner-only") !== (loaded.respondTo || "owner-only") || draftAllowlist.join(",") !== loadedAllowlist.join(",") || recoveryChanged(draft.quotaRecovery, loaded.quotaRecovery);
+		const runtimeChanged = draft.runtime !== loaded.runtime || draft.model.trim() !== loaded.model || draft.profile !== loaded.profile || (draft.concurrency ?? 4) !== loaded.concurrency || (draft.runner || "host") !== (loaded.runner || "host") || (draft.respondTo || "owner-only") !== (loaded.respondTo || "owner-only") || draftAllowlist.join(",") !== loadedAllowlist.join(",") || recoveryChanged(draft.quotaRecovery, loaded.quotaRecovery) || schedulersChanged(draft, loaded);
 		const instructionsChanged = draft.instructions !== loaded.instructions;
 		const dirty = runtimeChanged || instructionsChanged;
 		const savedRecovery = (() => {
@@ -3104,7 +3177,8 @@ function createType({ React, client, ctx, uiKit, invalidateCatalog, ActivityTab,
 					runner: draft.runner || "host",
 					respondTo: draft.respondTo || "owner-only",
 					respondToAllowlist: draftAllowlist,
-					quotaRecovery: savedRecovery
+					quotaRecovery: savedRecovery,
+					...schedulersPatch(draft, serverInfo)
 				})).status;
 				invalidateCatalog(pubkey);
 			}
@@ -3114,6 +3188,7 @@ function createType({ React, client, ctx, uiKit, invalidateCatalog, ActivityTab,
 				respondToAllowlist: draftAllowlist,
 				allowlistText: formatAllowlistText(draftAllowlist),
 				quotaRecovery: savedRecovery,
+				allowRuntimeSchedulers: schedulersPatch(draft, serverInfo).allowRuntimeSchedulers ?? loaded.allowRuntimeSchedulers,
 				status
 			};
 			setLoaded(value);
@@ -3202,7 +3277,17 @@ function createType({ React, client, ctx, uiKit, invalidateCatalog, ActivityTab,
 				...draft,
 				quotaRecovery
 			})
-		}), h(OwnRecoveryCard, { pubkey }), h(Row, {
+		}), h(OwnRecoveryCard, { pubkey }), h(OwnRuntimeSchedulerRows, {
+			uiKit,
+			draft,
+			disabled: !!busy,
+			serverInfo,
+			denials: loaded.schedulerDenials,
+			onChange: (allowRuntimeSchedulers) => setDraft({
+				...draft,
+				allowRuntimeSchedulers
+			})
+		}), h(Row, {
 			label: "Sandbox runner",
 			hint: isGuest ? "Guest accounts always run agents in an isolated Docker sandbox." : sharedWithPeople(draft.respondTo) && (draft.runner || "host") === "host" ? HOST_SHARED_NOTE : "Choose Docker sandbox to isolate this agent from host files and keys."
 		}, h(Select, {

@@ -1,6 +1,7 @@
 // `claude` launch contract: argv, environment and the `--mcp-config` entry
 // for the agent's `buzz` MCP server. Pure; `session.mjs` spawns it.
 import { CRON_GUARD_TOOLS, normalizeEffort, normalizeModel } from "./protocol.mjs";
+import { runtimeSchedulersAllowed } from "../../../runtime-schedulers.mjs";
 
 /** Never forwarded to an MCP server's env (argv is world-readable via /proc). */
 export const MCP_SECRET_ENV = Object.freeze(new Set(["BUZZ_PRIVATE_KEY", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN"]));
@@ -109,7 +110,15 @@ export function launchArgs({
   return args;
 }
 
-/** The child env: the runner's own (agent identity, PATH with agent-bin first), minus parent-Claude markers, plus CLAUDE_ENV. */
+/** The scheduler tools to deny: none when the owner allowed runtime schedulers (#1). */
+export function disallowedToolsFor(baseEnv = process.env) {
+  return runtimeSchedulersAllowed(baseEnv) ? [] : CRON_GUARD_TOOLS;
+}
+
+/**
+ * The child env: the runner's own (agent identity, PATH with agent-bin first), minus parent-Claude markers, plus CLAUDE_ENV.
+ * An agent whose owner allowed runtime schedulers (#1) launches without the cron guard.
+ */
 export function launchEnv(baseEnv = process.env, extra = {}) {
   const env = { ...baseEnv };
   for (const key of INHERITED_CLAUDE_ENV) delete env[key];
@@ -117,5 +126,7 @@ export function launchEnv(baseEnv = process.env, extra = {}) {
     if (value === null || value === undefined) delete env[key];
     else env[key] = String(value);
   }
-  return { ...env, ...CLAUDE_ENV };
+  const merged = { ...env, ...CLAUDE_ENV };
+  if (runtimeSchedulersAllowed(baseEnv)) delete merged.CLAUDE_CODE_DISABLE_CRON;
+  return merged;
 }

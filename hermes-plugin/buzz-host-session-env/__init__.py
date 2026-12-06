@@ -14,6 +14,7 @@ that agent's key from its own files.
 
 from __future__ import annotations
 
+import json
 import re
 import sqlite3
 from pathlib import Path
@@ -28,7 +29,7 @@ BLOCKED_CRON_TOOLS = frozenset({
     "remove_cronjob",
 })
 CRON_BLOCK_MESSAGE = (
-    "Runtime scheduling (cronjob) is disabled for Buzz agents because it runs "
+    "Runtime scheduling ({tool}) is disabled for Buzz agents because it runs "
     "invisibly outside Buzz. Use Buzz Attention (interest_set + watch_add) "
     "instead so your owner has visibility in Buzz, or tell your owner if "
     "Attention is off."
@@ -65,6 +66,17 @@ def agent_for_cwd(cwd: Optional[str], agents: Optional[Path] = None) -> Optional
     return None
 
 
+def schedulers_allowed(agent: str, agents: Optional[Path] = None) -> bool:
+    """The owner allowed this host agent's runtime scheduler (meta.json
+    ``allowRuntimeSchedulers`` true; buzz-host refuses it for sandboxed agents)."""
+    base = _AGENTS if agents is None else agents
+    try:
+        meta = json.loads((base / agent / "meta.json").read_text(encoding="utf-8"))
+    except Exception:
+        return False
+    return isinstance(meta, dict) and meta.get("allowRuntimeSchedulers") is True and meta.get("runner", "host") == "host"
+
+
 def resolve(session_id: str):
     """Session env for ``session_id``: the agent's pubkey, or None (unset)."""
     try:
@@ -83,9 +95,9 @@ def block_cronjob(tool_name: str = "", session_id: str = "", **_kwargs):
         agent = agent_for_cwd(_session_cwd(session_id))
     except Exception:
         return None
-    if not agent:
+    if not agent or schedulers_allowed(agent):
         return None
-    return {"action": "block", "message": CRON_BLOCK_MESSAGE}
+    return {"action": "block", "message": CRON_BLOCK_MESSAGE.format(tool=tool_name)}
 
 
 def register(ctx):
