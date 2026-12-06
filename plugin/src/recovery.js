@@ -129,7 +129,7 @@ export function useRecoveryStatus(React, client, pubkey, enabled = true) {
   return { ...state, refresh: () => setRevision((r) => r + 1), setStatus: (status) => setState({ status, error: "" }) };
 }
 
-function Switch({ h, on, label, disabled, onToggle }) {
+export function Switch({ h, on, label, disabled, onToggle }) {
   return h(
     "button",
     {

@@ -15,8 +15,8 @@ import os from "node:os";
 
 /** Keep this much of the child's stderr for failure messages. */
 export const STDERR_LIMIT = 8 * 1024;
-/** Claude's own schedulers: Buzz Attention is the only scheduler (acp-proxy quirk 16). */
-export const CRON_GUARD_TOOLS = Object.freeze(["CronCreate", "CronDelete", "CronList", "ScheduleWakeup"]);
+/** Claude's own schedulers: Buzz Attention is the only scheduler (acp-proxy quirk 16). RemoteTrigger manages claude.ai cloud scheduled agents. */
+export const CRON_GUARD_TOOLS = Object.freeze(["CronCreate", "CronDelete", "CronList", "ScheduleWakeup", "RemoteTrigger"]);
 /** `_acp_turn_done.errorCode` for a turn stopped by a usage/rate limit. */
 export const LIMIT_ERROR_CODE = -32001;
 /** `_acp_turn_done.errorCode` for a turn stopped by a sign-in/auth failure. */
@@ -142,7 +142,7 @@ export function turnEventsOf(message) {
       if (block?.type === "text" && typeof block.text === "string" && block.text) events.push({ type: "message", text: block.text });
       else if (block?.type === "thinking" && typeof block.thinking === "string" && block.thinking) events.push({ type: "thought", text: block.thinking });
       else if (block?.type === "tool_use" && typeof block.name === "string") {
-        events.push({ type: "tool_start", id: String(block.id ?? ""), name: block.name, title: toolTitle(block.name, block.input), kind: toolKind(block.name), status: "in_progress" });
+        events.push({ type: "tool_start", id: String(block.id ?? ""), name: block.name, title: toolTitle(block.name, block.input), kind: toolKind(block.name), status: "in_progress", input: block.input });
       }
     }
     return events;

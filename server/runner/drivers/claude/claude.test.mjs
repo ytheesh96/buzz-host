@@ -125,7 +125,7 @@ test("launch: argv/env contract (stream-json pair with --print, cron guard, fold
   assert.equal(pair("--system-prompt-snapshot"), "off");
   assert.equal(pair("--thinking-display"), "summarized");
   assert.equal(pair("--permission-mode"), "bypassPermissions");
-  assert.equal(pair("--disallowed-tools"), "CronCreate,CronDelete,CronList,ScheduleWakeup");
+  assert.equal(pair("--disallowed-tools"), "CronCreate,CronDelete,CronList,ScheduleWakeup,RemoteTrigger");
   assert.deepEqual(argv.filter((arg, i) => argv[i - 1] === "--add-dir"), [extra], "deduplicated --add-dir");
   assert.equal(pair("--model"), "sonnet");
   assert.equal(pair("--effort"), "xhigh", "max runs as xhigh in stream-json");
@@ -143,6 +143,19 @@ test("launch: argv/env contract (stream-json pair with --print, cron guard, fold
   assert.equal(launch.env.DISABLE_AUTOUPDATER, "1");
   const [init] = await h.controls("initialize");
   assert.equal(init.in.request.appendSystemPrompt, "<base>\nyou are an agent\n</base>", "system prompt goes over stdin");
+});
+
+test("launch: an agent whose owner allowed runtime schedulers launches without the cron guard (#1); others keep it", async (t) => {
+  const allowed = await harness(t, { env: { BUZZ_HOST_ALLOW_RUNTIME_SCHEDULERS: "1", CLAUDE_CODE_DISABLE_CRON: "1" } });
+  await allowed.open();
+  const [launch] = (await allowed.readLog()).filter((entry) => entry.argv);
+  assert.ok(!launch.argv.includes("--disallowed-tools"), "no scheduler tools denied");
+  assert.equal(launch.env.CLAUDE_CODE_DISABLE_CRON, undefined, "cron not disabled, even when inherited");
+  const denied = await harness(t, { env: { BUZZ_HOST_ALLOW_RUNTIME_SCHEDULERS: "0" } });
+  await denied.open();
+  const [deniedLaunch] = (await denied.readLog()).filter((entry) => entry.argv);
+  assert.equal(deniedLaunch.argv[deniedLaunch.argv.indexOf("--disallowed-tools") + 1], "CronCreate,CronDelete,CronList,ScheduleWakeup,RemoteTrigger");
+  assert.equal(deniedLaunch.env.CLAUDE_CODE_DISABLE_CRON, "1");
 });
 
 test("launch: pure helpers (old CLI drops gated flags, resume XOR session-id, env extras, mcp secrets)", () => {

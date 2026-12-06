@@ -33,6 +33,7 @@
 // Not yet: classifiers (reported unavailable, events pass unchecked) and source
 // watches (saved, never run).
 
+import { schedulerPolicyLine } from "./runtime-schedulers.mjs";
 import { createServer } from "node:net";
 import { randomBytes } from "node:crypto";
 import fs from "node:fs/promises";
@@ -82,10 +83,11 @@ const NO_RUNTIME_SCHEDULER_ON =
 const NO_RUNTIME_SCHEDULER_OFF =
   "Never fall back to your runtime's built-in timer, cron, or background scheduler (such as `schedule`, `CronCreate`, `ScheduleWakeup`, or `cronjob`) — those wake invisibly outside Buzz without your owner's visibility. Tell your owner that Attention is off instead.";
 
-export function withSchedulerGuard(note, enabled) {
-  const guard = enabled ? NO_RUNTIME_SCHEDULER_ON : NO_RUNTIME_SCHEDULER_OFF;
+/** `allowSchedulers`: the owner allowed this agent's runtime schedulers (#1): the "never use" line becomes a "prefer Attention" one. */
+export function withSchedulerGuard(note, enabled, { allowSchedulers = false } = {}) {
+  const guard = schedulerPolicyLine({ allowed: allowSchedulers, attentionEnabled: enabled, denyLine: enabled ? NO_RUNTIME_SCHEDULER_ON : NO_RUNTIME_SCHEDULER_OFF });
   if (!note) return `<attention>\n${guard}\n</attention>`;
-  if (note.includes("built-in timer, cron, or background scheduler")) return note;
+  if (note.includes("built-in timer, cron, or background scheduler") || note.includes(guard)) return note;
   const close = "</attention>";
   return note.endsWith(close)
     ? `${note.slice(0, -close.length).trimEnd()}\n${guard}\n${close}`
@@ -101,7 +103,9 @@ const emptyRecord = (pubkey) => ({
   timers: {},
 });
 
-export function createAttention({ dataDir, runDir, log = console, extra }) {
+export function createAttention({ dataDir, runDir, log = console, extra, allowsRuntimeSchedulers = async () => false }) {
+  /** pubkey → the owner allowed its runtime schedulers (refreshed with each note write). */
+  const schedulersAllowed = new Map();
   const extras = Array.isArray(extra) ? extra.filter(Boolean) : extra ? [extra] : [];
   const agentDir = (pubkey) => path.join(dataDir, pubkey);
   const stateFile = (pubkey) => path.join(agentDir(pubkey), "attention.json");
@@ -190,7 +194,9 @@ export function createAttention({ dataDir, runDir, log = console, extra }) {
       : core.interestIds(record).length
         ? core.ATTENTION_REVIEW
         : core.ATTENTION_NONE;
-    await fs.writeFile(file, withSchedulerGuard(base, record.attentionEnabled === true), { mode: 0o600 });
+    const allowSchedulers = (await allowsRuntimeSchedulers(pubkey).catch(() => false)) === true;
+    schedulersAllowed.set(pubkey, allowSchedulers);
+    await fs.writeFile(file, withSchedulerGuard(base, record.attentionEnabled === true, { allowSchedulers }), { mode: 0o600 });
   }
 
   /** Runs `change(state)` after the agent's earlier changes; it returns the
@@ -369,8 +375,9 @@ export function createAttention({ dataDir, runDir, log = console, extra }) {
     return interest?.type === "interest" ? { instructions: interest.instructions } : {};
   }
 
-  function finishPrompt(text, channel) {
-    return [text, channel ? undefined : HOST_ONE_OFF, withSchedulerGuard(core.ATTENTION_REVIEW, true)]
+  function finishPrompt(text, channel, pubkey) {
+    const allowSchedulers = schedulersAllowed.get(pubkey) === true;
+    return [text, channel ? undefined : HOST_ONE_OFF, withSchedulerGuard(core.ATTENTION_REVIEW, true, { allowSchedulers })]
       .filter(Boolean)
       .join("\n\n");
   }
@@ -431,7 +438,7 @@ export function createAttention({ dataDir, runDir, log = console, extra }) {
             ...(job.kind === "catch-up" ? { count: job.events.length, skipped: !!job.skipped } : {}),
             text: String(job.events.at(-1)?.content ?? "").slice(0, 280),
           },
-          finishPrompt(text, watch.channel),
+          finishPrompt(text, watch.channel, pubkey),
         );
         record = woke(record, job.slug, job.events.map(entryOf), seconds());
       }
@@ -522,7 +529,7 @@ export function createAttention({ dataDir, runDir, log = console, extra }) {
           spent,
           text: timer.prompt,
         },
-        finishPrompt(text, timer.channel),
+        finishPrompt(text, timer.channel, pubkey),
       );
       started = true;
       return woke(after, object.slug, [{ at: now, text: timer.prompt }], now);

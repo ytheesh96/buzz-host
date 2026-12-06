@@ -2,6 +2,11 @@
 # Legacy acp harness: rollback only (`buzz-host harness set <agent> acp`). Claude,
 # Hermes and Antigravity agents run on the native runner; this goes away in the next release.
 # Named like the adapter so buzz-acp applies its Claude runtime defaults.
-# Disable Claude Code's built-in cron/loop scheduler so Buzz agents use Buzz Attention.
-export CLAUDE_CODE_DISABLE_CRON="${CLAUDE_CODE_DISABLE_CRON:-1}"
+# Disable Claude Code's built-in cron/loop scheduler so Buzz agents use Buzz Attention,
+# unless the owner allowed this agent's runtime schedulers (allowRuntimeSchedulers).
+if [ "${BUZZ_HOST_ALLOW_RUNTIME_SCHEDULERS:-}" = 1 ]; then
+  unset CLAUDE_CODE_DISABLE_CRON
+else
+  export CLAUDE_CODE_DISABLE_CRON="${CLAUDE_CODE_DISABLE_CRON:-1}"
+fi
 exec "$HOME/.local/lib/buzz-host/bin/acp-proxy" "$HOME/.local/lib/buzz-host/npm/node_modules/.bin/claude-agent-acp"

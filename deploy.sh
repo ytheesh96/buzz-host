@@ -39,6 +39,7 @@ SERVER_FILES=(
   links-cli.mjs
   delegate-executor.mjs
   quota-recovery.mjs
+  runtime-schedulers.mjs
   harness-migration.mjs
   host-update.mjs
   agent-restart.mjs
