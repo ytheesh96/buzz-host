@@ -152,6 +152,8 @@ function makeFixture(t) {
     BUZZ_HOST_ACTIVE_CMD: "true",
     BUZZ_HOST_HEALTH_CMD: "true",
     BUZZ_HOST_AGENT_RESTART_CMD: `echo agents >> "${agentRestartLog}"`,
+    // No restart from an earlier deploy is still waiting.
+    BUZZ_HOST_AGENT_RESTART_PAUSE_CMD: "false",
   };
 
   const runDeploy = (extraEnv = {}, args = []) => {
@@ -299,6 +301,7 @@ test("auto-deploy: failed health check automatically rolls back live files and s
 
   fs.writeFileSync(path.join(fx.work, "server", "buzz-host.mjs"), "// unhealthy v2\n");
   fs.writeFileSync(path.join(fx.work, "server", "buzz-host.service"), "[Unit]\nDescription=v2\n");
+  fs.writeFileSync(path.join(fx.work, "server", "runner", "main.mjs"), "// runner v2\n");
   git(fx.work, ["add", "."]);
   git(fx.work, ["commit", "-m", "unhealthy server"]);
   git(fx.work, ["push", "origin", "main"]);
@@ -316,6 +319,8 @@ test("auto-deploy: failed health check automatically rolls back live files and s
     fs.readFileSync(path.join(fx.systemdDir, "buzz-host.service"), "utf8"),
     "[Unit]\nDescription=v1\n",
   );
+  // The runner is restored too, so agents never restart into the failed code.
+  assert.equal(fs.readFileSync(path.join(fx.libDir, "runner", "main.mjs"), "utf8"), 'import "../noble.mjs";\n// runner v1\n');
   assert.equal(fs.readFileSync(path.join(fx.libDir, "bin", "buzz-acp"), "utf8"), "UNMANAGED_BINARY");
   assert.equal(fs.readFileSync(path.join(fx.stateDir, "deployed-sha"), "utf8").trim(), goodSha);
   assert.equal(fs.readFileSync(path.join(fx.stateDir, "last-failed-sha"), "utf8").trim(), badSha);
@@ -370,11 +375,17 @@ test("auto-deploy: agent-loaded changes restart agents when idle after buzz-host
   // So do agent-run, acp-proxy and the agent unit.
   commitAndPush(
     fx,
-    { "server/agent-run": "// agent-run v2\n", "server/acp-proxy": "#!/bin/sh\necho v2\n", "server/buzz-agent@.service": "[Unit]\nDescription=agent v2\n" },
+    {
+      "server/agent-run": "// agent-run v2\n",
+      "server/acp-proxy": "#!/bin/sh\necho v2\n",
+      "server/buzz-agent@.service": "[Unit]\nDescription=agent v2\n",
+      "server/shims/claude-agent-acp": "#!/bin/sh\n# v2\n",
+    },
     "agent entrypoints",
   );
   const r4 = fx.runDeploy();
   assert.equal(r4.code, 0, r4.stderr);
+  assert.match(r4.stdout, /agent files changed \(server\/acp-proxy server\/agent-run server\/buzz-agent@\.service \+1 more\)/);
   assert.equal(fx.countLines(fx.agentRestartLog), 3);
 
   // Host-only and test-only changes restart buzz-host but not the agents.
@@ -414,4 +425,38 @@ test("auto-deploy: a failed agent restart keeps the deploy but exits non-zero", 
   // Next tick is a no-op: buzz-host is not rolled back or redeployed.
   assert.equal(fx.runDeploy().code, 0);
   assert.equal(fx.countLines(fx.restartLog), 1);
+});
+
+test("auto-deploy: a restart still waiting from an earlier deploy is paused during install and resumed after", (t) => {
+  const fx = makeFixture(t);
+  assert.equal(fx.runDeploy({}, ["--seed"]).code, 0);
+  const pauseLog = path.join(fx.root, "pauses.log");
+  // A restart from an earlier deploy is still waiting on a busy agent.
+  const pending = { BUZZ_HOST_AGENT_RESTART_PAUSE_CMD: `echo paused >> "${pauseLog}"` };
+
+  // Host-only deploy: the agents still owe the earlier restart, so it resumes.
+  commitAndPush(fx, { "server/buzz-host.mjs": "// buzz-host.mjs v2\n" }, "host only");
+  const r1 = fx.runDeploy(pending);
+  assert.equal(r1.code, 0, r1.stderr);
+  assert.match(r1.stdout, /paused the agent restart still waiting from an earlier deploy/);
+  assert.match(r1.stdout, /resuming the agent restart from an earlier deploy; restarting agents when idle/);
+  assert.equal(fx.countLines(pauseLog), 1);
+  assert.equal(fx.countLines(fx.agentRestartLog), 1);
+
+  // Failed deploy: paused before installing, resumed after the rollback.
+  commitAndPush(fx, { "server/runner/main.mjs": "// runner bad\n" }, "bad runner");
+  const r2 = fx.runDeploy({ ...pending, BUZZ_HOST_HEALTH_CMD: "false", BUZZ_HOST_HEALTH_TIMEOUT: "1" });
+  assert.equal(r2.code, 1);
+  assert.match(r2.stderr, /rolling back/);
+  assert.match(r2.stdout, /resuming the agent restart from an earlier deploy \(after rollback\)/);
+  assert.equal(fs.readFileSync(path.join(fx.libDir, "runner", "main.mjs"), "utf8"), 'import "../noble.mjs";\n// runner v1\n');
+  assert.equal(fx.countLines(pauseLog), 2);
+  assert.equal(fx.countLines(fx.agentRestartLog), 2);
+
+  // Failing pre-deploy tests never touch live files or the waiting restart.
+  commitAndPush(fx, { "server/runner/main.mjs": "// runner worse\n" }, "worse runner");
+  const r3 = fx.runDeploy({ ...pending, BUZZ_HOST_TEST_CMD: "exit 1" });
+  assert.equal(r3.code, 1);
+  assert.equal(fx.countLines(pauseLog), 2);
+  assert.equal(fx.countLines(fx.agentRestartLog), 2);
 });
