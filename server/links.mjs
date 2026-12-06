@@ -111,6 +111,23 @@ function checkOptionalNodeId(value) {
   return clean;
 }
 
+/** What an automatic pairing (pairing.mjs) records on a link; never a secret. */
+function checkAutoPair(value) {
+  if (value === undefined || value === null) return null;
+  if (typeof value !== "object" || Array.isArray(value)) throw new Error("autoPair must be an object");
+  const peer = String(value.peerMachinePubkey ?? "").toLowerCase();
+  if (!/^[0-9a-f]{64}$/.test(peer)) throw new Error("autoPair.peerMachinePubkey must be 64 hex digits");
+  const text = (v, max = 100) => String(v ?? "").slice(0, max);
+  return {
+    peerMachinePubkey: peer,
+    tokenId: text(value.tokenId, 32),
+    access: value.access === "host" ? "host" : "sandboxed",
+    allowedRuntimes: Array.isArray(value.allowedRuntimes) ? value.allowedRuntimes.slice(0, 8).map((r) => text(r, 32)) : [],
+    expiresAt: text(value.expiresAt, 40),
+    pairedAt: text(value.pairedAt, 40),
+  };
+}
+
 /** Encode a one-paste pairing blob (`buzz-host-link:v1:<base64url>`). */
 export function encodeLinkBlob({ machineId, name, routes, irohNodeId = null, token }) {
   const cleanMachineId = checkMachineId(machineId);
@@ -171,6 +188,7 @@ export function publicLinkView(record) {
     lastCapabilities: record.lastCapabilities ? structuredClone(record.lastCapabilities) : null,
     status: record.status || "ok",
     error: record.error || "",
+    autoPair: record.autoPair ? checkAutoPair(record.autoPair) : null,
     createdAt: record.createdAt,
     updatedAt: record.updatedAt,
   };
@@ -230,6 +248,7 @@ export function createLinkStore({ filePath }) {
     const routes = validateRoutes(source.routes);
     const token = checkDelegateToken(source.token);
     const irohNodeId = checkOptionalNodeId(source.irohNodeId) ?? routes.find((r) => r.type === "iroh")?.nodeId ?? null;
+    const autoPair = typeof input === "string" || input.blob ? null : checkAutoPair(source.autoPair);
     if (irohNodeId) {
       for (const r of routes) {
         if (r.type === "iroh" && r.nodeId !== irohNodeId) {
@@ -251,6 +270,7 @@ export function createLinkStore({ filePath }) {
       lastCapabilities: null,
       status: "ok",
       error: "",
+      ...(autoPair ? { autoPair } : {}),
       createdAt: now,
       updatedAt: now,
     };
@@ -317,6 +337,14 @@ export function createLinkStore({ filePath }) {
         cur.token = checkDelegateToken(patch.token ?? fromBlob.token);
         cur.status = "ok";
         cur.error = "";
+      }
+      if (patch.autoPair !== undefined) {
+        const autoPair = checkAutoPair(patch.autoPair);
+        if (autoPair) cur.autoPair = autoPair;
+        else delete cur.autoPair;
+      } else if (fromBlob || patch.token !== undefined) {
+        // A token pasted by hand replaces an automatic one: the link is manual again.
+        delete cur.autoPair;
       }
       if (patch.lastRoute !== undefined) cur.lastRoute = patch.lastRoute;
       if (patch.lastSeenAt !== undefined) cur.lastSeenAt = patch.lastSeenAt;
@@ -532,7 +560,9 @@ export function createLinkManager({
     s.reconnectTimer.unref?.();
   }
 
-  async function tryRoute(link, route, timeoutMs) {
+  /** Open `route` to the peer `link` describes: { ws, irohSup, rpc, detach }.
+   * `rpc` calls the peer until `detach()` drops its listeners. */
+  async function connectRoute(link, route, timeoutMs) {
     let irohSup = null;
     let targetUrl;
     if (route.type === "iroh") {
@@ -607,15 +637,32 @@ export function createLinkManager({
     };
     ws.addEventListener("message", messageListener);
     ws.addEventListener("close", closeDuringHandshake);
+    const detach = () => {
+      ws.removeEventListener("message", messageListener);
+      ws.removeEventListener("close", closeDuringHandshake);
+    };
+    return { ws, irohSup, detach, rpc: (method, params, ms = timeoutMs) => rawRpc(ws, pending, method, params, ms) };
+  }
 
+  async function closeRoute({ ws, irohSup, detach }) {
+    detach();
     try {
-      const authRes = await rawRpc(ws, pending, "auth", { token: link.token }, timeoutMs);
+      ws.close();
+    } catch {}
+    await irohSup?.stop().catch(() => {});
+  }
+
+  async function tryRoute(link, route, timeoutMs) {
+    const conn = await connectRoute(link, route, timeoutMs);
+    const { ws, irohSup, rpc } = conn;
+    try {
+      const authRes = await rpc("auth", { token: link.token });
       if (authRes?.role !== "delegate") {
         const err = new Error(`Expected delegate role from ${link.name}, got "${authRes?.role}"`);
         err.code = "AUTH_REJECTED";
         throw err;
       }
-      const helloRes = await rawRpc(ws, pending, "delegate.hello", {}, timeoutMs);
+      const helloRes = await rpc("delegate.hello", {});
       if (helloRes?.machineId && helloRes.machineId !== link.machineId) {
         const err = new Error(`${link.name}'s identity changed; pair again`);
         err.code = "IDENTITY_MISMATCH";
@@ -630,16 +677,10 @@ export function createLinkManager({
           }
         }
       }
-      ws.removeEventListener("message", messageListener);
-      ws.removeEventListener("close", closeDuringHandshake);
+      conn.detach();
       return { ws, irohSup, hello: helloRes };
     } catch (err) {
-      ws.removeEventListener("message", messageListener);
-      ws.removeEventListener("close", closeDuringHandshake);
-      try {
-        ws.close();
-      } catch {}
-      await irohSup?.stop().catch(() => {});
+      await closeRoute(conn);
       const authKind = classifyAuthFailure(err.message);
       if (authKind) err.code = authKind === "expired" ? "TOKEN_EXPIRED" : "TOKEN_REVOKED";
       throw err;
@@ -880,6 +921,40 @@ export function createLinkManager({
     return Boolean(s?.ready && s.ws?.readyState === WebSocketImpl?.OPEN);
   }
 
+  /**
+   * Run `fn(rpc)` on a fresh, unauthenticated connection to a peer (the first
+   * of `peer.routes` that opens), then close it. For automatic pairing
+   * (pairing.mjs), which happens before there is a token to sign in with.
+   */
+  async function withPeer(peer, fn, { timeoutMs = connectTimeoutMs } = {}) {
+    if (closed) throw new Error("Link manager is closed");
+    const target = { name: peer?.name || "peer", irohNodeId: peer?.irohNodeId ?? null };
+    let lastError = new Error(`${target.name} has no reachable routes`);
+    for (const route of validateRoutes(peer?.routes ?? [])) {
+      let conn;
+      try {
+        conn = await connectRoute(target, route, timeoutMs);
+      } catch (err) {
+        lastError = err;
+        if (err.code === "IDENTITY_MISMATCH") throw err;
+        continue;
+      }
+      try {
+        return await fn((method, params) => conn.rpc(method, params, rpcTimeoutMs));
+      } finally {
+        await closeRoute(conn);
+      }
+    }
+    const err = new Error(`${target.name} is unreachable: ${lastError.message}`);
+    err.code = "UNREACHABLE";
+    throw err;
+  }
+
+  /** Whether `linkId` has delegated tasks in flight (renewal waits for none). */
+  function hasActiveTasks(linkId) {
+    return (sessions.get(linkId)?.activeRefs.size ?? 0) > 0;
+  }
+
   async function resolveHost(spec) {
     return store.get(spec);
   }
@@ -941,6 +1016,8 @@ export function createLinkManager({
     remove,
     test,
     resolveHost,
+    withPeer,
+    hasActiveTasks,
     ensureConnected,
     call,
     hello,

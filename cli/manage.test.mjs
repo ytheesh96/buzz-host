@@ -342,7 +342,7 @@ test("tokens: usage, errors, and the local fallback URL for a host with no publi
   assert.equal(await runTokensCommand([], host, io), 2);
   assert.match(io.text(), /Usage: buzz-host tokens/);
   assert.equal(await runTokensCommand(["bogus"], host, io), 2);
-  assert.match(io.errs.at(-1), /Usage: buzz-host tokens <create\|create-admin\|create-delegate\|list\|revoke>/);
+  assert.match(io.errs.at(-1), /Usage: buzz-host tokens <create\|create-admin\|create-delegate\|list\|revoke\|auto-pair>/);
   assert.equal(await runTokensCommand(["revoke", "tok_000000000000"], host, io), 1);
   assert.match(io.errs.at(-1), /^Error: /);
   assert.equal(await runTokensCommand(["create-admin", "--label", "x", "--max-agents", "3"], host, io), 1);

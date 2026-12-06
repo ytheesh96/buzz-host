@@ -5,11 +5,14 @@
 //   test <id|name|machineId>
 //   update <id|name|machineId> [--blob <buzz-host-link:v1:…>] [--name <name>] [--token <bhd_…>]
 //   remove <id|name|machineId>
+//   pair <wss://peer-url | id|name|machineId> [--name <name>] [--access sandboxed|host] [--replace]
 //   every command takes --json and --file <links.json>
 
 import os from "node:os";
 import path from "node:path";
+import { loadMachineId, loadMachineKey, machineName } from "./discovery.mjs";
 import { createLinkManager } from "./links.mjs";
+import { machineIdentity, pairAndSave } from "./pairing.mjs";
 import { parseFlags, readConfig } from "./tokens-cli.mjs";
 
 export function defaultLinkPaths({ env = process.env, home = os.homedir() } = {}) {
@@ -17,6 +20,8 @@ export function defaultLinkPaths({ env = process.env, home = os.homedir() } = {}
     linksFile: env.BUZZ_HOST_LINKS_FILE || path.join(home, ".config/buzz-host/links.json"),
     configFile: env.BUZZ_HOST_CONFIG || path.join(home, ".config/buzz-host/config.json"),
     libDir: env.BUZZ_HOST_LIB_DIR || path.join(home, ".local/lib/buzz-host"),
+    machineKeyFile: env.BUZZ_HOST_MACHINE_KEY_FILE || path.join(home, ".local/share/buzz-host/machine-key"),
+    machineIdFile: env.BUZZ_HOST_MACHINE_ID_FILE || path.join(home, ".local/share/buzz-host/machine-id"),
   };
 }
 
@@ -73,7 +78,8 @@ export async function runLinks(
         for (const l of links) {
           const routes = l.routes.map((r) => (r.type === "iroh" ? "iroh" : r.url)).join(",");
           const seen = l.lastSeenAt ? `lastSeen=${l.lastSeenAt}` : "never connected";
-          out(`${l.id}  ${l.name}  [${l.status}]  machine=${l.machineId}  routes=${routes}  ${seen}`);
+          const auto = l.autoPair ? `  auto-paired (${l.autoPair.access}, until ${l.autoPair.expiresAt})` : "";
+          out(`${l.id}  ${l.name}  [${l.status}]  machine=${l.machineId}  routes=${routes}  ${seen}${auto}`);
         }
       }
     } else if (cmd === "test") {
@@ -100,6 +106,38 @@ export async function runLinks(
       const { link } = await manager.update(patch);
       if (flags.json) json({ link });
       else out(`Updated link ${link.id} ("${link.name}")`);
+    } else if (cmd === "pair") {
+      const target = rest[0];
+      if (!target)
+        throw new Error(`Usage: ${prog} pair <wss://peer-url | link> [--name <name>] [--access sandboxed|host] [--replace]`);
+      const access = typeof flags.access === "string" ? flags.access.trim().toLowerCase() : undefined;
+      if (access !== undefined && access !== "sandboxed" && access !== "host")
+        throw new Error(`--access must be "sandboxed" or "host", not "${flags.access}"`);
+      const machineKey = await loadMachineKey({ file: overrides.machineKeyFile ?? defaults.machineKeyFile, create: false });
+      const machineId = await loadMachineId({
+        file: overrides.machineIdFile ?? defaults.machineIdFile,
+        configured: cfg.machineId,
+        log: { warn: () => {} },
+      });
+      const isUrl = /^wss?:\/\//i.test(target);
+      const { link, renewed } = await pairAndSave({
+        manager,
+        identity: machineIdentity(cfg, machineKey),
+        machineId,
+        name: machineName(cfg.machineName),
+        ...(isUrl ? { url: target } : { link: target }),
+        access,
+        replace: flags.replace === true,
+        linkName: typeof flags.name === "string" && flags.name.trim() ? flags.name.trim() : undefined,
+      });
+      if (flags.json) {
+        json({ link, renewed });
+      } else {
+        const p = link.autoPair;
+        out(`${renewed ? "Renewed" : "Paired"} link ${link.id} with "${link.name}" (machineId=${link.machineId})`);
+        out(`Access: ${p.access}; runtimes: ${p.allowedRuntimes.join(", ") || "none"}; expires ${p.expiresAt}`);
+        out(`buzz-host renews it before it expires. Test with: ${prog} test ${link.name}`);
+      }
     } else if (cmd === "remove") {
       const target = rest[0] || flags.id;
       if (!target) throw new Error(`Usage: ${prog} remove <id|name|machineId>`);
@@ -107,7 +145,7 @@ export async function runLinks(
       if (flags.json) json({ link });
       else out(`Removed link ${link.id} ("${link.name}")`);
     } else {
-      err(`Usage: ${prog} <add|list|test|update|remove> [options]`);
+      err(`Usage: ${prog} <add|list|test|update|remove|pair> [options]`);
       return 2;
     }
     return 0;
