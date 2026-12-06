@@ -1097,3 +1097,31 @@ test("docker-run adds the sandbox-hosts overrides and skips malformed lines", as
   assert.deepEqual(added, ["www.googleapis.com:127.0.0.1"]);
   assert.ok(args.indexOf("--add-host") < args.indexOf("buzz-host-sandbox:latest"));
 });
+
+test("Claude credentials: API key > CLAUDE_CODE_OAUTH_TOKEN env > stored setup-token > interactive login", async (t) => {
+  const home = await fs.mkdtemp(path.join(os.tmpdir(), "bh-claude-creds-"));
+  t.after(() => fs.rm(home, { recursive: true, force: true }));
+  const loaders = (env = {}) => createHostCredentialLoaders({ homeDir: home, env, fetchImpl: async () => { throw new Error("no network"); } });
+
+  // Nothing at all: the error names every way to sign in.
+  await assert.rejects(loaders().anthropic(), /buzz-host claude-token set/);
+
+  // Interactive login only: unchanged behavior.
+  await fs.mkdir(path.join(home, ".claude"), { recursive: true });
+  await fs.writeFile(path.join(home, ".claude/.credentials.json"), JSON.stringify({ claudeAiOauth: { accessToken: "fake-interactive" } }), { mode: 0o600 });
+  assert.deepEqual(await loaders().anthropic(), { mode: "oauth", value: "fake-interactive" });
+
+  // A stored setup-token wins over the interactive login, read per request (no restart).
+  const stored = "sk-ant-oat01-FAKE-stored-token-not-real-000000";
+  await fs.mkdir(path.join(home, ".config/buzz-host"), { recursive: true });
+  await fs.writeFile(path.join(home, ".config/buzz-host/claude-oauth-token"), `${stored}\n`, { mode: 0o600 });
+  const creds = loaders();
+  assert.deepEqual(await creds.anthropic(), { mode: "oauth", value: stored });
+  await fs.rm(path.join(home, ".config/buzz-host/claude-oauth-token"));
+  assert.deepEqual(await creds.anthropic(), { mode: "oauth", value: "fake-interactive" }, "cleared: back to the login");
+  await fs.writeFile(path.join(home, ".config/buzz-host/claude-oauth-token"), `${stored}\n`, { mode: 0o600 });
+
+  // buzz-host's own env beats the file; an API key beats both.
+  assert.deepEqual(await loaders({ CLAUDE_CODE_OAUTH_TOKEN: "sk-ant-oat01-FAKE-env" }).anthropic(), { mode: "oauth", value: "sk-ant-oat01-FAKE-env" });
+  assert.deepEqual(await loaders({ ANTHROPIC_API_KEY: "sk-ant-api-FAKE", CLAUDE_CODE_OAUTH_TOKEN: "x" }).anthropic(), { mode: "api-key", value: "sk-ant-api-FAKE" });
+});

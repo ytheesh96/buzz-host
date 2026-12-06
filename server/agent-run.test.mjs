@@ -22,6 +22,7 @@ const STUB = `#!/bin/bash
   printf 'BUZZ_ACP_LAZY_POOL=%s\\n' "\${BUZZ_ACP_LAZY_POOL-<unset>}"
   printf 'BUZZ_ACP_IDLE_POOL_SLEEP=%s\\n' "\${BUZZ_ACP_IDLE_POOL_SLEEP-<unset>}"
   printf 'BUZZ_ACP_AGENTS=%s\\n' "\${BUZZ_ACP_AGENTS-<unset>}"
+  printf 'CLAUDE_CODE_OAUTH_TOKEN=%s\\n' "\${CLAUDE_CODE_OAUTH_TOKEN-<unset>}"
 } > "\${AGENT_RUN_CAPTURE:?}"
 `;
 
@@ -176,4 +177,20 @@ test("buzz-agent@.service keeps its sandboxed memory and umask settings", () => 
   for (const [key, value] of directives) {
     assert.ok(!value.includes("#"), `${key}= value must not contain a '#'`);
   }
+});
+
+test("agent-run (acp harness) passes the stored claude-token to Claude agents only; runtime.env wins", (t) => {
+  const FAKE = "sk-ant-oat01-FAKE-agent-run-test-not-real-000";
+  const { home, capture } = makeHome(t);
+  const agentDir = path.join(home, ".local", "share", "buzz-host", "agents", PUBKEY);
+  // No stored token: nothing set.
+  fs.writeFileSync(path.join(agentDir, "meta.json"), JSON.stringify({ runtime: "claude", harness: "acp" }));
+  assert.equal(runAgentRun(home, capture).env.CLAUDE_CODE_OAUTH_TOKEN, "<unset>");
+  fs.mkdirSync(path.join(home, ".config", "buzz-host"), { recursive: true });
+  fs.writeFileSync(path.join(home, ".config", "buzz-host", "claude-oauth-token"), `${FAKE}\n`, { mode: 0o600 });
+  assert.equal(runAgentRun(home, capture).env.CLAUDE_CODE_OAUTH_TOKEN, FAKE);
+  assert.equal(runAgentRun(home, capture, { CLAUDE_CODE_OAUTH_TOKEN: "explicit" }).env.CLAUDE_CODE_OAUTH_TOKEN, "explicit");
+  // A non-Claude agent never sees it.
+  fs.writeFileSync(path.join(agentDir, "meta.json"), JSON.stringify({ runtime: "codex", harness: "acp" }));
+  assert.equal(runAgentRun(home, capture).env.CLAUDE_CODE_OAUTH_TOKEN, "<unset>");
 });

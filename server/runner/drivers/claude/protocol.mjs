@@ -296,7 +296,7 @@ export function isAuthFailure(text) {
  */
 export function authFailureMessage(detail, host = os.hostname()) {
   const said = String(detail ?? "").trim().replace(/\s+/g, " ").slice(0, 400);
-  return `Claude isn't signed in on ${host}: run \`claude auth login\` there (or set CLAUDE_CODE_OAUTH_TOKEN from \`claude setup-token\`), then try again.${said ? ` Claude said: ${said}` : ""}`;
+  return `Claude isn't signed in on ${host}: run \`claude auth login\` there, then try again. That login expires; for one that lasts about a year, run \`claude setup-token\` and store its token with \`buzz-host claude-token set\`.${said ? ` Claude said: ${said}` : ""}`;
 }
 
 /** `max` runs as `xhigh` in a stream-json session (Buzz 1.0 `runtime.ts`). */
