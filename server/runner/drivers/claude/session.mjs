@@ -15,6 +15,7 @@ import {
   answerHostRequest,
   controlRequest,
   detectLimit,
+  authFailureMessage,
   isAuthFailure,
   isLimitRefusal,
   normalizeEffort,
@@ -175,6 +176,7 @@ export class ClaudeSession {
       error: "",
       limit: null,
       auth: false,
+      authFailedMessage: false,
       rateLimitInfo: null,
       apiErrorStatus: null,
       usage: null,
@@ -420,6 +422,8 @@ export class ClaudeSession {
         // Background work's output before this turn started is not this turn's model either.
         if (work && this.ownsTurnEdge(work) && typeof message.message?.model === "string") work.model = message.message.model;
         if (typeof message.message?.model === "string" && !message.parent_tool_use_id) this.reportedModel = message.message.model;
+        // Claude's own API-error notice (`<synthetic>` model, `error` set), e.g. an expired sign-in.
+        if (work && this.ownsTurnEdge(work) && message.error === "authentication_failed") work.authFailedMessage = true;
         this.emitEvents(message, work);
         return;
       case "result":
@@ -517,7 +521,7 @@ export class ClaudeSession {
           : (Array.isArray(message.errors) && message.errors.length ? message.errors.map(String).join("; ") : `Claude stopped (${String(message.subtype)})`);
         work.error = text;
         work.limit = detectLimit({ text, rateLimitInfo: work.rateLimitInfo, apiErrorStatus: work.apiErrorStatus });
-        work.auth = !work.limit && isAuthFailure(text);
+        work.auth = !work.limit && (message.api_error_status === 401 || message.api_error_type === "authentication_error" || work.authFailedMessage === true || isAuthFailure(text));
       }
     }
     if (!this.reportsState && this.pending) this.done();
@@ -565,7 +569,8 @@ export class ClaudeSession {
     const usage = work.usage ? { ...work.usage, ...(work.costUsd != null ? { costUsd: Number(work.costUsd.toFixed(8)) } : {}) } : null;
     // `result.result` is the last assistant text, which after a tool call can be
     // narration from before it: only a tool-free turn falls back to it.
-    const text = work.textAfterTool || (outcome.ok && !work.hadTool ? work.resultText : "");
+    // A sign-in failure's text is Claude's error notice, never a reply.
+    const text = work.auth ? "" : work.textAfterTool || (outcome.ok && !work.hadTool ? work.resultText : "");
     return {
       ...outcome,
       stopReason,
@@ -574,7 +579,7 @@ export class ClaudeSession {
       model: work.model || this.reportedModel || this.model || "",
       steers: work.steers,
       hadTool: work.hadTool === true,
-      ...(stopReason === "error" ? { error: outcome.error || work.error || "Claude turn failed" } : {}),
+      ...(stopReason === "error" ? { error: work.auth ? authFailureMessage(outcome.error || work.error) : (outcome.error || work.error || "Claude turn failed") } : {}),
       ...(work.timedOut ? { timedOut: true } : {}),
       ...(work.limit ? { usageLimited: true, limit: work.limit, errorCode: LIMIT_ERROR_CODE } : {}),
       ...(work.auth ? { authFailed: true, errorCode: AUTH_ERROR_CODE } : {}),
