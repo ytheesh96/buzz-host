@@ -284,6 +284,63 @@ test("Buzz's own Attention tab: the record in Buzz's shape, Buzz's edits and per
   assert.deepEqual(view.record.attention, {});
 });
 
+test("the app's check-ins (Bestie): a new Interest and timer expected absent, delivered to the owner's DM", async (t) => {
+  const s = await setup();
+  t.after(() => s.attention.stop());
+  await s.attention.setEnabled(AGENT, true);
+  const now = Math.floor(Date.now() / 1000);
+  const checkIn = {
+    "interest/bestie-notes": { type: "interest", instructions: "Keep notes." },
+    "watch/bestie-notes": {
+      type: "timer",
+      interest_id: "bestie-notes",
+      prompt: "Take notes.",
+      enabled: true,
+      interval_secs: 3600,
+      armed_at: now,
+      max_occurrences: null,
+      expires_at: null,
+      channel: CHANNEL,
+    },
+  };
+  const absent = { "interest/bestie-notes": null, "watch/bestie-notes": null };
+  let view = await s.attention.ownerChange(AGENT, { attention: checkIn, attentionExpected: absent });
+  const saved = view.record.attention;
+  assert.equal(saved["watch/bestie-notes"].value.channel, CHANNEL);
+  // Expected absent, but now there: refused whole, nothing changed.
+  await assert.rejects(
+    s.attention.ownerChange(AGENT, { attention: checkIn, attentionExpected: absent }),
+    /Attention changed/,
+  );
+  assert.deepEqual((await s.attention.view(AGENT)).record.attention, saved);
+  // Buzz's limits and validation apply, as to the agent's own tools.
+  await assert.rejects(
+    s.attention.ownerChange(AGENT, {
+      attention: { "watch/fast": { ...checkIn["watch/bestie-notes"], interval_secs: 5 } },
+      attentionExpected: { "watch/fast": null },
+    }),
+    /at least 60/,
+  );
+  // It wakes the agent in the DM.
+  advance(3601);
+  await s.attention.tick();
+  const wake = await s.takeWake();
+  assert.equal(wake.channel, CHANNEL);
+  assert.match(wake.prompt, /Prompt: Take notes\./);
+  await s.finish(wake.id);
+  await s.attention.tick();
+  // Off removes both, only as last read.
+  const current = (await s.attention.view(AGENT)).record.attention;
+  view = await s.attention.ownerChange(AGENT, {
+    attention: absent,
+    attentionExpected: {
+      "interest/bestie-notes": current["interest/bestie-notes"],
+      "watch/bestie-notes": current["watch/bestie-notes"],
+    },
+  });
+  assert.deepEqual(view.record.attention, {});
+});
+
 test("an agent whose owner allowed runtime schedulers gets a prefer-Attention line, not the never-use guardrail (#1)", async (t) => {
   let allowed = true;
   const s = await setup({ allowsRuntimeSchedulers: async (pubkey) => pubkey === AGENT && allowed });

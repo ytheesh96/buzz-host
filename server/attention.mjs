@@ -991,12 +991,23 @@ export function createAttention({ dataDir, runDir, log = console, extra, allowsR
     checkPubkey(pubkey);
     await mutate(pubkey, (state) => {
       let record = state.record;
+      // `null` expects the slug to be absent still (a new check-in from the app).
       for (const [slug, expected] of Object.entries(change.attentionExpected ?? {}))
-        if (JSON.stringify(record.attention[slug]) !== JSON.stringify(expected))
+        if (JSON.stringify(record.attention[slug] ?? null) !== JSON.stringify(expected ?? null))
           throw new Error("Attention changed. Review it and try again.");
       const now = seconds();
-      for (const [slug, value] of Object.entries(change.attention ?? {}))
+      for (const [slug, value] of Object.entries(change.attention ?? {})) {
+        // The agent's tools' floor for a timer (Buzz's changed() has none):
+        // a changed or new timer runs at most once a minute.
+        const was = record.attention[slug]?.value;
+        if (
+          value?.type === "timer" &&
+          value.interval_secs < core.MIN_INTERVAL_SECS &&
+          !(was?.type === "timer" && was.interval_secs === value.interval_secs)
+        )
+          throw new Error(`interval_secs must be at least ${core.MIN_INTERVAL_SECS}`);
         record = core.setAttention(record, slug, value, now);
+      }
       for (const [slug, { enabled, expected } = {}] of Object.entries(change.watchEnabled ?? {})) {
         const current = record.attention[slug];
         if (!current || JSON.stringify(current) !== JSON.stringify(expected))
