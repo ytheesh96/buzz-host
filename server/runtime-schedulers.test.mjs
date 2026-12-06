@@ -47,10 +47,21 @@ test("schedulerToolOf: Claude names, ACP titles, a guard's block message; ordina
   assert.equal(schedulerToolOf({ name: "ScheduleWakeup", title: "ScheduleWakeup" }), "ScheduleWakeup");
   assert.equal(schedulerToolOf({ title: "schedule" }), "schedule");
   assert.equal(schedulerToolOf({ title: "cronjob: create every 5m" }), "cronjob");
-  assert.equal(schedulerToolOf({ title: "tool", text: "Runtime scheduling (cronjob_manage) is disabled for Buzz agents because …" }), "cronjob_manage");
-  assert.equal(schedulerToolOf({ title: "tool", text: "Runtime scheduling (whatever) is disabled for Buzz agents" }), "scheduler");
+  assert.equal(schedulerToolOf({ title: "tool", status: "failed", text: "Runtime scheduling (cronjob_manage) is disabled for Buzz agents because …" }), "cronjob_manage");
+  assert.equal(schedulerToolOf({ title: "tool", status: "failed", text: "Runtime scheduling (whatever) is disabled for Buzz agents" }), "");
+  assert.equal(schedulerToolOf({ name: "RemoteTrigger" }, "claude"), "RemoteTrigger", "claude.ai cloud scheduled agents");
   assert.equal(schedulerToolOf({ name: "Bash", title: "Bash: crontab -l" }), "");
   assert.equal(schedulerToolOf({ title: "scheduled report" }), "", "a word that merely starts with schedule");
   assert.equal(schedulerToolOf({ title: "terminal: sleep 5" }), "");
   assert.equal(schedulerToolOf({}), "");
+});
+
+test("schedulerToolOf: tool output that merely contains a guard's message is not a denial (review)", () => {
+  const grep = { title: "terminal: grep -rn 'disabled for Buzz'", status: "completed", text: "deny-schedule.sh: Runtime scheduling (schedule) is disabled for Buzz agents" };
+  assert.equal(schedulerToolOf(grep, "hermes"), "");
+  assert.equal(schedulerToolOf({ ...grep, status: "in_progress" }, "hermes"), "");
+  assert.equal(schedulerToolOf({ title: "schedule.sh --dry-run" }, "codex"), "", "a shell script named like a tool");
+  assert.equal(schedulerToolOf({ title: "cronjob" }, "antigravity"), "", "another runtime's tool name");
+  assert.equal(schedulerToolOf({ title: "schedule" }, "antigravity"), "schedule");
+  assert.equal(schedulerToolOf({ title: "cronjob: every 5m" }, "hermes"), "cronjob");
 });

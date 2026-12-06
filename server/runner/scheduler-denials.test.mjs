@@ -74,7 +74,7 @@ test("a retry loop can't flood the log: one line per tool per minute, suppressed
 test("the same tool call (start + updates) is one attempt", async (t) => {
   const h = await harness(t);
   await h.denials.observe({ type: "tool_start", id: "same", title: "cronjob" }, { scope, runtime: "hermes" });
-  await h.denials.observe({ type: "tool_update", id: "same", title: "cronjob", text: "Runtime scheduling (cronjob) is disabled for Buzz agents" }, { scope, runtime: "hermes" });
+  await h.denials.observe({ type: "tool_update", id: "same", title: "cronjob", status: "failed", text: "Runtime scheduling (cronjob) is disabled for Buzz agents" }, { scope, runtime: "hermes" });
   assert.equal((await readDenialSummary(h.dir, h.now())).tools.cronjob.count, 1);
 });
 
@@ -121,4 +121,12 @@ test("no telemetry for allowed tools, ordinary tools, or an agent whose owner al
   assert.equal(allowed.lines.length, 0);
   assert.equal(allowed.notices.length, 0);
   assert.deepEqual((await readDenialSummary(allowed.dir, allowed.now())).tools, {});
+});
+
+test("an ACP tool call blocked by a guard (failed, block message) counts; its runtime decides which names are schedulers", async (t) => {
+  const h = await harness(t);
+  await h.denials.observe({ type: "tool_start", id: "a1", title: "Run shell", kind: "execute" }, { scope, runtime: "antigravity", ownerTurn: true });
+  await h.denials.observe({ type: "tool_update", id: "a1", status: "failed", text: "Runtime scheduling (schedule) is disabled for Buzz agents because it wakes invisibly outside Buzz." }, { scope, runtime: "antigravity", ownerTurn: true });
+  assert.equal((await readDenialSummary(h.dir, h.now())).tools.schedule.count, 1);
+  assert.equal(h.notices.length, 1);
 });

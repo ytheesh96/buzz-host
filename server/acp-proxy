@@ -131,7 +131,8 @@ KNOWN_RUNTIMES = ("claude", "codex", "hermes", "antigravity")
 RUNTIME_TITLES = {"claude": "Claude Code", "codex": "Codex", "hermes": "Hermes", "antigravity": "Antigravity"}
 # Claude Code built-in scheduler/cron tools blocked on every Buzz-hosted session
 # so delayed checks and recurring tasks always go through Buzz Attention.
-CLAUDE_DISALLOWED_TOOLS = ("CronCreate", "CronDelete", "CronList", "ScheduleWakeup")
+# RemoteTrigger manages claude.ai cloud scheduled agents (also invisible in Buzz).
+CLAUDE_DISALLOWED_TOOLS = ("CronCreate", "CronDelete", "CronList", "ScheduleWakeup", "RemoteTrigger")
 # The owner's per-agent opt-out (meta.json allowRuntimeSchedulers, issue #1):
 # buzz-host writes BUZZ_HOST_ALLOW_RUNTIME_SCHEDULERS=1 into runtime.env.
 ALLOW_RUNTIME_SCHEDULERS = os.environ.get("BUZZ_HOST_ALLOW_RUNTIME_SCHEDULERS") == "1"
@@ -3175,7 +3176,11 @@ if __name__ == "__main__":
     if len(sys.argv) < 2:
         sys.exit("usage: acp-proxy <adapter> [args...]")
     atexit.register(cleanup_control_sock)
-    child = subprocess.Popen(sys.argv[1:], stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0)
+    main_env = None
+    if ALLOW_RUNTIME_SCHEDULERS and "CLAUDE_CODE_DISABLE_CRON" in os.environ:
+        # The owner allowed this agent's runtime schedulers: no inherited cron guard.
+        main_env = {k: v for k, v in os.environ.items() if k != "CLAUDE_CODE_DISABLE_CRON"}
+    child = subprocess.Popen(sys.argv[1:], stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0, env=main_env)
     def _forward_term(_signum, _frame):
         # Never acquire threading.Locks inside a signal handler (can self-deadlock).
         cleanup_control_sock()

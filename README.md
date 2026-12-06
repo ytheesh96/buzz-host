@@ -321,12 +321,13 @@ buzz-host adds the switch and "Recent wakes on your server".
 
 ### Runtime schedulers (off by default)
 
-Each runtime has its own scheduler: Claude's `CronCreate`/`ScheduleWakeup`, Antigravity's
+Each runtime has its own scheduler: Claude's `CronCreate`/`ScheduleWakeup` (and `RemoteTrigger` for cloud agents), Antigravity's
 `schedule`, Hermes's `cronjob`. Buzz-hosted agents are denied them, so delayed and recurring work
 goes through Attention, where the owner can see, pause and cancel it. A runtime schedule is
 invisible in Buzz, and it dies with the runtime process (an agent restart, a lazy-pool sleep).
 
-- **Guards.** Native Claude launches with `--disallowed-tools CronCreate,CronDelete,CronList,ScheduleWakeup`
+- **Guards.** Native Claude launches with `--disallowed-tools CronCreate,CronDelete,CronList,ScheduleWakeup,RemoteTrigger`
+  (RemoteTrigger manages claude.ai cloud scheduled agents)
   and `CLAUDE_CODE_DISABLE_CRON=1` (the legacy `acp-proxy` does the same through `_meta`).
   Antigravity's `agy-plugin/buzz-host-guards` PreToolUse hook denies `schedule`. Hermes's
   `buzz-host-session-env` plugin blocks the `cronjob` tools for buzz-host sessions. The turn notes
@@ -350,7 +351,8 @@ invisible in Buzz, and it dies with the runtime process (an agent restart, a laz
     re-notified.
 
   A Claude agent never sees its denied tools, so its attempts are rare. Agents whose owner
-  allowed runtime schedulers get no denial log.
+  allowed runtime schedulers get no denial log, and neither do agents on the legacy `acp`
+  harness (rollback only): their guards still block, but nothing records the attempts.
 
 ## Memory
 

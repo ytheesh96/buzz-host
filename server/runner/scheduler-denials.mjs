@@ -114,7 +114,7 @@ export function createSchedulerDenials({ agentPubkey = "", agentDir = "", allowe
    */
   function observe(event, { scope = null, runtime = "", ownerTurn = false } = {}) {
     if (allowed || !event || !["tool_start", "tool_update"].includes(event.type)) return Promise.resolve(false);
-    const tool = schedulerToolOf(event);
+    const tool = schedulerToolOf(event, runtime);
     if (!tool) return Promise.resolve(false);
     const id = String(event.id ?? "");
     if (id && seen.has(id)) return Promise.resolve(false);

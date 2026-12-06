@@ -138,6 +138,12 @@ function proxyControl(pubkey, request, timeoutMs = 10_000, notRunning = { cancel
   return routeControl(RUN_DIR, pubkey, request, timeoutMs, notRunning);
 }
 
+/** Where an agent's runner keeps scheduler-denials.json: a sandboxed runner's agent dir is
+ *  /run/buzz-sandbox/agent in its container, i.e. <run dir>/sandbox/<pk16>/agent here. */
+function denialsDir(pubkey, m) {
+  return isSandboxed(m) ? path.join(RUN_DIR, "sandbox", pubkey.slice(0, 16), "agent") : dir(pubkey);
+}
+
 /** The recovery.* RPCs for one agent (live runner over its control socket, else its state file). */
 function recoveryRpc(pubkey, m) {
   return createRecoveryRpc({
@@ -429,9 +435,12 @@ function settingsFrom(input, previous = {}) {
   const quotaRecovery = normalizeQuotaRecovery(input?.quotaRecovery, previous.quotaRecovery, { runtime, runner, harness });
   // Runtime schedulers: denied unless the owner allows them for this host agent (#1). A sandboxed
   // agent's guards are written into its container and always deny.
-  const allowRuntimeSchedulers = normalizeAllowRuntimeSchedulers(input?.allowRuntimeSchedulers, previous.allowRuntimeSchedulers);
-  if (allowRuntimeSchedulers && runner !== "host")
-    throw new Error("Runtime schedulers can only be allowed for agents that run on the host");
+  // A move to a sandbox drops a stored opt-in; asking for it there is refused.
+  let allowRuntimeSchedulers = normalizeAllowRuntimeSchedulers(input?.allowRuntimeSchedulers, previous.allowRuntimeSchedulers);
+  if (allowRuntimeSchedulers && runner !== "host") {
+    if (input?.allowRuntimeSchedulers === true) throw new Error("Runtime schedulers can only be allowed for agents that run on the host");
+    allowRuntimeSchedulers = false;
+  }
   return { runtime, model, profile, concurrency, runner, harness, respondTo, respondToAllowlist, quotaRecovery, allowRuntimeSchedulers };
 }
 function checkInstructions(text) {
@@ -1239,7 +1248,7 @@ const methods = {
       quotaRecovery: storedQuotaRecovery(m.quotaRecovery),
       allowRuntimeSchedulers: storedAllowRuntimeSchedulers(m.allowRuntimeSchedulers),
       // Today's blocked runtime-scheduler attempts, by tool (#2).
-      schedulerDenials: await readDenialSummary(dir(pubkey)).catch(() => ({ tools: {} })),
+      schedulerDenials: await readDenialSummary(denialsDir(pubkey, m)).catch(() => ({ tools: {} })),
       status: await active(pubkey),
     };
   },
