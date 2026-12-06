@@ -15,6 +15,19 @@ function replyLine(socket, value) {
 
 const HOLD_KEY_RE = /^[A-Za-z0-9:._@/+-]{1,200}$/;
 
+// Buzz names a conversation by channel + thread root (a top-level message is
+// its own root), but Solo chats, DMs and channel-scoped agents keep one session
+// per channel, keyed by the channel alone. Use the channel's session when the
+// agent has no session for that thread and does have one for the channel.
+// Thread-scoped sessions always carry a root, so a channel-keyed session is
+// never one of a channel's threads.
+export function conversationKey(pool, channel, root) {
+  if (!root) return channel;
+  const threadKey = `${channel}_${root}`;
+  if (typeof pool?.has !== "function" || pool.has(threadKey) || !pool.has(channel)) return threadKey;
+  return channel;
+}
+
 export function createControlHandler({ pool, recovery = null, drivers = {}, build = "native", pid = process.pid, freshDir = "", busy = null } = {}) {
   return async function handle(request) {
     if (!request || typeof request !== "object" || Array.isArray(request)) return { error: "invalid request" };
@@ -52,7 +65,7 @@ export function createControlHandler({ pool, recovery = null, drivers = {}, buil
     const channel = request.channel;
     const root = request.root;
     if (!isValidConversation(channel, root)) return { error: "invalid conversation" };
-    const key = root ? `${channel}_${root}` : channel;
+    const key = conversationKey(pool, channel, root);
     if (op === "state") {
       const state = await pool?.getState?.(key) ?? { state: "idle", hasSession: false, lastUsed: 0 };
       return request.detail === true ? { state: state.state ?? "idle", hasSession: state.hasSession === true, lastUsed: Number(state.lastUsed ?? 0) } : { state: state.state ?? "idle" };
