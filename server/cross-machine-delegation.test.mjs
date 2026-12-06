@@ -429,7 +429,8 @@ async function setupTwoHosts(
     allServerSockets.clear();
     httpServerB.closeAllConnections?.();
     await new Promise((r) => httpServerB.close(r));
-    await fs.rm(root, { recursive: true, force: true });
+    // A settled task can still flush a last write into host-a while we clean up (ENOTEMPTY).
+    await fs.rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   });
 
   return {
