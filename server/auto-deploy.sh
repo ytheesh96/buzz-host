@@ -86,7 +86,8 @@ run_git() {
   fi
 }
 
-# Changed paths (stdin list in $1) that running agents load. Without node, any
+# Changed paths (newline list in $1) that running agents load. Run after
+# deploy.sh, so the MCP-bridge check sees what this deploy installed. Without node, any
 # server/ or agy-plugin/ change counts: an extra idle-safe restart beats agents
 # left on old code.
 agent_loaded_changes() {
@@ -150,15 +151,12 @@ short_new="${target_sha:0:7}"
 
 # 4. Path filter: skip restart when only plugins/docs changed.
 needs_deploy=1
-# Unknown base (first deploy, or deployed-sha no longer in history): assume the
-# agents' files changed too. `--seed` avoids that on a fresh setup.
-agent_changes="(no known base commit)"
+changed=""
 if [ -n "$deployed_sha" ] && git -C "$DEPLOY_REPO" cat-file -e "${deployed_sha}^{commit}" 2>/dev/null; then
   changed="$(git -C "$DEPLOY_REPO" diff --name-only "$deployed_sha" "$target_sha")"
   if ! printf '%s\n' "$changed" | grep -qE '^(server/|hermes-plugin/|agy-plugin/|deploy\.sh$)'; then
     needs_deploy=0
   fi
-  agent_changes="$(agent_loaded_changes "$changed")"
 fi
 
 if [ "$needs_deploy" -eq 0 ]; then
@@ -208,7 +206,7 @@ backup_live() {
       cp -p "$LIB_DIR/bin/$f" "$BACKUP_DIR/lib/bin/"
     fi
   done
-  for d in desktop sandbox shims agent-bin hermes-plugin agy-plugin; do
+  for d in desktop sandbox runner shims agent-bin hermes-plugin agy-plugin; do
     if [ -d "$LIB_DIR/$d" ]; then
       cp -rp "$LIB_DIR/$d" "$BACKUP_DIR/lib/"
     fi
@@ -240,7 +238,7 @@ restore_backup() {
       mv -f "$tmp" "$LIB_DIR/bin/$f"
     fi
   done
-  for d in desktop sandbox shims agent-bin hermes-plugin agy-plugin; do
+  for d in desktop sandbox runner shims agent-bin hermes-plugin agy-plugin; do
     if [ -d "$BACKUP_DIR/lib/$d" ]; then
       tmp="$(mktemp -d "$LIB_DIR/.restore-${d}.tmp.XXXXXX")"
       cp -rp "$BACKUP_DIR/lib/$d/." "$tmp/"
@@ -305,11 +303,12 @@ check_health() {
 # hours, and the next deploy must not wait for it (a newer deploy replaces a
 # still-waiting restart). Restarting an agent never touches buzz-host.
 restart_agents_when_idle() {
+  local reason="$1"
   if [ "$AGENT_RESTART" = "off" ]; then
-    log "agent files changed; not restarting agents (BUZZ_HOST_AGENT_RESTART=off)"
+    log "$reason; not restarting agents (BUZZ_HOST_AGENT_RESTART=off)"
     return 0
   fi
-  log "agent files changed ($(printf '%s\n' "$agent_changes" | head -3 | paste -sd ' ')$( [ "$(printf '%s\n' "$agent_changes" | wc -l)" -gt 3 ] && printf ' ...')); restarting agents when idle"
+  log "$reason; restarting agents when idle"
   if [ -n "${BUZZ_HOST_AGENT_RESTART_CMD:-}" ]; then
     bash -c "$BUZZ_HOST_AGENT_RESTART_CMD"
     return $?
@@ -327,6 +326,27 @@ restart_agents_when_idle() {
     --description="buzz-host: restart agents when idle after deploy $short_new" \
     "$node_bin" "$cli" restart --when-idle --max-wait "$AGENT_RESTART_MAX_WAIT"
 }
+
+# A restart still waiting from an earlier deploy must not restart an agent
+# into a half-installed lib dir, or into code a rollback is about to undo:
+# stop it now and start it again once this deploy has settled.
+pause_agent_restart() {
+  if [ -n "${BUZZ_HOST_AGENT_RESTART_PAUSE_CMD:-}" ]; then
+    bash -c "$BUZZ_HOST_AGENT_RESTART_PAUSE_CMD"
+    return $?
+  fi
+  if [ "$AGENT_RESTART" != "off" ] && systemctl --user is-active --quiet "$AGENT_RESTART_UNIT.service" 2>/dev/null; then
+    systemctl --user stop "$AGENT_RESTART_UNIT.service" || true
+    return 0
+  fi
+  return 1
+}
+
+restart_pending=0
+if pause_agent_restart; then
+  restart_pending=1
+  log "paused the agent restart still waiting from an earlier deploy"
+fi
 
 backup_live
 
@@ -347,11 +367,27 @@ if [ "$deploy_ok" -eq 1 ]; then
   write_atomic "$STATE_DIR/deployed-sha" "$target_sha"
   rm -f "$STATE_DIR/last-failed-sha"
   log "deployed: $short_old -> $short_new"
+  # Unknown base (first deploy, or deployed-sha no longer in history): assume
+  # the agents' files changed too. `--seed` avoids that on a fresh setup.
+  if [ -z "$changed" ]; then
+    agent_changes="no known base commit"
+  else
+    agent_changes="$(agent_loaded_changes "$changed")"
+  fi
+  reason=""
   if [ -n "$agent_changes" ]; then
-    if ! restart_agents_when_idle; then
-      err "could not start the agent restart; run \`buzz-host restart --when-idle\` by hand"
-      exit 1
+    n_changes="$(printf '%s\n' "$agent_changes" | wc -l | tr -d ' ')"
+    reason="agent files changed ($(printf '%s\n' "$agent_changes" | head -3 | paste -sd ' ' -)"
+    if [ "$n_changes" -gt 3 ]; then
+      reason="$reason +$((n_changes - 3)) more"
     fi
+    reason="$reason)"
+  elif [ "$restart_pending" -eq 1 ]; then
+    reason="resuming the agent restart from an earlier deploy"
+  fi
+  if [ -n "$reason" ] && ! restart_agents_when_idle "$reason"; then
+    err "could not start the agent restart; run \`buzz-host restart --when-idle\` by hand"
+    exit 1
   fi
   exit 0
 fi
@@ -360,4 +396,8 @@ err "deploy or health check failed for $short_new; rolling back to $short_old"
 restore_backup || true
 restart_service || true
 write_atomic "$STATE_DIR/last-failed-sha" "$target_sha"
+if [ "$restart_pending" -eq 1 ]; then
+  restart_agents_when_idle "resuming the agent restart from an earlier deploy (after rollback)" || \
+    err "could not resume the agent restart; run \`buzz-host restart --when-idle\` by hand"
+fi
 exit 1

@@ -28,13 +28,25 @@ test("agent-files: the real tree's agent set covers the runner and its top-level
     "server/buzz-agent@.service",
     "server/buzz-mcp-bridge.c",
     "server/sandbox/docker-run",
+    "server/sandbox/container-entry.mjs",
+    "server/sandbox/container-shims/claude-agent-acp",
+    "server/sandbox/docker.mjs",
     "server/noble.mjs",
     "server/nip44.mjs",
     "server/attention-relay.mjs",
   ]) {
     assert.ok(loaded.has(p), `${p} should be agent-loaded`);
   }
-  for (const p of ["server/buzz-host.mjs", "server/catalog.mjs", "server/orchestrator.mjs", "server/service-manager.mjs", "deploy.sh"]) {
+  for (const p of [
+    "server/buzz-host.mjs",
+    "server/catalog.mjs",
+    "server/orchestrator.mjs",
+    "server/service-manager.mjs",
+    "server/sandbox/proxy.mjs",
+    "server/sandbox/build-image.sh",
+    "server/sandbox/firewall/buzz-sandbox.nft",
+    "deploy.sh",
+  ]) {
     assert.ok(!loaded.has(p), `${p} is host-only`);
   }
   assert.ok(![...loaded].some((p) => p.endsWith(".test.mjs")), "tests never ship");
