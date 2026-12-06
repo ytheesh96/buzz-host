@@ -84,6 +84,8 @@ export const ADMIN_ONLY_METHODS = new Set([
   "links.update",
   "links.remove",
   "links.test",
+  "host.update.status",
+  "host.update.start",
 ]);
 
 export function hashToken(token) {

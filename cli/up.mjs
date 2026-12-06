@@ -18,6 +18,7 @@ import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import { loadMachineKey, parseOwnerProof, parsePubkey } from "../server/discovery.mjs";
+import { UPDATE_LABEL, UPDATE_TIMER, UPDATE_UNIT, updatePaths } from "../server/host-update.mjs";
 
 export const DEFAULT_PORT = 8457;
 export const DEFAULT_GUEST_PORT = 8467;
@@ -58,6 +59,9 @@ Options:
   --no-service       Install files and config only; don't touch systemd/launchd
   --no-linger        Linux: don't enable lingering (buzz-host stops at logout)
   --no-adapters      Don't npm-install the Claude/Codex ACP adapters
+  --no-auto-update   Don't install updates daily (saved as autoUpdate: false);
+                     \`buzz-host update\` and the app's Update button still work
+  --auto-update      Turn the daily update back on (the default)
   -h, --help         Show this help`;
 
 export function parseUpArgs(argv) {
@@ -80,6 +84,8 @@ export function parseUpArgs(argv) {
       case "--no-service": opts.service = false; break;
       case "--no-linger": opts.linger = false; break;
       case "--no-adapters": opts.adapters = false; break;
+      case "--no-auto-update": opts.autoUpdate = false; break;
+      case "--auto-update": opts.autoUpdate = true; break;
       case "--tailscale-serve": opts.tailscaleServe = true; break;
       case "--tailscale-path": {
         const p = value().trim();
@@ -240,6 +246,11 @@ export async function ensureConfig(paths, opts, { fs = nodeFs, log, machinePubke
       log(`set discoveryRelays in ${paths.config}`);
       changed = true;
     }
+  }
+  if (opts.autoUpdate !== undefined && (config.autoUpdate !== false) !== opts.autoUpdate) {
+    config.autoUpdate = opts.autoUpdate;
+    log(`set autoUpdate ${opts.autoUpdate} in ${paths.config}`);
+    changed = true;
   }
   if (proof && JSON.stringify(config.ownerAuth) !== JSON.stringify(proof)) {
     config.ownerAuth = proof;
@@ -466,6 +477,92 @@ export async function ensureService({ platform, run, uid, paths, restart, log })
   throw new Error(`buzz-host does not support ${platform} hosts (only linux and darwin)`);
 }
 
+/**
+ * The release updater job (buzz-host-update.service + .timer on Linux,
+ * com.buzz-host.update on macOS), for bundle installs only: `root` must be
+ * runtime/current and not a git deploy. With autoUpdate off the job stays
+ * installed without a schedule (the app's Update button starts it). Returns
+ * "on" | "off" | "skipped" (not a release install) and whether a file changed.
+ */
+export async function ensureUpdater({ root, bundle, platform, home, env, uid, fs, run, config, service, log }) {
+  const up_ = updatePaths(home, env);
+  let isCurrent = false;
+  try {
+    const [a, b] = await Promise.all([fs.realpath(up_.current), fs.realpath(root)]);
+    isCurrent = a === b;
+  } catch {}
+  if (!bundle.bundleId || !isCurrent || (await exists(fs, up_.gitDeploy))) return { state: "skipped", changed: false };
+  const on = config.autoUpdate !== false;
+  const exe = path.join(up_.current, "bin/buzz-host");
+  const lib = path.join(home, ".local/lib/buzz-host");
+  const writeIfChanged = async (file, text, mode = 0o644) => {
+    if ((await readText(fs, file)) === text) return false;
+    await fs.mkdir(path.dirname(file), { recursive: true });
+    const tmp = `${file}.${randomBytes(4).toString("hex")}.tmp`;
+    await fs.writeFile(tmp, text, { mode });
+    await fs.rename(tmp, file);
+    return true;
+  };
+  const template = (name) => fs.readFile(path.join(root, "server", name), "utf8");
+  if (platform === "linux") {
+    const dir = path.join(home, ".config/systemd/user");
+    const unitText = (await template(UPDATE_UNIT)).replaceAll("__BUZZ_HOST__", exe).replaceAll("__LIB__", lib);
+    const changed = [
+      await writeIfChanged(path.join(dir, UPDATE_UNIT), unitText),
+      await writeIfChanged(path.join(dir, UPDATE_TIMER), await template(UPDATE_TIMER)),
+    ].some(Boolean);
+    if (service !== false) {
+      const systemctl = (...args) => run("systemctl", ["--user", ...args], { timeout: 60_000 });
+      try {
+        if (changed) await systemctl("daemon-reload");
+        await systemctl(on ? "enable" : "disable", "--now", UPDATE_TIMER);
+      } catch (error) {
+        log(`warning: could not ${on ? "enable" : "disable"} ${UPDATE_TIMER} (${(error.stderr || error.message || "").trim()})`);
+      }
+    }
+    if (changed) log(`installed ${UPDATE_TIMER} (daily update ${on ? "on" : "off"})`);
+    return { state: on ? "on" : "off", changed };
+  }
+  const esc = (v) => String(v).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+  // A fixed minute per machine spreads the daily runs out.
+  const minute = Number.parseInt(createHash("sha256").update(home).digest("hex").slice(0, 4), 16) % 60;
+  const schedule = on
+    ? `  <key>StartCalendarInterval</key>\n  <dict>\n    <key>Hour</key>\n    <integer>4</integer>\n    <key>Minute</key>\n    <integer>${minute}</integer>\n  </dict>\n`
+    : "";
+  const plist = (await template(`${UPDATE_LABEL}.plist`))
+    .replaceAll("__BUZZ_HOST__", esc(exe))
+    .replaceAll("__LIB__", esc(lib))
+    .replaceAll("__HOME__", esc(home))
+    .replaceAll("__RUNTIME_DIR__", esc(runtimeBase({ platform, env, uid })))
+    .replaceAll("__LOG_DIR__", esc(path.join(home, "Library/Logs/buzz-host")))
+    .replaceAll("__SCHEDULE__", schedule);
+  const file = path.join(home, "Library/LaunchAgents", `${UPDATE_LABEL}.plist`);
+  // Inside the updater job itself (BUZZ_HOST_UPDATER), reloading the job would
+  // kill this very update: leave a note so the next `up` reloads it instead.
+  const pending = path.join(up_.state, "reload-updater");
+  const changed = (await writeIfChanged(file, plist)) || (await exists(fs, pending));
+  if (changed && env.BUZZ_HOST_UPDATER === "1") {
+    await fs.mkdir(up_.state, { recursive: true, mode: 0o700 });
+    await fs.writeFile(pending, "");
+    log(`${UPDATE_LABEL} changed; it reloads at the next \`buzz-host up\``);
+    return { state: on ? "on" : "off", changed };
+  }
+  if (service !== false) {
+    const target = `gui/${uid}/${UPDATE_LABEL}`;
+    const loaded = await run("launchctl", ["print", target], { timeout: 30_000 }).then(() => true, () => false);
+    await fs.rm(pending, { force: true });
+    if (loaded && changed) await run("launchctl", ["bootout", target], { timeout: 60_000 }).catch(() => {});
+    if (!loaded || changed) {
+      await fs.mkdir(path.join(home, "Library/Logs/buzz-host"), { recursive: true });
+      await run("launchctl", ["bootstrap", `gui/${uid}`, file], { timeout: 60_000 }).catch((error) =>
+        log(`warning: could not load ${UPDATE_LABEL} (${(error.stderr || error.message || "").trim()})`),
+      );
+    }
+  }
+  if (changed) log(`installed ${UPDATE_LABEL} (daily update ${on ? "on" : "off"})`);
+  return { state: on ? "on" : "off", changed };
+}
+
 export async function waitForHealth(port, { fetchImpl = fetch, timeoutMs = HEALTH_TIMEOUT_MS, sleepMs = 250 } = {}) {
   const deadline = Date.now() + timeoutMs;
   let last = "";
@@ -546,7 +643,7 @@ export async function up(opts = {}, deps = {}) {
     run = defaultRun,
     fetchImpl = fetch,
     log = (line) => process.stderr.write(`${line}\n`),
-    healthTimeoutMs = HEALTH_TIMEOUT_MS,
+    healthTimeoutMs = Number(env.BUZZ_HOST_HEALTH_TIMEOUT_MS) > 0 ? Number(env.BUZZ_HOST_HEALTH_TIMEOUT_MS) : HEALTH_TIMEOUT_MS,
     irohWaitMs = IROH_WAIT_MS,
   } = deps;
   if (platform !== "linux" && platform !== "darwin")
@@ -593,6 +690,9 @@ export async function up(opts = {}, deps = {}) {
     await waitForHealth(config.guestPort, { fetchImpl, timeoutMs: healthTimeoutMs });
   }
 
+  // After the restart: an up that fails its health check leaves the updater as it was.
+  const updater = await ensureUpdater({ root, bundle, platform, home, env, uid, fs, run, config, service: opts.service, log });
+
   const hasIroh = config.iroh !== false && (await exists(fs, path.join(paths.bin, "buzz-host-iroh")));
   const pubkey =
     service === "skipped" || !hasIroh
@@ -604,13 +704,14 @@ export async function up(opts = {}, deps = {}) {
 
   const result = { version: bundle.version, url: connectUrl(config), token };
   if (pubkey) result.pubkey = pubkey;
-  return { result, service, installed, configChanged, machinePubkey: machineKey.pubkey, config };
+  return { result, service, installed, configChanged, machinePubkey: machineKey.pubkey, config, updater: updater.state };
 }
 
-export function formatHuman({ result, service, installed, machinePubkey, config = {} }) {
+export function formatHuman({ result, service, installed, machinePubkey, config = {}, updater }) {
   const lines = [
     `buzz-host ${result.version}: ${service === "skipped" ? "installed (service not started: --no-service)" : service}`,
     installed.length ? `updated: ${installed.join(", ")}` : "already up to date",
+    ...(updater === "on" ? ["daily updates: on (--no-auto-update turns them off)"] : updater === "off" ? ["daily updates: off (`buzz-host update` installs one)"] : []),
     "",
     `  URL:   ${result.url}`,
     `  Token: ${result.token}`,

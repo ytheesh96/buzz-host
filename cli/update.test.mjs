@@ -1,0 +1,374 @@
+// `buzz-host update` end to end in a temporary HOME: install.sh installs
+// fixture bundle 1.0.0, its `buzz-host up` installs it, then `update` installs
+// 1.1.0 from a fake GitHub release server on 127.0.0.1. systemctl, loginctl
+// and launchctl are fake scripts on PATH; buzz-host's /health is a server in
+// this process. No network, no real services.
+
+import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
+import { createHash } from "node:crypto";
+import fs from "node:fs/promises";
+import { createServer } from "node:http";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
+import { hostTarget, updatePaths } from "../server/host-update.mjs";
+import { formatUpdate, parseUpdateArgs, update } from "./update.mjs";
+
+const run = promisify(execFile);
+const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const TARGET = hostTarget();
+const ASSET = `buzz-host-${TARGET}.tar.gz`;
+const linuxOnly = { skip: process.platform !== "linux" || !TARGET ? "systemd fakes: linux only" : false };
+
+async function tmp(t) {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "bh-update-"));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+/** A bundle tarball laid out like make-bundle.sh's (no bundled Node: bin/buzz-host uses PATH's). */
+async function makeTarball(dir, version, { build = "a" } = {}) {
+  const top = `buzz-host-${version}-${TARGET}`;
+  const stage = path.join(dir, `stage-${version}-${build}`, top);
+  await fs.mkdir(path.join(stage, "bin"), { recursive: true });
+  for (const item of ["deploy.sh", "server", "hermes-plugin", "agy-plugin", "cli"])
+    await fs.cp(path.join(REPO, item), path.join(stage, item), {
+      recursive: true,
+      filter: (src) => !/\.test\.mjs$|test_.*\.py$|__pycache__/.test(src),
+    });
+  await fs.copyFile(path.join(REPO, "bin/buzz-host"), path.join(stage, "bin/buzz-host"));
+  await fs.chmod(path.join(stage, "bin/buzz-host"), 0o755);
+  await fs.writeFile(path.join(stage, "VERSION"), `${version}\n`);
+  await fs.writeFile(path.join(stage, "TARGET"), `${TARGET}\n`);
+  await fs.writeFile(path.join(stage, "BUNDLE_ID"), `${version} ${TARGET} ${build}\n`);
+  const out = path.join(dir, `out-${version}-${build}`);
+  await fs.mkdir(out, { recursive: true });
+  const file = path.join(out, ASSET);
+  await run("tar", ["-czf", file, "-C", path.dirname(stage), top]);
+  const sha = createHash("sha256").update(await fs.readFile(file)).digest("hex");
+  return { file, sha, version, bundleId: `${version} ${TARGET} ${build}` };
+}
+
+/** A fake GitHub: /repos/<repo>/releases plus asset downloads. `releases` is mutable. */
+async function releaseServer(t) {
+  const releases = [];
+  const files = new Map();
+  const server = createServer(async (req, res) => {
+    const url = new URL(req.url, "http://x");
+    if (url.pathname === "/repos/ytheesh96/buzz-host/releases") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify(releases.map((r) => r.json)));
+      return;
+    }
+    const tagged = url.pathname.match(/^\/repos\/ytheesh96\/buzz-host\/releases\/tags\/(.+)$/);
+    if (tagged) {
+      const hit = releases.find((r) => r.json.tag_name === decodeURIComponent(tagged[1]));
+      res.writeHead(hit ? 200 : 404, { "content-type": "application/json" });
+      res.end(JSON.stringify(hit?.json ?? { message: "Not Found" }));
+      return;
+    }
+    const body = files.get(url.pathname);
+    if (body === undefined) {
+      res.writeHead(404);
+      res.end();
+      return;
+    }
+    res.writeHead(200, { "content-type": "application/octet-stream" });
+    res.end(typeof body === "function" ? await body() : body);
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  return {
+    base,
+    /** Publish `bundle` as release v<version>; `sums` overrides SHA256SUMS. */
+    async publish(bundle, { prerelease = false, sums } = {}) {
+      const tag = `v${bundle.version}`;
+      files.set(`/dl/${tag}/${ASSET}`, await fs.readFile(bundle.file));
+      files.set(`/dl/${tag}/SHA256SUMS`, sums ?? `${bundle.sha}  ${ASSET}\n${"0".repeat(64)}  buzz-host-other.tar.gz\n`);
+      releases.unshift({
+        json: {
+          tag_name: tag,
+          draft: false,
+          prerelease,
+          published_at: new Date().toISOString(),
+          html_url: `${base}/releases/${tag}`,
+          assets: [
+            { name: ASSET, browser_download_url: `${base}/dl/${tag}/${ASSET}` },
+            { name: "SHA256SUMS", browser_download_url: `${base}/dl/${tag}/SHA256SUMS` },
+          ],
+        },
+      });
+    },
+  };
+}
+
+/** Fake systemctl/loginctl/launchctl that log their arguments to $FAKE_LOG. */
+async function fakeBin(dir) {
+  const bin = path.join(dir, "fakebin");
+  await fs.mkdir(bin, { recursive: true });
+  for (const name of ["systemctl", "loginctl", "launchctl"]) {
+    await fs.writeFile(
+      path.join(bin, name),
+      `#!/bin/sh\nprintf '%s %s\\n' "${name}" "$*" >> "$FAKE_LOG"\ncase "$*" in *is-active*) echo active ;; *show-user*) echo Linger=yes ;; esac\nexit 0\n`,
+      { mode: 0o755 },
+    );
+  }
+  return bin;
+}
+
+/** /health on a free port: answers 200 when `healthy()` says so. */
+async function healthServer(t, healthy) {
+  const server = createServer(async (req, res) => {
+    const ok = req.url === "/health" && (await healthy());
+    res.writeHead(ok ? 200 : 503);
+    res.end(ok ? "ok\n" : "down\n");
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+  return server.address().port;
+}
+
+/** A temp HOME with 1.0.0 installed by install.sh and `buzz-host up`. */
+async function setup(t, { service = false } = {}) {
+  const dir = await tmp(t);
+  const home = path.join(dir, "home");
+  await fs.mkdir(home);
+  const bin = await fakeBin(dir);
+  const releases = await releaseServer(t);
+  const paths = updatePaths(home, {});
+  const state = { healthy: async () => true };
+  const guestPort = await healthServer(t, () => state.healthy());
+  const env = {
+    HOME: home,
+    PATH: `${bin}:${path.dirname(process.execPath)}:/usr/bin:/bin`,
+    XDG_RUNTIME_DIR: path.join(home, "run"),
+    FAKE_LOG: path.join(dir, "fake.log"),
+    BUZZ_HOST_RELEASE_API: releases.base,
+    BUZZ_HOST_HEALTH_TIMEOUT_MS: "1500",
+    CC: "false",
+  };
+  const v1 = await makeTarball(dir, "1.0.0");
+  await run("sh", [path.join(REPO, "install.sh"), "--bundle", v1.file, "--sha256", v1.sha], { env });
+  const bh = path.join(home, ".local/bin/buzz-host");
+  const up = await run(bh, ["up", "--json", "--no-adapters", "--guest-port", String(guestPort), ...(service ? [] : ["--no-service"])], { env });
+  assert.equal(JSON.parse(up.stdout).version, "1.0.0");
+  await releases.publish(v1);
+  const cli = async (args) => {
+    try {
+      const { stdout } = await run(bh, args, { env, timeout: 120_000 });
+      return { code: 0, json: args.includes("--json") ? JSON.parse(stdout) : stdout };
+    } catch (error) {
+      if (typeof error.code !== "number") throw error;
+      return { code: error.code, json: args.includes("--json") ? JSON.parse(error.stdout) : error.stdout, stderr: error.stderr };
+    }
+  };
+  const log = async () => (await fs.readFile(env.FAKE_LOG, "utf8").catch(() => "")).split("\n").filter(Boolean);
+  return { dir, home, env, paths, releases, cli, log, state, v1, guestPort };
+}
+
+/** Everything `update --check` must leave alone. */
+async function snapshot(paths) {
+  const lib = await fs.readdir(paths.lib);
+  return {
+    runtime: (await fs.readdir(paths.runtime)).sort(),
+    current: await fs.readlink(paths.current),
+    stamp: await fs.readFile(paths.stamp, "utf8"),
+    libMtime: (await fs.stat(path.join(paths.lib, "buzz-host.mjs"))).mtimeMs,
+    lib: lib.sort(),
+    status: await fs.readFile(paths.status, "utf8").catch(() => null),
+  };
+}
+
+test("update argument parsing", () => {
+  assert.deepEqual(parseUpdateArgs(["--check", "--json"]), { check: true, json: true, agents: true, service: true, adapters: true, scheduled: false });
+  assert.equal(parseUpdateArgs(["--version", "0.2.0"]).tag, "v0.2.0");
+  assert.equal(parseUpdateArgs(["--channel", "prerelease"]).channel, "prerelease");
+  assert.equal(parseUpdateArgs(["--agent-wait", "5"]).agentWaitMs, 300_000);
+  assert.throws(() => parseUpdateArgs(["--channel", "nightly"]), /stable or prerelease/);
+  assert.throws(() => parseUpdateArgs(["--version", "latest"]), /release tag/);
+  assert.throws(() => parseUpdateArgs(["--check", "--scheduled"]), /don't go together/);
+  assert.throws(() => parseUpdateArgs(["--nope"]), /unknown option/);
+  assert.match(formatUpdate({ action: "rolled-back", latest: "1.1.0", version: "1.0.0", error: "x" }), /rolled back to 1\.0\.0/);
+});
+
+test("e2e: --check changes nothing; update switches runtime/current, keeps the previous version and prunes older ones", { skip: !TARGET }, async (t) => {
+  const h = await setup(t);
+  // Release install: the git-deploy marker is gone, the updater units are written (not enabled: --no-service).
+  await assert.rejects(fs.access(h.paths.gitDeploy));
+  if (process.platform === "linux") {
+    const unit = await fs.readFile(path.join(h.home, ".config/systemd/user/buzz-host-update.service"), "utf8");
+    assert.match(unit, new RegExp(`ExecStart=${h.paths.current.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}/bin/buzz-host update --scheduled`));
+  }
+
+  let r = await h.cli(["update", "--check", "--json"]);
+  assert.equal(r.code, 0);
+  assert.deepEqual(r.json, { installed: "1.0.0", latest: "1.0.0", available: false, channel: "stable", action: "check" });
+  r = await h.cli(["update", "--json", "--no-service"]);
+  assert.deepEqual(r.json, { installed: "1.0.0", latest: "1.0.0", available: false, channel: "stable", action: "up-to-date", version: "1.0.0" });
+
+  const v11 = await makeTarball(h.dir, "1.1.0");
+  await h.releases.publish(v11);
+  // A newer prerelease is ignored on the stable channel.
+  await h.releases.publish(await makeTarball(h.dir, "1.2.0-rc.1"), { prerelease: true });
+  const before = await snapshot(h.paths);
+  r = await h.cli(["update", "--check", "--json"]);
+  assert.equal(r.code, 0);
+  assert.deepEqual(r.json, { installed: "1.0.0", latest: "1.1.0", available: true, channel: "stable", action: "check" });
+  assert.deepEqual(await snapshot(h.paths), before, "--check must not change the install");
+  const human = await h.cli(["update", "--check"]);
+  assert.match(human.json, /An update is available/);
+  r = await h.cli(["update", "--check", "--json", "--channel", "prerelease"]);
+  assert.equal(r.json.latest, "1.2.0-rc.1");
+  assert.deepEqual(await snapshot(h.paths), before);
+
+  r = await h.cli(["update", "--json", "--no-service", "--no-adapters"]);
+  assert.equal(r.code, 0, r.stderr);
+  assert.deepEqual(r.json, { installed: "1.0.0", latest: "1.1.0", available: true, channel: "stable", action: "updated", version: "1.1.0", previous: "1.0.0", agents: [] });
+  assert.equal(await fs.readlink(h.paths.current), "1.1.0");
+  assert.equal((await fs.readFile(h.paths.stamp, "utf8")).trim(), v11.bundleId);
+  assert.deepEqual((await fs.readdir(h.paths.runtime)).filter((n) => !n.startsWith(".")).sort(), ["1.0.0", "1.1.0", "current"]);
+  const status = JSON.parse(await fs.readFile(h.paths.status, "utf8"));
+  assert.equal(status.state, "done");
+  assert.equal(status.from, "1.0.0");
+  assert.equal(status.to, "1.1.0");
+  await assert.rejects(fs.access(h.paths.lock), "the lock is released");
+  // `version` now runs the new bundle.
+  assert.equal((await h.cli(["version"])).json.trim(), "1.1.0");
+
+  // 1.2.0: 1.0.0 is pruned; the previous (1.1.0) stays for rollback.
+  await h.releases.publish(await makeTarball(h.dir, "1.2.0"));
+  r = await h.cli(["update", "--json", "--no-service", "--no-adapters"]);
+  assert.equal(r.json.error, undefined);
+  assert.equal(r.json.action, "updated");
+  assert.deepEqual((await fs.readdir(h.paths.runtime)).filter((n) => !n.startsWith(".")).sort(), ["1.1.0", "1.2.0", "current"]);
+
+  // An explicit --version goes back down.
+  r = await h.cli(["update", "--json", "--no-service", "--no-adapters", "--version", "v1.1.0"]);
+  assert.equal(r.json.error, undefined);
+  assert.equal(r.json.action, "updated");
+  assert.equal(await fs.readlink(h.paths.current), "1.1.0");
+});
+
+test("e2e: a checksum mismatch or a git-deployed host changes nothing", { skip: !TARGET }, async (t) => {
+  const h = await setup(t);
+  const v11 = await makeTarball(h.dir, "1.1.0");
+  await h.releases.publish(v11, { sums: `${"f".repeat(64)}  ${ASSET}\n` });
+  const before = await snapshot(h.paths);
+  let r = await h.cli(["update", "--json", "--no-service", "--no-adapters"]);
+  assert.equal(r.code, 1);
+  assert.equal(r.json.action, "failed");
+  assert.match(r.json.error, /checksum mismatch/);
+  const after = await snapshot(h.paths);
+  assert.deepEqual({ ...after, status: null }, { ...before, status: null });
+  assert.equal(JSON.parse(after.status).state, "failed");
+  assert.deepEqual((await fs.readdir(h.paths.runtime)).filter((n) => n.startsWith(".update")), [], "the download dir is cleaned up");
+
+  await fs.writeFile(h.paths.gitDeploy, "git 0123\n");
+  r = await h.cli(["update", "--json"]);
+  assert.equal(r.code, 1);
+  assert.match(r.json.error, /git checkout/);
+  r = await h.cli(["update", "--json", "--scheduled"]);
+  assert.equal(r.code, 0);
+  assert.equal(r.json.action, "skipped");
+});
+
+test("e2e: a release that fails its health check is rolled back, and the daily job doesn't retry it", linuxOnly, async (t) => {
+  const h = await setup(t, { service: true });
+  // buzz-host answers /health only while runtime/current is 1.0.0: 1.1.0 is "broken".
+  h.state.healthy = async () => (await fs.readlink(h.paths.current).catch(() => "")) === "1.0.0";
+  await fs.writeFile(h.env.FAKE_LOG, "");
+  await h.releases.publish(await makeTarball(h.dir, "1.1.0"));
+  let r = await h.cli(["update", "--json", "--no-adapters"]);
+  assert.equal(r.code, 1);
+  assert.equal(r.json.action, "rolled-back");
+  assert.equal(r.json.version, "1.0.0");
+  assert.match(r.json.error, /did not answer on 127\.0\.0\.1:\d+\/health/);
+  assert.equal(await fs.readlink(h.paths.current), "1.0.0");
+  assert.equal((await fs.readFile(h.paths.stamp, "utf8")).trim(), h.v1.bundleId, "1.0.0's files are back");
+  await assert.rejects(fs.access(path.join(h.paths.runtime, "1.1.0")), "the broken version is removed");
+  const status = JSON.parse(await fs.readFile(h.paths.status, "utf8"));
+  assert.equal(status.state, "rolled-back");
+  assert.equal(status.failedVersion, "1.1.0");
+  const restarts = (await h.log()).filter((l) => l === "systemctl --user restart buzz-host.service");
+  assert.equal(restarts.length, 2, "restarted for 1.1.0, then again for the rollback");
+
+  // The daily job skips a version that already failed here; `update` retries it.
+  r = await h.cli(["update", "--json", "--scheduled", "--no-adapters"]);
+  assert.equal(r.code, 0);
+  assert.equal(r.json.action, "skipped");
+  assert.match(r.json.reason, /failed to start here before/);
+
+  // autoUpdate off: the daily job only checks…
+  h.state.healthy = async () => true;
+  await h.releases.publish(await makeTarball(h.dir, "1.1.1"));
+  const config = JSON.parse(await fs.readFile(h.paths.config, "utf8"));
+  await fs.writeFile(h.paths.config, JSON.stringify({ ...config, autoUpdate: false }));
+  r = await h.cli(["update", "--json", "--scheduled", "--no-adapters"]);
+  assert.equal(r.json.action, "skipped");
+  assert.match(r.json.reason, /autoUpdate is off/);
+  assert.equal(JSON.parse(await fs.readFile(h.paths.check, "utf8")).latest.version, "1.1.1");
+  // …unless the app asked for the update (host.update.start's request file).
+  await fs.writeFile(h.paths.request, JSON.stringify({ by: "test", at: new Date().toISOString() }));
+  r = await h.cli(["update", "--json", "--scheduled", "--no-adapters"]);
+  assert.equal(r.code, 0, r.stderr);
+  assert.equal(r.json.action, "updated");
+  assert.equal(r.json.version, "1.1.1");
+  await assert.rejects(fs.access(h.paths.request), "the request is consumed");
+  // up kept autoUpdate off: the timer was disabled, not enabled.
+  assert.ok((await h.log()).includes("systemctl --user disable --now buzz-host-update.timer"));
+});
+
+test("e2e: after a healthy upgrade each running agent restarts once it is idle", linuxOnly, async (t) => {
+  const h = await setup(t, { service: true });
+  await h.releases.publish(await makeTarball(h.dir, "1.1.0"));
+  const A = "a".repeat(64);
+  const B = "b".repeat(64);
+  const states = { [A]: "active", [B]: "active" };
+  const events = [];
+  const host = {
+    agents: async () => [
+      { pubkey: A, name: "alpha", activated: true },
+      { pubkey: B, name: "beta", activated: true },
+      { pubkey: "c".repeat(64), name: "draft", activated: false },
+    ],
+    services: {
+      status: async (pk) => states[pk] ?? "inactive",
+      restart: async (pk) => {
+        events.push(`restart ${pk[0]}`);
+      },
+    },
+    runDir: path.join(h.home, "run/buzz-host"),
+  };
+  const busy = { [A]: ["busy", "busy", "idle"], [B]: ["idle"] };
+  const logs = [];
+  const { code, result } = await update(
+    { adapters: false },
+    {
+      home: h.home,
+      env: h.env,
+      host,
+      probe: async (pk) => {
+        events.push(`probe ${pk[0]}`);
+        return { state: busy[pk].shift(), turns: 1 };
+      },
+      sleep: async () => {
+        events.push("tick");
+      },
+      log: (l) => logs.push(l),
+    },
+  );
+  assert.equal(code, 0, logs.join("\n"));
+  assert.equal(result.action, "updated");
+  assert.deepEqual(result.agents.map((a) => [a.name, a.result]), [["alpha", "restarted"], ["beta", "restarted"]]);
+  // beta (idle) restarts at once; alpha only after its turn ended; the inactive draft is never touched.
+  assert.deepEqual(events, ["probe a", "probe b", "restart b", "tick", "probe a", "tick", "probe a", "restart a"]);
+  assert.ok(logs.some((l) => /alpha: mid-turn/.test(l)));
+  // The new version was healthy before any agent restarted.
+  assert.equal(await fs.readlink(h.paths.current), "1.1.0");
+  assert.ok((await h.log()).includes("systemctl --user enable --now buzz-host-update.timer"));
+  assert.equal(JSON.parse(await fs.readFile(h.paths.status, "utf8")).state, "done");
+});

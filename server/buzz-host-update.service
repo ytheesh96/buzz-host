@@ -1,0 +1,15 @@
+# buzz-host's release updater: `buzz-host update --scheduled`. Started daily by
+# buzz-host-update.timer (unless autoUpdate is off) and on demand by
+# buzz-host's host.update.start RPC (the app's Update button). `buzz-host up`
+# fills in __BUZZ_HOST__ and __LIB__; git-deployed hosts never get this unit.
+[Unit]
+Description=buzz-host release update
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=__BUZZ_HOST__ update --scheduled
+# Busy agents restart only after their turn ends: that can take a while.
+TimeoutStartSec=infinity
+Environment=PATH=__LIB__/bin:%h/.local/bin:/usr/local/bin:/usr/bin:/bin

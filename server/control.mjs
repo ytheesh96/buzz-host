@@ -182,3 +182,26 @@ export async function proxyControl(
   }
   return notRunning;
 }
+
+/**
+ * Is `pubkey`'s agent in the middle of a turn? Asks every live worker
+ * (`{op: "busy"}`, native runner and acp-proxy). Returns
+ * {state: "busy" | "idle" | "stopped" | "unsupported" | "unknown", turns, error?}:
+ * "stopped" when no worker socket answers, "unsupported" when a worker predates
+ * the busy op, "unknown" when one did not answer in time.
+ */
+export async function agentBusy(runDir, pubkey, { timeoutMs = 5_000 } = {}) {
+  const sockets = await listControlSockets(runDir, pubkey);
+  if (!sockets.length) return { state: "stopped", turns: 0 };
+  let live;
+  try {
+    live = await queryAll(sockets, { op: "busy" }, timeoutMs);
+  } catch (error) {
+    return { state: "unknown", turns: 0, error: error.message };
+  }
+  if (!live.length) return { state: "stopped", turns: 0 };
+  const turns = live.reduce((n, r) => n + (Number(r.reply?.turns) || 0) + (Number(r.reply?.wakes) || 0), 0);
+  if (live.some((r) => r.reply?.busy === true)) return { state: "busy", turns };
+  if (live.some((r) => typeof r.reply?.busy !== "boolean")) return { state: "unsupported", turns: 0 };
+  return { state: "idle", turns: 0 };
+}
