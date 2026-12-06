@@ -454,12 +454,14 @@ Docker build of buzz-acp on the target.
 curl -fsSL https://github.com/ytheesh96/buzz-host/releases/latest/download/install.sh | sh -s -- --up
 ```
 
-The repo is private, so for now plain `curl` can't fetch Release assets. Use one of these instead:
+The repo is public, so that's all it takes: install.sh downloads this machine's bundle and
+`SHA256SUMS` from the latest GitHub Release, checks the checksum and runs `buzz-host up`. Pass
+`up` flags after `--up` (for example `--up --tailscale-serve`). `--version v0.2.0` installs a
+specific release. For an offline machine, copy a bundle over and run
+`sh install.sh --bundle buzz-host-linux-arm64.tar.gz --up`. The checksum comes from
+`<file>.sha256` or `SHA256SUMS` next to the file, or from `--sha256`.
 
-- With `GH_TOKEN` set, or an authenticated `gh`, install.sh fetches the assets itself:
-  `gh release download -R ytheesh96/buzz-host -p install.sh && sh install.sh --up`
-- Copy a bundle over and run `sh install.sh --bundle buzz-host-linux-arm64.tar.gz --up`. The
-  checksum comes from `<file>.sha256` or `SHA256SUMS` next to the file, or from `--sha256`.
+From then on the machine keeps itself up to date (see [Updates](#updates)).
 
 What the pieces do:
 
@@ -496,9 +498,13 @@ What the pieces do:
      restarts only when files or config changed, then up waits for `/health`.
   5. Prints the connection info.
 
+  6. In a release install (`runtime/current` is this bundle) it also installs the daily
+     updater (see [Updates](#updates)). `--no-auto-update` keeps the updater installed but
+     turns its schedule off (saved as `autoUpdate: false`), and `--auto-update` turns it back on.
+
   Re-running up with the same bundle restarts nothing. A new bundle upgrades in place and
-  restarts buzz-host. Agent units (`buzz-agent@<pubkey>.service`) are never touched, so agents
-  keep running and pick up a new buzz-acp at their next restart. `--no-service` installs only
+  restarts buzz-host. `up` never touches agent units (`buzz-agent@<pubkey>.service`):
+  `buzz-host update` restarts them once each is idle. `--no-service` installs only
   the files and config. `buzz-host up --help` lists every flag. Reaching the machine:
   - **Same machine:** Buzz Desktop accepts `ws://127.0.0.1:<guestPort>` (and `localhost`/`[::1]`)
     directly. Every other host must be `wss://`.
@@ -526,8 +532,101 @@ What the pieces do:
   (macOS), and the runtimes' own CLIs (`claude`, `hermes`, `agy`). `python3` only for Codex
   agents (acp-proxy). Optional: a C compiler (otherwise the prebuilt MCP bridge is used),
   Docker (sandboxed agents) and Tailscale (Funnel/Serve URLs).
-- omarchy keeps deploying from git (`deploy.sh`, auto-deploy). Without `BUZZ_HOST_NODE`,
-  `deploy.sh` behaves exactly as before.
+- omarchy and m1 keep deploying from git (`deploy.sh`, auto-deploy). Without `BUZZ_HOST_NODE`,
+  `deploy.sh` behaves exactly as before. A deploy from a checkout (no `BUNDLE_ID`) leaves
+  `~/.local/lib/buzz-host/.git-deploy`, so the release updater never touches that host.
+
+### Updates
+
+`buzz-host update` installs the newest published release over a bundle install. It does what
+`install.sh` + `up` would do with the new bundle, then restarts the agents:
+
+1. Looks up the newest release of `ytheesh96/buzz-host` on GitHub. Prereleases count only with
+   `--channel prerelease` (or `"updateChannel": "prerelease"` in config.json), and drafts never.
+   `--version v0.2.0` installs that release, even an older one.
+2. If it is newer than `runtime/current`, downloads `buzz-host-<target>.tar.gz` and
+   `SHA256SUMS`, checks the checksum and unpacks the bundle into `runtime/<version>`.
+3. Points `runtime/current` at it and runs the new bundle's `buzz-host up`. That reinstalls the
+   files, restarts buzz-host and waits for `/health`.
+4. If buzz-host doesn't come up healthy, it points `runtime/current` back at the previous
+   version, runs that version's `up --force` and removes the broken one (exit 1,
+   `"action":"rolled-back"`).
+5. Restarts each running agent unit (`buzz-agent@<pubkey>.service`, or its LaunchAgent) once
+   the agent has no turn in progress, so agents run the new runner code without a turn being
+   cut off. An idle agent restarts at once. A busy one restarts right after its last running or
+   queued turn ends. Stopped agents stay stopped. "Busy" comes from the `busy` op on each
+   worker's control socket (native runner and acp-proxy). A runner too old to answer it is left
+   running and listed as `unsupported`. One still busy after `--agent-wait` minutes (default
+   360) is left running as `timeout`.
+6. Keeps the new version and the previous one in `runtime/`, and deletes older ones.
+
+`--check` only reports the installed and latest versions. It changes nothing except the cached
+check (`~/.local/share/buzz-host/update/check.json`). `--no-agents` skips step 5. The same
+idle-safe restart on its own is `buzz-host restart --when-idle [agent] [--max-wait <min>]`.
+
+**Daily updates.** In a release install, `up` installs `buzz-host-update.service` +
+`buzz-host-update.timer` (Linux: daily, randomized by up to 3 h, catches up after downtime) or
+the `com.buzz-host.update` LaunchAgent (macOS: daily at 04:xx). Both run
+`buzz-host update --scheduled`, which:
+
+- does nothing on a git-deployed host (`.git-deploy`, `buzz-host-deploy.timer`, or no
+  `runtime/current` matching the installed files);
+- with `autoUpdate: false` (`up --no-auto-update`), only refreshes the cached check;
+- skips a version that already failed its health check here (`buzz-host update` retries it).
+
+The schedule is on by default. Turn it off with `buzz-host up --no-auto-update` or
+`"autoUpdate": false` in config.json. Either way, `buzz-host update` and the app's Update button
+still work. State lives in `~/.local/share/buzz-host/update/`: `check.json` (last check),
+`status.json` (last or current update), `request.json` (an update the app asked for) and `lock`.
+Logs: `journalctl --user -u buzz-host-update` on Linux, `~/Library/Logs/buzz-host/update.log` on macOS.
+
+### `buzz-host update --json` (stable contract)
+
+Prints one JSON object on stdout. Logs go to stderr. Exit 0 when the host is updated or there
+was nothing to do (`check`, `up-to-date`, `skipped`), 1 when the update failed or was rolled
+back, 2 for a bad command line.
+
+```json
+{"installed":"0.1.0","latest":"0.2.0","available":true,"channel":"stable","action":"updated",
+ "version":"0.2.0","previous":"0.1.0",
+ "agents":[{"pubkey":"…","name":"Po","result":"restarted","waitedMs":41250,"before":"active","after":"active"}]}
+```
+
+| Field | Always | Meaning |
+|---|---|---|
+| `action` | yes | `check` (`--check`), `up-to-date`, `skipped` (`--scheduled` only, see `reason`), `updated`, `rolled-back` or `failed` |
+| `installed` | yes | The version installed when the command started (`null` without a release install) |
+| `latest` | yes | The newest release on the channel (`null` when none is published or the lookup failed) |
+| `available` | yes | `latest` has a bundle for this machine and is newer (with `--version`: different) |
+| `channel` | yes | `stable` or `prerelease` |
+| `version` | no | The version running afterwards: the new one (`updated`), the previous one (`rolled-back`), or the current one (`up-to-date`) |
+| `previous` | no | `updated`: the version it replaced (kept for rollback) |
+| `agents` | no | `updated`: one row per activated agent, with `result` `restarted`, `not-running`, `unsupported`, `timeout` or `failed` (plus `error`) |
+| `reason` / `error` | no | Why it was skipped / why it failed. `rolled-back` also has `error`, and `rollbackError` if the rollback failed too |
+| `managed` | no | `false` on `--check` when this host can't update itself (`reason` says why) |
+
+### Update status for the app (RPC)
+
+Admin connections only (guests and delegate tokens get "not permitted"):
+
+- **`hello`** has an `update` object (cached; it never waits on the network):
+  `{"managed":true,"installed":"0.1.0","latest":"0.2.0","available":true,"channel":"stable","checkedAt":"2026-12-06T04:12:00.000Z","inProgress":false,"state":"idle","autoUpdate":true}`.
+  - `state` is `idle`, or one of `downloading`, `installing`, `restarting`, `rolling-back`,
+    `restarting-agents` while `inProgress`, or the last outcome (`done`, `rolled-back`, `failed`).
+  - `lastError`, `failedVersion` and `lastFinishedAt` appear after an update.
+  - On a git-deployed host it is `{"managed":false,"reason":"…",…}`: show no Update button.
+  - When the cached check is a day old, buzz-host checks GitHub in the background, and the next
+    `hello` has the result.
+- **`host.update.status {refresh?: true}`** returns the same object. With `refresh: true` it
+  checks GitHub first (at most once a minute).
+- **`host.update.start {}`** asks for an update: it saves `update/request.json` and starts the
+  updater job (`systemctl --user start --no-block buzz-host-update.service` /
+  `launchctl kickstart gui/<uid>/com.buzz-host.update`). That job runs outside buzz-host because
+  it restarts buzz-host. It returns `{"started":true,"from":"0.1.0","latest":"0.2.0"}`, or an error
+  when the host isn't release-managed, an update is already running, or the updater isn't
+  installed (`buzz-host up` installs it).
+  - The connection drops while buzz-host restarts. Reconnect and poll `hello` /
+    `host.update.status` until `inProgress` is false, then read `state`.
 
 ### `buzz-host up --json` (stable contract)
 
@@ -561,6 +660,8 @@ exits 2).
 | `status [--json]` | buzz-host's and every agent's unit state (`active`, `inactive`, `failed`…), listener `/health`, URL, iroh node id, discovery, version. Exit 0 when buzz-host is running, 3 when it isn't |
 | `down [agent] [--keep-agents]` | Stop buzz-host and all agents, or just one agent. Units stay installed: they start at the next login, `up` restarts buzz-host, `restart --agents` starts the agents |
 | `restart [agent] [--agents]` | Restart buzz-host and wait for `/health`; agents keep running unless `--agents`, or name one. Also starts a stopped unit |
+| `restart [agent] --when-idle [--max-wait <min>]` | Restart only agents (all running ones, or the named one), each once it has no turn in progress; buzz-host itself is left alone. Exit 1 if one timed out or failed |
+| `update [--check] [--channel prerelease] [--version vX.Y.Z] [--no-agents]` | Install the latest release, restart buzz-host (rolling back if it's unhealthy), then each agent once idle (see [Updates](#updates)) |
 | `pair [--new] [--label …] [--url wss://…] [--qr]` | URL, admin token, the 1-paste pairing URL and a `buzz://pair?url=…&name=…#token=…` link (`deepLink` in `--json`) that opens Buzz Desktop's Add machine form prefilled for you to confirm. Also the iroh node id, routes, discovery relays and the machine key / owner attestation state (PR #38). Prints the token `up` does (made if missing); `--new` mints a separate admin token for one device. `--qr` draws a QR code with `qrencode` when it's installed |
 | `tokens create \| create-admin \| list \| revoke` | The access-token commands, as in `buzz-host-tokens` |
 | `logs [agent] [-n 80] [-f]` | buzz-host's log, or one agent's: `journalctl --user` on Linux, `~/Library/Logs/buzz-host` on macOS |

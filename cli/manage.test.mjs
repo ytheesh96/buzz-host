@@ -267,6 +267,30 @@ test("restart --agents restarts every activated agent; restart <agent> only that
   assert.match(io.text(), /^restarted Bob/);
 });
 
+test("restart --when-idle restarts only running agents, each once its turn is over; buzz-host is left alone", async (t) => {
+  const { host, io, state, keys, unitName } = await setup(t, { units: { "buzz-host.service": "active" } });
+  state.units[unitName(keys[0].pubkey)] = "active";
+  state.units[unitName(keys[1].pubkey)] = "active";
+  const answers = { [keys[0].pubkey]: ["busy", "idle"], [keys[1].pubkey]: ["idle"] };
+  const probe = async (pk) => ({ state: answers[pk].shift(), turns: 1 });
+  assert.equal(await runRestart(["--when-idle", "--json"], host, io, { probe, sleep: async () => {} }), 0);
+  const j = io.json();
+  assert.equal(j.server, null);
+  assert.deepEqual(j.agents.map((a) => [a.name, a.result]), [["Alice", "restarted"], ["Bob", "restarted"]]);
+  // Bob (idle) first, Alice after her turn; buzz-host.service never.
+  assert.deepEqual(state.calls.filter((c) => c[2] === "restart").map((c) => c[3]), [unitName(keys[1].pubkey), unitName(keys[0].pubkey)]);
+
+  // One agent, still busy past --max-wait: not restarted, exit 1.
+  state.calls.length = 0;
+  io.lines.length = 0;
+  const busy = async () => ({ state: "busy", turns: 1 });
+  assert.equal(await runRestart(["Alice", "--when-idle", "--max-wait", "0"], host, io, { probe: busy, sleep: async () => {} }), 1);
+  assert.match(io.text(), /Alice [0-9a-f]{8}: timeout/);
+  assert.deepEqual(state.calls.filter((c) => c[2] === "restart"), []);
+  await assert.rejects(runRestart(["--when-idle", "--agents"], host, io), /agents only/);
+  await assert.rejects(runRestart(["--max-wait", "5"], host, io), /only applies with --when-idle/);
+});
+
 test("restart (launchd) bootstraps what isn't loaded and kickstarts what is", async (t) => {
   const { host, io, state, home } = await setup(t, { platform: "darwin", units: {} });
   await fs.mkdir(path.join(home, "Library/LaunchAgents"), { recursive: true });

@@ -12,7 +12,7 @@ import { promisify } from "node:util";
 import { createTokenStore } from "../server/auth.mjs";
 import { main, usage } from "./main.mjs";
 import { bytesToHex, hexToBytes, schnorr, sha256 } from "../server/noble.mjs";
-import { connectUrl, formatHuman, parseUpArgs, tailscaleServe, up } from "./up.mjs";
+import { connectUrl, ensureUpdater, formatHuman, parseUpArgs, tailscaleServe, up } from "./up.mjs";
 
 const realRun = promisify(execFile);
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -147,6 +147,87 @@ test("first up installs, writes a token-only config, starts buzz-host and prints
   // The token is a live admin token in tokens.json.
   const store = createTokenStore({ filePath: path.join(home, ".local/share/buzz-host/tokens.json") });
   assert.equal((await store.verify(result.token)).role, "admin");
+});
+
+test("up from runtime/current installs the daily updater; --no-auto-update saves autoUpdate false and disables it", async (t) => {
+  const dir = await tmp(t);
+  const home = path.join(dir, "home");
+  const runtime = path.join(home, ".local/share/buzz-host/runtime");
+  const root = await makeBundle(path.join(runtime, "1.0.0"));
+  await fs.symlink("1.0.0", path.join(runtime, "current"));
+  const state = {};
+  let calls = [];
+  const first = await up({ adapters: false }, { ...deps(t, { root: path.join(runtime, "current"), home, state, calls }) });
+  assert.equal(first.updater, "on");
+  const units = path.join(home, ".config/systemd/user");
+  const unit = await fs.readFile(path.join(units, "buzz-host-update.service"), "utf8");
+  assert.match(unit, new RegExp(`^ExecStart=${path.join(runtime, "current")}/bin/buzz-host update --scheduled$`, "m"));
+  assert.match(unit, new RegExp(`^Environment=PATH=${home}/\\.local/lib/buzz-host/bin:`, "m"));
+  assert.match(await fs.readFile(path.join(units, "buzz-host-update.timer"), "utf8"), /OnCalendar=daily/);
+  assert.ok(names(calls, "systemctl").includes("--user enable --now buzz-host-update.timer"));
+  assert.match(formatHuman(first), /daily updates: on/);
+
+  calls = [];
+  const off = await up({ adapters: false, autoUpdate: false }, deps(t, { root: path.join(runtime, "current"), home, state, calls }));
+  assert.equal(off.updater, "off");
+  assert.equal(JSON.parse(await fs.readFile(path.join(home, ".config/buzz-host/config.json"), "utf8")).autoUpdate, false);
+  assert.ok(names(calls, "systemctl").includes("--user disable --now buzz-host-update.timer"));
+  // A plain re-run keeps it off; --auto-update turns it back on.
+  calls = [];
+  assert.equal((await up({ adapters: false }, deps(t, { root: path.join(runtime, "current"), home, state, calls }))).updater, "off");
+  assert.equal((await up({ adapters: false, autoUpdate: true }, deps(t, { root: path.join(runtime, "current"), home, state, calls }))).updater, "on");
+  assert.equal(JSON.parse(await fs.readFile(path.join(home, ".config/buzz-host/config.json"), "utf8")).autoUpdate, true);
+  assert.deepEqual(parseUpArgs(["--no-auto-update"]).autoUpdate, false);
+});
+
+test("up from a bundle outside runtime/current (or a checkout) installs no updater", async (t) => {
+  const dir = await tmp(t);
+  const root = await makeBundle(path.join(dir, "bundle"));
+  const home = path.join(dir, "home");
+  await fs.mkdir(home);
+  const calls = [];
+  const outcome = await up({ adapters: false }, deps(t, { root, home, state: {}, calls }));
+  assert.equal(outcome.updater, "skipped");
+  await assert.rejects(fs.access(path.join(home, ".config/systemd/user/buzz-host-update.service")));
+  assert.ok(!names(calls, "systemctl").some((c) => c.includes("update")));
+});
+
+test("ensureUpdater (macOS): a LaunchAgent with a daily StartCalendarInterval, none with autoUpdate off", async (t) => {
+  const dir = await tmp(t);
+  const home = path.join(dir, "home");
+  const runtime = path.join(home, ".local/share/buzz-host/runtime");
+  const root = await makeBundle(path.join(runtime, "1.0.0"));
+  await fs.symlink("1.0.0", path.join(runtime, "current"));
+  const calls = [];
+  const state = {};
+  const base = { root, bundle: { bundleId: "x" }, platform: "darwin", home, env: { XDG_RUNTIME_DIR: "/tmp/bh-501" }, uid: 501, fs, run: fakeRun({ state, calls }), log: () => {} };
+  assert.deepEqual(await ensureUpdater({ ...base, config: {} }), { state: "on", changed: true });
+  const file = path.join(home, "Library/LaunchAgents/com.buzz-host.update.plist");
+  let plist = await fs.readFile(file, "utf8");
+  assert.match(plist, /<key>StartCalendarInterval<\/key>\s*<dict>\s*<key>Hour<\/key>\s*<integer>4<\/integer>/);
+  assert.match(plist, new RegExp(`<string>${path.join(runtime, "current")}/bin/buzz-host</string>\\s*<string>update</string>\\s*<string>--scheduled</string>`));
+  assert.ok(!plist.includes("__"));
+  assert.deepEqual(calls.filter((c) => c[0] === "launchctl").map((c) => c[1]), ["print", "bootstrap"]);
+  calls.length = 0;
+  assert.deepEqual(await ensureUpdater({ ...base, config: {} }), { state: "on", changed: false });
+  assert.deepEqual(calls.filter((c) => c[0] === "launchctl").map((c) => c[1]), ["print"], "unchanged and loaded: nothing to do");
+  calls.length = 0;
+  assert.deepEqual(await ensureUpdater({ ...base, config: { autoUpdate: false } }), { state: "off", changed: true });
+  plist = await fs.readFile(file, "utf8");
+  assert.ok(!plist.includes("<key>StartCalendarInterval</key>"));
+  assert.deepEqual(calls.filter((c) => c[0] === "launchctl").map((c) => c[1]), ["print", "bootout", "bootstrap"]);
+  // Inside the updater job, a changed plist is not reloaded (that would kill the job); the next up does it.
+  calls.length = 0;
+  assert.deepEqual(await ensureUpdater({ ...base, env: { ...base.env, BUZZ_HOST_UPDATER: "1" }, config: {} }), { state: "on", changed: true });
+  assert.deepEqual(calls, []);
+  assert.match(await fs.readFile(file, "utf8"), /<key>StartCalendarInterval<\/key>/);
+  assert.deepEqual(await ensureUpdater({ ...base, config: {} }), { state: "on", changed: true });
+  assert.deepEqual(calls.filter((c) => c[0] === "launchctl").map((c) => c[1]), ["print", "bootout", "bootstrap"]);
+  assert.deepEqual((await ensureUpdater({ ...base, config: {} })).changed, false);
+  // A git deploy never gets one.
+  await fs.mkdir(path.join(home, ".local/lib/buzz-host"), { recursive: true });
+  await fs.writeFile(path.join(home, ".local/lib/buzz-host/.git-deploy"), "git x\n");
+  assert.equal((await ensureUpdater({ ...base, config: {} })).state, "skipped");
 });
 
 test("re-running up with the same bundle changes nothing and restarts nothing", async (t) => {

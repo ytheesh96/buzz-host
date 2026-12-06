@@ -226,6 +226,15 @@ export class EventQueue {
     return Boolean(state?.pending.length || state?.active || state?.wakePending.length);
   }
 
+  /** Conversations with a turn running or about to run (queued, batching, or a wake waiting). */
+  busyKeys() {
+    const keys = [];
+    for (const [key, state] of this.scopes) {
+      if (state.active || state.pending.length || state.wakePending.length || state.timer) keys.push(key);
+    }
+    return keys;
+  }
+
   isWakeInFlight(key) {
     return Boolean(this.scopes.get(key)?.active?.wake);
   }

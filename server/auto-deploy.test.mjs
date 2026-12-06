@@ -86,6 +86,8 @@ function makeFixture(t) {
     "delegate-executor.mjs",
     "quota-recovery.mjs",
     "harness-migration.mjs",
+    "host-update.mjs",
+    "agent-restart.mjs",
   ];
   for (const f of serverFiles) {
     const p = path.join(work, "server", f);
