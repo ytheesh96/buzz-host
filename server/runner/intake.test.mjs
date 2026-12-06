@@ -4,7 +4,8 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 
-import { classify, turnRoute } from "./intake/admission.mjs";
+import { classify, hostsSoloChat, soloCreator, turnRoute } from "./intake/admission.mjs";
+import { commandForOther } from "./session/commands.mjs";
 import { createSiblingResolver, ownerAttests } from "./intake/siblings.mjs";
 import { bytesToHex, hexToBytes, schnorr, sha256 } from "../noble.mjs";
 import { consumeFreshMarker, scopeFor, threadRoot, isValidConversation } from "./intake/scope.mjs";
@@ -111,6 +112,41 @@ test("admission: the orchestrator's visible brief is ignored (the wake delivers 
   assert.equal(classify(ev({ pubkey: GUEST, tags: [["h", CHANNEL]] }), { ...base, respondTo: "owner-agents", senderIsOwnerSibling: true, agentGuard: { ok: true, hop: 1 } }).reason, "agent-not-mentioned");
   // A nudge tag from a non-sibling is nothing special.
   assert.equal(classify(ev({ pubkey: GUEST, tags: [["h", CHANNEL], ["p", AGENT], ["t", "buzz.orch.nudge"]] }), base).reason, "owner-only");
+});
+
+test("admission: a Solo chat the agent created for another agent is the worker's; commands go to the addressed agent (#43)", () => {
+  const base = { agentPubkey: AGENT, agentNpub: bech32Npub(AGENT), ownerPubkey: OWNER, respondTo: "owner-only" };
+  const hosted = { labels: ["buzz.solo"], tags: [["d", CHANNEL], ["t", "buzz.solo"], ["P", AGENT]] };
+  const appSolo = { labels: ["buzz.solo"], tags: [["d", CHANNEL], ["t", "buzz.solo"], ["P", OWNER]] };
+  assert.equal(soloCreator(hosted), AGENT);
+  assert.equal(soloCreator({ labels: ["buzz.solo"] }), "");
+  assert.equal(hostsSoloChat(hosted, base), true);
+  assert.equal(hostsSoloChat(hosted, { ...base, ownWorkerChat: true }), false, "a chat delegated to itself stays its own");
+  assert.equal(hostsSoloChat(appSolo, base), false);
+  assert.equal(hostsSoloChat({ tags: [["P", AGENT]] }, base), false, "only Solo chats");
+
+  const plain = ev({ tags: [["h", CHANNEL]], content: "/runtime hermes" });
+  assert.equal(classify(plain, { ...base, channelInfo: hosted }).reason, "not-addressed", "the orchestrator doesn't take the worker's messages");
+  assert.equal(classify(plain, { ...base, channelInfo: hosted, ownWorkerChat: true }).type, "answer");
+  assert.equal(classify(plain, { ...base, channelInfo: appSolo }).type, "answer");
+  assert.equal(classify(plain, { ...base, channelInfo: { labels: ["buzz.solo"] } }).type, "answer", "no creator known: as before");
+  assert.equal(classify(ev({ tags: [["h", CHANNEL], ["p", AGENT]], content: "/status" }), { ...base, channelInfo: hosted }).type, "answer", "a mention still reaches the host");
+  assert.equal(classify(ev({ tags: [["h", CHANNEL]], content: `${bech32Npub(AGENT)} /status` }), { ...base, channelInfo: hosted }).type, "answer");
+
+  // Another agent's command reply carries no p-tag: never a turn, in any respond-to mode.
+  const reply = ev({ pubkey: GUEST, tags: [["h", CHANNEL]], content: "Runtime for this chat: Hermes." });
+  for (const respondTo of ["owner-only", "owner-agents", "anyone"]) {
+    const decision = classify(reply, { ...base, respondTo, senderIsOwnerSibling: true, agentGuard: { ok: true, hop: 1 }, channelInfo: appSolo });
+    assert.equal(decision.type, "ignore", respondTo);
+  }
+
+  // A command is for this agent unless it p-tags someone else and not this agent.
+  const opts = { ownerPubkey: OWNER, agentPubkey: AGENT };
+  assert.equal(commandForOther({ tags: [["h", CHANNEL]] }, opts), false);
+  assert.equal(commandForOther({ tags: [["p", AGENT]] }, opts), false);
+  assert.equal(commandForOther({ tags: [["p", OWNER]] }, opts), false, "the owner's own p-tag (a thread reply) addresses no agent");
+  assert.equal(commandForOther({ tags: [["p", GUEST]] }, opts), true);
+  assert.equal(commandForOther({ tags: [["p", GUEST], ["p", AGENT.toUpperCase()]] }, opts), false, "both mentioned: both handle it");
 });
 
 test("scope: thread vs channel, mention-marked e-tag ignored, Solo/DM conversation-scoped, fresh markers", async (t) => {

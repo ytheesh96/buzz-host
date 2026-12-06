@@ -727,6 +727,44 @@ test("runner: worker chats refuse runtime moves (command and pick); deferred cod
   assert.match(other.replies.at(-1), /deferred on this runner, so turns run on Hermes/);
 });
 
+test("runner: in a Solo chat with two agents only the addressed one handles /runtime (#43)", async (t) => {
+  const OTHER_PK = "c".repeat(64);
+  const untagged = (content, tags = []) => signEvent(OWNER_SK, { kind: 9, tags: [["h", SOLO], ...tags], content });
+  // The orchestrator created this worker chat (`P` = itself) for another agent: an owner
+  // message with no mention is the worker's, command or not.
+  const hostInfo = { ...SOLO_INFO, tags: [["d", SOLO], ["t", "buzz.solo"], ["P", AGENT_PK]] };
+  const host = await makeRunner(t);
+  const ignored = await host.runner.handleEvent(untagged("/runtime hermes"), { channelId: SOLO, channelInfo: hostInfo });
+  assert.equal(ignored.reason, "not-addressed");
+  await host.runner.handleEvent(untagged("hello worker"), { channelId: SOLO, channelInfo: hostInfo });
+  await tick(30);
+  assert.deepEqual(host.replies, []);
+  assert.equal(host.done.length, 0);
+  assert.equal((await readChatSettings(host.dir))[SOLO]?.runtime, undefined, "the host's own chat settings are untouched");
+  // Mentioning the host still reaches it.
+  await host.runner.handleEvent(ownerMessage("/status"), { channelId: SOLO, channelInfo: hostInfo });
+  assert.match(host.replies.at(-1), /^Session status:/);
+
+  // A chat the agent delegated to itself (its settings mark it a worker chat) stays its own.
+  const self = await makeRunner(t, { settings: { [SOLO]: { noOrchestrate: true } } });
+  await self.runner.handleEvent(untagged("/runtime hermes"), { channelId: SOLO, channelInfo: hostInfo });
+  assert.match(self.replies.at(-1), /Worker chats cannot switch runtimes/);
+
+  // The worker (the chat was created by another agent) answers an unaddressed command...
+  const workerInfo = { ...SOLO_INFO, tags: [["d", SOLO], ["t", "buzz.solo"], ["P", OTHER_PK]] };
+  const worker = await makeRunner(t);
+  await worker.runner.handleEvent(untagged("/runtime"), { channelId: SOLO, channelInfo: workerInfo });
+  assert.match(worker.replies.at(-1), /^Runtime for this chat:/);
+  // ...but not one addressed to the other agent, and that command never becomes a turn.
+  const count = worker.replies.length;
+  const forOther = await worker.runner.handleEvent(untagged("@buzzy /runtime hermes", [["p", OTHER_PK]]), { channelId: SOLO, channelInfo: workerInfo });
+  assert.equal(forOther.forOther, true);
+  await tick(30);
+  assert.equal(worker.replies.length, count);
+  assert.equal(worker.done.length, 0);
+  assert.equal((await readChatSettings(worker.dir))[SOLO]?.runtime, undefined);
+});
+
 test("runner: a message during a running ACP turn is queued (not lost) and answered as the next turn", async (t) => {
   const { runner, done, log } = await makeRunner(t, { runtime: "hermes", script: { sleepMs: 300 } });
   await runner.handleEvent(ownerMessage("[[sleep]] first"), { channelId: SOLO, channelInfo: SOLO_INFO });

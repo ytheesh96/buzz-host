@@ -8,7 +8,7 @@ import { loadConfig } from "./config.mjs";
 import { gitEnv, loadIdentity } from "./identity.mjs";
 import { RelayClient } from "./relay/client.mjs";
 import { ChannelDirectory } from "./relay/channels.mjs";
-import { classify, isOrchNudge, KIND_EDIT, MENTION_KINDS, turnRoute } from "./intake/admission.mjs";
+import { classify, hostsSoloChat, isOrchNudge, KIND_EDIT, MENTION_KINDS, turnRoute } from "./intake/admission.mjs";
 import { createSiblingResolver } from "./intake/siblings.mjs";
 import { createAgentGuard } from "./intake/agent-guard.mjs";
 import { scopeFor, threadRoot } from "./intake/scope.mjs";
@@ -540,8 +540,14 @@ export async function createRunner(options = {}) {
     const workerChat = senderIsOwnerSibling && isOrchNudge(event)
       ? config.noOrchestrate || wantedFor(await settingsProvider(scope), scope.key, channelId).noOrchestrate === true
       : false;
+    // A Solo chat this agent created for another agent (an orchestrator worker chat) is the
+    // worker's; it stays ours only if we delegated to ourselves (our settings mark it a worker chat).
+    const ownWorkerChat = hostsSoloChat(channelInfo, { agentPubkey: identity.agentPubkey })
+      ? config.noOrchestrate || wantedFor(await settingsProvider(scope), scope.key, channelId).noOrchestrate === true
+      : false;
     const decision = classify(event, {
       senderIsOwnerSibling,
+      ownWorkerChat,
       agentGuard: agentGuardVerdict,
       workerChat,
       agentPubkey: identity.agentPubkey,
