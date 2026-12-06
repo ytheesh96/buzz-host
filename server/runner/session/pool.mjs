@@ -374,6 +374,11 @@ export class SessionPool {
     return keys;
   }
 
+  /** Does this process hold a session scope under `key`? */
+  has(key) {
+    return this.scopes.has(key);
+  }
+
   getState(key) {
     const state = this.scopes.get(key);
     if (!state) return { state: "idle", hasSession: false, lastUsed: 0 };
