@@ -15,12 +15,20 @@ function replyLine(socket, value) {
 
 const HOLD_KEY_RE = /^[A-Za-z0-9:._@/+-]{1,200}$/;
 
-export function createControlHandler({ pool, recovery = null, drivers = {}, build = "native", pid = process.pid, freshDir = "" } = {}) {
+export function createControlHandler({ pool, recovery = null, drivers = {}, build = "native", pid = process.pid, freshDir = "", busy = null } = {}) {
   return async function handle(request) {
     if (!request || typeof request !== "object" || Array.isArray(request)) return { error: "invalid request" };
     const op = request.op;
     if (op === "info") {
       return { drivers, slots: pool?.maxConcurrent ?? pool?.max ?? 1, build, pid };
+    }
+    // Is any turn running or about to run in this process? `buzz-host update`
+    // restarts an agent only when every one of its workers says no.
+    if (op === "busy") {
+      const report = busy ? await busy() : { keys: pool?.busyKeys?.() ?? [] };
+      const keys = [...new Set(report.keys ?? [])].sort();
+      const wakes = Number(report.wakes ?? 0);
+      return { busy: keys.length > 0 || wakes > 0, turns: keys.length, wakes };
     }
     // Quota recovery: its live state, cancelling armed auto-resumes, and "Try primary now".
     if (op === "recovery_status") {

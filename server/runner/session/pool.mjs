@@ -353,6 +353,13 @@ export class SessionPool {
     }
   }
 
+  /** Conversations with a turn running or waiting for a slot. */
+  busyKeys() {
+    const keys = [];
+    for (const [key, state] of this.scopes) if (state.active || state.pendingTurns > 0) keys.push(key);
+    return keys;
+  }
+
   getState(key) {
     const state = this.scopes.get(key);
     if (!state) return { state: "idle", hasSession: false, lastUsed: 0 };

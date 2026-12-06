@@ -25,6 +25,7 @@ import { accessSync, constants } from "node:fs";
 import path from "node:path";
 import os from "node:os";
 import { createAttention } from "./attention.mjs";
+import { createUpdateService } from "./host-update.mjs";
 import { createMcpServer } from "./mcp-server.mjs";
 import { createMemory } from "./memory.mjs";
 import { createOrchestrator, ORCHESTRATOR_TOOLS } from "./orchestrator.mjs";
@@ -108,6 +109,8 @@ const run = promisify(execFile);
 const HOME = os.homedir();
 const LIB = path.join(HOME, ".local/lib/buzz-host");
 const DATA = path.join(HOME, ".local/share/buzz-host/agents");
+// Release updates (bundle installs; git-deployed hosts report managed: false).
+const hostUpdates = createUpdateService({ run });
 const WORK = path.join(HOME, "buzz-agents");
 const CONFIG = path.join(HOME, ".config/buzz-host/config.json");
 const BIN = path.join(LIB, "bin");
@@ -774,6 +777,7 @@ const UNSERIALIZED = new Set([
   "auth",
   "hello",
   "tokens.list",
+  "host.update.status",
   "catalog",
   "models",
   "hermes.profiles",
@@ -1035,6 +1039,8 @@ const methods = {
             // so the machine can announce itself with no agents yet.
             machinePubkey: MACHINE_KEY.pubkey,
             discoveryOwner: discoveryOwnerState(config),
+            // Installed vs latest release and any update in progress (README "Updates").
+            update: await hostUpdates.summary(config).catch((error) => ({ error: error.message })),
           }),
       runtimes,
       runners,
@@ -1687,6 +1693,14 @@ const methods = {
     });
     return { token, record, routes, machineId: MACHINE_ID };
   },
+  // Admin only (auth.mjs ADMIN_ONLY_METHODS). {refresh: true} checks GitHub now.
+  async "host.update.status"(config, params = {}) {
+    return hostUpdates.summary(config, { refresh: params?.refresh === true });
+  },
+  async "host.update.start"(config, _params, session) {
+    return hostUpdates.start(config, { by: session?.login || session?.label || "admin" });
+  },
+
   async "tokens.list"() {
     const [tokens, metas] = await Promise.all([tokenStore.list(), listAllMetas()]);
     return {
