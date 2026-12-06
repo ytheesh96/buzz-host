@@ -152,6 +152,15 @@ function validSignature(event) {
   }
 }
 
+const EVENT_ID = /^[0-9a-f]{64}$/;
+function triggerPayload({ triggeringEventIds, threadRootEventId } = {}) {
+  const ids = [...new Set((Array.isArray(triggeringEventIds) ? triggeringEventIds : []).filter((id) => typeof id === "string" && EVENT_ID.test(id)))];
+  return {
+    ...(ids.length ? { triggeringEventIds: ids } : {}),
+    ...(typeof threadRootEventId === "string" && EVENT_ID.test(threadRootEventId) ? { threadRootEventId } : {}),
+  };
+}
+
 export function createActivityPublisher({ privateKey, agentPubkey, ownerPubkey, relay, enabled = true, agentIndex = 0, log = console }) {
   let seq = 1;
   const replay = [];
@@ -226,8 +235,19 @@ export function createActivityPublisher({ privateKey, agentPubkey, ownerPubkey, 
     publish,
     serveReplay,
     handleControl,
-    async turnStarted(context = {}) {
-      return publish("turn_started", {}, context);
+    /**
+     * `triggeringEventIds` (the messages this turn answers) and
+     * `threadRootEventId` are how Buzz attaches the turn's live bubble and its
+     * "Couldn't finish" outcome to the right chat message (buzz-acp parity).
+     */
+    async turnStarted(context = {}, triggers = {}) {
+      return publish("turn_started", triggerPayload(triggers), context);
+    },
+    /** A message folded into a running turn (steer) joins that turn's triggers. */
+    async turnSteered(context = {}, triggers = {}) {
+      const payload = triggerPayload(triggers);
+      if (!payload.triggeringEventIds) return null;
+      return publish("turn_steered", payload, context);
     },
     async promptWrite(prompt, context = {}, requestId = randomUUID()) {
       turnRequests.set(context.turnId, requestId);
