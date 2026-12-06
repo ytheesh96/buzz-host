@@ -91,6 +91,7 @@ function normalizeRecoveryDraft(raw, primaryRuntime = "") {
 const EMPTY = {
 	runtime: "claude",
 	model: "",
+	effort: "",
 	instructions: "",
 	profile: "",
 	concurrency: 4,
@@ -1034,6 +1035,7 @@ function useModels(React, client, runtime, profile = "", machineId = "") {
 	const [state, setState] = React.useState({
 		key,
 		models: void 0,
+		efforts: void 0,
 		error: ""
 	});
 	React.useEffect(() => {
@@ -1041,6 +1043,7 @@ function useModels(React, client, runtime, profile = "", machineId = "") {
 		setState({
 			key,
 			models: void 0,
+			efforts: void 0,
 			error: ""
 		});
 		client.call("models", {
@@ -1053,10 +1056,12 @@ function useModels(React, client, runtime, profile = "", machineId = "") {
 		}).then((r) => !controller.signal.aborted && setState({
 			key,
 			models: r.models,
+			efforts: r.efforts ?? [],
 			error: ""
 		}), (e) => !controller.signal.aborted && setState({
 			key,
 			models: [],
+			efforts: [],
 			error: String(e.message ?? e)
 		}));
 		return () => controller.abort();
@@ -1064,6 +1069,7 @@ function useModels(React, client, runtime, profile = "", machineId = "") {
 	return state.key === key ? state : {
 		key,
 		models: void 0,
+		efforts: void 0,
 		error: ""
 	};
 }
@@ -1195,6 +1201,24 @@ function modelChoices(models) {
 			label: m.name || m.id
 		}))
 	};
+}
+/** Effort choices: the runtime's default, its levels, and a saved level it no longer lists. */
+function effortOptions(efforts, value) {
+	const options = [{
+		value: "",
+		label: "Default",
+		description: "The level this harness uses on the server"
+	}];
+	for (const e of efforts ?? []) options.push({
+		value: e.value,
+		label: e.name || e.value
+	});
+	if (value && !options.some((o) => o.value === value)) options.push({
+		value,
+		label: value,
+		...efforts ? { description: "Not offered by this harness" } : {}
+	});
+	return options;
 }
 function profileOptions(profiles, value) {
 	const rows = (profiles ?? []).filter((row) => row.name !== "default");
@@ -2449,7 +2473,7 @@ function createType({ React, client, ctx, uiKit, invalidateCatalog, ActivityTab,
 		const canUseHost = !isGuest || serverInfo?.limits?.allowHostDesktop === true;
 		const effective = isGuest ? applyGuestConstraints(draft, serverInfo) : draft;
 		const sandboxed = (effective.runner || (canUseHost ? "host" : "docker")) !== "host";
-		const { models, error } = useModels(React, client, effective.runtime, !isGuest && !sandboxed ? effective.profile : "", machineId);
+		const { models, efforts, error } = useModels(React, client, effective.runtime, !isGuest && !sandboxed ? effective.profile : "", machineId);
 		const hermes = !isGuest && effective.runtime === "hermes" && !sandboxed;
 		const { profiles, error: profileError } = useProfiles(React, client, hermes && showIdentity, machineId);
 		const choice = modelChoices(models);
@@ -2484,6 +2508,7 @@ function createType({ React, client, ctx, uiKit, invalidateCatalog, ActivityTab,
 				...effective,
 				runtime,
 				model: "",
+				effort: "",
 				profile: ""
 			})
 		}), showIdentity && !collapsible && profileRow, showIdentity && h(ui.ModelPicker, {
@@ -2500,6 +2525,16 @@ function createType({ React, client, ctx, uiKit, invalidateCatalog, ActivityTab,
 			onChange: (model) => onChange({
 				...effective,
 				model
+			})
+		}), showIdentity && (efforts?.length > 0 || Boolean(effective.effort)) && h(ui.Select, {
+			label: "Effort",
+			variant: "preference",
+			value: effective.effort || "",
+			disabled,
+			groups: one(effortOptions(efforts, effective.effort)),
+			onValueChange: (effort) => onChange({
+				...effective,
+				effort
 			})
 		}), collapsible && h(ui.PreferenceRow, {
 			title: "More options",
@@ -2801,6 +2836,7 @@ function createType({ React, client, ctx, uiKit, invalidateCatalog, ActivityTab,
 			Promise.all([client.call("settings.get", { pubkey }, { signal }), client.call("instructions.get", { pubkey }, { signal })]).then(([s, i]) => !signal.aborted && setLoaded({
 				runtime: s.runtime,
 				model: s.model ?? "",
+				effort: s.effort ?? "",
 				profile: s.profile ?? "",
 				concurrency: Number(s.concurrency) || 4,
 				runner: s.runner || "host",
@@ -3013,7 +3049,7 @@ function createType({ React, client, ctx, uiKit, invalidateCatalog, ActivityTab,
 				disabled: !dirty || !!busy
 			})), settingsContent);
 		}
-		const runtimeChanged = draft.runtime !== loaded.runtime || draft.model.trim() !== loaded.model || draft.profile !== loaded.profile;
+		const runtimeChanged = draft.runtime !== loaded.runtime || draft.model.trim() !== loaded.model || (draft.effort || "") !== (loaded.effort || "") || draft.profile !== loaded.profile;
 		const instructionsChanged = draft.instructions !== loaded.instructions;
 		const dirty = runtimeChanged || instructionsChanged;
 		const hostRunner = (loaded.runner || "host") === "host";
@@ -3030,6 +3066,7 @@ function createType({ React, client, ctx, uiKit, invalidateCatalog, ActivityTab,
 					pubkey,
 					runtime: draft.runtime,
 					model: draft.model.trim(),
+					effort: draft.effort || "",
 					profile: hostRunner ? draft.profile : ""
 				})).status;
 				quotaRecovery = normalizeRecoveryDraft(loaded.quotaRecovery, draft.runtime);
@@ -3038,6 +3075,7 @@ function createType({ React, client, ctx, uiKit, invalidateCatalog, ActivityTab,
 			saved({
 				runtime: draft.runtime,
 				model: draft.model.trim(),
+				effort: draft.effort || "",
 				profile: hostRunner ? draft.profile : "",
 				instructions: draft.instructions,
 				quotaRecovery
@@ -3414,6 +3452,7 @@ function createType({ React, client, ctx, uiKit, invalidateCatalog, ActivityTab,
 					config: {
 						runtime: c.runtime,
 						model: c.model.trim(),
+						effort: c.effort || "",
 						profile: c.runtime === "hermes" && c.runner === "host" ? c.profile : "",
 						concurrency: Number(c.concurrency) || 4,
 						runner: c.runner,
@@ -3438,6 +3477,7 @@ function createType({ React, client, ctx, uiKit, invalidateCatalog, ActivityTab,
 					...c ? { config: {
 						runtime: c.runtime,
 						model: c.model.trim(),
+						effort: c.effort || "",
 						profile: c.runtime === "hermes" && c.runner === "host" ? c.profile : "",
 						concurrency: Number(c.concurrency) || 4,
 						runner: c.runner,

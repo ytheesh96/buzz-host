@@ -176,6 +176,18 @@ export class SessionPool {
     state.runtime = state.target;
     state.model = options.model ?? "";
     state.effort = options.effort ?? "";
+    // The agent's default effort: Claude takes it at launch; an ACP session (Hermes, Antigravity)
+    // only through its config option, so set it here. Claude's setEffort is a no-op at that level.
+    if (state.effort && typeof driver.setEffort === "function") {
+      const applied = await Promise.resolve(driver.setEffort(session, state.effort)).catch((error) => {
+        this.log.warn?.(`effort ${state.effort}: ${error.message}`);
+        return false;
+      });
+      if (!applied) {
+        this.log.warn?.(`${state.target}: effort ${state.effort} not offered; keeping the session's default`);
+        state.effort = "";
+      }
+    }
     state.hasSession = true;
     state.firstTurn = true;
     state.recoveryTarget = Boolean(override);

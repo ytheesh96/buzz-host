@@ -110,10 +110,10 @@ export function createBuzzPrimitives(React) {
 // buzz-host, free text as fallback.
 export function useModels(React, client, runtime, profile = "", machineId = "") {
   const key = `${machineId}\n${runtime}\n${runtime === "hermes" ? profile : ""}`;
-  const [state, setState] = React.useState({ key, models: undefined, error: "" });
+  const [state, setState] = React.useState({ key, models: undefined, efforts: undefined, error: "" });
   React.useEffect(() => {
     const controller = new AbortController();
-    setState({ key, models: undefined, error: "" });
+    setState({ key, models: undefined, efforts: undefined, error: "" });
     client
       .call(
         "models",
@@ -121,14 +121,14 @@ export function useModels(React, client, runtime, profile = "", machineId = "") 
         { signal: controller.signal, timeoutMs: 60000, ...(machineId ? { machineId } : {}) },
       )
       .then(
-        (r) => !controller.signal.aborted && setState({ key, models: r.models, error: "" }),
+        (r) => !controller.signal.aborted && setState({ key, models: r.models, efforts: r.efforts ?? [], error: "" }),
         (e) =>
           !controller.signal.aborted &&
-          setState({ key, models: [], error: String(e.message ?? e) }),
+          setState({ key, models: [], efforts: [], error: String(e.message ?? e) }),
       );
     return () => controller.abort();
   }, [client, key]);
-  return state.key === key ? state : { key, models: undefined, error: "" };
+  return state.key === key ? state : { key, models: undefined, efforts: undefined, error: "" };
 }
 
 // The server's role, limits, and capabilities from `hello`.
@@ -230,6 +230,15 @@ export function modelChoices(models) {
     byFamily: false,
     models: (models ?? []).filter((m) => m.id !== "default").map((m) => ({ id: m.id, label: m.name || m.id })),
   };
+}
+
+/** Effort choices: the runtime's default, its levels, and a saved level it no longer lists. */
+export function effortOptions(efforts, value) {
+  const options = [{ value: "", label: "Default", description: "The level this harness uses on the server" }];
+  for (const e of efforts ?? []) options.push({ value: e.value, label: e.name || e.value });
+  if (value && !options.some((o) => o.value === value))
+    options.push({ value, label: value, ...(efforts ? { description: "Not offered by this harness" } : {}) });
+  return options;
 }
 
 export function profileOptions(profiles, value) {
