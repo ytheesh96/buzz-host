@@ -6,6 +6,7 @@ import { resolvePublicUrl } from "../server/tokens-cli.mjs";
 import { listenerPorts, parseArgs, printJson } from "./host.mjs";
 import { describeDiscovery, discoveryReport } from "./pair.mjs";
 import { waitForHealth } from "./up.mjs";
+import { restartAgentsWhenIdle } from "../server/agent-restart.mjs";
 
 export const STATUS_USAGE = `Usage: buzz-host status [--json]
 
@@ -30,14 +31,21 @@ Options:
   --json          Print {server, agents[]} with each unit's state before and after
   -h, --help`;
 
-export const RESTART_USAGE = `Usage: buzz-host restart [agent] [--agents] [--json]
+export const RESTART_USAGE = `Usage: buzz-host restart [agent] [--agents] [--when-idle [--max-wait <min>]] [--json]
 
 Restart buzz-host and wait for it to answer. Agents keep running. With an agent
 (name, or a pubkey prefix), restart only that agent. Also starts what was stopped.
 
 Options:
-  --agents   Also restart every agent
-  --json     Print {server, agents[]} with each unit's state before and after
+  --agents      Also restart every agent
+  --when-idle   Restart only agents (every running one, or the named one), each as
+                soon as it has no turn in progress; buzz-host itself is left alone.
+                Stopped agents stay stopped.
+  --max-wait <min>  With --when-idle: give up on an agent still mid-turn after this
+                long (default 360)
+  --json        Print {server, agents[]} with each unit's state before and after
+                (--when-idle: agents[] rows carry result: restarted | not-running |
+                unsupported | timeout | failed)
   -h, --help`;
 
 /** Server and per-agent unit states, plus the URL/iroh facts `status` and `pair` show. */
@@ -149,13 +157,32 @@ export async function runDown(argv, host, io) {
   return 0;
 }
 
-export async function runRestart(argv, host, io, { healthTimeoutMs = 30_000 } = {}) {
-  const { opts, positional } = parseArgs(argv, { flags: ["json", "agents"] });
+export async function runRestart(argv, host, io, { healthTimeoutMs = 30_000, ...restartDeps } = {}) {
+  const { opts, positional } = parseArgs(argv, { flags: ["json", "agents", "when-idle"], values: ["max-wait"] });
   if (opts.help) {
     io.out(RESTART_USAGE);
     return 0;
   }
   if (positional.length > 1) throw new Error("restart takes at most one agent");
+  if (opts["max-wait"] !== undefined && !opts["when-idle"]) throw new Error("--max-wait only applies with --when-idle");
+  if (opts["when-idle"]) {
+    if (opts.agents) throw new Error("--when-idle already means agents only; drop --agents");
+    const minutes = opts["max-wait"] === undefined ? undefined : Number(opts["max-wait"]);
+    if (minutes !== undefined && (!Number.isFinite(minutes) || minutes < 0)) throw new Error("--max-wait must be minutes (0 or more)");
+    const agents = positional.length ? [await host.findAgent(positional[0])] : (await host.agents()).filter((a) => a.activated);
+    const rows = await restartAgentsWhenIdle({
+      agents,
+      services: host.services,
+      runDir: host.runDir,
+      ...(minutes !== undefined ? { maxWaitMs: minutes * 60_000 } : {}),
+      ...(restartDeps.probe ? { probe: restartDeps.probe } : {}),
+      ...(restartDeps.sleep ? { sleep: restartDeps.sleep } : {}),
+      log: opts.json ? () => {} : (line) => io.err(line),
+    });
+    if (opts.json) printJson(io, { server: null, agents: rows });
+    else for (const r of rows) io.out(`${r.name} ${r.pubkey.slice(0, 8)}: ${r.result}${r.error ? ` (${r.error})` : ""}`);
+    return rows.some((r) => r.result === "failed" || r.result === "timeout") ? 1 : 0;
+  }
   let agents = [];
   let server = true;
   if (positional.length) {

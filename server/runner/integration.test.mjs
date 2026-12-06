@@ -287,6 +287,8 @@ test("end-to-end: fake relay + mock driver runs mention, drops stranger, publish
   const stateReply = await sendControl(sock, { op: "state", channel: CHANNEL, detail: true });
   assert.equal(stateReply.state, "idle");
   assert.equal(stateReply.hasSession, true);
+  // `buzz-host update` asks whether any turn runs before restarting the agent.
+  assert.deepEqual(await sendControl(sock, { op: "busy" }), { busy: false, turns: 0, wakes: 0 });
   const compactReply = await sendControl(sock, { op: "compact", channel: CHANNEL });
   assert.equal(compactReply.compacted, true);
 });

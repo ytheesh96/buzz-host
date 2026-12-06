@@ -66,6 +66,11 @@ export class WakeScanner {
     this.activeScopes = new Set();
   }
 
+  /** Wake files being handled right now (each becomes a turn). */
+  busyCount() {
+    return this.inFlight.size;
+  }
+
   isWakeScope(scopeKey) {
     return this.activeScopes.has(scopeKey);
   }

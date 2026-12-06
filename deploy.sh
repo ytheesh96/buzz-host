@@ -40,6 +40,8 @@ SERVER_FILES=(
   delegate-executor.mjs
   quota-recovery.mjs
   harness-migration.mjs
+  host-update.mjs
+  agent-restart.mjs
 )
 
 atomic_copy() {
@@ -141,6 +143,14 @@ deploy_local() {
 
   if [ -f "$SERVER_DIR/auto-deploy.sh" ]; then
     atomic_copy "$SERVER_DIR/auto-deploy.sh" "$lib_dir/auto-deploy.sh" 0755
+  fi
+
+  # A bundle (BUNDLE_ID) is release-managed: `buzz-host update` may replace it.
+  # Anything else is a git deploy, which the release updater must never touch.
+  if [ -f "$REPO_ROOT/BUNDLE_ID" ]; then
+    rm -f "$lib_dir/.git-deploy"
+  else
+    printf 'git %s\n' "$(git -C "$REPO_ROOT" rev-parse HEAD 2>/dev/null || echo unknown)" > "$lib_dir/.git-deploy"
   fi
 
   # Agent desktops (Xvnc + Xfce + cua-driver per agent; see README "Agent desktops").
@@ -302,6 +312,8 @@ deploy_ssh() {
   if [ -f auto-deploy.sh ]; then
     scp -q auto-deploy.sh "$host":.local/lib/buzz-host/
   fi
+  # Never release-updated: see deploy_local.
+  ssh "$host" "printf 'git %s\\n' '$(git -C "$REPO_ROOT" rev-parse HEAD 2>/dev/null || echo unknown)' > ~/.local/lib/buzz-host/.git-deploy"
   # Agent desktops (Xvnc + Xfce + cua-driver per agent; see README "Agent desktops").
   ssh "$host" 'rm -rf ~/.local/lib/buzz-host/desktop && mkdir -p ~/.local/lib/buzz-host/desktop'
   scp -q desktop/*.mjs desktop/launcher.sh desktop/wallpaper.png "$host":.local/lib/buzz-host/desktop/
