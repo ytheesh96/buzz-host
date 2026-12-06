@@ -238,9 +238,12 @@ jobs:
         run: |
           cd dist
           cat *.tar.gz.sha256 > SHA256SUMS
-          sha256sum -c SHA256SUMS
           rm *.tar.gz.sha256
           cp ../install.sh .
+          # Listed too, so a caller that fetches install.sh (the app's SSH
+          # setup) can check it before running it.
+          sha256sum install.sh >> SHA256SUMS
+          sha256sum -c SHA256SUMS
           cat SHA256SUMS
           ls -l
       - name: Publish
