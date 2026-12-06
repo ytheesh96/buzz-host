@@ -242,7 +242,7 @@ export function createPairingService({
       const allowedRuntimes = (policy.runtimes ?? DEFAULT_DELEGATE_RUNTIMES).filter((r) => installed.has(r));
       if (!allowedRuntimes.length) throw new Error("This machine has no runtimes to share");
       const { token, record } = await tokenStore.createDelegate({
-        label: `auto-pair: ${peer.name}`,
+        label: `auto-pair: ${peer.name}`.slice(0, 80),
         ownerPubkey: identity.ownerPubkey,
         peerMachineId: peer.machineId,
         pairedMachinePubkey: peer.machinePubkey,

@@ -114,6 +114,10 @@ test("A pairs with B: a sandboxed delegate token bound to the owner and A's mach
   assert.equal(record.pairedMachinePubkey, a.key.pubkey);
   const days = (Date.parse(record.expiresAt) - Date.now()) / 86_400_000;
   assert.ok(days > 89.9 && days <= 90, `expires in ${days} days`);
+
+  // A long machine name still fits the token label limit.
+  const long = await requestPairing({ rpc: connect(), identity: identityOf(a), machineId: a.machineId, name: "x".repeat(100) });
+  assert.equal((await tokenStore.verify(long.token)).label.length, 80);
 });
 
 test("pairing is off unless the owner turned it on, and needs B's own machine attestation", async (t) => {
