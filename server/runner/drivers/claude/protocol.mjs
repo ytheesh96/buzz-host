@@ -142,7 +142,7 @@ export function turnEventsOf(message) {
       if (block?.type === "text" && typeof block.text === "string" && block.text) events.push({ type: "message", text: block.text });
       else if (block?.type === "thinking" && typeof block.thinking === "string" && block.thinking) events.push({ type: "thought", text: block.thinking });
       else if (block?.type === "tool_use" && typeof block.name === "string") {
-        events.push({ type: "tool_start", id: String(block.id ?? ""), name: block.name, title: toolTitle(block.name, block.input), kind: toolKind(block.name), status: "in_progress" });
+        events.push({ type: "tool_start", id: String(block.id ?? ""), name: block.name, title: toolTitle(block.name, block.input), kind: toolKind(block.name), status: "in_progress", input: block.input });
       }
     }
     return events;

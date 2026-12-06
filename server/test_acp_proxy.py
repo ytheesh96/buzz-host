@@ -1387,6 +1387,26 @@ class RuntimeSchedulerGuards(Base):
         self.assertFalse(self.p.apply_runtime_guards(hermes_params, "hermes"))
         self.assertNotIn("_meta", hermes_params)
 
+    def test_owner_opt_in_drops_claude_guards_and_never_use_line(self):
+        orig = self.p.ALLOW_RUNTIME_SCHEDULERS
+        self.p.ALLOW_RUNTIME_SCHEDULERS = True
+        try:
+            _argv, env = self.p.resolve_adapter_spec("claude")
+            self.assertIn("CLAUDE_CODE_DISABLE_CRON", env)
+            self.assertIsNone(env["CLAUDE_CODE_DISABLE_CRON"], "None removes it from the child env")
+            params = {"cwd": self.own, "mcpServers": []}
+            self.assertFalse(self.p.apply_runtime_guards(params, "claude"))
+            self.assertNotIn("_meta", params)
+            note_path = os.path.join(self.p.agent_dir, "attention-note.txt")
+            with open(note_path, "w", encoding="utf-8") as f:
+                f.write("<attention>\nYou have no Interests.\n</attention>")
+            note = self.p.attention_note()
+            self.assertNotIn("built-in timer, cron, or background scheduler", note)
+            self.assertIn("prefer Buzz Attention", note)
+            self.assertEqual(self.p.attention_note(), note, "added once")
+        finally:
+            self.p.ALLOW_RUNTIME_SCHEDULERS = orig
+
     def test_attention_note_carries_scheduler_guard_and_sandbox_fallback(self):
         note_path = os.path.join(self.p.agent_dir, "attention-note.txt")
         with open(note_path, "w", encoding="utf-8") as f:
@@ -1428,6 +1448,19 @@ class RuntimeSchedulerGuards(Base):
         )
         self.assertEqual(json.loads(r_user.stdout)["decision"], "allow")
 
+        # The owner allowed this host agent's runtime scheduler (#1): allowed.
+        r_opt_in = subprocess.run(
+            [script], input='{"toolCall":{"name":"schedule"}}', text=True, capture_output=True,
+            env={**base_env, "BUZZ_HOST_AGENT": "a" * 64, "BUZZ_HOST_ALLOW_RUNTIME_SCHEDULERS": "1"}, check=True,
+        )
+        self.assertEqual(json.loads(r_opt_in.stdout)["decision"], "allow")
+        # Never inside a sandbox, whatever the env says.
+        r_sandbox = subprocess.run(
+            [script], input='{"toolCall":{"name":"schedule"}}', text=True, capture_output=True,
+            env={**base_env, "BUZZ_HOST_SANDBOX": "1", "BUZZ_HOST_ALLOW_RUNTIME_SCHEDULERS": "1"}, check=True,
+        )
+        self.assertEqual(json.loads(r_sandbox.stdout)["decision"], "deny")
+
     def test_hermes_plugin_blocks_cronjob_only_for_buzz_host_sessions(self):
         import importlib.util, sqlite3
         repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -1462,6 +1495,19 @@ class RuntimeSchedulerGuards(Base):
             self.assertIn("Buzz Attention", blocked["message"])
             self.assertIsNone(mod.block_cronjob(tool_name="terminal", session_id="buzz-sess"))
             self.assertIsNone(mod.block_cronjob(tool_name="cronjob_manage", session_id="user-sess"))
+            self.assertIn("(cronjob_manage)", blocked["message"], "the block names the tool it refused")
+
+            # The owner allowed this host agent's runtime scheduler (#1): no block; a sandboxed one stays blocked.
+            meta_path = os.path.join(agents_dir, pubkey, "meta.json")
+            with open(meta_path, "w") as f:
+                json.dump({"allowRuntimeSchedulers": True, "runner": "host"}, f)
+            self.assertIsNone(mod.block_cronjob(tool_name="cronjob", session_id="buzz-sess"))
+            with open(meta_path, "w") as f:
+                json.dump({"allowRuntimeSchedulers": True, "runner": "docker"}, f)
+            self.assertEqual(mod.block_cronjob(tool_name="cronjob", session_id="buzz-sess")["action"], "block")
+            with open(meta_path, "w") as f:
+                json.dump({"allowRuntimeSchedulers": "true"}, f)
+            self.assertEqual(mod.block_cronjob(tool_name="cronjob", session_id="buzz-sess")["action"], "block")
         finally:
             mod._AGENTS = orig_agents
             mod._WORKSPACE = orig_ws

@@ -277,6 +277,18 @@ test("turn notes: core memory + drafts once per session, workspace & attention e
 
   const offNote = attentionNote("", false);
   assert.ok(offNote.includes(NO_SCHEDULER_OFF));
+
+  // The owner allowed runtime schedulers (#1): no "do not use" line, still pointing at Attention.
+  const allowedOn = attentionNote("", true, { allowSchedulers: true });
+  assert.ok(!allowedOn.includes(NO_SCHEDULER_ON));
+  assert.ok(allowedOn.includes("prefer Buzz Attention"));
+  const allowedOff = attentionNote("", false, { allowSchedulers: true });
+  assert.ok(!allowedOff.includes(NO_SCHEDULER_OFF));
+  assert.ok(allowedOff.includes("Attention is off"));
+  const notesAllowed = createTurnNotes({ agentDir: dir, attentionEnabled: true, allowSchedulers: true });
+  const allowedNotes = await notesAllowed({ sessionId: "s2" });
+  assert.ok(!allowedNotes.some((n) => n.includes(NO_SCHEDULER_ON)));
+  assert.ok(allowedNotes.some((n) => n.includes("prefer Buzz Attention")));
 });
 
 test("system prompt: the session policy's ## Session Model follows the base, once (buzz-acp append_session_model)", async () => {

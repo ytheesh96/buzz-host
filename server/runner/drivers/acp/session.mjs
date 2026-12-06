@@ -9,6 +9,7 @@
 // the runner owns every session, so ids stay the adapter's own.
 import { AUTH_ERROR_CODE, LIMIT_ERROR_CODE } from "../claude/protocol.mjs";
 import { AcpError, EXIT_ERROR_CODE, errorText } from "./process.mjs";
+import { DENIAL_MARKER } from "../../../runtime-schedulers.mjs";
 
 export const MODEL_KEYS = Object.freeze(new Set(["model"]));
 export const EFFORT_KEYS = Object.freeze(new Set(["thought_level", "effort", "reasoning_effort", "reasoning", "thinking"]));
@@ -179,6 +180,22 @@ function textOf(content) {
   return content.type === "text" && typeof content.text === "string" ? content.text : "";
 }
 
+/** A tool call's content text (ACP `[{type:"content", content:{type:"text",text}}]`), only when it is a guard's block message. */
+function denialTextOf(content) {
+  const parts = Array.isArray(content) ? content : content ? [content] : [];
+  const text = parts.map((part) => textOf(part?.type === "content" ? part.content : part)).join("\n");
+  return text.includes(DENIAL_MARKER) ? text.slice(0, 500) : "";
+}
+
+/** The ACP fields a tool event carries beyond id/title/status: raw input and a guard's block message. */
+function toolExtras(update) {
+  const extras = {};
+  if (update.rawInput !== undefined) extras.input = update.rawInput;
+  const denial = denialTextOf(update.content) || denialTextOf(update.rawOutput);
+  if (denial) extras.text = denial;
+  return extras;
+}
+
 export class AcpSession {
   constructor({
     runtime = "",
@@ -329,9 +346,9 @@ export class AcpSession {
       case "tool_call":
         turn.hadTool = true;
         turn.textAfterTool = "";
-        return [{ type: "tool_start", id: update.toolCallId, title: update.title ?? "tool", kind: update.kind ?? "other", status: update.status ?? "in_progress" }];
+        return [{ type: "tool_start", id: update.toolCallId, title: update.title ?? "tool", kind: update.kind ?? "other", status: update.status ?? "in_progress", ...toolExtras(update) }];
       case "tool_call_update":
-        return [{ type: "tool_update", id: update.toolCallId, title: update.title, status: update.status, kind: update.kind }];
+        return [{ type: "tool_update", id: update.toolCallId, title: update.title, status: update.status, kind: update.kind, ...toolExtras(update) }];
       case "tool_call_result":
         return [{ type: "tool_result", id: update.toolCallId, is_error: update.status === "failed" || update.isError === true }];
       default:
