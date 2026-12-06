@@ -30,6 +30,7 @@ Each agent runs on one **harness** (see "Harness" below): the native runner
 | `server/runner/` | `~/.local/lib/buzz-host/runner/` | The native runner: relay intake, sessions, chat commands, Attention wakes, quota recovery, and one driver per runtime (`drivers/claude/` stream-json, `drivers/acp/` for Hermes and Antigravity). Runtime facts it relies on: `docs/runner-notes.md` |
 | `server/harness-migration.mjs` | `~/.local/lib/buzz-host/` | The one-time move of Claude/Hermes/Antigravity agents from the acp harness to native at buzz-host start, and its rollback (see "Harness") |
 | `server/acp-proxy` | `~/.local/lib/buzz-host/bin/` | **Legacy harness (Codex, and rollback):** between buzz-acp and the adapter: negotiates ACP v1, and answers the owner's chat commands (`/model`, `/effort`, `/new`, `/stop`, `/status`, `/help`, sent with a tag such as `@agent /model opus`) per chat or thread, without waking the model. Settings live in the agent's `chat-settings.json` and are applied before each turn. Also serves Buzz's Stop (the plugin's `interrupt` → buzz-host `interrupt` → control socket `$XDG_RUNTIME_DIR/buzz-host/<pubkey>.sock` → `session/cancel` for that conversation). |
+| `server/pairing.mjs` | `~/.local/lib/buzz-host/` | Automatic pairing between the owner's own attested machines: mints and renews scoped delegate tokens with no copy-paste (see "Linking your own machines automatically") |
 | `server/workspace.mjs` | `~/.local/lib/buzz-host/` | Reads a chat's Canvas as the agent and returns its Buzz workspace folders, only when the owner or one of their attested agents wrote it (see Workspaces) |
 | `server/shims/*` | `~/.local/lib/buzz-host/shims/` | Legacy harness: adapter wrappers named like the adapters, so buzz-acp applies its per-runtime defaults. `codex-acp` is the one in use; the Claude, Hermes and Antigravity shims are kept only for the rollback until the next release |
 | `server/agent-bin/buzz` | `~/.local/lib/buzz-host/agent-bin/` | `buzz` CLI wrapper first on agents' PATH: loads the agent's own key from `BUZZ_HOST_AGENT` (Hermes strips secret env vars from its terminal) |
@@ -133,6 +134,90 @@ claude-agent-acp, and this rollback path).
   but only the `buzz-host tokens` CLI can make one: `tokens.create` and
   `tokens.update` from Buzz refuse host access and admin. Admin tokens always
   have host desktops.
+
+## Linking your own machines automatically
+
+Cross-machine delegation (`docs/cross-machine-delegation.md`) needs a
+delegate token (`bhd_…`) from the machine that runs the work (B) saved on the
+machine that delegates (A). By hand that means `tokens create-delegate` on B,
+copying the `buzz-host-link:v1:…` blob (a secret) and `links add` on A. When the
+owner attested both machines' keys, the two machines can do it themselves:
+
+```sh
+# once, on B: let the owner's other machines pair with this one
+buzz-host tokens auto-pair on
+# on A:
+buzz-host links pair wss://b.example.ts.net/_buzz-host
+#   Paired link lnk_… with "b" (machineId=…)
+#   Access: sandboxed; runtimes: claude, hermes; expires 2027-03-06T…
+buzz-host links test b
+```
+
+Both machines need a machine key attested by the same owner
+(`buzz-host up --owner-proof '<proof>'`, or `machine.attest` from Buzz). The
+proof must be a machine attestation, condition `kind=30003`: Buzz's Machines
+page makes one when you add or save the machine as admin. A proof with no
+condition (Settings → Security) doesn't pair.
+
+How it works (`server/pairing.mjs`):
+
+1. A asks B for a challenge (`pair.challenge` on B's token listener, over wss
+   or iroh; no token needed). B answers only when `auto-pair` is on, with a
+   fresh single-use nonce tied to that socket (60 s), its machine key and its
+   owner's attestation of that key.
+2. A checks B's attestation names A's own owner. A machine of another owner is
+   refused before A signs anything.
+3. A sends `pair.request`: a Nostr event (never published) signed by A's
+   machine key, carrying the nonce, B's machine key, A's machine id, the access
+   it wants, and A's own attestation.
+4. B checks the signature, nonce, target, clock (±5 min) and that A's
+   attestation is a machine attestation by B's own owner. It then mints a
+   delegate token bound to that owner and to A's machine key, and returns it
+   with B's routes, NIP-44 encrypted to A's machine key. Anything relaying the
+   connection sees only ciphertext and can't swap the routes A will later
+   send the token to.
+5. A saves a link marked `autoPair` (`links list` shows it). buzz-host on A
+   renews it on its own when under 14 days are left (checked every 6 hours,
+   never while a delegated task is running on it), keeping the same access.
+   `links pair <link>` renews it now.
+
+The rules:
+
+- **Opt-in, per machine.** `auto-pair` is off until the owner turns it on on
+  B. buzz-host reads it on every request, so `on`/`off` need no restart.
+  Turning it off stops new pairings; tokens already issued keep working until
+  they expire or are revoked.
+- **Sandboxed by default.** An automatic token has `access=sandboxed`, the
+  runtimes B has installed, every agent, and a 90-day expiry (`autoPair.expiresDays`
+  in config.json, 1–365; `autoPair.runtimes` narrows the runtimes). Host access
+  needs the owner to name A's machine key on B first:
+  `buzz-host tokens auto-pair allow-host <A's machine pubkey>` (`buzz-host
+  tokens auto-pair status` on A prints it), then `buzz-host links pair <link> --access host` on A. An
+  attestation alone never grants host access. `deny-host` and `off` only stop
+  new pairings: revoke a token to cut an existing link off now.
+- **Only machine keys.** Agent keys carry attestations with no condition, so a
+  leaked agent key can't pair; neither can a key another owner attested.
+- **Revoke still works per link.** `buzz-host tokens revoke <tok_…>` on B cuts
+  the link off as before, and also blocks that machine key from pairing again,
+  so A's renewal can't undo it. `buzz-host tokens auto-pair unblock <pubkey>`
+  lifts the block; then `links pair <link>` on A. A re-pair replaces the
+  machine's previous automatic token (the old one stops working; that doesn't
+  count as a block).
+- **Links made by hand stay as they are.** `links pair` refuses to touch a link
+  made with `links add` (for example a `host` link) unless you pass `--replace`,
+  and pasting a token with `links update --token` turns an automatic link back
+  into a manual one.
+
+Config on B (`~/.config/buzz-host/config.json`), written by `tokens auto-pair`:
+
+```json
+"autoPair": { "enabled": true, "hostMachines": ["<A's machine pubkey>"], "expiresDays": 90 }
+```
+
+Admin RPCs for the app: `links.pair {url | link, access?, name?, replace?}` (on
+A), `pairing.status` and `pairing.set {enabled?, allowHost?, denyHost?,
+unblock?}` (on B). `pair.challenge` and `pair.request` are the only methods a
+socket may call before `auth`.
 
 ## Patched buzz-acp (no fork repo)
 
@@ -732,6 +817,8 @@ exits 2).
 | `update [--check] [--channel prerelease] [--version vX.Y.Z] [--no-agents]` | Install the latest release, restart buzz-host (rolling back if it's unhealthy), then each agent once idle (see [Updates](#updates)) |
 | `pair [--new] [--label …] [--url wss://…] [--qr]` | URL, admin token, the 1-paste pairing URL and a `buzz://pair?url=…&name=…#token=…` link (`deepLink` in `--json`) that opens Buzz Desktop's Add machine form prefilled for you to confirm. Also the iroh node id, routes, discovery relays and the machine key / owner attestation state (PR #38). Prints the token `up` does (made if missing); `--new` mints a separate admin token for one device. `--qr` draws a QR code with `qrencode` when it's installed |
 | `tokens create \| create-admin \| list \| revoke` | The access-token commands, as in `buzz-host-tokens` |
+| `tokens auto-pair [status\|on\|off\|allow-host <pk>\|deny-host <pk>\|unblock <pk>]` | Whether the owner's other machines may pair with this one on their own (see [Linking your own machines automatically](#linking-your-own-machines-automatically)) |
+| `links pair <wss://url \| link> [--access sandboxed\|host] [--name …] [--replace]` | Pair with another of the owner's machines, or renew an automatic link now |
 | `logs [agent] [-n 80] [-f]` | buzz-host's log, or one agent's: `journalctl --user` on Linux, `~/Library/Logs/buzz-host` on macOS |
 | `claude-token set \| clear \| status` | Store or remove the long-lived `claude setup-token` sign-in for Claude agents (read from stdin; see [Claude sign-in that doesn't expire](#claude-sign-in-that-doesnt-expire-claude-setup-token)) |
 | `doctor` | Read-only checks: user service manager and linger, installed files, config, buzz-host and its ports, iroh, runtimes installed and signed in (Claude, Codex, Hermes, Antigravity), Python, Docker, tokens. Prints a fix for each problem; exit 1 if a check fails |

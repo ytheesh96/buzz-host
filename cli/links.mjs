@@ -1,4 +1,4 @@
-// `buzz-host links add|list|test|update|remove`: peer host links for
+// `buzz-host links add|list|test|update|remove|pair`: peer host links for
 // cross-machine delegation (server/links-cli.mjs).
 
 import path from "node:path";
@@ -14,6 +14,9 @@ Commands:
   update <id|name> [--blob <blob>] [--name <name>] [--token <bhd_…>]
                           Update a link's routes, name, or rotate its delegate token
   remove <id|name>        Remove a saved peer link
+  pair <wss://url|id|name> [--name <name>] [--access sandboxed|host] [--replace]
+                          Pair with another machine of the same owner, no token to copy
+                          (it must have \`tokens auto-pair on\`); with a link, renew it now
 
 Every command takes --json and --file <links.json>. \`buzz-host-links <command>\` does the same.`;
 

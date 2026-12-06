@@ -17,6 +17,13 @@ Commands:
                           Delegate token (bhd_): scoped cross-machine worker execution + pairing blob
   list                    Every token's id, role, label, owner and status (never the secret)
   revoke <tok_…>          Cut a token off; buzz-host drops its connections within ~15 s
+  auto-pair [status|on|off]
+                          Let the owner's other attested machines pair with this one on their own
+                          (\`buzz-host links pair\` there); off by default, sandboxed access
+  auto-pair allow-host|deny-host <machine pubkey>
+                          Allow (or stop allowing) one machine to pair with host access
+  auto-pair unblock <machine pubkey>
+                          Let a machine whose auto-pair token you revoked pair again
 
 Every command takes --json (one JSON document on stdout) and --file <tokens.json>.
 The secret is printed once, at creation, together with a 1-paste URL: <url>#token=<secret>.

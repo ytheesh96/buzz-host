@@ -88,6 +88,17 @@ buzz-host-links list | test <id> | remove <id>
 The blob holds a bearer secret. It is printed once, never logged, and is meant
 for copy-paste between two terminals the owner controls.
 
+### Automatic pairing between the owner's own machines (#49)
+
+When both machines carry a machine attestation by the same owner, A can get
+the same scoped `bhd_` token from B with no copy-paste: B opts in with
+`buzz-host tokens auto-pair on`, and A runs `buzz-host links pair wss://B…`
+(or the admin RPC `links.pair`). B mints a sandboxed token bound to the owner
+and to A's machine key and returns it encrypted to A's machine key; A saves it
+as a link marked `autoPair` and renews it before it expires. Protocol,
+security rules and commands: README, "Linking your own machines
+automatically", and `server/pairing.mjs`.
+
 ### Transport
 
 The delegate session uses B's existing **token listener** (`guestPort`), the
