@@ -254,7 +254,7 @@ test("channel directory: buzz.solo labels update dynamically and kind:39002 repl
     subscribeMemberships() { return "mem-1"; },
     closeSubscription() {},
   };
-  const dir = new ChannelDirectory({ relay: fakeRelay, agentPubkey: AGENT });
+  const dir = new ChannelDirectory({ relay: fakeRelay, agentPubkey: AGENT, clock: () => 1_700_000_000_000 });
   await dir.start({ channelIds: [] });
 
   // Patch 0001: solo label recorded and can be cleared when converted back
@@ -396,7 +396,7 @@ test("channel directory: a kind:39002 that disagrees with a notice and is not ne
     },
   };
   const warnings = [];
-  const dir = new ChannelDirectory({ relay: fakeRelay, agentPubkey: AGENT, staleMemberListRetryDelaysMs: [1, 1, 1], log: { warn: (m) => warnings.push(m), log() {} } });
+  const dir = new ChannelDirectory({ relay: fakeRelay, agentPubkey: AGENT, clock: () => 900_000, staleMemberListRetryDelaysMs: [1, 1, 1], log: { warn: (m) => warnings.push(m), log() {} } });
   await dir.start({ channelIds: [] });
   const notice = (kind, created_at) => ({ kind, created_at, tags: [["p", AGENT], ["h", CHANNEL]] });
 
@@ -456,7 +456,7 @@ test("channel directory: a relay CLOSED for lost access drops the channel withou
     closeSubscription(id) { closed.push(id); },
     async query(filter) { return [{ kind: 39002, created_at: 1, tags: [["d", filter["#d"][0]], ["p", AGENT]] }]; },
   };
-  const dir = new ChannelDirectory({ relay: fakeRelay, agentPubkey: AGENT, log: { warn() {}, log() {} } });
+  const dir = new ChannelDirectory({ relay: fakeRelay, agentPubkey: AGENT, clock: () => 1_700_000_000_000, log: { warn() {}, log() {} } });
   await dir.start({ channelIds: [] });
   await dir.handleEvent({ kind: 44100, created_at: 1_700_000_100, tags: [["p", AGENT], ["h", CHANNEL]] }, { type: "membership-notice" });
   const subId = dir.subscriptions.get(CHANNEL);
@@ -649,4 +649,31 @@ test("sibling resolver: concurrent events share one lookup, and both caches stay
   assert.equal(relay.queries, after + 1, "the oldest backoff entry was evicted at the cap (worst case: one early retry)");
   await isSibling(flaky[4]);
   assert.equal(relay.queries, after + 1, "a recent one still backs off");
+});
+
+test("channel directory: after start, a stored kind:39002 never replays from before startup (60s back, or the replay floor)", async () => {
+  const subs = [];
+  const fakeRelay = {
+    async connect() {},
+    subscribeChannel(channelId, since) { subs.push({ channelId, since }); return `sub-${subs.length}`; },
+    subscribeDirectMessages() { return "dm-1"; },
+    subscribeChannelMetadata() { return "meta-1"; },
+    subscribeMemberships() { return "mem-1"; },
+    subscribeMembershipNotices() { return "notice-1"; },
+    closeSubscription() {},
+  };
+  const nowMs = 1_796_000_000_000;
+  const dir = new ChannelDirectory({ relay: fakeRelay, agentPubkey: AGENT, clock: () => nowMs });
+  await dir.start({ channelIds: [] });
+  // A member list written a month ago (startup's own query failed, so the subscription admits it).
+  await dir.handleEvent({ kind: 39002, created_at: 1_796_000_000 - 30 * 86_400, tags: [["d", CHANNEL], ["p", AGENT]] });
+  assert.equal(subs.at(-1).since, 1_796_000_000 - 60, "capped at startup - 60s");
+  // A join after startup still replays from 60s before it.
+  await dir.handleEvent({ kind: 39002, created_at: 1_796_000_500, tags: [["d", ROOT_CHANNEL], ["p", AGENT]] });
+  assert.equal(subs.at(-1).since, 1_796_000_440);
+
+  const resumed = new ChannelDirectory({ relay: fakeRelay, agentPubkey: AGENT, clock: () => nowMs });
+  await resumed.start({ channelIds: [], replayFloor: 1_795_990_000 });
+  await resumed.handleEvent({ kind: 39002, created_at: 1_700_000_000, tags: [["d", CHANNEL], ["p", AGENT]] });
+  assert.equal(subs.at(-1).since, 1_795_990_000, "an explicit replay floor is the cap");
 });
