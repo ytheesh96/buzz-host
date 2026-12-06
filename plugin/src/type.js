@@ -1231,6 +1231,23 @@ export function createType({
           await client.call("instructions.set", { pubkey, instructions }, { signal });
         },
       },
+      // Its Interests, watches and timers, as the app's Bestie check-ins
+      // read and save them: Buzz's record shape, through the same RPCs as
+      // Buzz's Attention tab. `expected` (slug → object as read, or null for
+      // absent) makes a change apply only over what the app showed.
+      attention: {
+        async get({ pubkey, signal }) {
+          const view = await client.call("attention.view", { pubkey }, { signal, timeoutMs: 30000 });
+          return { attention: view?.record?.attention ?? {}, enabled: view?.enabled === true };
+        },
+        async set({ pubkey, attention, expected, signal }) {
+          await client.call(
+            "attention.change",
+            { pubkey, change: { attention, attentionExpected: expected } },
+            { signal, timeoutMs: 60000 },
+          );
+        },
+      },
       async remove({ pubkey, signal }) {
         await client.call("remove", { pubkey }, { signal });
       },

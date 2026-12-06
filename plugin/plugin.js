@@ -3480,6 +3480,30 @@ function createType({ React, client, ctx, uiKit, invalidateCatalog, ActivityTab,
 					}, { signal });
 				}
 			},
+			attention: {
+				async get({ pubkey, signal }) {
+					const view = await client.call("attention.view", { pubkey }, {
+						signal,
+						timeoutMs: 3e4
+					});
+					return {
+						attention: view?.record?.attention ?? {},
+						enabled: view?.enabled === true
+					};
+				},
+				async set({ pubkey, attention, expected, signal }) {
+					await client.call("attention.change", {
+						pubkey,
+						change: {
+							attention,
+							attentionExpected: expected
+						}
+					}, {
+						signal,
+						timeoutMs: 6e4
+					});
+				}
+			},
 			async remove({ pubkey, signal }) {
 				await client.call("remove", { pubkey }, { signal });
 			}

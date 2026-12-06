@@ -342,3 +342,31 @@ test("rendered: an agent's Identity and Settings tabs ask the agent's own machin
   assert.ok(agentless().some((c) => c.method === "hermes.profiles"), "Settings lists the backup's Hermes profiles");
   assert.deepEqual(agentless().filter((c) => c.machineId !== "m-omarchy"), [], "Settings: every list call goes to the agent's machine");
 });
+
+test("remote.attention: the app's hosted check-ins read and save the agent's record through Buzz's Attention RPCs", { skip: !hasReact && "no buzz-app react/jsdom" }, async (t) => {
+  const { createType } = await import("./src/type.js");
+  const r = await renderer(t);
+  const attention = { "interest/x": { slug: "interest/x", value: { type: "interest", instructions: "x" }, modifiedAt: 1 } };
+  const calls = [];
+  const answers = { "attention.view": { enabled: true, record: { attention, skipped: {}, timers: {} } }, "attention.change": {} };
+  const client = {
+    async call(method, params = {}, options = {}) { calls.push({ method, params, options }); return answers[method]; },
+    snapshot: () => ({ status: "ready", session: { role: "admin" } }),
+    subscribe: () => () => {},
+    sessionFor: () => null,
+    machineFor: () => undefined,
+  };
+  let registered;
+  const ctx = { reflect: { get: () => undefined }, agents: { register(type) { registered ??= type; } } };
+  createType({ React: r.React, client, ctx, uiKit: uiKitOf(r.React), invalidateCatalog() {}, ActivityTab: () => null, hostedModels: {}, hostedSessions: {} });
+  const remote = registered.remote;
+  const signal = new AbortController().signal;
+  const pubkey = "d".repeat(64);
+  assert.deepEqual(await remote.attention.get({ pubkey, community: "wss://r", signal }), { attention, enabled: true });
+  assert.equal(calls[0].method, "attention.view");
+  assert.equal(calls[0].options.signal, signal);
+  const change = { "interest/x": null };
+  await remote.attention.set({ pubkey, community: "wss://r", attention: change, expected: attention, signal });
+  assert.deepEqual(calls[1].params, { pubkey, change: { attention: change, attentionExpected: attention } });
+  assert.equal(calls[1].method, "attention.change");
+});
