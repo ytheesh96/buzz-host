@@ -499,7 +499,8 @@ What the pieces do:
 
 - **Bundles** (`.github/workflows/release.yml`, on a `v*` tag): one `buzz-host-<target>.tar.gz`
   per target (`linux-x64`, `linux-arm64`, `darwin-arm64`), plus `SHA256SUMS` and `install.sh`,
-  attached to the GitHub Release.
+  attached to the GitHub Release. `SHA256SUMS` lists `install.sh` too (releases after v0.1.0), so a
+  script that downloads it, such as the app's SSH setup, can check it before running it.
   - Each bundle holds the files `deploy.sh --local` installs (`deploy.sh`, `server/`,
     `hermes-plugin/`, `agy-plugin/`, minus tests), the `buzz-host` CLI (`bin/`, `cli/`) and a
     pinned Node (`node/`, version and checksums in `bundle/node.env`).
