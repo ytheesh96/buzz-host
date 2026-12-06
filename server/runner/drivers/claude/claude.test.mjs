@@ -125,7 +125,7 @@ test("launch: argv/env contract (stream-json pair with --print, cron guard, fold
   assert.equal(pair("--system-prompt-snapshot"), "off");
   assert.equal(pair("--thinking-display"), "summarized");
   assert.equal(pair("--permission-mode"), "bypassPermissions");
-  assert.equal(pair("--disallowed-tools"), "CronCreate,CronDelete,CronList,ScheduleWakeup");
+  assert.equal(pair("--disallowed-tools"), "CronCreate,CronDelete,CronList,ScheduleWakeup,RemoteTrigger");
   assert.deepEqual(argv.filter((arg, i) => argv[i - 1] === "--add-dir"), [extra], "deduplicated --add-dir");
   assert.equal(pair("--model"), "sonnet");
   assert.equal(pair("--effort"), "xhigh", "max runs as xhigh in stream-json");
@@ -154,7 +154,7 @@ test("launch: an agent whose owner allowed runtime schedulers launches without t
   const denied = await harness(t, { env: { BUZZ_HOST_ALLOW_RUNTIME_SCHEDULERS: "0" } });
   await denied.open();
   const [deniedLaunch] = (await denied.readLog()).filter((entry) => entry.argv);
-  assert.equal(deniedLaunch.argv[deniedLaunch.argv.indexOf("--disallowed-tools") + 1], "CronCreate,CronDelete,CronList,ScheduleWakeup");
+  assert.equal(deniedLaunch.argv[deniedLaunch.argv.indexOf("--disallowed-tools") + 1], "CronCreate,CronDelete,CronList,ScheduleWakeup,RemoteTrigger");
   assert.equal(deniedLaunch.env.CLAUDE_CODE_DISABLE_CRON, "1");
 });
 

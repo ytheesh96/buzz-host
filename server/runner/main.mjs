@@ -375,8 +375,8 @@ export async function createRunner(options = {}) {
     onToolEvent: (event, { scope, target, events, wake }) => schedulerDenials.observe(event, {
       scope,
       runtime: parseTarget(target)?.runtime ?? config.runtime,
-      // Only a turn the owner started gets the notice in its conversation.
-      ownerTurn: !wake && Boolean(identity.ownerPubkey) && (events ?? []).some((ev) => ev?.pubkey === identity.ownerPubkey),
+      // Only a turn the owner alone started gets the notice in its conversation.
+      ownerTurn: !wake && Boolean(identity.ownerPubkey) && (events ?? []).length > 0 && events.every((ev) => ev?.pubkey === identity.ownerPubkey),
     }),
     // A chat that just moved to a runtime that can't start a session goes back, and says so.
     onOpenFailed: async (scope, error, { target } = {}) => {

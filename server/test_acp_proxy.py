@@ -1368,7 +1368,7 @@ class RuntimeSchedulerGuards(Base):
         })))
         self.assertEqual(
             out["params"]["_meta"]["claudeCode"]["options"]["disallowedTools"],
-            ["WebFetch", "CronCreate", "CronDelete", "CronList", "ScheduleWakeup"],
+            ["WebFetch", "CronCreate", "CronDelete", "CronList", "ScheduleWakeup", "RemoteTrigger"],
         )
 
         # session/load and session/resume also enforce Claude disallowedTools.
@@ -1406,6 +1406,19 @@ class RuntimeSchedulerGuards(Base):
             self.assertEqual(self.p.attention_note(), note, "added once")
         finally:
             self.p.ALLOW_RUNTIME_SCHEDULERS = orig
+
+    def test_legacy_claude_shim_drops_cron_guard_only_when_allowed(self):
+        import subprocess
+        repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        shim = os.path.join(repo_root, "server", "shims", "claude-agent-acp")
+        with open(shim, encoding="utf-8") as f:
+            body = f.read()
+        prelude = body.split("exec ", 1)[0]
+        def run(env):
+            out = subprocess.run(["sh", "-c", prelude + 'printf "%s" "${CLAUDE_CODE_DISABLE_CRON-unset}"'], env={"PATH": "/usr/bin:/bin", **env}, capture_output=True, text=True, check=True)
+            return out.stdout
+        self.assertEqual(run({}), "1")
+        self.assertEqual(run({"BUZZ_HOST_ALLOW_RUNTIME_SCHEDULERS": "1", "CLAUDE_CODE_DISABLE_CRON": "1"}), "unset")
 
     def test_attention_note_carries_scheduler_guard_and_sandbox_fallback(self):
         note_path = os.path.join(self.p.agent_dir, "attention-note.txt")

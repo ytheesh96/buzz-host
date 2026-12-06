@@ -74,7 +74,7 @@ def schedulers_allowed(agent: str, agents: Optional[Path] = None) -> bool:
         meta = json.loads((base / agent / "meta.json").read_text(encoding="utf-8"))
     except Exception:
         return False
-    return isinstance(meta, dict) and meta.get("allowRuntimeSchedulers") is True and meta.get("runner", "host") == "host"
+    return isinstance(meta, dict) and meta.get("allowRuntimeSchedulers") is True and (meta.get("runner") or "host") == "host"
 
 
 def resolve(session_id: str):

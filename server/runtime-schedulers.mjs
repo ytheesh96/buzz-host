@@ -11,7 +11,7 @@ export const ALLOW_RUNTIME_SCHEDULERS_ENV = "BUZZ_HOST_ALLOW_RUNTIME_SCHEDULERS"
 
 /** Runtime-native scheduler tools the guards block (by runtime). */
 export const RUNTIME_SCHEDULER_TOOLS = Object.freeze({
-  claude: Object.freeze(["CronCreate", "CronDelete", "CronList", "ScheduleWakeup"]),
+  claude: Object.freeze(["CronCreate", "CronDelete", "CronList", "ScheduleWakeup", "RemoteTrigger"]),
   antigravity: Object.freeze(["schedule"]),
   hermes: Object.freeze(["cronjob", "cronjob_manage", "schedule_cronjob", "list_cronjobs", "remove_cronjob"]),
 });
@@ -57,20 +57,24 @@ export function runtimeSchedulersAllowed(env = process.env) {
 }
 
 /**
- * The scheduler tool a tool event names, or "". Claude events carry the exact
- * `name`; ACP events only a `title`, whose first word is the tool for agy and
- * Hermes (e.g. "cronjob: create …"). A guard's block message names the tool in
- * parentheses ("Runtime scheduling (schedule) is disabled …").
+ * The scheduler tool a tool event names, or "". Only `runtime`'s own scheduler
+ * tools count (any runtime's when it is unknown). Claude events carry the exact
+ * `name`; ACP events only a `title`, which for agy and Hermes is the tool name
+ * itself or "<tool>: …" (a shell command titled `schedule.sh` is not one). A
+ * guard's block message ("Runtime scheduling (schedule) is disabled for Buzz
+ * agents …") counts only on a *failed* tool call, so a command that merely
+ * prints that text (grep, cat of the guard's source) is not a denial.
  */
-export function schedulerToolOf(event = {}) {
-  if (typeof event?.name === "string" && ALL_TOOLS.has(event.name)) return event.name;
+export function schedulerToolOf(event = {}, runtime = "") {
+  const tools = new Set(RUNTIME_SCHEDULER_TOOLS[runtime] ?? ALL_TOOLS);
+  if (typeof event?.name === "string" && tools.has(event.name)) return event.name;
   const title = typeof event?.title === "string" ? event.title.trim() : "";
-  const first = title.match(/^[A-Za-z_]+/)?.[0] ?? "";
-  if (first && ALL_TOOLS.has(first)) return first;
+  const first = title.match(/^([A-Za-z_]+)(?::|$)/)?.[1] ?? "";
+  if (first && tools.has(first)) return first;
   const text = typeof event?.text === "string" ? event.text : "";
-  if (text.includes(DENIAL_MARKER)) {
+  if (event?.status === "failed" && text.includes(DENIAL_MARKER)) {
     const named = text.match(/\(([A-Za-z_]+)\)\s+is disabled for Buzz agents/)?.[1] ?? "";
-    return ALL_TOOLS.has(named) ? named : "scheduler";
+    return tools.has(named) ? named : "";
   }
   return "";
 }

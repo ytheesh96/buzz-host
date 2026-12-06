@@ -15,8 +15,8 @@ import os from "node:os";
 
 /** Keep this much of the child's stderr for failure messages. */
 export const STDERR_LIMIT = 8 * 1024;
-/** Claude's own schedulers: Buzz Attention is the only scheduler (acp-proxy quirk 16). */
-export const CRON_GUARD_TOOLS = Object.freeze(["CronCreate", "CronDelete", "CronList", "ScheduleWakeup"]);
+/** Claude's own schedulers: Buzz Attention is the only scheduler (acp-proxy quirk 16). RemoteTrigger manages claude.ai cloud scheduled agents. */
+export const CRON_GUARD_TOOLS = Object.freeze(["CronCreate", "CronDelete", "CronList", "ScheduleWakeup", "RemoteTrigger"]);
 /** `_acp_turn_done.errorCode` for a turn stopped by a usage/rate limit. */
 export const LIMIT_ERROR_CODE = -32001;
 /** `_acp_turn_done.errorCode` for a turn stopped by a sign-in/auth failure. */
