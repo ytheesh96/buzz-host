@@ -5,6 +5,7 @@
 //   create-admin --label "My laptop" [--owner <64-hex>] [--url wss://...]      (same as: create --role admin ...)
 //   list
 //   revoke <tok_...>
+//   auto-pair [status|on|off|allow-host <machine pubkey>|deny-host <machine pubkey>|unblock <machine pubkey>]
 //   every command takes --json and --file <tokens.json>
 //
 // Guest tokens (bhg_) are scoped, sandboxed friend accounts. Admin tokens (bha_)
@@ -15,8 +16,9 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { buildInviteUrl, createTokenStore, isTokenExpired } from "./auth.mjs";
-import { loadMachineId, machineName as resolveMachineName, readRoutes } from "./discovery.mjs";
+import { loadMachineId, loadMachineKey, machineName as resolveMachineName, parsePubkey, readRoutes } from "./discovery.mjs";
 import { encodeLinkBlob } from "./links.mjs";
+import { autoPairPolicy, machineIdentity, pairBlocked } from "./pairing.mjs";
 import { runDir as resolveRunDir } from "./service-manager.mjs";
 
 /** What buzz-host.mjs advertises when config.json has no publicGuestUrl. */
@@ -70,6 +72,7 @@ export function defaultTokenPaths({ env = process.env, home = os.homedir() } = {
     tokensFile: env.BUZZ_HOST_TOKENS_FILE || path.join(home, ".local/share/buzz-host/tokens.json"),
     configFile: env.BUZZ_HOST_CONFIG || path.join(home, ".config/buzz-host/config.json"),
     machineIdFile: env.BUZZ_HOST_MACHINE_ID_FILE || path.join(home, ".local/share/buzz-host/machine-id"),
+    machineKeyFile: env.BUZZ_HOST_MACHINE_KEY_FILE || path.join(home, ".local/share/buzz-host/machine-key"),
     runDir: resolveRunDir({ env }),
   };
 }
@@ -246,13 +249,89 @@ export async function runTokens(
         out(`Revoked ${record.role} token ${record.id} (${record.label}) at ${record.revokedAt}`);
         out("buzz-host closes connections still using it within about 15 seconds.");
       }
+    } else if (cmd === "auto-pair") {
+      await autoPairCommand({
+        sub: rest[0] || "status",
+        arg: rest[1],
+        store,
+        configFile,
+        machineKeyFile: overrides.machineKeyFile ?? defaults.machineKeyFile,
+        prog,
+        flags,
+        out,
+        json,
+      });
     } else {
-      err(`Usage: ${prog} <create|create-admin|create-delegate|list|revoke> [options]`);
+      err(`Usage: ${prog} <create|create-admin|create-delegate|list|revoke|auto-pair> [options]`);
       return 2;
     }
     return 0;
   } catch (error) {
     err(`Error: ${error.message}`);
     return 1;
+  }
+}
+
+/** Write config.json with `autoPair` replaced (0600, atomic). */
+async function writeAutoPair(configFile, autoPair) {
+  let raw = {};
+  try {
+    raw = JSON.parse(await fs.readFile(configFile, "utf8"));
+  } catch (error) {
+    if (error.code !== "ENOENT") throw new Error(`${configFile}: ${error.message}`);
+  }
+  const next = { ...raw, autoPair };
+  await fs.mkdir(path.dirname(configFile), { recursive: true, mode: 0o700 });
+  const tmp = `${configFile}.${process.pid}.tmp`;
+  await fs.writeFile(tmp, `${JSON.stringify(next, null, 2)}\n`, { mode: 0o600 });
+  await fs.chmod(tmp, 0o600);
+  await fs.rename(tmp, configFile);
+}
+
+/**
+ * `tokens auto-pair`: whether this machine accepts automatic pairing from
+ * the owner's other machines (pairing.mjs), and which may get host access.
+ * buzz-host reads config.json on every pairing request: no restart needed.
+ */
+async function autoPairCommand({ sub, arg, store, configFile, machineKeyFile, prog, flags, out, json }) {
+  const cfg = await readConfig(configFile);
+  const raw = cfg.autoPair && typeof cfg.autoPair === "object" ? { ...cfg.autoPair } : {};
+  const hosts = new Set(autoPairPolicy(cfg).hostMachines);
+  if (sub === "on" || sub === "off") {
+    raw.enabled = sub === "on";
+    await writeAutoPair(configFile, raw);
+  } else if (sub === "allow-host" || sub === "deny-host") {
+    if (!arg) throw new Error(`Usage: ${prog} auto-pair ${sub} <machine pubkey (npub or hex)>`);
+    const pk = parsePubkey(arg);
+    if (sub === "allow-host") hosts.add(pk);
+    else hosts.delete(pk);
+    raw.hostMachines = [...hosts];
+    await writeAutoPair(configFile, raw);
+  } else if (sub === "unblock") {
+    if (!arg) throw new Error(`Usage: ${prog} auto-pair unblock <machine pubkey (npub or hex)>`);
+    const n = await store.clearPairBlock(parsePubkey(arg));
+    if (!flags.json) out(n ? `That machine may pair again (${n} revoked token${n === 1 ? "" : "s"} cleared).` : "That machine was not blocked.");
+  } else if (sub !== "status") {
+    throw new Error(`Usage: ${prog} auto-pair [status|on|off|allow-host <pubkey>|deny-host <pubkey>|unblock <pubkey>]`);
+  }
+  const now = await readConfig(configFile);
+  const policy = autoPairPolicy(now);
+  const machineKey = await loadMachineKey({ file: machineKeyFile, create: false }).catch(() => null);
+  const identity = machineIdentity(now, machineKey);
+  const tokens = await store.list();
+  const issued = tokens.filter((t) => t.role === "delegate" && t.pairedMachinePubkey && !t.supersededBy);
+  if (flags.json) {
+    json({ ...policy, machinePubkey: machineKey?.pubkey ?? null, ready: !identity.error, reason: identity.error ?? null, issued });
+    return;
+  }
+  if (sub === "unblock") return;
+  out(`Automatic pairing: ${policy.enabled ? "on" : "off"}${policy.enabled && identity.error ? ` (not usable: ${identity.error})` : ""}`);
+  out(`This machine's key: ${machineKey?.pubkey ?? "none yet (buzz-host makes one at start)"}`);
+  out(`Host access for: ${policy.hostMachines.length ? policy.hostMachines.join(", ") : "no machine (paired machines get sandboxed access)"}`);
+  out(`New tokens last ${policy.expiresDays} days; the other machine renews them.`);
+  for (const t of issued) {
+    const blocked = t.revokedAt && pairBlocked(tokens, t.pairedMachinePubkey) ? "  BLOCKED (revoked by hand)" : "";
+    const state = t.revokedAt ? `revoked ${t.revokedAt}` : isTokenExpired(t) ? "expired" : `until ${t.expiresAt}`;
+    out(`  ${t.id}  ${t.label}  access=${t.access}  machine=${t.pairedMachinePubkey.slice(0, 12)}…  ${state}${blocked}`);
   }
 }

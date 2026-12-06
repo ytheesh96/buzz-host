@@ -37,11 +37,19 @@ import {
   discoveryRelays,
   loadMachineId,
   loadMachineKey,
+  machineName,
   parseOwnerProof,
   parsePubkey,
   readRoutes,
 } from "./discovery.mjs";
 import { createLinkManager } from "./links.mjs";
+import {
+  autoPairPolicy,
+  createPairingService,
+  linksDueForRenewal,
+  machineIdentity,
+  pairAndSave,
+} from "./pairing.mjs";
 import { catalogs, forComposer, probe as probeAcp, formatTarget, parseTarget, resolveChatSettings, toModelList, toModels } from "./catalog.mjs";
 import {
   createDirectory as createHostDirectory,
@@ -798,6 +806,8 @@ const UNSERIALIZED = new Set([
   "orchestrator.cancel",
   "links.list",
   "links.test",
+  "pair.challenge",
+  "pairing.status",
   "delegate.hello",
   "delegate.cancel",
   "delegate.release",
@@ -1753,6 +1763,46 @@ const methods = {
     return linkManager.test(linkId ?? id ?? selector);
   },
 
+  // Automatic same-owner pairing (pairing.mjs). pair.* need no token: they
+  // check the caller's owner-attested machine key and mint a delegate token.
+  async "pair.challenge"(_config, _params, session) {
+    return pairingService.challenge(session);
+  },
+  async "pair.request"(_config, params, session) {
+    return pairingService.request(session, params ?? {});
+  },
+  // Admin: pair this machine with another of the owner's machines (or renew
+  // the auto-paired link `link`), and the receiving side's opt-in.
+  async "links.pair"(config, { url, link, name, access, replace } = {}) {
+    return pairAndSave({
+      manager: linkManager,
+      identity: machineIdentity(config, MACHINE_KEY),
+      machineId: MACHINE_ID,
+      name: machineName(config.machineName),
+      url,
+      link,
+      access,
+      replace: replace === true,
+      linkName: name,
+    });
+  },
+  async "pairing.status"(config) {
+    return pairingStatus(config);
+  },
+  async "pairing.set"(config, { enabled, allowHost, denyHost, unblock } = {}) {
+    const raw = JSON.parse(await fs.readFile(CONFIG, "utf8"));
+    const next = { ...(raw.autoPair && typeof raw.autoPair === "object" ? raw.autoPair : {}) };
+    if (enabled !== undefined) next.enabled = enabled === true;
+    const hosts = new Set(autoPairPolicy({ autoPair: next }).hostMachines);
+    if (allowHost !== undefined) hosts.add(parsePubkey(allowHost));
+    if (denyHost !== undefined) hosts.delete(parsePubkey(denyHost));
+    next.hostMachines = [...hosts];
+    await updateConfigFile({ autoPair: next });
+    config.autoPair = next;
+    if (unblock !== undefined) await tokenStore.clearPairBlock(parsePubkey(unblock));
+    return pairingStatus(config);
+  },
+
   // Narrow executor API for peer-host delegate tokens (host B).
   async "delegate.hello"(config, params, session) {
     return delegateExecutor.methods["delegate.hello"](config, params, session);
@@ -2003,6 +2053,64 @@ const linkManager = createLinkManager({
   onLinkReconnect: (linkId) => void orchestrator?.handleLinkReconnect(linkId),
   onLinkRevoked: (link, reason) => void orchestrator?.handleLinkRevoked(link, reason),
 });
+async function installedRuntimes() {
+  const ids = await Promise.all(Object.keys(RUNTIMES).map(async (id) => ((await runtimeInstalled(id)) ? id : null)));
+  return ids.filter(Boolean);
+}
+// Automatic same-owner pairing, receiving side. config.json is read on every
+// request, so `buzz-host tokens auto-pair on|off` applies without a restart.
+const pairingService = createPairingService({
+  tokenStore,
+  machineKey: MACHINE_KEY,
+  machineId: MACHINE_ID,
+  readConfig: async () => JSON.parse(await fs.readFile(CONFIG, "utf8")),
+  machineName: () => machineName(config.machineName),
+  routes: () => readRoutes(RUN_DIR, { publicGuestUrl: config.publicGuestUrl, publicUrl: config.publicUrl }),
+  runtimes: installedRuntimes,
+  rateLimiter: authRateLimiter,
+  onSuperseded: (records) => {
+    for (const record of records) void dropTokenAccess(record, "replaced by a new automatic pairing");
+  },
+});
+async function pairingStatus(config) {
+  const raw = JSON.parse(await fs.readFile(CONFIG, "utf8").catch(() => "{}"));
+  const identity = machineIdentity(raw, MACHINE_KEY);
+  const tokens = await tokenStore.list();
+  const { links } = await linkManager.list();
+  return {
+    ...autoPairPolicy(raw),
+    machinePubkey: MACHINE_KEY.pubkey,
+    ready: !identity.error,
+    reason: identity.error ?? null,
+    issued: tokens.filter((t) => t.role === "delegate" && t.pairedMachinePubkey && !t.supersededBy),
+    links: links.filter((l) => l.autoPair),
+  };
+}
+// Renew auto-paired links (this machine as A) before their tokens expire.
+const PAIR_RENEW_MS = 6 * 3_600_000;
+async function renewAutoPairedLinks() {
+  const identity = machineIdentity(config, MACHINE_KEY);
+  if (identity.error) return;
+  for (const link of linksDueForRenewal(await linkManager.store.list())) {
+    if (linkManager.hasActiveTasks(link.id)) continue;
+    try {
+      await pairAndSave({
+        manager: linkManager,
+        identity,
+        machineId: MACHINE_ID,
+        name: machineName(config.machineName),
+        link: link.id,
+      });
+      console.log(`auto-pair: renewed the link to ${link.name}`);
+    } catch (error) {
+      console.warn(`auto-pair: renewing the link to ${link.name} failed: ${error.message}`);
+    }
+  }
+}
+const pairRenewStart = setTimeout(() => void renewAutoPairedLinks(), 120_000);
+pairRenewStart.unref?.();
+const pairRenewTimer = setInterval(() => void renewAutoPairedLinks(), PAIR_RENEW_MS);
+pairRenewTimer.unref?.();
 orchestrator = createOrchestrator({
   dataDir: DATA,
   stateDir: path.join(HOME, ".local/share/buzz-host/orchestrator"),
@@ -2505,6 +2613,8 @@ async function shutdown(signal) {
   console.log(`buzz-host shutting down (${signal})`);
   if (idleSweepTimer) clearInterval(idleSweepTimer);
   clearInterval(revokeSweepTimer);
+  clearTimeout(pairRenewStart);
+  clearInterval(pairRenewTimer);
   await discovery?.stop().catch(() => {});
   await irohSupervisor?.stop().catch(() => {});
   server?.close();
