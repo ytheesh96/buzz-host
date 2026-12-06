@@ -509,6 +509,13 @@ class Controls(Base):
         self.assertTrue(os.path.exists(os.path.join(self.home, "agent/fresh", CHANNEL)))
         self.assertIn("error", self.p.control({"op": "state", "channel": "x"}))
 
+    def test_busy_while_any_turn_runs(self):
+        self.assertEqual(self.p.control({"op": "busy"}), {"busy": False, "turns": 0, "wakes": 0})
+        self.p.handle_client_line(prompt_meta("p1", "s1", [ev()]))
+        self.assertEqual(self.p.control({"op": "busy"}), {"busy": True, "turns": 1, "wakes": 0})
+        self.p.handle_adapter_line(line({"jsonrpc": "2.0", "id": "p1", "result": {"stopReason": "end_turn"}}))
+        self.assertEqual(self.p.control({"op": "busy"})["busy"], False)
+
     def test_compact_runs_as_the_proxys_own_turn(self):
         import threading
         self.p.handle_adapter_line(line({"jsonrpc": "2.0", "method": "session/update", "params": {

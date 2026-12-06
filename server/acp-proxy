@@ -2319,8 +2319,18 @@ def compact_conversation(channel, root):
     return {"compacted": stop != "cancelled", "stopReason": stop}
 
 
+def agent_busy():
+    """Whether any session of this worker has a turn running (or compacting).
+    `buzz-host update` restarts an agent only when every worker says no."""
+    with lock:
+        turns = sum(1 for st in sessions.values() if st.get("running", 0) > 0 or st.get("compacting"))
+    return {"busy": turns > 0, "turns": turns, "wakes": 0}
+
+
 def control(req):
     op = req.get("op")
+    if op == "busy":
+        return agent_busy()
     channel = str(req.get("channel", ""))
     root = req.get("root") or None
     if op not in ("cancel", "state", "new", "compact"):

@@ -11,6 +11,7 @@
 //   - every user message gets its own `result`; `total_cost_usd` is cumulative for the process
 //   - interrupt: result {is_error:true, subtype:"error_during_execution", terminal_reason:"aborted_tools"|"aborted_streaming"}
 //   - quota: {type:"rate_limit_event", rate_limit_info:{status, resetsAt, rateLimitType, unifiedWindows}}
+import os from "node:os";
 
 /** Keep this much of the child's stderr for failure messages. */
 export const STDERR_LIMIT = 8 * 1024;
@@ -195,7 +196,7 @@ export function addUsage(a, b) {
 /** Broad: only for text Claude itself marked as an error (`result.is_error`). */
 const LIMIT_TEXT = /usage[-_ ]?limit|rate[-_ ]?limit|5-hour limit|five[- ]hour limit|weekly limit|session limit|opus limit|hit your limit|limit reached|too many requests|\b429\b|plan limit|credits? (are )?required|out of (extra )?usage/i;
 const RATE_TEXT = /rate[-_ ]?limit|too many requests|\b429\b|overloaded/i;
-const AUTH_TEXT = /authentication_error|invalid api key|invalid x-api-key|please run \/login|not logged in|oauth token (has )?(expired|been revoked)|\b401\b/i;
+const AUTH_TEXT = /authentication_error|authentication_failed|failed to authenticate|invalid api key|invalid x-api-key|please run \/login|claude auth login|not logged in|oauth token (has )?(expired|been revoked)|login (has )?(expired|reached its time limit)|\b401\b/i;
 /**
  * Strict: the whole of a nominally successful reply is one of Claude's own
  * quota refusals. Ordinary assistant text that discusses HTTP 429, rate
@@ -287,6 +288,15 @@ export function isLimitRefusal(text) {
 /** A sign-in/auth failure's text, or false. */
 export function isAuthFailure(text) {
   return AUTH_TEXT.test(String(text ?? ""));
+}
+
+/**
+ * What the owner sees for a turn Claude couldn't run because it isn't signed
+ * in: where, and what to run. Claude's own words follow for the details.
+ */
+export function authFailureMessage(detail, host = os.hostname()) {
+  const said = String(detail ?? "").trim().replace(/\s+/g, " ").slice(0, 400);
+  return `Claude isn't signed in on ${host}: run \`claude auth login\` there (or set CLAUDE_CODE_OAUTH_TOKEN from \`claude setup-token\`), then try again.${said ? ` Claude said: ${said}` : ""}`;
 }
 
 /** `max` runs as `xhigh` in a stream-json session (Buzz 1.0 `runtime.ts`). */
