@@ -327,12 +327,25 @@ export function forComposer({ active, runtimes = [], currentRuntime = "", chat =
     }
   }
 
+  // The chat's own saved pick (chat-settings.json, as `/model`, `/effort` or
+  // `chat.settings.set` wrote it), so the composer can tell it from the
+  // runtime's default: `current` alone can't.
+  const saved =
+    activeIsChat && chat
+      ? {
+          ...(chat.model && models.some((m) => m.id === chat.model) ? { model: chat.model } : {}),
+          ...(chat.effort && models.find((m) => m.id === current)?.efforts?.some((e) => e.id === chat.effort)
+            ? { effort: chat.effort }
+            : {}),
+        }
+      : {};
   return {
     current,
     models,
     ...(currentRuntime ? { currentRuntime } : {}),
     ...(modelsRuntime ? { modelsRuntime } : {}),
     ...(runtimes.length ? { runtimes } : {}),
+    ...(Object.keys(saved).length ? { saved } : {}),
   };
 }
 

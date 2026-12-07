@@ -22,7 +22,7 @@ import { createAgentRecordSync } from "./agent-records.js";
 import { createShareAccess } from "./share.js";
 import { createMachineSharing } from "./machine-share.js";
 
-export { catalogKey, catalogParams, composerModels } from "./composer.js";
+export { catalogKey, catalogParams, chatPickParams, composerModels } from "./composer.js";
 
 export const inject = ["react", "agents", "settingsCards", "navigation"];
 
@@ -50,7 +50,7 @@ export function apply(ctx) {
     return () => records.stop();
   });
 
-  const { invalidateCatalog, hostedModels, hostedSessions } = createComposer({ client, ctx });
+  const { invalidateCatalog, hostedModels, hostedSessions, savePick } = createComposer({ client, ctx });
   const { ActivityTab } = createActivity({ React, ctx, uiKit, relay });
   const { InviteOverlay, InviteMessageCard, matchesInviteMessage } = createInviteFeature({
     React,
@@ -75,6 +75,7 @@ export function apply(ctx) {
     machineSharing,
     hostedModels,
     hostedSessions,
+    savePick,
   });
 
   // ----- Attention tab: Buzz's own Attention tab, fed from buzz-host -----

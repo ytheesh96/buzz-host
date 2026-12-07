@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { apply, catalogKey, catalogParams, composerModels } from "./plugin.js";
+import { apply, catalogKey, catalogParams, chatPickParams, composerModels } from "./plugin.js";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const source = fs.readFileSync(path.join(here, "plugin.js"), "utf8");
@@ -24,6 +24,35 @@ test("other runtimes' models pass through grouped; a pending answer is kept brie
   const pending = composerModels({ ...answer, runtimesPending: true });
   assert.deepEqual(pending.models, answer, "the flag isn't Buzz's");
   assert.equal(pending.ttlMs, 15_000);
+});
+
+test("a composer pick saves as the conversation's setting: only the fields picked; null resets model and effort", () => {
+  const pubkey = "a".repeat(64);
+  const root = "b".repeat(64);
+  const channelId = "11111111-2222-4333-8444-555555555555";
+  assert.deepEqual(chatPickParams(pubkey, { channelId }, { model: "opus", effort: "high" }), {
+    pubkey,
+    channelId,
+    threadRootId: null,
+    model: "opus",
+    effort: "high",
+  });
+  assert.deepEqual(chatPickParams(pubkey, { channelId, root }, { runtime: "hermes:work", type: "x/omarchy" }), {
+    pubkey,
+    channelId,
+    threadRootId: root,
+    runtime: "hermes:work",
+  });
+  assert.deepEqual(chatPickParams(pubkey, { channelId }, null), {
+    pubkey,
+    channelId,
+    threadRootId: null,
+    model: null,
+    effort: null,
+  });
+  // The RPC the plugin calls, and the catalog it drops so the pill reads it back.
+  assert.match(source, /"chat\.settings\.set",\s*chatPickParams\(/);
+  assert.match(source, /chatPickParams\(agent\.pubkey, place, pick\)[\s\S]{0,120}invalidateCatalog\(agent\.pubkey, place\)/);
 });
 
 test("an older buzz-host's single-runtime answer is used as it is", () => {
@@ -53,6 +82,7 @@ test("stock Buzz: the type registers again without models", () => {
     assert.equal(calls.length, 2);
     assert.equal(typeof calls[0].models, "function");
     assert.ok(calls[0].sessionControls);
+    assert.equal(typeof calls[0].savePick, "function", "picks save as the chat's setting");
     assert.equal("models" in calls[1], false);
     assert.equal("sessionControls" in calls[1], false);
     assert.equal(calls[1].id, "omarchy");

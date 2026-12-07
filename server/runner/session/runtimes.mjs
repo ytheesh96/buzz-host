@@ -9,7 +9,7 @@
 // messages since its last turn; a new one the usual recent context, once.
 import path from "node:path";
 import fs from "node:fs/promises";
-import { readChatSettings, updateChatSettings } from "./chat-settings.mjs";
+import { readChatSettings, setChatSetting, updateChatSettings } from "./chat-settings.mjs";
 import { formatTarget, isDeferred, normalizeProfile, parseTarget, runtimeTitle } from "../drivers/acp/targets.mjs";
 
 /** Messages the relay is asked for, the newest kept, and their byte budget (acp-proxy HISTORY_*). */
@@ -98,6 +98,47 @@ export async function switchChatRuntime(agentDir, key, target, { model = "", fro
     return all;
   });
   return dropped;
+}
+
+/** A composer value that clears a chat setting (back to what it inherits). */
+const clears = (value) => value === null || value === "" || String(value).toLowerCase() === "default";
+
+/**
+ * The composer's pick saved as the chat's own setting (buzz-host
+ * `chat.settings.set`): the very entry `/runtime`, `/model` and `/effort`
+ * write for `key`, never a store of its own. Each of `runtime`, `model`,
+ * `effort` is left alone when undefined, cleared when null, "" or
+ * "default", else set. A runtime other than the chat's moves it there as
+ * `/runtime` does (handoff note; the old runtime's model and effort go),
+ * keeping a `model` picked with it. A worker chat (`noOrchestrate`) can't
+ * move. Returns the chat's entry after the write.
+ */
+export async function setChatPick(agentDir, key, { runtime, model, effort } = {}, { defaultTarget = "", now = Date.now() } = {}) {
+  if (!agentDir || !key) throw new Error("chat settings key is required");
+  const settings = await readChatSettings(agentDir);
+  const channel = settings[key.split("_")[0]];
+  const own = settings[key];
+  const keepModel = typeof model === "string" && !clears(model) ? model : "";
+  let moved = false;
+  if (runtime !== undefined) {
+    const wanted = clears(runtime) ? (key.includes("_") ? chatTarget(settings, key.split("_")[0], defaultTarget) : defaultTarget) : parseTarget(String(runtime))?.target;
+    if (!wanted) throw new Error(`Unknown runtime: ${runtime}`);
+    const current = chatTarget(settings, key, defaultTarget);
+    if (wanted !== current) {
+      if (own?.noOrchestrate === true || channel?.noOrchestrate === true) throw new Error("Worker chats cannot switch runtimes");
+      await switchChatRuntime(agentDir, key, wanted, { model: keepModel, from: current, defaultTarget, now });
+      moved = true;
+    }
+  }
+  const patch = {};
+  const clear = [];
+  for (const [name, value] of [["model", model], ["effort", effort]]) {
+    if (value === undefined || (moved && name === "model" && keepModel)) continue;
+    if (clears(value)) clear.push(name);
+    else patch[name] = String(value);
+  }
+  if (Object.keys(patch).length || clear.length) await setChatSetting(path.join(agentDir, "chat-settings.json"), key, patch, { clear });
+  return (await readChatSettings(agentDir))[key] ?? {};
 }
 
 /** The runtime a chat moved from, once (its own entry first, then its channel's). */

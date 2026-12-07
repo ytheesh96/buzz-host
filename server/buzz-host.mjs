@@ -103,6 +103,7 @@ import { createRecoveryRpc, hostRecoveryDir, normalizeQuotaRecovery, quotaRecove
 import { allowRuntimeSchedulersEnv, normalizeAllowRuntimeSchedulers, storedAllowRuntimeSchedulers } from "./runtime-schedulers.mjs";
 import { readDenialSummary } from "./runner/scheduler-denials.mjs";
 import { nativeRuntimeStatus, resolveTarget, targetEnv } from "./runner/drivers/acp/targets.mjs";
+import { setChatPick } from "./runner/session/runtimes.mjs";
 import {
   clientIpFromForwardedFor,
   createFragmentBuffer,
@@ -703,11 +704,12 @@ async function runtimeCatalog(runtime, profile = "", configured = "", { wait = t
 const installed = (command) => fs.access(command, fs.constants.X_OK).then(() => true, () => false);
 const RUNTIME_IDS = new Set(Object.keys(RUNTIMES));
 
+/** The directory holding an agent's chat-settings.json (a sandboxed agent's is in its container's). */
+const chatSettingsDir = (pubkey, sandboxed = false) =>
+  sandboxed ? path.join(RUN_DIR, "sandbox", pubkey.slice(0, 16), "agent") : dir(pubkey);
+
 async function chatSettingsFor(pubkey, channelId, threadRootId, defaultRuntime, defaultProfile = "", sandboxed = false) {
-  const file = sandboxed
-    ? path.join(RUN_DIR, "sandbox", pubkey.slice(0, 16), "agent", "chat-settings.json")
-    : path.join(dir(pubkey), "chat-settings.json");
-  const settings = await readJson(file, {});
+  const settings = await readJson(path.join(chatSettingsDir(pubkey, sandboxed), "chat-settings.json"), {});
   return resolveChatSettings(settings, channelId, threadRootId, defaultRuntime, RUNTIME_IDS, defaultProfile);
 }
 
@@ -790,12 +792,16 @@ async function chatCatalog(
 
   const activeConfigured = display.target === ownTarget ? configured : "";
   const activeModels = await runtimeCatalog(display.runtime, display.profile, activeConfigured, { wait: true });
-  const result = forComposer({
-    active: { ...display, ...activeModels },
-    runtimes,
-    currentRuntime: currentTarget,
-    chat,
-  });
+  const result = {
+    ...forComposer({
+      active: { ...display, ...activeModels },
+      runtimes,
+      currentRuntime: currentTarget,
+      chat,
+    }),
+    // A conversation's catalog: the composer saves its picks with `chat.settings.set`.
+    ...(chat ? { savesPicks: true } : {}),
+  };
   return pending ? { ...result, runtimesPending: true } : result;
 }
 
@@ -813,6 +819,8 @@ const UNSERIALIZED = new Set([
   "tokens.list",
   "host.update.status",
   "catalog",
+  // A small locked write to chat-settings.json: a pick must not wait behind a compaction.
+  "chat.settings.set",
   "models",
   "hermes.profiles",
   "session.state",
@@ -1505,6 +1513,50 @@ const methods = {
       allowedRuntimes: isGuest ? session.limits?.allowedRuntimes : null,
       allowHermesProfiles: !isGuest && !sandboxed,
     });
+  },
+
+  // The composer's model/effort (and runtime) pick, saved as this
+  // conversation's own setting: the chat-settings.json entry `/model`,
+  // `/effort` and `/runtime` write (`setChatPick`), so the catalog's `current`
+  // and every later turn (owner, timer or worker) use it. Each field is left
+  // alone when absent, cleared by null/""/"default". Any owner of the agent
+  // (admin, or the guest that owns it); a guest only on its token's runtimes.
+  async "chat.settings.set"(config, { pubkey, channelId, threadRootId, runtime, model, effort }, session) {
+    checkPlace(channelId, threadRootId);
+    const m = await ownedMeta(pubkey, session);
+    // A model names no runtime here ("codex::gpt-5"): a move gives `runtime`.
+    const pickText = (name, value, pattern) => {
+      if (value === undefined || value === null || value === "") return value;
+      if (typeof value !== "string" || !pattern.test(value) || value.includes("::"))
+        throw new Error(`Invalid ${name}`);
+      return value;
+    };
+    const picked = {
+      runtime: pickText("runtime", runtime, /^[A-Za-z0-9:._-]{1,80}$/),
+      model: pickText("model", model, MODEL),
+      effort: pickText("effort", effort, EFFORT),
+    };
+    if (picked.runtime === undefined && picked.model === undefined && picked.effort === undefined)
+      throw new Error("Nothing to set: give runtime, model or effort");
+    const sandboxed = isSandboxed(m);
+    const isGuest = session?.role === "guest";
+    if (picked.runtime && picked.runtime.toLowerCase() !== "default") {
+      const parsed = parseTarget(picked.runtime, RUNTIME_IDS);
+      if (!parsed) throw new Error("Unknown runtime");
+      if (isGuest && !(session.limits?.allowedRuntimes ?? []).includes(parsed.runtime))
+        throw new Error(`Runtime "${parsed.runtime}" is not enabled for this guest token`);
+      if (parsed.profile) {
+        if (isGuest || sandboxed) throw new Error("Host Hermes profiles are not available for guest agents");
+        await checkProfile(parsed.profile);
+      }
+      if (!(await runtimeInstalled(parsed.runtime))) throw new Error(`${RUNTIMES[parsed.runtime].title} isn't installed on this server`);
+    }
+    const { runtime: own, profile } = settingsFrom(m);
+    const key = threadRootId ? `${channelId}_${threadRootId}` : channelId;
+    await setChatPick(chatSettingsDir(pubkey, sandboxed), key, picked, {
+      defaultTarget: formatTarget(own, profile),
+    });
+    return { chat: await chatSettingsFor(pubkey, channelId, threadRootId, own, profile, sandboxed) };
   },
 
   // Buzz's session controls for one conversation (channel + thread root).

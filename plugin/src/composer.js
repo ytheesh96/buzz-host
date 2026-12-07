@@ -25,6 +25,16 @@ export function catalogParams(pubkey, place, runtime) {
   };
 }
 
+/** RPC params for buzz-host's `chat.settings.set`: a pick (null resets model and effort). */
+export function chatPickParams(pubkey, place, pick) {
+  const fields = pick
+    ? Object.fromEntries(
+        ["runtime", "model", "effort"].flatMap((name) => (pick[name] ? [[name, pick[name]]] : [])),
+      )
+    : { model: null, effort: null };
+  return { pubkey, channelId: place.channelId, threadRootId: place.root ?? null, ...fields };
+}
+
 /** buzz-host's catalog answer as Buzz's `Models`, and how long to keep it.
  * Models are the agent's own runtime's, then (grouped by runtime, ids
  * "<runtime>::<model>") other signed-in runtimes'; a pick of one moves the
@@ -226,5 +236,18 @@ export function createComposer({ client, ctx }) {
     };
   })();
 
-  return { invalidateCatalog, hostedModels, hostedSessions };
+  // The composer's pick, saved as the conversation's own setting on
+  // buzz-host (`chat.settings.set`, the entry `/model` writes), so the pill
+  // and every later turn follow it. `pick` null resets the chat's model and
+  // effort; absent fields are left as they are.
+  async function savePick(agent, place, pick) {
+    await client.call(
+      "chat.settings.set",
+      chatPickParams(agent.pubkey, place, pick),
+      { timeoutMs: 20000 },
+    );
+    invalidateCatalog(agent.pubkey, place);
+  }
+
+  return { invalidateCatalog, hostedModels, hostedSessions, savePick };
 }

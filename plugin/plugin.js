@@ -1350,6 +1350,23 @@ function catalogParams(pubkey, place, runtime) {
 		...runtime ? { runtime } : {}
 	};
 }
+/** RPC params for buzz-host's `chat.settings.set`: a pick (null resets model and effort). */
+function chatPickParams(pubkey, place, pick) {
+	const fields = pick ? Object.fromEntries([
+		"runtime",
+		"model",
+		"effort"
+	].flatMap((name) => pick[name] ? [[name, pick[name]]] : [])) : {
+		model: null,
+		effort: null
+	};
+	return {
+		pubkey,
+		channelId: place.channelId,
+		threadRootId: place.root ?? null,
+		...fields
+	};
+}
 /** buzz-host's catalog answer as Buzz's `Models`, and how long to keep it.
 * Models are the agent's own runtime's, then (grouped by runtime, ids
 * "<runtime>::<model>") other signed-in runtimes'; a pick of one moves the
@@ -1437,119 +1454,125 @@ function createComposer({ client, ctx }) {
 		});
 		return prevValue ?? pending;
 	}
+	const hostedSessions = (() => {
+		const known = /* @__PURE__ */ new Map();
+		const knownChat = /* @__PURE__ */ new Map();
+		const asked = /* @__PURE__ */ new Map();
+		const listeners = /* @__PURE__ */ new Set();
+		let timer;
+		let polling = false;
+		const keyOf = (pubkey, place) => `${pubkey}|${place.channelId}|${place.root ?? ""}`;
+		const emit = () => {
+			for (const listener of [...listeners]) listener();
+		};
+		const fetchState = async (a) => {
+			try {
+				const r = await client.call("session.state", {
+					pubkey: a.pubkey,
+					channelId: a.channelId,
+					threadRootId: a.root ?? null
+				}, { timeoutMs: 1e4 });
+				if (r?.chat && typeof r.chat === "object") {
+					const k = keyOf(a.pubkey, a);
+					const sig = JSON.stringify(r.chat);
+					const prev = knownChat.get(k);
+					knownChat.delete(k);
+					knownChat.set(k, sig);
+					if (knownChat.size > 200) {
+						const oldest = knownChat.keys().next().value;
+						if (oldest !== void 0) knownChat.delete(oldest);
+					}
+					if (prev !== void 0 && prev !== sig) invalidateCatalog(a.pubkey, {
+						channelId: a.channelId,
+						root: a.root
+					});
+				}
+				return r?.state ?? "unavailable";
+			} catch {
+				return "unavailable";
+			}
+		};
+		const schedule = (ms) => {
+			clearTimeout(timer);
+			timer = void 0;
+			if (!asked.size || !listeners.size) return;
+			const busy = [...known.values()].some((s) => s === "active" || s === "compacting");
+			timer = setTimeout(poll, ms ?? (busy ? 2e3 : 5e3));
+		};
+		async function poll() {
+			if (polling) return;
+			polling = true;
+			try {
+				const now = Date.now();
+				await Promise.all([...asked].map(async ([key, a]) => {
+					if (now - a.at > 3e4) {
+						asked.delete(key);
+						return;
+					}
+					known.set(key, await fetchState(a));
+				}));
+			} finally {
+				polling = false;
+			}
+			emit();
+			schedule();
+		}
+		return {
+			scope: () => "thread",
+			state(agent, place) {
+				const key = keyOf(agent.pubkey, place);
+				const first = !asked.has(key);
+				asked.set(key, {
+					pubkey: agent.pubkey,
+					channelId: place.channelId,
+					root: place.root,
+					at: Date.now()
+				});
+				if (first && !polling) schedule(0);
+				return known.get(key) ?? "unavailable";
+			},
+			async run(agent, place, action) {
+				const key = keyOf(agent.pubkey, place);
+				if (action === "compact") {
+					known.set(key, "compacting");
+					emit();
+					schedule(2e3);
+				}
+				try {
+					await client.call("session.control", {
+						pubkey: agent.pubkey,
+						channelId: place.channelId,
+						threadRootId: place.root ?? null,
+						action
+					}, { timeoutMs: action === "compact" ? 102e4 : 2e4 });
+				} finally {
+					known.set(key, await fetchState({
+						pubkey: agent.pubkey,
+						channelId: place.channelId,
+						root: place.root
+					}));
+					emit();
+				}
+			},
+			subscribe(listener) {
+				listeners.add(listener);
+				if (listeners.size === 1) schedule();
+				return () => {
+					listeners.delete(listener);
+					if (!listeners.size) schedule();
+				};
+			}
+		};
+	})();
+	async function savePick(agent, place, pick) {
+		await client.call("chat.settings.set", chatPickParams(agent.pubkey, place, pick), { timeoutMs: 2e4 });
+		invalidateCatalog(agent.pubkey, place);
+	}
 	return {
 		invalidateCatalog,
 		hostedModels,
-		hostedSessions: (() => {
-			const known = /* @__PURE__ */ new Map();
-			const knownChat = /* @__PURE__ */ new Map();
-			const asked = /* @__PURE__ */ new Map();
-			const listeners = /* @__PURE__ */ new Set();
-			let timer;
-			let polling = false;
-			const keyOf = (pubkey, place) => `${pubkey}|${place.channelId}|${place.root ?? ""}`;
-			const emit = () => {
-				for (const listener of [...listeners]) listener();
-			};
-			const fetchState = async (a) => {
-				try {
-					const r = await client.call("session.state", {
-						pubkey: a.pubkey,
-						channelId: a.channelId,
-						threadRootId: a.root ?? null
-					}, { timeoutMs: 1e4 });
-					if (r?.chat && typeof r.chat === "object") {
-						const k = keyOf(a.pubkey, a);
-						const sig = JSON.stringify(r.chat);
-						const prev = knownChat.get(k);
-						knownChat.delete(k);
-						knownChat.set(k, sig);
-						if (knownChat.size > 200) {
-							const oldest = knownChat.keys().next().value;
-							if (oldest !== void 0) knownChat.delete(oldest);
-						}
-						if (prev !== void 0 && prev !== sig) invalidateCatalog(a.pubkey, {
-							channelId: a.channelId,
-							root: a.root
-						});
-					}
-					return r?.state ?? "unavailable";
-				} catch {
-					return "unavailable";
-				}
-			};
-			const schedule = (ms) => {
-				clearTimeout(timer);
-				timer = void 0;
-				if (!asked.size || !listeners.size) return;
-				const busy = [...known.values()].some((s) => s === "active" || s === "compacting");
-				timer = setTimeout(poll, ms ?? (busy ? 2e3 : 5e3));
-			};
-			async function poll() {
-				if (polling) return;
-				polling = true;
-				try {
-					const now = Date.now();
-					await Promise.all([...asked].map(async ([key, a]) => {
-						if (now - a.at > 3e4) {
-							asked.delete(key);
-							return;
-						}
-						known.set(key, await fetchState(a));
-					}));
-				} finally {
-					polling = false;
-				}
-				emit();
-				schedule();
-			}
-			return {
-				scope: () => "thread",
-				state(agent, place) {
-					const key = keyOf(agent.pubkey, place);
-					const first = !asked.has(key);
-					asked.set(key, {
-						pubkey: agent.pubkey,
-						channelId: place.channelId,
-						root: place.root,
-						at: Date.now()
-					});
-					if (first && !polling) schedule(0);
-					return known.get(key) ?? "unavailable";
-				},
-				async run(agent, place, action) {
-					const key = keyOf(agent.pubkey, place);
-					if (action === "compact") {
-						known.set(key, "compacting");
-						emit();
-						schedule(2e3);
-					}
-					try {
-						await client.call("session.control", {
-							pubkey: agent.pubkey,
-							channelId: place.channelId,
-							threadRootId: place.root ?? null,
-							action
-						}, { timeoutMs: action === "compact" ? 102e4 : 2e4 });
-					} finally {
-						known.set(key, await fetchState({
-							pubkey: agent.pubkey,
-							channelId: place.channelId,
-							root: place.root
-						}));
-						emit();
-					}
-				},
-				subscribe(listener) {
-					listeners.add(listener);
-					if (listeners.size === 1) schedule();
-					return () => {
-						listeners.delete(listener);
-						if (!listeners.size) schedule();
-					};
-				}
-			};
-		})()
+		hostedSessions,
+		savePick
 	};
 }
 
@@ -2411,7 +2434,7 @@ function OwnRuntimeSchedulerRows({ uiKit, draft, onChange, disabled, serverInfo,
 /** What Settings sends for allowRuntimeSchedulers: nothing for guests; off whenever the agent can't use it. */
 const schedulersPatch = (draft, serverInfo) => serverInfo?.role === "guest" ? {} : { allowRuntimeSchedulers: schedulersOffered(draft, serverInfo) && draft.allowRuntimeSchedulers === true };
 const schedulersChanged = (draft, loaded) => draft.allowRuntimeSchedulers === true !== (loaded.allowRuntimeSchedulers === true);
-function createType({ React, client, ctx, uiKit, invalidateCatalog, ActivityTab, shareAccess, machineSharing, hostedModels, hostedSessions }) {
+function createType({ React, client, ctx, uiKit, invalidateCatalog, ActivityTab, shareAccess, machineSharing, hostedModels, hostedSessions, savePick }) {
 	const { h, Row, Select, Area, Note, control } = uiKit;
 	const runtimeOptions = RUNTIMES.map((r) => ({
 		value: r.id,
@@ -3553,7 +3576,8 @@ function createType({ React, client, ctx, uiKit, invalidateCatalog, ActivityTab,
 		ctx.agents.register({
 			...omarchyType,
 			models: hostedModels,
-			sessionControls: hostedSessions
+			sessionControls: hostedSessions,
+			savePick
 		});
 	} catch (error) {
 		if (!/models/.test(String(error?.message ?? error))) throw error;
@@ -4631,7 +4655,7 @@ function apply(ctx) {
 		records.start();
 		return () => records.stop();
 	});
-	const { invalidateCatalog, hostedModels, hostedSessions } = createComposer({
+	const { invalidateCatalog, hostedModels, hostedSessions, savePick } = createComposer({
 		client,
 		ctx
 	});
@@ -4663,7 +4687,8 @@ function apply(ctx) {
 		shareAccess,
 		machineSharing,
 		hostedModels,
-		hostedSessions
+		hostedSessions,
+		savePick
 	});
 	const attention = createAttention({
 		React,
@@ -4696,4 +4721,4 @@ function apply(ctx) {
 }
 
 //#endregion
-export { apply, catalogKey, catalogParams, composerModels, inject };
+export { apply, catalogKey, catalogParams, chatPickParams, composerModels, inject };
