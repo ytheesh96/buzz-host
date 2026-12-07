@@ -228,7 +228,16 @@ export function createWorkers({ React, client, uiKit, Btn }) {
         className: "ui-card",
         "data-buzz-host-workers": agent.pubkey,
         "aria-label": `${agent.name || "Agent"}'s workers`,
-        style: { display: "grid", gap: "var(--space-1)", padding: "var(--space-2)", minWidth: 0, boxSizing: "border-box" },
+        style: {
+          display: "grid",
+          gap: "var(--space-1)",
+          // Inset so the dots and the label sit clear of the rounded edge.
+          padding: "var(--space-2) var(--space-3)",
+          // The composer's own corner, so the two cards read as a pair.
+          borderRadius: "calc(var(--radius-icon-button) + var(--space-1h) + 1px)",
+          minWidth: 0,
+          boxSizing: "border-box",
+        },
       },
       h(
         "div",
@@ -314,7 +323,17 @@ export function createWorkers({ React, client, uiKit, Btn }) {
     if (styled || typeof document === "undefined" || !document.head) return;
     styled = true;
     const el = document.createElement("style");
-    el.textContent = "@keyframes buzz-host-workers-pulse{0%,100%{opacity:1}50%{opacity:.35}}";
+    // The app renders composer accessories outside the composer's centered
+    // column, so the strip takes the same column itself: the composer's width
+    // rule (Messages.module.css .composer, incl. its narrow-pane and compact
+    // variants), centered, with a gap above the composer card.
+    const S = "[data-buzz-host-workers-strip]";
+    el.textContent = [
+      "@keyframes buzz-host-workers-pulse{0%,100%{opacity:1}50%{opacity:.35}}",
+      `${S}{box-sizing:border-box;width:min(calc(100% - 2 * var(--space-4)),var(--buzz-message-width,52rem));margin:0 auto var(--space-2)}`,
+      `@media (max-width:40.625rem){${S}{width:min(calc(100% - 2 * var(--space-3)),var(--buzz-message-width,52rem))}}`,
+      `html[data-message-density="compact"] ${S}{width:calc(100% - 2 * var(--space-4))}`,
+    ].join("\n");
     document.head.appendChild(el);
   }
 

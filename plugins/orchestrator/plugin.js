@@ -591,7 +591,8 @@ function createWorkers({ React, client, uiKit, Btn }) {
 			style: {
 				display: "grid",
 				gap: "var(--space-1)",
-				padding: "var(--space-2)",
+				padding: "var(--space-2) var(--space-3)",
+				borderRadius: "calc(var(--radius-icon-button) + var(--space-1h) + 1px)",
 				minWidth: 0,
 				boxSizing: "border-box"
 			}
@@ -694,7 +695,13 @@ function createWorkers({ React, client, uiKit, Btn }) {
 		if (styled || typeof document === "undefined" || !document.head) return;
 		styled = true;
 		const el = document.createElement("style");
-		el.textContent = "@keyframes buzz-host-workers-pulse{0%,100%{opacity:1}50%{opacity:.35}}";
+		const S = "[data-buzz-host-workers-strip]";
+		el.textContent = [
+			"@keyframes buzz-host-workers-pulse{0%,100%{opacity:1}50%{opacity:.35}}",
+			`${S}{box-sizing:border-box;width:min(calc(100% - 2 * var(--space-4)),var(--buzz-message-width,52rem));margin:0 auto var(--space-2)}`,
+			`@media (max-width:40.625rem){${S}{width:min(calc(100% - 2 * var(--space-3)),var(--buzz-message-width,52rem))}}`,
+			`html[data-message-density="compact"] ${S}{width:calc(100% - 2 * var(--space-4))}`
+		].join("\n");
 		document.head.appendChild(el);
 	}
 	/** Composer accessory: one block per orchestrating agent in this chat. */
