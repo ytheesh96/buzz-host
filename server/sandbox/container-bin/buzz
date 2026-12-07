@@ -7,4 +7,32 @@ if [[ -f /run/buzz-sandbox/agent-creds.env ]]; then
   # shellcheck source=/dev/null
   source /run/buzz-sandbox/agent-creds.env
 fi
-exec /opt/buzz-host/bin/buzz "$@"
+
+# `messages send --content -` reads stdin, but `messages edit` has no stdin
+# form: it publishes a literal "-", which wipes the message to an empty bullet.
+# Agents use the two alike, so read stdin here for edit too. Keep in step with
+# agent-bin/buzz.
+args=("$@")
+for ((i = 0; i < ${#args[@]}; i++)); do
+  if [[ "${args[i]}" == messages ]]; then
+    if [[ "${args[i + 1]-}" == edit ]]; then
+      for ((j = i + 2; j < ${#args[@]}; j++)); do
+        if [[ "${args[j]}" == --content=- || ( "${args[j]}" == --content && "${args[j + 1]-}" == - ) ]]; then
+          content="$(cat)"
+          if [[ -z "${content//[[:space:]]/}" ]]; then
+            echo '{"error":"user_error","message":"refusing to edit a message to empty content from stdin (an upstream pipeline step likely failed)","retryable":false}' >&2
+            exit 2
+          fi
+          if [[ "${args[j]}" == --content ]]; then
+            args[j + 1]="$content"
+          else
+            args[j]="--content=$content"
+          fi
+          break
+        fi
+      done
+    fi
+    break
+  fi
+done
+exec /opt/buzz-host/bin/buzz "${args[@]}"

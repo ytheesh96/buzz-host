@@ -16,4 +16,32 @@ if [[ "$a" =~ ^[0-9a-f]{64}$ ]]; then
   export BUZZ_PRIVATE_KEY BUZZ_AUTH_TAG
   export BUZZ_RELAY_URL="${relay/#ws/http}"
 fi
-exec "$real" "$@"
+
+# `messages send --content -` reads stdin, but `messages edit` has no stdin
+# form: it publishes a literal "-", which wipes the message to an empty bullet.
+# Agents use the two alike, so read stdin here for edit too. Keep in step with
+# sandbox/container-bin/buzz.
+args=("$@")
+for ((i = 0; i < ${#args[@]}; i++)); do
+  if [[ "${args[i]}" == messages ]]; then
+    if [[ "${args[i + 1]-}" == edit ]]; then
+      for ((j = i + 2; j < ${#args[@]}; j++)); do
+        if [[ "${args[j]}" == --content=- || ( "${args[j]}" == --content && "${args[j + 1]-}" == - ) ]]; then
+          content="$(cat)"
+          if [[ -z "${content//[[:space:]]/}" ]]; then
+            echo '{"error":"user_error","message":"refusing to edit a message to empty content from stdin (an upstream pipeline step likely failed)","retryable":false}' >&2
+            exit 2
+          fi
+          if [[ "${args[j]}" == --content ]]; then
+            args[j + 1]="$content"
+          else
+            args[j]="--content=$content"
+          fi
+          break
+        fi
+      done
+    fi
+    break
+  fi
+done
+exec "$real" "${args[@]}"
