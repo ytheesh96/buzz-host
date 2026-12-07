@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Buzz Agents</title>
+    <link rel="stylesheet" href="sidepanel.css" />
+  </head>
+  <body>
+    <header>
+      <select id="agent" aria-label="Agent"></select>
+      <span id="status" class="dot" title="Not connected"></span>
+      <button id="settingsToggle" class="icon" title="Settings" aria-label="Settings">⚙</button>
+    </header>
+
+    <section id="settings" hidden>
+      <label>Host URL
+        <input id="url" type="url" placeholder="wss://omarchy.tail65c5a9.ts.net:8446" autocomplete="off" spellcheck="false" />
+      </label>
+      <label>Admin token
+        <input id="token" type="password" placeholder="bha_…" autocomplete="off" spellcheck="false" />
+      </label>
+      <label>Default agent
+        <select id="defaultAgent"><option value="">(last used)</option></select>
+      </label>
+      <div class="row">
+        <button id="save">Save &amp; connect</button>
+        <span id="settingsMsg" class="muted"></span>
+      </div>
+      <p class="muted small">Stored only in this browser (chrome.storage.local). Extension origin:
+        <code id="origin"></code> — add it to the host's <code>allowOrigins</code>.</p>
+    </section>
+
+    <main id="thread" aria-live="polite"></main>
+
+    <footer>
+      <div id="attachment" hidden>
+        <span id="attachmentLabel"></span>
+        <button id="detach" class="icon" title="Remove page context" aria-label="Remove page context">✕</button>
+      </div>
+      <textarea id="input" rows="3" placeholder="Ask your agent… (Enter to send, Shift+Enter for a new line)"></textarea>
+      <div class="row">
+        <button id="attach" title="Attach this tab's URL, title and text (or your selection)">📎 Attach page</button>
+        <button id="clear" class="link" title="Clear this agent's side-panel history">Clear</button>
+        <span class="spacer"></span>
+        <button id="send" class="primary">Send</button>
+      </div>
+      <div id="error" class="error" hidden></div>
+    </footer>
+    <script type="module" src="sidepanel.js"></script>
+  </body>
+</html>

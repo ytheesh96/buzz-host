@@ -1,0 +1,13 @@
+{
+  "manifest_version": 3,
+  "name": "Buzz Agents",
+  "short_name": "Buzz",
+  "version": "0.1.0",
+  "description": "Talk to your buzz-host agents from any page, with the page attached as context.",
+  "minimum_chrome_version": "116",
+  "permissions": ["sidePanel", "storage", "scripting", "activeTab"],
+  "optional_host_permissions": ["<all_urls>"],
+  "background": { "service_worker": "background.js", "type": "module" },
+  "side_panel": { "default_path": "sidepanel.html" },
+  "action": { "default_title": "Open Buzz Agents" }
+}

@@ -2656,9 +2656,28 @@ export function createOrchestrator({
     );
   }
 
-  async function delegate(rawPubkey, args = {}) {
+  /**
+   * The owner's own client (an admin session on the host, e.g. the Chrome
+   * extension) delegates with no parent chat: the admin session stands in for
+   * the owner turn that requireOwnerChat checks. Opt-in and every other
+   * orch_delegate rule still apply.
+   */
+  async function requireOwnerClient(pubkey) {
+    const meta = await requireOptIn(pubkey);
+    const owner = String(meta.owner ?? "").toLowerCase();
+    if (!HEX64.test(owner)) throw new Error("Agent has no verified owner.");
+    return { meta, owner, originEventId: "" };
+  }
+
+  async function delegate(rawPubkey, args = {}, { ownerClient = false } = {}) {
     const pubkey = checkPubkey(rawPubkey);
-    const { meta: orchMeta, originEventId } = await requireOwnerChat(pubkey, args.chat);
+    if (ownerClient) {
+      // No parent chat (no backlink, no completion wake) and local workers only.
+      args = { ...args, chat: "", host: "", wakeOnDone: false };
+    }
+    const { meta: orchMeta, originEventId } = ownerClient
+      ? await requireOwnerClient(pubkey)
+      : await requireOwnerChat(pubkey, args.chat);
 
     const runtime = String(args.runtime ?? "").trim();
     if (!Object.hasOwn(RUNTIMES, runtime)) {
@@ -3241,6 +3260,8 @@ export function createOrchestrator({
     handleLinkReconnect,
     handleLinkRevoked,
     capabilities,
+    /** orch_delegate for the owner's client (admin RPC `orchestrator.delegate`): no parent chat. */
+    delegateForOwner: async (rawPubkey, args = {}) => delegate(rawPubkey, args, { ownerClient: true }),
     tasks,
     cancel,
     forget,

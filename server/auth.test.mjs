@@ -785,7 +785,7 @@ test("delegate allow-list refuses every non-delegate method, desktop tickets, an
   assert.throws(() => assertMethodAllowed(guest, "delegate.hello"), /requires a delegate token/);
 
   // New admin-only RPCs are blocked for guests.
-  for (const adminRpc of ["tokens.createDelegate", "links.add", "links.list", "links.update", "links.remove", "links.test"]) {
+  for (const adminRpc of ["orchestrator.delegate", "tokens.createDelegate", "links.add", "links.list", "links.update", "links.remove", "links.test"]) {
     assert.ok(ADMIN_ONLY_METHODS.has(adminRpc), adminRpc);
     assert.throws(() => assertMethodAllowed(guest, adminRpc), /not permitted for guest/, adminRpc);
     assert.doesNotThrow(() => assertMethodAllowed(admin, adminRpc));

@@ -830,6 +830,7 @@ const UNSERIALIZED = new Set([
   "desktop.snapshot",
   "orchestrator.tasks",
   "orchestrator.cancel",
+  "orchestrator.delegate",
   "links.list",
   "links.test",
   "pair.challenge",
@@ -1685,6 +1686,29 @@ const methods = {
       tasks: view?.tasks ?? [],
       ...(view?.task !== undefined ? { task: view.task } : {}),
     };
+  },
+  // The owner's own client (admin only, e.g. the Chrome extension) starts a
+  // Solo-chat worker on an Orchestrator-enabled agent with no parent chat.
+  // Results are read back with orchestrator.tasks { taskId, full: true }.
+  async "orchestrator.delegate"(config, params = {}, session) {
+    const { pubkey, agent, runtime, model, effort, prompt, context, label, timeoutMs } = params;
+    const m = await ownedMeta(pubkey, session);
+    const workerPubkey = typeof agent === "string" && HEX64.test(agent) ? agent : pubkey;
+    if (agent != null && agent !== "" && workerPubkey !== agent) throw new Error("agent must be a 64-hex pubkey");
+    const worker = workerPubkey === pubkey ? m : await ownedMeta(workerPubkey, session);
+    return orchestrator.delegateForOwner(pubkey, {
+      agent: workerPubkey === pubkey ? "" : workerPubkey,
+      runtime: typeof runtime === "string" && runtime ? runtime : worker.runtime,
+      model: typeof model === "string" ? model : "",
+      effort: typeof effort === "string" ? effort : "",
+      prompt,
+      context,
+      label,
+      timeoutMs,
+      // Sandboxed workers always use /workspace (orchestrator.mjs); a host
+      // worker gets its own work folder, never a client-chosen path.
+      workspace: isSandboxed(worker) ? "" : workspaceDirOf(workerPubkey, worker),
+    });
   },
   async "orchestrator.cancel"(config, { pubkey, taskId }, session) {
     await ownedMeta(pubkey, session);

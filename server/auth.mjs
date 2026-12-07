@@ -72,12 +72,15 @@ export const DESKTOP_METHODS = new Set([
   "desktop.lease",
 ]);
 
-// orchestrator.* is not here: a guest may turn Orchestrator on for agents it
-// owns (buzz-host.mjs checks ownership; orchestrator.mjs keeps a sandboxed
-// orchestrator to its owner's other sandboxed agents).
+// orchestrator.set/tasks/cancel are not here: a guest may turn Orchestrator on
+// for agents it owns (buzz-host.mjs checks ownership; orchestrator.mjs keeps a
+// sandboxed orchestrator to its owner's other sandboxed agents).
+// orchestrator.delegate is: it skips the owner-chat check, so only the owner's
+// own client (an admin session) may call it.
 export const ADMIN_ONLY_METHODS = new Set([
   "harness.set",
   "hermes.profiles",
+  "orchestrator.delegate",
   "tokens.create",
   "tokens.createDelegate",
   "tokens.list",

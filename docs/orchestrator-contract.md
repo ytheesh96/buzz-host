@@ -161,6 +161,11 @@ Over `attention.sock` (internal only; never listed in `ORCHESTRATOR_TOOLS`):
 - `orchestrator.tasks { pubkey, channelId?, threadRootId?, taskId?, since?, full? }` →
   `{ enabled, tasks, task? }`.
 - `orchestrator.cancel { pubkey, taskId }` → `{ task }`.
+- `orchestrator.delegate { pubkey, agent?, runtime?, model?, effort?, prompt, context?, label?, timeoutMs? }` →
+  task record (admin only). Same as `orch_delegate` on `pubkey`'s behalf for the owner's own client
+  (the Chrome extension, `extensions/chrome/`): no parent chat, so no backlink and no completion wake;
+  local workers only; `runtime` defaults to the worker's; the workspace is the worker's own folder.
+  Opt-in (`orchestrate: true`) and the same-owner worker rule still apply.
 - `tokens.createDelegate` and `links.add | links.list | links.update | links.remove | links.test`
   (admin-only) manage cross-machine delegation links (`docs/cross-machine-delegation.md`).
 - `delegate.hello | delegate.start | delegate.followup | delegate.cancel | delegate.release | delegate.sync`

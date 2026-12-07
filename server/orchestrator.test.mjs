@@ -625,6 +625,61 @@ test("guardrails: opt-in, owner-initiated chat, per-chat MAX_DEPTH=1 even after 
   }
 });
 
+test("delegateForOwner (admin RPC orchestrator.delegate): no parent chat or backlink, opt-in still required, local only", async () => {
+  const hOff = await setupHarness({ orchestrate: false });
+  try {
+    await assert.rejects(
+      () => hOff.orch.delegateForOwner(CONDUCTOR, { runtime: "claude", prompt: "hi", workspace: hOff.workDir }),
+      /Orchestration is off/,
+    );
+  } finally {
+    await hOff.cleanup();
+  }
+
+  const h = await setupHarness();
+  try {
+    // No turn-authors entry is needed, and a chat/host/wakeOnDone passed in is ignored.
+    const task = await h.orch.delegateForOwner(CONDUCTOR, {
+      runtime: "claude",
+      prompt: "Summarize this page",
+      context: "URL: https://example.com\n\nExample text",
+      label: "page summary",
+      chat: "other_chat",
+      host: "m1",
+      wakeOnDone: true,
+      workspace: h.workDir,
+    });
+    assert.equal(task.status, "starting");
+    assert.equal(task.chat, "");
+    assert.equal(task.channelId, "");
+    assert.equal(task.originEventId, "");
+    assert.equal(task.host, null);
+    assert.equal(task.wakeOnDone, false);
+    assert.equal(task.workerPubkey, CONDUCTOR);
+    // The visible prompt has the context section and no "Delegated from" backlink.
+    assert.equal(h.relay.posted.length, 1);
+    assert.match(h.relay.posted[0].content, /Summarize this page/);
+    assert.match(h.relay.posted[0].content, /https:\/\/example\.com/);
+    assert.doesNotMatch(h.relay.posted[0].content, /Delegated from/);
+
+    // Cross-agent targets keep the same-owner rule.
+    await assert.rejects(
+      () => h.orch.delegateForOwner(CONDUCTOR, { runtime: "claude", agent: FOREIGN, prompt: "hi", workspace: h.workDir }),
+      /different owner/,
+    );
+
+    // The result comes back through tasks({ taskId, full }).
+    h.relay.deliver(task.workerChannelId, CONDUCTOR, "Here is the summary.");
+    await h.call("_acp_turn_done", { channel: task.workerChannelId, stopReason: "end_turn" }, CONDUCTOR);
+    await h.call("orch_wait", { taskId: task.taskId, timeoutMs: 5000 });
+    const view = await h.orch.tasks({ pubkey: CONDUCTOR, taskId: task.taskId, full: true });
+    assert.equal(view.task.status, "completed");
+    assert.match(view.task.result.text, /Here is the summary/);
+  } finally {
+    await h.cleanup();
+  }
+});
+
 test("persistence across restart marks active tasks interrupted and keeps completed tasks", async () => {
   const h = await setupHarness();
   try {
