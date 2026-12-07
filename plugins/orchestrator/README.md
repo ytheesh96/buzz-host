@@ -15,7 +15,11 @@ Self-hosted Agents is off, Orchestrator adds nothing.
 ## What it adds
 
 - **Orchestrator** tab on self-hosted agents: the per-agent switch, recent
-  worker tasks, and **Stop all** for running or queued workers.
+  worker tasks, and **Stop all** for running or queued workers. While a
+  worker runs, its row shows a live dot, a ticking elapsed time and its
+  latest step, and the tab re-reads every few seconds (only while a worker
+  is live and the window is visible). Finished rows show how long they took
+  and the result or error. **Open** takes you to the worker's Solo chat.
 - **Workers on any machine:** calls go to the machine that hosts the agent,
   so an agent on one machine can use workers on another.
 - **Sandboxed agents too:** an agent in the Docker sandbox, including one on

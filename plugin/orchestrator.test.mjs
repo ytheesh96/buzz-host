@@ -24,7 +24,7 @@ test("core plugin.js has no Orchestrator UI and keeps Parallel conversations", (
 test("Orchestrator plugin.js registers a filtered tab, keeps per-agent opt-in, and has no in-chat card or worker picker", () => {
   assert.match(orchestrator, /registerTab\(\{\s*id:\s*"orchestrator",\s*title:\s*"Orchestrator",\s*when:/);
   assert.match(orchestrator, /function OrchestratorSettings/);
-  assert.match(orchestrator, /h\(OrchestratorSettings,\s*\{\s*ui,\s*agent\s*\}\)/);
+  assert.match(orchestrator, /h\(OrchestratorSettings,\s*\{\s*ui,\s*agent\b/);
   assert.match(orchestrator, /"orchestrator\.set",\s*\{\s*pubkey,\s*enabled\s*\}/);
   assert.match(orchestrator, /"orchestrator\.cancel",\s*\{\s*pubkey,\s*taskId\s*\}/);
   assert.match(orchestrator, /"orchestrator\.tasks",\s*\{\s*pubkey\s*\}/);

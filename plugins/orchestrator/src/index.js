@@ -1,6 +1,7 @@
 // Orchestrator: an Orchestrator tab in each self-hosted agent's settings —
 // the per-agent switch (off until you turn it on for that agent), its
-// Solo-chat worker tasks, and cancel / stop-all.
+// Solo-chat worker tasks with their live step and elapsed time, an Open
+// action for each worker's Solo chat, and cancel / stop-all.
 //
 // Uses the `buzzHostClient` service provided by Self-hosted Agents; never
 // constructs or closes a client. While Self-hosted Agents is disabled this
@@ -9,11 +10,11 @@
 import { ui } from "../../../plugin/src/ui.js";
 import { isSelfHostedAgent } from "../../../plugin/src/config.js";
 import { withBuzzHostClient } from "../../../plugin/src/service.js";
-import { ORCH_LIVE_STATUSES, createOrchestrator } from "./orchestrator.js";
+import { ORCH_LIVE_STATUSES, createOrchestrator, workerChatTarget } from "./orchestrator.js";
 
 export { ORCH_LIVE_STATUSES };
 
-export const inject = ["react", "agents"];
+export const inject = ["react", "agents", "navigation"];
 
 export function apply(ctx) {
   const React = ctx.react;
@@ -27,8 +28,33 @@ export function apply(ctx) {
     }
   };
 
+  // Open a worker's Solo chat through the app's navigation service, in the
+  // viewer's current community (read from the relay service at click time).
+  const relaySnapshot = () => {
+    try {
+      return ctx.reflect?.get?.("relay")?.snapshot?.();
+    } catch {
+      return undefined;
+    }
+  };
+  const canOpenChat = (task) => typeof ctx.navigation?.open === "function" && workerChatTarget(task, relaySnapshot()) !== null;
+  const openChat = (task) => {
+    const target = workerChatTarget(task, relaySnapshot());
+    if (!target || typeof ctx.navigation?.open !== "function") return false;
+    void Promise.resolve(ctx.navigation.open(target)).catch(() => {});
+    return true;
+  };
+
   withBuzzHostClient(ctx, (scope, client) => {
-    const { OrchestratorTab } = createOrchestrator({ React, client, uiKit, agentUi });
+    const { OrchestratorTab } = createOrchestrator({
+      React,
+      client,
+      uiKit,
+      agentUi,
+      openChat,
+      canOpenChat,
+      isEligible: isSelfHostedAgent,
+    });
     scope.agents.registerTab({
       id: "orchestrator",
       title: "Orchestrator",
