@@ -60,6 +60,76 @@ function ui(React) {
 		control
 	};
 }
+const ICONS = {
+	chat: ["M3 20l1.3 -3.9c-2.324 -3.437 -1.426 -7.872 2.1 -10.374c3.526 -2.501 8.59 -2.296 11.845 .48c3.255 2.777 3.695 7.266 1.029 10.501c-2.666 3.235 -7.615 4.215 -11.574 2.293l-4.7 1"],
+	clock: [
+		"M3 12a9 9 0 1 0 18 0a9 9 0 1 0 -18 0",
+		"M12 12l3 2",
+		"M12 7v5"
+	],
+	hash: [
+		"M5 9l14 0",
+		"M5 15l14 0",
+		"M11 4l-4 16",
+		"M17 4l-4 16"
+	],
+	lock: [
+		"M5 13a2 2 0 0 1 2 -2h10a2 2 0 0 1 2 2v6a2 2 0 0 1 -2 2h-10a2 2 0 0 1 -2 -2v-6",
+		"M11 16a1 1 0 1 0 2 0a1 1 0 0 0 -2 0",
+		"M8 11v-4a4 4 0 1 1 8 0v4"
+	],
+	bolt: ["M13 3l0 7l6 0l-8 11l0 -7l-6 0l8 -11"],
+	caret: ["M9 6l6 6l-6 6"],
+	gear: ["M10.325 4.317c.426 -1.756 2.924 -1.756 3.35 0a1.724 1.724 0 0 0 2.573 1.066c1.543 -.94 3.31 .826 2.37 2.37a1.724 1.724 0 0 0 1.065 2.572c1.756 .426 1.756 2.924 0 3.35a1.724 1.724 0 0 0 -1.066 2.573c.94 1.543 -.826 3.31 -2.37 2.37a1.724 1.724 0 0 0 -2.572 1.065c-.426 1.756 -2.924 1.756 -3.35 0a1.724 1.724 0 0 0 -2.573 -1.066c-1.543 .94 -3.31 -.826 -2.37 -2.37a1.724 1.724 0 0 0 -1.065 -2.572c-1.756 -.426 -1.756 -2.924 0 -3.35a1.724 1.724 0 0 0 1.066 -2.573c-.94 -1.543 .826 -3.31 2.37 -2.37c1 .608 2.296 .07 2.572 -1.065", "M9 12a3 3 0 1 0 6 0a3 3 0 0 0 -6 0"],
+	circle: ["M3 12a9 9 0 1 0 18 0a9 9 0 1 0 -18 0"],
+	x: ["M18 6l-12 12", "M6 6l12 12"],
+	monitor: [
+		"M3 5a1 1 0 0 1 1 -1h16a1 1 0 0 1 1 1v10a1 1 0 0 1 -1 1h-16a1 1 0 0 1 -1 -1v-10",
+		"M7 20h10",
+		"M9 16v4",
+		"M15 16v4"
+	],
+	sidebar: ["M4 6a2 2 0 0 1 2 -2h12a2 2 0 0 1 2 2v12a2 2 0 0 1 -2 2h-12a2 2 0 0 1 -2 -2z", "M9 4l0 16"],
+	sidebarRight: ["M4 6a2 2 0 0 1 2 -2h12a2 2 0 0 1 2 2v12a2 2 0 0 1 -2 2h-12a2 2 0 0 1 -2 -2z", "M15 4l0 16"],
+	refresh: ["M20 11a8.1 8.1 0 0 0 -15.5 -2m-.5 -4v4h4", "M4 13a8.1 8.1 0 0 0 15.5 2m.5 4v-4h-4"]
+};
+function createBuzzPrimitives(React) {
+	const h = React.createElement;
+	/** A Tabler outline icon, as Buzz's icon set renders it (size in px → rem). */
+	const Icon = ({ name, size = 16, filled = false, style, className }) => h("svg", {
+		xmlns: "http://www.w3.org/2000/svg",
+		width: `${size / 16}rem`,
+		height: `${size / 16}rem`,
+		viewBox: "0 0 24 24",
+		fill: filled ? "currentColor" : "none",
+		stroke: filled ? "none" : "currentColor",
+		strokeWidth: filled ? 0 : 2,
+		strokeLinecap: "round",
+		strokeLinejoin: "round",
+		"aria-hidden": "true",
+		style,
+		className
+	}, ...ICONS[name].map((d, i) => h("path", {
+		key: i,
+		d
+	})));
+	/** Buzz's Button: Base UI button with the design system's data attributes. */
+	const Btn = ({ variant = "subtle", size = "md", children, style, ...props }) => h("button", {
+		type: "button",
+		"data-buzz-ui": "",
+		className: "buzz-button",
+		"data-variant": variant,
+		"data-size": size,
+		"data-button-shape": "capsule",
+		"data-disabled": props.disabled ? "" : void 0,
+		style,
+		...props
+	}, h("span", { className: "buzz-button-label" }, children));
+	return {
+		Icon,
+		Btn
+	};
+}
 
 //#endregion
 //#region plugin/src/config.js
@@ -122,6 +192,7 @@ const ORCH_LIVE_STATUSES = /* @__PURE__ */ new Set([
 	"running"
 ]);
 const MAX_TASK_ROWS = 10;
+const TAB_POLL_MS = 5e3;
 /**
 * The Orchestrator RPCs for one agent. Each call carries the agent's pubkey, so
 * the shared client routes it to the machine hosting that agent.
@@ -147,13 +218,16 @@ function orchestratorCalls(client, pubkey) {
 		stopAll
 	};
 }
-/** One line describing a worker task: status, harness, model, error. */
+/** One line describing a worker task: status, worker, harness, model, error, and the latest step while live. */
 function taskSubtitle(task) {
+	const step = ORCH_LIVE_STATUSES.has(task.status) ? task.latestStep?.title : "";
 	return [
 		task.status,
+		task.workerName,
 		task.runtime,
 		task.model,
-		task.error
+		task.error,
+		step
 	].filter(Boolean).join(" · ");
 }
 function createOrchestrator({ React, client, uiKit, agentUi }) {
@@ -173,11 +247,16 @@ function createOrchestrator({ React, client, uiKit, agentUi }) {
 				if (!signal?.aborted) setError(String(e.message ?? e));
 			}
 		}, [calls]);
+		const anyLive = (info?.tasks ?? []).some((t) => ORCH_LIVE_STATUSES.has(t.status));
 		React.useEffect(() => {
 			const controller = new AbortController();
 			refresh(controller.signal);
-			return () => controller.abort();
-		}, [refresh]);
+			const timer = anyLive ? setInterval(() => refresh(controller.signal), TAB_POLL_MS) : void 0;
+			return () => {
+				clearInterval(timer);
+				controller.abort();
+			};
+		}, [refresh, anyLive]);
 		const act = async (label, task) => {
 			setBusy(label);
 			setError("");
@@ -296,11 +375,362 @@ function createOrchestrator({ React, client, uiKit, agentUi }) {
 }
 
 //#endregion
+//#region plugins/orchestrator/src/workers.js
+/** Poll interval while a worker runs, and while none does. */
+const POLL_LIVE_MS = 3e3;
+const POLL_IDLE_MS = 8e3;
+/** How long a finished task stays in the strip (unless dismissed). */
+const DONE_LINGER_MS = 6e5;
+const MAX_ROWS = 6;
+const AGENTS_MAX_AGE_MS = 3e4;
+/**
+* Tasks to show in a chat, newest first with running ones on top: tasks this
+* chat delegated, plus (in the agent's DM) every live task of that agent, and
+* finished ones for DONE_LINGER_MS after they end, until dismissed.
+*/
+function visibleTasks(tasks, { channelId, dm = false, now = Date.now(), dismissed } = {}) {
+	const out = [];
+	for (const t of tasks ?? []) {
+		if (!t || typeof t.taskId !== "string") continue;
+		if (dismissed?.has(t.taskId)) continue;
+		const live = ORCH_LIVE_STATUSES.has(t.status);
+		if (!(t.channelId === channelId) && !(dm && live)) continue;
+		if (!live) {
+			const ended = t.endedAt || t.updatedAt || 0;
+			if (!ended || now - ended > 6e5) continue;
+		}
+		out.push(t);
+	}
+	const rank = (t) => ORCH_LIVE_STATUSES.has(t.status) ? 0 : 1;
+	out.sort((a, b) => rank(a) - rank(b) || (b.createdAt || 0) - (a.createdAt || 0));
+	return out.slice(0, MAX_ROWS);
+}
+/** "8s", "4m 05s", "1h 02m". */
+function formatElapsed(ms) {
+	const s = Math.max(0, Math.floor((Number(ms) || 0) / 1e3));
+	if (s < 60) return `${s}s`;
+	const m = Math.floor(s / 60);
+	if (m < 60) return `${m}m ${String(s % 60).padStart(2, "0")}s`;
+	return `${Math.floor(m / 60)}h ${String(m % 60).padStart(2, "0")}m`;
+}
+/** Elapsed time now: from when it started (or was queued) until it ended. */
+function elapsedNow(task, now = Date.now()) {
+	const start = task.startedAt || task.createdAt || 0;
+	if (!start) return Number(task.elapsedMs) || 0;
+	const end = task.endedAt || now;
+	return Math.max(0, end - start);
+}
+const STATUS_TEXT = {
+	queued: "Queued",
+	starting: "Starting",
+	running: "Running",
+	completed: "Done",
+	failed: "Failed",
+	cancelled: "Cancelled",
+	timed_out: "Timed out",
+	interrupted: "Interrupted"
+};
+function statusText(status) {
+	return STATUS_TEXT[status] ?? (status ? status[0].toUpperCase() + status.slice(1) : "Unknown");
+}
+/** The one line under a task: its latest step while live, its result or error after. */
+function stepLine(task) {
+	if (ORCH_LIVE_STATUSES.has(task.status)) {
+		const step = task.latestStep?.title;
+		if (step) return step;
+		return task.status === "queued" ? "Waiting for a free worker…" : "Starting the worker…";
+	}
+	if (task.error) return task.error;
+	const text = String(task.result?.text ?? "").replace(/\s+/g, " ").trim();
+	if (text) return text.length > 160 ? `${text.slice(0, 159)}…` : text;
+	return task.latestStep?.title || task.stopReason || "";
+}
+/** Orchestrating agents in this chat: members with Orchestrator on. `dm` when the chat is a 1:1 with one. */
+function chatOrchestrators(session, channelId, agents) {
+	if (!agents?.size || !channelId) return [];
+	let channel;
+	try {
+		channel = session?.channels?.list?.()?.channels?.find((c) => c.id === channelId);
+	} catch {
+		channel = void 0;
+	}
+	if (!channel) return [];
+	const viewer = session?.viewer;
+	const others = [...new Set([...channel.members ?? [], ...channel.participants ?? []].filter((m) => typeof m === "string").map((m) => m.toLowerCase()))].filter((m) => m !== viewer);
+	const dm = channel.channelType === "dm" && others.length === 1;
+	return others.filter((m) => agents.has(m)).map((pubkey) => ({
+		pubkey,
+		name: agents.get(pubkey).name,
+		dm
+	}));
+}
+function createWorkers({ React, client, uiKit, Btn }) {
+	const h = React.createElement;
+	const { Note } = uiKit;
+	const orchAgents = (() => {
+		let agents = /* @__PURE__ */ new Map();
+		let checkedAt = 0;
+		let loading = null;
+		let timer;
+		const listeners = /* @__PURE__ */ new Set();
+		const load = () => {
+			if (loading || Date.now() - checkedAt < AGENTS_MAX_AGE_MS) return;
+			loading = client.call("list", {}, {
+				timeoutMs: 2e4,
+				allMachines: true
+			}).then((r) => {
+				const next = new Map((r.agents ?? []).filter((a) => a.orchestrate === true && typeof a.pubkey === "string").map((a) => [a.pubkey.toLowerCase(), { name: a.name || "" }]));
+				checkedAt = Date.now();
+				if (!(next.size === agents.size && [...next].every(([p, a]) => agents.get(p)?.name === a.name))) {
+					agents = next;
+					for (const l of listeners) l();
+				}
+			}).catch(() => checkedAt = Date.now() - AGENTS_MAX_AGE_MS + 1e4).finally(() => loading = null);
+		};
+		return {
+			subscribe(listener) {
+				listeners.add(listener);
+				load();
+				if (listeners.size === 1) timer = setInterval(load, AGENTS_MAX_AGE_MS);
+				return () => {
+					listeners.delete(listener);
+					if (listeners.size === 0) clearInterval(timer);
+				};
+			},
+			snapshot: () => agents
+		};
+	})();
+	/** Polls one agent's tasks while mounted; faster while one of them is live. */
+	function useAgentTasks(pubkey) {
+		const calls = React.useMemo(() => orchestratorCalls(client, pubkey), [pubkey]);
+		const [state, setState] = React.useState({
+			tasks: [],
+			error: ""
+		});
+		const [tick, setTick] = React.useState(0);
+		const refresh = React.useCallback(() => setTick((n) => n + 1), []);
+		React.useEffect(() => {
+			let stopped = false;
+			let timer;
+			const controller = new AbortController();
+			const poll = async () => {
+				let live = false;
+				if (typeof document === "undefined" || document.visibilityState !== "hidden") try {
+					const r = await calls.tasks(controller.signal);
+					if (stopped) return;
+					const tasks = Array.isArray(r?.tasks) ? r.tasks : [];
+					live = tasks.some((t) => ORCH_LIVE_STATUSES.has(t.status));
+					setState({
+						tasks,
+						error: ""
+					});
+				} catch (e) {
+					if (stopped) return;
+					setState((s) => ({
+						...s,
+						error: String(e?.message ?? e)
+					}));
+				}
+				if (!stopped) timer = setTimeout(poll, live ? POLL_LIVE_MS : POLL_IDLE_MS);
+			};
+			poll();
+			return () => {
+				stopped = true;
+				clearTimeout(timer);
+				controller.abort();
+			};
+		}, [calls, tick]);
+		return {
+			...state,
+			calls,
+			refresh
+		};
+	}
+	const dismissed = /* @__PURE__ */ new Set();
+	function AgentWorkers({ agent, channelId, canOpen, open }) {
+		const { tasks, error, calls, refresh } = useAgentTasks(agent.pubkey);
+		const [, setDismissals] = React.useState(0);
+		const [busy, setBusy] = React.useState("");
+		const [actionError, setActionError] = React.useState("");
+		const [now, setNow] = React.useState(() => Date.now());
+		const rows = visibleTasks(tasks, {
+			channelId,
+			dm: agent.dm,
+			now,
+			dismissed
+		});
+		const anyLive = rows.some((t) => ORCH_LIVE_STATUSES.has(t.status));
+		React.useEffect(() => {
+			if (!anyLive) return void 0;
+			const id = setInterval(() => setNow(Date.now()), 1e3);
+			return () => clearInterval(id);
+		}, [anyLive]);
+		React.useEffect(() => setNow(Date.now()), [tasks]);
+		if (!rows.length) return null;
+		const cancel = async (taskId) => {
+			setBusy(taskId);
+			setActionError("");
+			try {
+				await calls.cancel(taskId);
+			} catch (e) {
+				setActionError(String(e?.message ?? e));
+			} finally {
+				setBusy("");
+				refresh();
+			}
+		};
+		const dismiss = (taskId) => {
+			dismissed.add(taskId);
+			setDismissals((n) => n + 1);
+		};
+		const liveCount = rows.filter((t) => ORCH_LIVE_STATUSES.has(t.status)).length;
+		return h("section", {
+			className: "ui-card",
+			"data-buzz-host-workers": agent.pubkey,
+			"aria-label": `${agent.name || "Agent"}'s workers`,
+			style: {
+				display: "grid",
+				gap: "var(--space-1)",
+				padding: "var(--space-2)",
+				minWidth: 0,
+				boxSizing: "border-box"
+			}
+		}, h("div", {
+			className: "text-body-sm text-secondary",
+			style: {
+				display: "flex",
+				gap: "var(--space-2)",
+				alignItems: "center"
+			}
+		}, h("strong", null, "Workers"), h("span", null, `${agent.name || "Agent"} · ${liveCount ? `${liveCount} running` : "finished"}`)), ...rows.map((t) => h(WorkerRow, {
+			key: t.taskId,
+			task: t,
+			now,
+			busy: busy === t.taskId,
+			canOpen,
+			open,
+			onCancel: () => void cancel(t.taskId),
+			onDismiss: () => dismiss(t.taskId)
+		})), (actionError || error) && h(Note, { tone: "error" }, actionError || error));
+	}
+	const DOT = {
+		live: "var(--accent-standard, #3e63dd)",
+		ok: "var(--success-standard, #30a46c)",
+		bad: "var(--danger-standard, #e5484d)"
+	};
+	function WorkerRow({ task, now, busy, canOpen, open, onCancel, onDismiss }) {
+		const live = ORCH_LIVE_STATUSES.has(task.status);
+		const ok = !live && !task.error && task.status === "completed";
+		const link = typeof task.link === "string" && task.link ? task.link : "";
+		const openable = link && (canOpen?.(link) ?? false);
+		const step = stepLine(task);
+		const worker = task.workerName || (task.workerPubkey ? task.workerPubkey.slice(0, 8) : "worker");
+		return h("div", {
+			"data-task": task.taskId,
+			"data-status": task.status,
+			style: {
+				display: "flex",
+				gap: "var(--space-2)",
+				alignItems: "center",
+				minWidth: 0
+			}
+		}, h("span", {
+			"aria-hidden": "true",
+			style: {
+				flex: "none",
+				width: 8,
+				height: 8,
+				borderRadius: 999,
+				background: live ? DOT.live : ok ? DOT.ok : DOT.bad,
+				animation: live ? "buzz-host-workers-pulse 1.6s ease-in-out infinite" : void 0
+			}
+		}), h("div", { style: {
+			display: "grid",
+			minWidth: 0,
+			flex: 1
+		} }, h("div", { style: {
+			display: "flex",
+			gap: "var(--space-2)",
+			minWidth: 0,
+			alignItems: "baseline"
+		} }, h("strong", { style: { whiteSpace: "nowrap" } }, worker), h("span", { style: {
+			overflow: "hidden",
+			textOverflow: "ellipsis",
+			whiteSpace: "nowrap",
+			minWidth: 0
+		} }, task.label || task.taskId)), h("span", {
+			className: "text-body-sm text-secondary",
+			title: step,
+			style: {
+				overflow: "hidden",
+				textOverflow: "ellipsis",
+				whiteSpace: "nowrap",
+				minWidth: 0
+			}
+		}, `${statusText(task.status)} · ${formatElapsed(elapsedNow(task, now))}${step ? ` · ${step}` : ""}`)), link && (openable ? h(Btn, {
+			size: "sm",
+			variant: "outline",
+			onClick: () => open(link),
+			"aria-label": `Open ${worker}'s chat`
+		}, "Open") : h("a", {
+			href: link,
+			className: "text-body-sm",
+			"aria-label": `Open ${worker}'s chat`
+		}, "Open")), live ? h(Btn, {
+			size: "sm",
+			variant: "ghost",
+			disabled: busy,
+			onClick: onCancel,
+			"aria-label": `Cancel ${task.label || "task"}`
+		}, busy ? "Cancelling…" : "Cancel") : h(Btn, {
+			size: "sm",
+			variant: "ghost",
+			onClick: onDismiss,
+			"aria-label": `Hide ${task.label || "task"}`
+		}, "Hide"));
+	}
+	let styled = false;
+	function ensureStyle() {
+		if (styled || typeof document === "undefined" || !document.head) return;
+		styled = true;
+		const el = document.createElement("style");
+		el.textContent = "@keyframes buzz-host-workers-pulse{0%,100%{opacity:1}50%{opacity:.35}}";
+		document.head.appendChild(el);
+	}
+	/** Composer accessory: one block per orchestrating agent in this chat. */
+	function WorkersStrip({ session, channelId, canOpen, open }) {
+		const orchestrators = chatOrchestrators(session, channelId, React.useSyncExternalStore(orchAgents.subscribe, orchAgents.snapshot));
+		React.useEffect(ensureStyle, []);
+		if (!orchestrators.length) return null;
+		return h("div", {
+			"data-buzz-host-workers-strip": "",
+			style: {
+				display: "grid",
+				gap: "var(--space-1)",
+				minWidth: 0
+			}
+		}, ...orchestrators.map((agent) => h(AgentWorkers, {
+			key: agent.pubkey,
+			agent,
+			channelId,
+			canOpen,
+			open
+		})));
+	}
+	return {
+		WorkersStrip,
+		AgentWorkers,
+		orchAgents
+	};
+}
+
+//#endregion
 //#region plugins/orchestrator/src/index.js
 const inject = ["react", "agents"];
 function apply(ctx) {
 	const React = ctx.react;
 	const uiKit = ui(React);
+	const { Btn } = createBuzzPrimitives(React);
 	const agentUi = () => {
 		try {
 			const value = ctx.reflect?.get?.("agentUi");
@@ -322,6 +752,21 @@ function apply(ctx) {
 			when: (agent) => isSelfHostedAgent(agent),
 			component: OrchestratorTab
 		});
+		const { WorkersStrip } = createWorkers({
+			React,
+			client,
+			uiKit,
+			Btn
+		});
+		const registerStrip = (s) => s.conversation.registerAccessory({
+			id: "orchestrator-workers",
+			title: "Workers",
+			placement: "composer",
+			order: 20,
+			component: WorkersStrip
+		});
+		if (typeof scope.inject === "function") scope.inject(["conversation"], registerStrip);
+		else if (scope.conversation) registerStrip(scope);
 	});
 }
 

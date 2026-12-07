@@ -210,7 +210,7 @@ test("Self-hosted Agents: provides buzzHostClient, a link-only card, passive inv
 });
 
 const CONSUMERS = [
-  ["Orchestrator", orchestratorSrc, orchestratorBuilt, ["react", "agents"], (r) => r.tabs.map((t) => [t.id, t.title]), [["orchestrator", "Orchestrator"]]],
+  ["Orchestrator", orchestratorSrc, orchestratorBuilt, ["react", "agents"], (r) => [...r.tabs.map((t) => [t.id, t.title]), ...r.accessories.map((a) => [a.id, a.placement])], [["orchestrator", "Orchestrator"], ["orchestrator-workers", "composer"]]],
   ["Viewport", viewportSrc, viewportBuilt, ["react", "agents", "conversation", "pages", "navigation"], (r) => [...r.pages.map((p) => p.id), ...r.overlays.map((o) => o.id), ...r.tabs.map((t) => t.id), ...r.accessories.map((a) => a.id)], ["desktops", "desktop-popup", "desktop", "desktop-preview"]],
 ];
 
@@ -287,6 +287,7 @@ test("Cordis: one provider, deferred consumers; disable tears down consumers and
     rootCtx.extend({ pluginOwner: { id: name } }).plugin({ name, inject: mod.inject, apply: (ctx) => mod.apply(ctx) });
   const consumerKeys = [
     "agents.registerTab:orchestrator",
+    "conversation.registerAccessory:orchestrator-workers",
     "pages.registerOverlay:desktop-popup",
     "agents.registerTab:desktop",
     "conversation.registerAccessory:desktop-preview",

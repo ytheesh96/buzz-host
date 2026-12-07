@@ -6,6 +6,7 @@
 export const ORCH_LIVE_STATUSES = new Set(["queued", "starting", "running"]);
 
 const MAX_TASK_ROWS = 10;
+const TAB_POLL_MS = 5000;
 
 /**
  * The Orchestrator RPCs for one agent. Each call carries the agent's pubkey, so
@@ -20,9 +21,10 @@ export function orchestratorCalls(client, pubkey) {
   return { tasks, set, cancel, stopAll };
 }
 
-/** One line describing a worker task: status, harness, model, error. */
+/** One line describing a worker task: status, worker, harness, model, error, and the latest step while live. */
 export function taskSubtitle(task) {
-  return [task.status, task.runtime, task.model, task.error].filter(Boolean).join(" · ");
+  const step = ORCH_LIVE_STATUSES.has(task.status) ? task.latestStep?.title : "";
+  return [task.status, task.workerName, task.runtime, task.model, task.error, step].filter(Boolean).join(" · ");
 }
 
 export function createOrchestrator({ React, client, uiKit, agentUi }) {
@@ -46,11 +48,18 @@ export function createOrchestrator({ React, client, uiKit, agentUi }) {
       },
       [calls],
     );
+    const anyLive = (info?.tasks ?? []).some((t) => ORCH_LIVE_STATUSES.has(t.status));
+    // Reads once, then every few seconds while a worker runs, so steps and
+    // statuses stay current while the tab is open.
     React.useEffect(() => {
       const controller = new AbortController();
       refresh(controller.signal);
-      return () => controller.abort();
-    }, [refresh]);
+      const timer = anyLive ? setInterval(() => refresh(controller.signal), TAB_POLL_MS) : undefined;
+      return () => {
+        clearInterval(timer);
+        controller.abort();
+      };
+    }, [refresh, anyLive]);
     const act = async (label, task) => {
       setBusy(label);
       setError("");
