@@ -22,11 +22,15 @@ export function hostedMcpBackend({ view, pubkey, call, where, onView }) {
     failures: () => failures,
     subscribeFailures: noSubscribe,
     valueNames: async () => (await call("mcp.values.names", { pubkey })).names ?? [],
-    // No `values`: the host never returns them, so an edit keeps its slot.
-    save: async (list, values) => {
-      // One transaction on the host: stage values, write the list, then drop
-      // values no server in it uses.
-      onView(await call("mcp.set", { pubkey, list, values: [...values], removeUnused: true }));
+    // No `values`: the host never returns them. An edited server still moves
+    // to a new slot, as upstream's does: `carry` names the moves and the host
+    // copies the old slot's values itself (mcp.set `carry`), where its view
+    // says it can.
+    carriesValues: view.carriesValues === true,
+    save: async (list, values, carry = []) => {
+      // One transaction on the host: stage values and carried ones, write the
+      // list, then drop values no server in it uses (the old slots').
+      onView(await call("mcp.set", { pubkey, list, values: [...values], carry: carry.map(({ from, to }) => ({ from, to })), removeUnused: true }));
     },
     where,
     appliesNextSession: view.appliesTo === "next-session",

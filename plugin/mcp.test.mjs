@@ -15,6 +15,7 @@ const view = (extra = {}) => ({
   sandboxed: false,
   runtime: "claude",
   appliesTo: "next-session",
+  carriesValues: true,
   ...extra,
 });
 
@@ -41,8 +42,18 @@ test("the backend reads the view and saves through mcp.set in one call, values a
   assert.deepEqual(await backend.valueNames(), ["BUZZMCP_X"]);
   const values = [{ name: "BUZZMCP_0123456789ABCDEF_41", value: "s3cret" }];
   await backend.save({ servers: [], enabledInherited: [] }, values);
-  assert.deepEqual(calls.at(-1), ["mcp.set", { pubkey, list: { servers: [], enabledInherited: [] }, values, removeUnused: true }]);
+  assert.deepEqual(calls.at(-1), ["mcp.set", { pubkey, list: { servers: [], enabledInherited: [] }, values, carry: [], removeUnused: true }]);
   assert.deepEqual(seen, [next]);
+});
+
+test("an edited server's new slot carries its saved values on the host, not through this device", async () => {
+  const { calls, call } = recorder({ "mcp.set": view() });
+  const backend = hostedMcpBackend({ view: view(), pubkey, call, where: "omarchy", onView() {} });
+  assert.equal(backend.carriesValues, true);
+  assert.equal(hostedMcpBackend({ view: view({ carriesValues: undefined }), pubkey, call, where: "m1", onView() {} }).carriesValues, false, "only where the host says it takes carry");
+  const edited = { ...server, slot: "fedcba9876543210", url: "https://y.test/mcp" };
+  await backend.save({ servers: [edited], enabledInherited: [] }, [], [{ from: server.slot, to: edited.slot, extra: "dropped" }]);
+  assert.deepEqual(calls.at(-1), ["mcp.set", { pubkey, list: { servers: [edited], enabledInherited: [] }, values: [], carry: [{ from: server.slot, to: edited.slot }], removeUnused: true }]);
 });
 
 test("a list error shows as the backend's notice", () => {

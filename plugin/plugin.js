@@ -2450,11 +2450,16 @@ function hostedMcpBackend({ view, pubkey, call, where, onView }) {
 		failures: () => failures,
 		subscribeFailures: noSubscribe,
 		valueNames: async () => (await call("mcp.values.names", { pubkey })).names ?? [],
-		save: async (list, values) => {
+		carriesValues: view.carriesValues === true,
+		save: async (list, values, carry = []) => {
 			onView(await call("mcp.set", {
 				pubkey,
 				list,
 				values: [...values],
+				carry: carry.map(({ from, to }) => ({
+					from,
+					to
+				})),
 				removeUnused: true
 			}));
 		},
