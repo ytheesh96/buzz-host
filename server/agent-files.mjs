@@ -28,6 +28,8 @@ import { fileURLToPath } from "node:url";
 /** Directories an agent loads wholesale (repo-relative, trailing slash). */
 export const AGENT_DIRS = [
   "server/runner/",
+  // connectors/proxy.mjs: each runtime session starts one per listed MCP server.
+  "server/connectors/",
   "server/shims/",
   "server/sandbox/container-bin/",
   "server/sandbox/container-shims/",
@@ -49,7 +51,7 @@ export const MCP_FALLBACK = "server/buzz-mcp.mjs";
 
 /** Files deploy.sh never ships: changing them can't change a running agent. */
 export function isTestOnly(rel) {
-  return /\.test\.m?js$/.test(rel) || /(^|\/)test_[^/]*\.py$/.test(rel) || /\/drivers\/[^/]+\/testing\//.test(rel);
+  return /\.test\.m?js$/.test(rel) || /(^|\/)test_[^/]*\.py$/.test(rel) || /\/drivers\/[^/]+\/testing\//.test(rel) || /^server\/connectors\/testing\//.test(rel);
 }
 
 const SPEC = /(?:\bfrom\s*|\bimport\s*\(\s*|\bimport\s+)["'](\.{1,2}\/[^"']+)["']/g;

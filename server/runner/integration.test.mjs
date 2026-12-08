@@ -298,6 +298,65 @@ test("end-to-end: fake relay + mock driver runs mention, drops stranger, publish
   assert.equal(compactReply.compacted, true);
 });
 
+test("end-to-end: an agent with an MCP server list opens sessions with buzz + its servers (proxy entries, strict, no values)", async (t) => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "runner-e2e-mcp-"));
+  await fs.chmod(dir, 0o700);
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const secret = "ghp_e2emcpvalue0123456789abcdef";
+  const slot = "0123456789abcdef";
+  await fs.writeFile(path.join(dir, "mcp-servers.json"), JSON.stringify({
+    servers: [
+      { name: "files", enabled: true, slot, transport: "stdio", command: "npx", args: ["-y", "files-mcp"], env: ["TOKEN"] },
+      { name: "off", enabled: false, slot: "fedcba9876543210", transport: "http", url: "https://example.com/mcp", headers: [] },
+    ],
+    enabledInherited: [],
+  }), { mode: 0o600 });
+  await fs.writeFile(path.join(dir, "mcp-values.json"), JSON.stringify({ version: 1, values: { [`BUZZMCP_${slot.toUpperCase()}_544F4B454E`]: secret } }), { mode: 0o600 });
+  const fakeRelay = createFakeRelay({ memberships: [CHANNEL] });
+  const driver = createMockDriver({ script: [{ text: "ok" }] });
+  const hostEvents = [];
+  const runner = await createRunner({
+    env: {
+      HOME: dir,
+      BUZZ_HOST_HARNESS: "native",
+      BUZZ_HOST_AGENT: AGENT_PK,
+      BUZZ_ACP_AGENT_OWNER: OWNER_PK,
+      BUZZ_PRIVATE_KEY: AGENT_SK,
+      BUZZ_AUTH_TAG: JSON.stringify(["auth", OWNER_PK, "", "0".repeat(128)]),
+      BUZZ_RELAY_URL: "wss://relay.local",
+      BUZZ_HOST_AGENT_DIR: dir,
+      BUZZ_HOST_CONTROL_DIR: path.join(dir, `${AGENT_PK.slice(0, 16)}.d`),
+      BUZZ_ACP_WAKE_DIR: path.join(dir, "wake"),
+      BUZZ_ACP_FRESH_SESSION_DIR: path.join(dir, "fresh"),
+      BUZZ_ACP_BATCH_WINDOW_MS: "15",
+      BUZZ_ACP_NO_PRESENCE: "true",
+      BUZZ_ACP_MCP_COMMAND: "/opt/buzz/mcp/buzz",
+    },
+    WebSocketImpl: fakeRelay.WebSocketImpl,
+    driverFactory: async () => driver,
+    notifyHost: async (name, args) => { hostEvents.push({ name, args }); },
+    replyFallback: async () => true,
+    batchWindowMs: 15,
+    log: { warn() {}, error() {}, log() {} },
+  });
+  t.after(() => runner.stop());
+  await runner.start();
+  fakeRelay.deliver(signEvent(OWNER_SK, { kind: 39000, tags: [["d", CHANNEL], ["name", "Test Solo"], ["t", "buzz.solo"]], content: "" }));
+  fakeRelay.deliver(signEvent(OWNER_SK, { kind: 9, tags: [["h", CHANNEL], ["p", AGENT_PK]], content: "use your tools" }));
+  for (let i = 0; i < 100 && !hostEvents.some((e) => e.name === "_acp_turn_done"); i++) await new Promise((r) => setTimeout(r, 20));
+  const openCall = driver.calls.find((c) => c.method === "open");
+  assert.ok(openCall, "a session opened");
+  const { mcp, mcpStrict } = openCall.options;
+  assert.equal(mcpStrict, true);
+  assert.deepEqual(mcp.map((server) => server.name), ["buzz", "files"]);
+  assert.equal(mcp[0].command, "/opt/buzz/mcp/buzz");
+  assert.ok(mcp[1].args.includes("--resolved") && mcp[1].args.includes("files"));
+  assert.ok(!JSON.stringify(openCall.options).includes(secret), "no value in the session options");
+  assert.ok(!JSON.stringify(openCall.options).includes(AGENT_SK));
+  const resolved = JSON.parse(await fs.readFile(path.join(dir, "mcp", "servers.resolved.json"), "utf8"));
+  assert.deepEqual(resolved.servers.map((s) => [s.name, s.transport.env.TOKEN]), [["files", secret]]);
+});
+
 test("late join: a kind:44100 notice re-reads kind:39002, subscribes the new channel from created_at - 60 and the mention there runs a turn", async (t) => {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), "runner-latejoin-"));
   t.after(() => fs.rm(dir, { recursive: true, force: true }));
@@ -691,7 +750,7 @@ test("host plumbing: buzz-host harness migrate / rollback move agents, rewrite r
   assert.ok((await meta(AGENT_PK)).harnessMigration.rolledBackAt);
 });
 
-test("host plumbing: deploy.sh --local copies runner/ (excluding tests) and installs working bin/git-sign-nostr", async (t) => {
+test("host plumbing: deploy.sh --local copies runner/ and connectors/ (excluding tests) and installs working bin/git-sign-nostr", async (t) => {
   const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "runner-deploy-"));
   t.after(() => fs.rm(tmp, { recursive: true, force: true }));
   const libDir = path.join(tmp, "lib");
@@ -709,6 +768,10 @@ test("host plumbing: deploy.sh --local copies runner/ (excluding tests) and inst
   assert.equal(res.status, 0, `deploy.sh --local failed: ${res.stderr}`);
   assert.equal(await fs.stat(path.join(libDir, "runner", "main.mjs")).then(() => true, () => false), true);
   assert.equal(await fs.stat(path.join(libDir, "runner", "core.test.mjs")).then(() => true, () => false), false);
+  // MCP servers: connectors-proxy, which agents' runtimes start, without tests or test fixtures.
+  assert.equal(await fs.stat(path.join(libDir, "connectors", "proxy.mjs")).then(() => true, () => false), true);
+  assert.equal(await fs.stat(path.join(libDir, "connectors", "proxy.test.mjs")).then(() => true, () => false), false);
+  assert.equal(await fs.stat(path.join(libDir, "connectors", "testing")).then(() => true, () => false), false);
   const gsn = path.join(libDir, "bin", "git-sign-nostr");
   assert.equal((await fs.stat(gsn)).mode & 0o111 ? true : false, true);
 

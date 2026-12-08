@@ -34,6 +34,7 @@ import { chatTarget, effectiveTarget, fetchHistoryRows, handoffNoteBody, history
 import { createReplyFallback } from "./session/fallback.mjs";
 import { createWorkspaceProvider } from "./session/workspace.mjs";
 import { readWorkspace } from "../workspace.mjs";
+import { prepareSessionMcp } from "../connectors/resolve.mjs";
 import { CONTINUE_PROMPT, RecoveryCoordinator, targetSpec } from "./recovery/coordinator.mjs";
 import { classifyTurnLimit } from "./recovery/limits.mjs";
 import { buildRecoveryNote } from "./recovery/handoff.mjs";
@@ -112,6 +113,25 @@ async function sendBuzz(config, identity, channelId, content, replyTo = "", env 
   await runBuzz(config, identity, args, { env });
 }
 
+/**
+ * The MCP servers for one new session: Buzz's own `buzz` server plus the
+ * agent's MCP server list (read per session through `source`, so a change
+ * reaches the next new session). Each listed server starts connectors-proxy,
+ * which holds its values and tool filter. `{mcp, strict}`: `strict` is set
+ * when the agent has a list (Claude then gets --strict-mcp-config). Without a
+ * list this is exactly `{mcp: buzz}`; a list that can't be read gives `buzz`
+ * alone, so `buzz` always starts.
+ */
+export async function sessionMcp(buzz, agent, { source, env = process.env, log = console } = {}) {
+  const extra = await prepareSessionMcp(agent, { ...(source ? { source } : {}), env, log }).catch((error) => {
+    log.warn?.(`mcp: ${error.message}; starting with buzz only`);
+    return [];
+  });
+  if (!extra) return { mcp: buzz, strict: false };
+  const reserved = buzz?.name ?? "buzz";
+  return { mcp: [...(buzz ? [buzz] : []), ...extra.filter((server) => server.name !== reserved)], strict: true };
+}
+
 export function scrubMcpEnv(envList = []) {
   return (envList ?? []).filter((entry) => !MCP_SECRET_ENV.has(String(entry?.name ?? "")));
 }
@@ -147,7 +167,9 @@ export function createDriverSet(config, env, { identity, log = console, override
     if (overrides[target]) return overrides[target];
     const parsed = parseTarget(target);
     if (parsed?.runtime === CLAUDE_DRIVER_ID) {
-      return createClaudeDriver({ env, extraEnv, idleTimeoutMs: config.turnIdleTimeoutMs, hardTimeoutMs: config.turnHardTimeoutMs, log });
+      // A session with an MCP server list gets its --mcp-config as a 0600 file here (never argv).
+      const mcpConfigDir = config.agentDir ? path.join(config.agentDir, "mcp", "sessions") : "";
+      return createClaudeDriver({ env, extraEnv, idleTimeoutMs: config.turnIdleTimeoutMs, hardTimeoutMs: config.turnHardTimeoutMs, mcpConfigDir, log });
     }
     if (parsed && ACP_RUNTIMES.has(parsed.runtime)) {
       return createAcpDriver({ target: parsed.target, env, extraEnv, idleTimeoutMs: config.turnIdleTimeoutMs, hardTimeoutMs: config.turnHardTimeoutMs, log });
@@ -425,6 +447,8 @@ export async function createRunner(options = {}) {
       const { cwd, additionalDirectories } = sessionFolders(workspace, agentWorkspace);
       const runtimeTarget = target || defaultTarget;
       const parsedTarget = parseTarget(runtimeTarget);
+      const buzzMcp = config.mcpCommand ? { name: "buzz", command: config.mcpCommand, env: scrubMcpEnv(mcpEnv) } : null;
+      const { mcp, strict: mcpStrict } = await sessionMcp(buzzMcp, { agentDir: config.agentDir, pubkey: identity.agentPubkey }, { source: options.mcpSource, env, log });
       return {
         cwd,
         agentWorkspace,
@@ -435,7 +459,8 @@ export async function createRunner(options = {}) {
         model: modelOverride !== undefined ? modelOverride : env.BUZZ_ACP_MODEL || "",
         // The agent's default effort; a backup turn runs its own runtime's default.
         effort: modelOverride !== undefined ? "" : env.BUZZ_ACP_EFFORT || "",
-        mcp: config.mcpCommand ? { name: "buzz", command: config.mcpCommand, env: scrubMcpEnv(mcpEnv) } : null,
+        mcp,
+        ...(mcpStrict ? { mcpStrict } : {}),
         // Read per session, so an instructions edit applies to the next new session.
         systemPrompt: framedSystemPrompt({ cwd, basePrompt: runnerBasePrompt(env, config), instructions: loadInstructions(config.systemPromptFile) }),
         ...(!fresh && runtimeTarget ? { resumeSessionId: await latestSessionFor(config.agentDir, scope.key, runtimeTarget) } : {}),
