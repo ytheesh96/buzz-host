@@ -539,6 +539,27 @@ test("orch_cancel of one task leaves the same worker's other task running (real 
   }
 });
 
+test("retry starts a finished task again with the same brief, worker and chat; live or unknown tasks are refused", async () => {
+  const h = await setupHarness({ limits: { cancelGraceMs: 80 } });
+  try {
+    const t = await h.call("orch_delegate", { runtime: "claude", prompt: "long", context: "ctx", label: "Fix it", chat: CHAT, cwd: h.workDir });
+    await assert.rejects(h.orch.retry({ pubkey: CONDUCTOR, taskId: t.taskId }), /still running/);
+    await h.call("orch_cancel", { taskId: t.taskId, chat: CHAT });
+    const { task } = await h.orch.retry({ pubkey: CONDUCTOR, taskId: t.taskId });
+    assert.notEqual(task.taskId, t.taskId);
+    assert.equal(task.label, "Fix it");
+    assert.equal(task.prompt, "long");
+    assert.equal(task.context, "ctx");
+    assert.equal(task.workerPubkey, t.workerPubkey);
+    assert.equal(task.runtime, "claude");
+    assert.equal(task.chat, t.chat);
+    assert.equal(task.workspace, t.workspace);
+    await assert.rejects(h.orch.retry({ pubkey: CONDUCTOR, taskId: "task-nope" }), /Unknown taskId/);
+  } finally {
+    await h.cleanup();
+  }
+});
+
 test("per-task timeout unlinks unclaimed wake file, sends cancel to worker, and marks task timed_out", async () => {
   const h = await setupHarness({ limits: { minTimeoutMs: 50, cancelGraceMs: 50 } });
   try {
