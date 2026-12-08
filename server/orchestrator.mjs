@@ -112,7 +112,7 @@ export const ORCHESTRATOR_TOOLS = [
   ),
   tool(
     "orch_delegate",
-    "Delegate work to a real Solo-chat worker on another runtime (claude, codex, hermes, antigravity). Runs on yourself by default, on any other local Omarchy agent named by `agent`, or on a paired remote machine named by `host` (name, machineId, or linkId from orch_capabilities.hosts). The worker sees no parent chat history: `prompt` must be a self-contained brief, and `context` (optional) carries background such as decisions, constraints, or findings so far. The worker chat links back to the owner's message here. Returns workerChannelId and a buzz://message link you can share in chat, then call orch_wait for the answer (or pass wakeOnDone: true to be woken in this chat when the task ends, instead of waiting). The worker is already started: don't post in or @mention it in its Solo chat yourself (that runs a duplicate turn); use orch_steer for follow-ups.",
+    "Delegate work to a real Solo-chat worker on another runtime (claude, codex, hermes, antigravity). Runs on yourself by default, on any other local Omarchy agent named by `agent`, or on a paired remote machine named by `host` (name, machineId, or linkId from orch_capabilities.hosts). The worker sees no parent chat history: `prompt` must be a self-contained brief, and `context` (optional) carries background such as decisions, constraints, or findings so far. The worker chat links back to the owner's message here. Returns workerChannelId and a buzz://message link to the worker chat (the owner's app already links it from a delegation line in this chat, so don't paste the link into your messages); then call orch_wait for the answer (or pass wakeOnDone: true to be woken in this chat when the task ends, instead of waiting). The worker is already started: don't post in or @mention it in its Solo chat yourself (that runs a duplicate turn); use orch_steer for follow-ups.",
     {
       runtime: str,
       prompt: str,
@@ -3031,7 +3031,7 @@ export function createOrchestrator({
 
   // ---------- host RPCs ----------
 
-  async function tasks({ pubkey: rawPubkey, channelId, threadRootId, taskId, since, full = false } = {}) {
+  async function tasks({ pubkey: rawPubkey, channelId, threadRootId, workerChannelId, taskId, since, full = false } = {}) {
     const pubkey = checkPubkey(rawPubkey);
     const state = await loadAgent(pubkey);
     const format = full ? (t) => toFullView(t, { includeTranscript: true }) : toSummaryView;
@@ -3046,6 +3046,8 @@ export function createOrchestrator({
       const wantChat = threadRootId ? `${channelId}_${threadRootId}` : channelId;
       items = items.filter((t) => t.chat === wantChat);
     }
+    // The task that opened a given worker Solo chat (its delegation line there).
+    if (workerChannelId) items = items.filter((t) => t.workerChannelId === workerChannelId);
     const sinceNum = since != null ? Number(since) : NaN;
     if (Number.isFinite(sinceNum)) {
       items = items.filter((t) => (t.createdAt || 0) >= sinceNum);
