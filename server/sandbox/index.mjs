@@ -27,6 +27,7 @@ import {
 import { openshellRunner } from "./openshell.mjs";
 import { remove as removeDesktopSidecar } from "./desktop-sidecar.mjs";
 import { GUEST_TOKEN_ID, guestSandboxDir } from "../fs.mjs";
+import { mirrorToSandbox } from "../connectors/agent-mcp.mjs";
 
 const HEX64 = /^[0-9a-f]{64}$/;
 export const MAX_ALLOWLIST = 200;
@@ -197,6 +198,21 @@ export function createRunnerManager({
   const sandboxRunDir = (pubkey) => path.join(runDir, "sandbox", pubkey.slice(0, 16));
   const controlDirFor = (pubkey) => path.join(runDir, `${pubkey.slice(0, 16)}.d`);
 
+  /** Copy a sandboxed agent's MCP list and values into its sandbox's agent folder (or clear them). */
+  async function syncMcp(pubkey) {
+    const root = sandboxRunDir(pubkey);
+    const target = path.join(root, "agent");
+    try {
+      await fs.access(target);
+    } catch {
+      return { servers: 0, running: false }; // not prepared yet: the next start copies them
+    }
+    return mirrorToSandbox({ agentDir: path.join(dataDir, pubkey), root, target });
+  }
+
+  /** Where a sandboxed agent's runner keeps its MCP run files (failures), as the host sees it. */
+  const sandboxAgentDir = (pubkey) => ({ root: sandboxRunDir(pubkey), dir: path.join(sandboxRunDir(pubkey), "agent") });
+
   async function availableRunners({ fresh = false } = {}) {
     const [docker, openshell] = await Promise.all([
       checkDockerAvailability({ image: dockerImage, fresh }),
@@ -234,6 +250,10 @@ export function createRunnerManager({
       fs.mkdir(controlDir, { recursive: true, mode: 0o700 }),
       ensureAgentWorkspace(workspaceDir, { homeDir }),
     ]);
+
+    // The agent's own MCP servers: its runner (in the container) reads this copy
+    // of its list and values each new session (connectors/agent-mcp.mjs).
+    await syncMcp(pubkey).catch((error) => log.error?.(`sandbox mcp ${pubkey.slice(0, 8)}: ${error.message}`));
 
     const [{ token }, _mcp, agyProjectId, useGeminiApiKey] = await Promise.all([
       proxy.ensureAgent(pubkey),
@@ -293,6 +313,8 @@ export function createRunnerManager({
   return {
     availableRunners,
     prepareAgent,
+    syncMcp,
+    sandboxAgentDir,
     reconcileOnStartup,
     cleanupAgent,
     close,

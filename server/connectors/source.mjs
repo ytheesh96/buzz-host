@@ -13,8 +13,10 @@
 //     values({agentDir, pubkey}, names: string[]): Promise<Record<string, string>>,
 //   }
 //
-// Phase 1's source reads two 0600 files in the agent's dir. Nothing writes
-// them yet but the owner (by hand, or a test); Phase 2 replaces this source.
+// `fileMcpSource` reads two 0600 files in an agent's dir. Since Phase 2 a
+// host-run agent's runner reads its record instead (agent-mcp.mjs
+// `agentMcpSource`); this file pair is what buzz-host copies into a sandboxed
+// agent's folder for the runner in its container.
 import path from "node:path";
 import { listOf, VALUE_NAME } from "./mcp-list.mjs";
 import { readPrivateJson } from "./files.mjs";

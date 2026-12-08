@@ -1,0 +1,109 @@
+# MCP servers per agent: the `mcp.*` RPC contract
+
+Connectors v2, Phase 2. Each buzz-host agent has its own MCP servers, in
+upstream Buzz's `McpList` shape (block/buzz-app #4440,
+`src/features/agents/mcp-servers.ts`), so the desktop can draw them with
+upstream's `AgentMcpServers` (Phase 3).
+
+## Shapes
+
+```ts
+type McpServer = { name: string; enabled: boolean; slot: string; tools?: ToolFilter } & (
+  | { transport: "stdio"; command: string; args: string[]; env: string[] }
+  | { transport: "http"; url: string; headers: string[] }
+);
+type McpList = { servers: McpServer[]; enabledInherited: string[] };
+type ToolFilter = { mode: "allow" | "deny"; names: string[] }; // our addition (plan D5); globs * and ?
+```
+
+- `name` `^[A-Za-z0-9_-]{1,64}$`, never `buzz`. `slot` is 16 lowercase hex
+  digits (upstream `newSlot`). `env`/`headers` are **names only**
+  (`^[A-Za-z0-9_.-]{1,48}$`, distinct). Names and slots are unique in a list.
+- A value is kept under `envName(slot, name)` = `BUZZMCP_<SLOT>_<HEX(name)>`
+  (slot upper-cased, name's UTF-8 bytes in upper hex). Value names must match
+  `^BUZZMCP_[0-9A-F]{16}_(?:[0-9A-F]{2})+$`.
+- The validator is a port of upstream's `isServer`/`listOf`
+  (`server/connectors/mcp-list.mjs`). `server/connectors/testing/upstream-mcp-fixtures.json`
+  holds shared cases; upstream's own functions at `57c25e505` agree with every one.
+
+## Where it lives
+
+| What | Where |
+|---|---|
+| the list | `mcpServers` in the agent's record, `<agentDir>/meta.json` (0600) |
+| values | `<agentDir>/mcp-values.json`, 0600, `{"version":1,"values":{"BUZZMCP_…":"…"}}` |
+| a sandboxed agent's copy | `<run>/sandbox/<pk16>/agent/mcp-servers.json` + `mcp-values.json` (its servers' values only, no inherited servers), refreshed on `mcp.set` and on every sandbox start |
+| start failures | `<agentDir>/mcp/failures/<name>.json` (in the sandbox's agent folder for sandboxed agents) |
+
+The runner reads the list per new session, so **a change reaches the next new
+session; the existing `restart` RPC applies it now.**
+
+## Methods
+
+Every method takes `pubkey` (the agent), which is also what the plugin's client
+routes by: a call for an agent on m1 goes to m1's host (or pass
+`{machineId}` as the call option).
+
+| Method | Params | Result |
+|---|---|---|
+| `mcp.get` | `{pubkey}` | `View` |
+| `mcp.set` | `{pubkey, list: McpList, values?: [{name, value}], removeUnused?: boolean}` | `View` |
+| `mcp.values.names` | `{pubkey}` | `{names: string[]}` |
+| `mcp.values.set` | `{pubkey, rows?: [{name, value}], remove?: string[]}` | `{names: string[]}` |
+| `mcp.inherited` | `{pubkey, runtime?}` | `{servers: [{name, source}], runtime, error?}` |
+| `mcp.test` | `{pubkey, name}` | `{name, status, latencyMs, toolCount, tools: string[], warnings, error?}` |
+
+```ts
+type View = {
+  list: McpList;                       // { servers: [], enabledInherited: [] } when none
+  valueNames: string[];                // names saved on this host, never values
+  failures: Record<string, string>;    // upstream reportMcpFailures: own + switched-on names only, sanitized
+  listError?: string;                  // the list or the harness config couldn't be used
+  transports: ["stdio", "http"];       // upstream AgentType.mcpServers.transports
+  inheritedAllowed: boolean;           // false for sandboxed agents and guests
+  sandboxed: boolean;
+  runtime: string;
+  appliesTo: "next-session";
+};
+```
+
+- **`mcp.set`** is upstream's `saveMcp` as one locked transaction: stage
+  `values` beside the saved ones and check they're there, write the list into
+  the record, then, with `removeUnused`, delete values whose slot no server in
+  the list uses, but only if the record still holds exactly the list written.
+  A failure before the list write deletes nothing. A value for a slot that's
+  not in `list` is refused. It also clears the agent's recorded failures.
+- **`mcp.values.set`** adds `rows` and deletes `remove`, leaving every other
+  value (upstream `agent_mcp_env_set`). Values are strings up to 16 KiB.
+- **`mcp.inherited`**: the servers the harness's own config on this machine
+  defines, by the agent's runtime (or `runtime`): Claude `~/.claude.json`
+  (the workspace folder's local scope, then user scope, then the servers of
+  enabled user-scope plugins, named `plugin:<plugin>:<server>`), Hermes
+  `<HERMES_HOME>/config.yaml` `mcp_servers` (the agent's profile), and
+  Antigravity `~/.gemini/antigravity/mcp_config.json` or
+  `~/.gemini/config/mcp_config.json`. They are **off until the list's
+  `enabledInherited` names them**. A switched-on one starts through
+  connectors-proxy with its config's definition; a list server of the same
+  name gives way to it. Names and sources only: definitions never leave the host.
+- **`mcp.test`** starts one of the agent's own servers on the host and lists
+  its tools (host-run agents only). Its error is redacted against the agent's values.
+
+## Who may call them
+
+| Caller | Host-run agent | Sandboxed agent |
+|---|---|---|
+| admin (tailnet login, `bha_` token, the owner's desktop) | all | all but `mcp.test`; no `enabledInherited` |
+| guest (`bhg_`), its own agent | refused | `get/set/values.*`; `enabledInherited` refused; `inherited` empty; no `mcp.test` |
+| guest, another's agent | "Agent not found" | "Agent not found" |
+| delegate (`bhd_`) | refused (not in `DELEGATE_ALLOWED_METHODS`) | refused |
+
+A sandboxed agent's stdio servers run inside its container (the runner is
+there), and its HTTP servers go through the sandbox's egress like anything
+else it does. The agent can read its own servers' values there (as any
+process its servers run as could).
+
+## Values never come back
+
+No method returns a value: lists hold names, `mcp.values.names` names, and
+`failures`, `listError` and `mcp.test` errors are redacted against the
+agent's values (and common token shapes) before they leave the host.

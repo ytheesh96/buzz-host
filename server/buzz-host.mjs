@@ -76,6 +76,7 @@ import {
   normalizeRespondTo,
   normalizeRunner,
 } from "./sandbox/index.mjs";
+import { createMcpRpc, MCP_UNSERIALIZED } from "./connectors/mcp-rpc.mjs";
 import {
   assertAgentAccess,
   assertMethodAllowed,
@@ -814,6 +815,7 @@ function checkPlace(channelId, threadRootId) {
 // Calls that only read, or only reach the agent's runtime, and must not wait
 // behind a slow call for the same agent (a compaction runs for minutes).
 const UNSERIALIZED = new Set([
+  ...MCP_UNSERIALIZED,
   "auth",
   "hello",
   "tokens.list",
@@ -947,7 +949,20 @@ async function ownedMeta(pubkey, session) {
   return m;
 }
 
+// An agent's own MCP servers (connectors/mcp-rpc.mjs, docs/mcp-contract.md).
+const mcpRpc = createMcpRpc({
+  agentDir: (pubkey) => dir(pubkey),
+  readMeta: meta,
+  writeMeta: saveMeta,
+  canAccessAgent,
+  isSandboxed,
+  syncSandbox: (pubkey) => runnerManager.syncMcp(pubkey),
+  sandboxAgentDir: (pubkey) => runnerManager.sandboxAgentDir(pubkey),
+  workspaceOf: (pubkey, m) => workspaceDirOf(pubkey, m),
+});
+
 const methods = {
+  ...mcpRpc,
   async auth(config, { token }, session) {
     if (session.role === "admin" && session.authenticated) {
       return {

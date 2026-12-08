@@ -1,0 +1,176 @@
+// node --test server/connectors/agent-mcp.test.mjs
+// The per-agent store: the list in the agent's record, values in a 0600 file,
+// upstream saveMcp's order as one transaction, the runner's source, the
+// sandbox copy, and the shared upstream fixtures.
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import {
+  agentMcpSource,
+  checkList,
+  checkValueRows,
+  defaultMcpSource,
+  listFromMeta,
+  mirrorToSandbox,
+  saveAgentMcp,
+  setValues,
+  valueNames,
+  valuesFor,
+} from "./agent-mcp.mjs";
+import { envName, isServer, listOf } from "./mcp-list.mjs";
+import { fileMcpSource, LIST_FILE, VALUES_FILE } from "./source.mjs";
+
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const FIXTURES = JSON.parse(readFileSync(path.join(HERE, "testing", "upstream-mcp-fixtures.json"), "utf8"));
+const SLOT_A = "aaaaaaaaaaaaaaaa";
+const SLOT_B = "bbbbbbbbbbbbbbbb";
+const SECRET = "ghp_agentmcpsecret0123456789abcd";
+
+const docs = (over = {}) => ({ name: "docs", enabled: true, slot: SLOT_A, transport: "stdio", command: "docs-mcp", args: [], env: ["TOKEN"], ...over });
+const web = (over = {}) => ({ name: "web", enabled: true, slot: SLOT_B, transport: "http", url: "https://mcp.example.com/mcp", headers: ["Authorization"], ...over });
+
+async function agent(t, meta = { name: "a" }) {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "bh-agent-mcp-"));
+  await fs.chmod(dir, 0o700);
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  await fs.writeFile(path.join(dir, "meta.json"), JSON.stringify(meta), { mode: 0o600 });
+  const readMeta = async () => JSON.parse(await fs.readFile(path.join(dir, "meta.json"), "utf8"));
+  const writeMeta = async (next) => fs.writeFile(path.join(dir, "meta.json"), JSON.stringify(next), { mode: 0o600 });
+  return { dir, agentDir: dir, readMeta, writeMeta };
+}
+
+test("shared fixtures: the port accepts and refuses exactly what upstream's isServer/listOf do", () => {
+  for (const server of FIXTURES.servers.valid) assert.ok(isServer(server), server.name);
+  for (const { why, server } of FIXTURES.servers.invalid) assert.equal(isServer(server), false, why);
+  for (const list of FIXTURES.lists.valid) assert.ok(listOf(list));
+  for (const { why, list } of FIXTURES.lists.invalid) assert.equal(listOf(list), undefined, why);
+  for (const { slot, name, value } of FIXTURES.envName) assert.equal(envName(slot, name), value);
+  // checkList takes every valid fixture list (a reserved name aside), and refuses every invalid one.
+  for (const list of FIXTURES.lists.valid) assert.deepEqual(checkList(list), list);
+  for (const { list } of FIXTURES.lists.invalid) assert.throws(() => checkList(list), /isn't valid/);
+});
+
+test("checkList: a clean copy, refusing `buzz`, repeated inherited names and unknown keys", () => {
+  const copy = checkList({ servers: [{ ...docs(), extra: "dropped", tools: { mode: "allow", names: ["read_*"] } }], enabledInherited: ["github"] });
+  assert.deepEqual(copy.servers[0], { ...docs(), tools: { mode: "allow", names: ["read_*"] } });
+  assert.throws(() => checkList({ servers: [docs({ name: "buzz" })], enabledInherited: [] }), /Buzz's own/);
+  assert.throws(() => checkList({ servers: [], enabledInherited: ["a", "a"] }), /distinct/);
+});
+
+test("checkValueRows: value names must be envName's shape; values strings under 16 KiB", () => {
+  const name = envName(SLOT_A, "TOKEN");
+  assert.deepEqual(checkValueRows([{ name, value: "x" }], [name]), { rows: [{ name, value: "x" }], remove: [name] });
+  for (const bad of ["TOKEN", "BUZZMCP_aaaaaaaaaaaaaaaa_544F", "BUZZMCP_AAAAAAAAAAAAAAAA_5", "BUZZMCP_AAAAAAAAAAAAAAAA_"]) {
+    assert.throws(() => checkValueRows([{ name: bad, value: "x" }]), /BUZZMCP_/, bad);
+    assert.throws(() => checkValueRows([], [bad]), /BUZZMCP_/, bad);
+  }
+  assert.throws(() => checkValueRows([{ name, value: 5 }]), /string/);
+  assert.throws(() => checkValueRows([{ name, value: "x".repeat(16 * 1024 + 1) }]), /string/);
+  assert.throws(() => checkValueRows([{ name, value: "a" }, { name, value: "b" }]), /twice/);
+});
+
+test("saveAgentMcp: stages values (0600), writes the list into the record, then removes only unused values", async (t) => {
+  const a = await agent(t, { name: "a", runtime: "claude" });
+  const tokenA = envName(SLOT_A, "TOKEN");
+  const authB = envName(SLOT_B, "Authorization");
+  await saveAgentMcp(a, { servers: [docs(), web()], enabledInherited: [] }, { values: [{ name: tokenA, value: SECRET }, { name: authB, value: "Bearer zzzzzzzz" }] });
+  const meta = await a.readMeta();
+  assert.equal(meta.runtime, "claude", "the rest of the record is kept");
+  assert.deepEqual(listFromMeta(meta).servers.map((s) => s.name), ["docs", "web"]);
+  assert.ok(!JSON.stringify(meta).includes(SECRET), "no value in the record");
+  const valuesFile = path.join(a.dir, VALUES_FILE);
+  assert.equal((await fs.stat(valuesFile)).mode & 0o777, 0o600);
+  assert.deepEqual(await valueNames(a.dir), [tokenA, authB].sort());
+
+  // Dropping `web` without removeUnused keeps its value (a newer list may need it)…
+  await saveAgentMcp(a, { servers: [docs()], enabledInherited: [] });
+  assert.deepEqual(await valueNames(a.dir), [tokenA, authB].sort());
+  // …with removeUnused it goes, and `docs`' stays.
+  const { removed } = await saveAgentMcp(a, { servers: [docs()], enabledInherited: [] }, { removeUnused: true });
+  assert.deepEqual(removed, [authB]);
+  assert.deepEqual(await valuesFor(a.dir, [tokenA, authB]), { [tokenA]: SECRET });
+});
+
+test("saveAgentMcp: a failed list write deletes nothing; values for slots not in the list are refused", async (t) => {
+  const a = await agent(t);
+  const tokenA = envName(SLOT_A, "TOKEN");
+  const authB = envName(SLOT_B, "Authorization");
+  await setValues(a.dir, [{ name: tokenA, value: SECRET }, { name: authB, value: "keep-me-please" }]);
+  const failing = { ...a, writeMeta: async () => { throw new Error("disk full"); } };
+  await assert.rejects(saveAgentMcp(failing, { servers: [web({ slot: "cccccccccccccccc" })], enabledInherited: [] }, { removeUnused: true }), /disk full/);
+  assert.deepEqual(await valueNames(a.dir), [tokenA, authB].sort(), "nothing removed after a failed write");
+  assert.equal((await a.readMeta()).mcpServers, undefined);
+
+  await assert.rejects(saveAgentMcp(a, { servers: [docs()], enabledInherited: [] }, { values: [{ name: authB, value: "x" }] }), /isn't a value of any server/);
+  // A record that changed under the save (another writer) keeps every value.
+  let reads = 0;
+  const racing = {
+    ...a,
+    readMeta: async () => {
+      const m = await a.readMeta();
+      return ++reads > 1 ? { ...m, mcpServers: { servers: [web()], enabledInherited: [] } } : m;
+    },
+  };
+  const { removed } = await saveAgentMcp(racing, { servers: [docs()], enabledInherited: [] }, { removeUnused: true });
+  assert.deepEqual(removed, []);
+  assert.deepEqual(await valueNames(a.dir), [tokenA, authB].sort());
+});
+
+test("values: a file others can read is refused for reads and writes", async (t) => {
+  const a = await agent(t);
+  const tokenA = envName(SLOT_A, "TOKEN");
+  await fs.writeFile(path.join(a.dir, VALUES_FILE), JSON.stringify({ version: 1, values: { [tokenA]: SECRET } }), { mode: 0o644 });
+  await fs.chmod(path.join(a.dir, VALUES_FILE), 0o644);
+  await assert.rejects(valueNames(a.dir), /readable by other users/);
+  await assert.rejects(setValues(a.dir, [{ name: tokenA, value: "x" }]), /readable by other users/);
+});
+
+test("agentMcpSource: the list from meta.json, values only for the names asked; no list → null; a bad list throws", async (t) => {
+  const a = await agent(t, { name: "a" });
+  const source = agentMcpSource();
+  assert.equal(await source.list({ agentDir: a.dir }), null);
+  await saveAgentMcp(a, { servers: [docs()], enabledInherited: [] }, { values: [{ name: envName(SLOT_A, "TOKEN"), value: SECRET }] });
+  await setValues(a.dir, [{ name: envName(SLOT_B, "Authorization"), value: "other" }]);
+  assert.deepEqual((await source.list({ agentDir: a.dir })).servers.map((s) => s.name), ["docs"]);
+  assert.deepEqual(await source.values({ agentDir: a.dir }, [envName(SLOT_A, "TOKEN")]), { [envName(SLOT_A, "TOKEN")]: SECRET });
+  await a.writeMeta({ name: "a", mcpServers: { servers: [{ name: "x" }], enabledInherited: [] } });
+  await assert.rejects(source.list({ agentDir: a.dir }), /isn't a valid MCP server list/);
+  // The runner's default source: the record on the host, the mirrored files in a sandbox.
+  assert.equal(typeof defaultMcpSource({}).inherited, "function");
+  assert.equal(defaultMcpSource({ BUZZ_HOST_SANDBOX: "1" }).inherited, undefined);
+});
+
+test("mirrorToSandbox: the list (no inherited) and only its servers' values; cleared with no list; no symlinked folder", async (t) => {
+  const a = await agent(t);
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "bh-sbx-"));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const target = path.join(root, "agent");
+  await fs.mkdir(target, { mode: 0o700 });
+  await saveAgentMcp(a, { servers: [docs()], enabledInherited: ["github"] }, { values: [{ name: envName(SLOT_A, "TOKEN"), value: SECRET }] });
+  await setValues(a.dir, [{ name: envName(SLOT_B, "Authorization"), value: "not-for-the-sandbox" }]);
+  assert.deepEqual(await mirrorToSandbox({ agentDir: a.dir, root, target }), { servers: 1 });
+  const copied = JSON.parse(await fs.readFile(path.join(target, LIST_FILE), "utf8"));
+  assert.deepEqual(copied.enabledInherited, [], "no inherited servers in a sandbox");
+  const values = JSON.parse(await fs.readFile(path.join(target, VALUES_FILE), "utf8")).values;
+  assert.deepEqual(Object.keys(values), [envName(SLOT_A, "TOKEN")]);
+  assert.equal((await fs.stat(path.join(target, VALUES_FILE))).mode & 0o777, 0o600);
+  // The container's runner reads this pair with Phase 1's file source.
+  assert.equal((await fileMcpSource().list({ agentDir: target })).servers[0].name, "docs");
+
+  await a.writeMeta({ name: "a" });
+  await mirrorToSandbox({ agentDir: a.dir, root, target });
+  assert.deepEqual(await fs.readdir(target), []);
+
+  // A sandbox that swaps its folder for a link to elsewhere gets nothing written there.
+  const elsewhere = await fs.mkdtemp(path.join(os.tmpdir(), "bh-elsewhere-"));
+  t.after(() => fs.rm(elsewhere, { recursive: true, force: true }));
+  await fs.rm(target, { recursive: true });
+  await fs.symlink(elsewhere, target);
+  await saveAgentMcp(a, { servers: [docs()], enabledInherited: [] });
+  await assert.rejects(mirrorToSandbox({ agentDir: a.dir, root, target }), /not a plain directory/);
+  assert.deepEqual(await fs.readdir(elsewhere), []);
+});

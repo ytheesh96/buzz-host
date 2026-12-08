@@ -448,7 +448,9 @@ export async function createRunner(options = {}) {
       const runtimeTarget = target || defaultTarget;
       const parsedTarget = parseTarget(runtimeTarget);
       const buzzMcp = config.mcpCommand ? { name: "buzz", command: config.mcpCommand, env: scrubMcpEnv(mcpEnv) } : null;
-      const { mcp, strict: mcpStrict } = await sessionMcp(buzzMcp, { agentDir: config.agentDir, pubkey: identity.agentPubkey }, { source: options.mcpSource, env, log });
+      // The session's runtime picks whose own config the list's switched-on (inherited) servers come from.
+      const mcpAgent = { agentDir: config.agentDir, pubkey: identity.agentPubkey, runtime: parsedTarget?.runtime ?? "", profile: parsedTarget?.profile ?? "", cwd };
+      const { mcp, strict: mcpStrict } = await sessionMcp(buzzMcp, mcpAgent, { source: options.mcpSource, env, log });
       return {
         cwd,
         agentWorkspace,
