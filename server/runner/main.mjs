@@ -34,6 +34,7 @@ import { chatTarget, effectiveTarget, fetchHistoryRows, handoffNoteBody, history
 import { createReplyFallback } from "./session/fallback.mjs";
 import { createWorkspaceProvider } from "./session/workspace.mjs";
 import { readWorkspace } from "../workspace.mjs";
+import { loadConnectorMcp } from "../connectors/resolve.mjs";
 import { CONTINUE_PROMPT, RecoveryCoordinator, targetSpec } from "./recovery/coordinator.mjs";
 import { classifyTurnLimit } from "./recovery/limits.mjs";
 import { buildRecoveryNote } from "./recovery/handoff.mjs";
@@ -112,6 +113,19 @@ async function sendBuzz(config, identity, channelId, content, replyTo = "", env 
   await runBuzz(config, identity, args, { env });
 }
 
+/**
+ * The MCP servers for one new session: Buzz's own `buzz` server, plus the
+ * agent's Connectors (connectors.mcp.json, rewritten by buzz-host whenever the
+ * owner assigns or edits one; read per session, so a change reaches the next
+ * new session). Each connector entry starts connectors-proxy, which holds its
+ * secrets and tool policy. A missing or broken file adds nothing, so `buzz`
+ * always starts.
+ */
+export async function withConnectors(buzz, agentDir, { log = console, load = loadConnectorMcp } = {}) {
+  const extra = await load(agentDir, { log }).catch(() => []);
+  return extra.length ? [buzz, ...extra.filter((server) => server.name !== buzz.name)] : buzz;
+}
+
 export function scrubMcpEnv(envList = []) {
   return (envList ?? []).filter((entry) => !MCP_SECRET_ENV.has(String(entry?.name ?? "")));
 }
@@ -147,7 +161,9 @@ export function createDriverSet(config, env, { identity, log = console, override
     if (overrides[target]) return overrides[target];
     const parsed = parseTarget(target);
     if (parsed?.runtime === CLAUDE_DRIVER_ID) {
-      return createClaudeDriver({ env, extraEnv, idleTimeoutMs: config.turnIdleTimeoutMs, hardTimeoutMs: config.turnHardTimeoutMs, log });
+      // --mcp-config goes in a 0600 file per session (never argv: /proc/<pid>/cmdline is world-readable).
+      const mcpConfigDir = config.agentDir ? path.join(config.agentDir, "mcp", "sessions") : "";
+      return createClaudeDriver({ env, extraEnv, idleTimeoutMs: config.turnIdleTimeoutMs, hardTimeoutMs: config.turnHardTimeoutMs, mcpConfigDir, log });
     }
     if (parsed && ACP_RUNTIMES.has(parsed.runtime)) {
       return createAcpDriver({ target: parsed.target, env, extraEnv, idleTimeoutMs: config.turnIdleTimeoutMs, hardTimeoutMs: config.turnHardTimeoutMs, log });
@@ -430,7 +446,7 @@ export async function createRunner(options = {}) {
         model: modelOverride !== undefined ? modelOverride : env.BUZZ_ACP_MODEL || "",
         // The agent's default effort; a backup turn runs its own runtime's default.
         effort: modelOverride !== undefined ? "" : env.BUZZ_ACP_EFFORT || "",
-        mcp: config.mcpCommand ? { name: "buzz", command: config.mcpCommand, env: scrubMcpEnv(mcpEnv) } : null,
+        mcp: config.mcpCommand ? await withConnectors({ name: "buzz", command: config.mcpCommand, env: scrubMcpEnv(mcpEnv) }, config.agentDir, { log }) : null,
         // Read per session, so an instructions edit applies to the next new session.
         systemPrompt: framedSystemPrompt({ cwd, basePrompt: appendSessionModel(loadBasePrompt(env), config.sessionPolicy), instructions: loadInstructions(config.systemPromptFile) }),
         ...(!fresh && runtimeTarget ? { resumeSessionId: await latestSessionFor(config.agentDir, scope.key, runtimeTarget) } : {}),

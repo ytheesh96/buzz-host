@@ -569,6 +569,44 @@ the server keeps the same layout under its home.
 Tests: `python3 -m unittest discover -s server -p 'test_*.py'` (acp-proxy) and `node --test server/`
 (`workspace.mjs`, including signed and attested Canvases).
 
+## Connectors (MCP servers per agent)
+
+The **Connectors** plugin (`plugins/connectors/`) manages MCP servers on each
+machine and assigns them to agents: a Connectors page in the sidebar and a
+Connectors tab on every self-hosted agent. The host side is
+`server/connectors/`:
+
+- `store.mjs`: `~/.config/buzz-host/connectors.json` (servers + assignments,
+  secret refs only), `connectors-secrets.json` (write-only values) and
+  `connectors-cache.json` (last probes), all 0600, one file lock. The id
+  `buzz` is reserved.
+- `probe.mjs` / `transport.mjs`: the `connectors.test` handshake over stdio,
+  Streamable HTTP or legacy SSE, with a timeout, a 2 MiB cap, process-group
+  kill and redacted errors.
+- `resolve.mjs`: per agent, `<agentDir>/connectors.resolved.json` (what the
+  proxy runs, secrets included, 0600) and `connectors.mcp.json` (one stdio
+  entry per connector that starts the proxy; no secrets). The native runner
+  reads `connectors.mcp.json` for every new session and adds it next to the
+  `buzz` server: Claude gets it in its per-session `--mcp-config` file
+  (`<agentDir>/mcp/sessions/<session>.json`, 0600; never JSON on argv),
+  Hermes and Antigravity in ACP `session/new` / `session/load`.
+- `proxy.mjs` (connectors-proxy): the stdio server each runtime starts per
+  connector. It connects upstream (stdio, HTTP or SSE, secrets added here),
+  applies the agent's tool policy to `tools/list` and `tools/call`, and
+  answers `initialize` with no tools when the connector can't start, so a
+  broken connector never costs an agent its `buzz` tools.
+- `rpc.mjs`: `connectors.list/add/update/remove/assign/unassign/test/status/
+  apply/secrets.set/secrets.remove`, all in `ADMIN_ONLY_METHODS` (guest and
+  delegate tokens are refused) and checked again in each handler. `hello`
+  advertises `capabilities.connectors.version` to admins.
+
+Changes reach each assigned agent's next new session; **Apply to active
+chats** (`connectors.apply`) restarts the agent once its turns end, and chats
+resume with the new tools. Connectors are for native-harness Claude, Hermes
+and Antigravity agents on the host; sandboxed, Codex and legacy-harness
+agents are refused for now. Nothing about connectors is ever published to
+the relay.
+
 ## Agent desktops
 
 An agent the owner gives a desktop (agent → Settings → Desktop switch; meta `desktop: true`,

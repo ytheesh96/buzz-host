@@ -1,5 +1,8 @@
 // `claude` launch contract: argv, environment and the `--mcp-config` entry
 // for the agent's `buzz` MCP server. Pure; `session.mjs` spawns it.
+import fs from "node:fs/promises";
+import path from "node:path";
+import { randomBytes } from "node:crypto";
 import { CRON_GUARD_TOOLS, normalizeEffort, normalizeModel } from "./protocol.mjs";
 import { runtimeSchedulersAllowed } from "../../../runtime-schedulers.mjs";
 
@@ -55,6 +58,23 @@ export function mcpConfigFor(mcp) {
 }
 
 /**
+ * Write a session's `--mcp-config` to `<dir>/<sessionId>.json` (0600 in a
+ * 0700 dir) and return the path, so server env and connector launch lines
+ * never sit in argv. A respawn of the same session rewrites the same file.
+ */
+export async function writeMcpConfigFile(dir, sessionId, config) {
+  if (!dir || !config) return "";
+  const name = String(sessionId || randomBytes(8).toString("hex")).replace(/[^A-Za-z0-9_-]/g, "_");
+  await fs.mkdir(dir, { recursive: true, mode: 0o700 });
+  await fs.chmod(dir, 0o700).catch(() => {});
+  const file = path.join(dir, `${name}.json`);
+  const tmp = `${file}.${randomBytes(4).toString("hex")}.tmp`;
+  await fs.writeFile(tmp, JSON.stringify(config), { mode: 0o600 });
+  await fs.rename(tmp, file);
+  return file;
+}
+
+/**
  * Feature flags drop launch options an older CLI rejects:
  * `--system-prompt-snapshot` needs ≥ 2.1.267; `--thinking-display` is version-gated too.
  */
@@ -80,6 +100,7 @@ export function launchArgs({
   sessionId = "",
   directories = [],
   mcp = null,
+  mcpConfigFile = "",
   disallowedTools = CRON_GUARD_TOOLS,
   permissionMode = "bypassPermissions",
   features = cliFeatures(),
@@ -105,7 +126,7 @@ export function launchArgs({
   if (resume) args.push("--resume", String(resume));
   else if (sessionId) args.push("--session-id", String(sessionId));
   const config = mcpConfigFor(mcp);
-  if (config) args.push("--mcp-config", JSON.stringify(config));
+  if (config) args.push("--mcp-config", mcpConfigFile || JSON.stringify(config));
   args.push(...(extraArgs ?? []).map(String));
   return args;
 }

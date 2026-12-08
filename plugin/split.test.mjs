@@ -116,6 +116,9 @@ test("only Self-hosted Agents constructs a client; consumer sources and bundles 
   for (const p of [
     "plugins/orchestrator/src/index.js",
     "plugins/orchestrator/src/orchestrator.js",
+    "plugins/connectors/src/index.js",
+    "plugins/connectors/src/connectors.js",
+    "plugins/connectors/src/model.js",
     "plugins/viewport/src/index.js",
   ]) {
     const src = read(p);
@@ -125,7 +128,7 @@ test("only Self-hosted Agents constructs a client; consumer sources and bundles 
   }
   // Host Sharing is retired: an empty plugin with no client of its own.
   assert.doesNotMatch(read("plugins/sharing/plugin.js"), /createClient|buzzHostClient|tokens\./);
-  for (const p of ["plugins/orchestrator/plugin.js", "plugins/viewport/plugin.js"]) {
+  for (const p of ["plugins/orchestrator/plugin.js", "plugins/connectors/plugin.js", "plugins/viewport/plugin.js"]) {
     const bundle = read(p);
     assert.doesNotMatch(bundle, /function createClient\(/, `${p} bundles no client`);
     assert.doesNotMatch(bundle, /function createMachineSocket\(/, `${p} bundles no socket pool`);

@@ -9,7 +9,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { ClaudeSession, DEFAULT_HARD_TIMEOUT_MS, DEFAULT_IDLE_TIMEOUT_MS } from "./session.mjs";
-import { cliFeatures, disallowedToolsFor, launchArgs, launchEnv } from "./spawn.mjs";
+import { cliFeatures, disallowedToolsFor, launchArgs, launchEnv, mcpConfigFor, writeMcpConfigFile } from "./spawn.mjs";
 import { catalogModels, normalizeEffort, normalizeModel } from "./protocol.mjs";
 import { claudeTokenEnv } from "../../claude-token.mjs";
 
@@ -65,6 +65,7 @@ export function createClaudeDriver({
   callTimeoutMs,
   sessionExists = (sessionId) => claudeSessionExists(sessionId, env),
   tokenEnv = claudeTokenEnv,
+  mcpConfigDir = "",
   log = console,
 } = {}) {
   let features;
@@ -80,13 +81,16 @@ export function createClaudeDriver({
   async function spawnSession(handle, { resume }) {
     const options = handle.options;
     const sessionId = resume ? handle.sessionId : (handle.sessionId || randomUUID());
+    const mcp = options.mcp ?? options.mcpServers ?? null;
+    const mcpConfigFile = mcpConfigDir ? await writeMcpConfigFile(mcpConfigDir, sessionId, mcpConfigFor(mcp)) : "";
     const args = [...commandArgs, ...launchArgs({
       model: handle.launchModel,
       effort: handle.launchEffort,
       resume: resume ? sessionId : "",
       sessionId: resume ? "" : sessionId,
       directories: options.additionalDirectories ?? options.directories ?? [],
-      mcp: options.mcp ?? options.mcpServers ?? null,
+      mcp,
+      mcpConfigFile,
       disallowedTools: disallowedToolsFor(env),
       features: await featuresOf(),
     })];
@@ -295,6 +299,8 @@ export function createClaudeDriver({
       handle.closed = true;
       handle.closing ??= Promise.resolve(handle.process?.close());
       await handle.closing;
+      // The session's --mcp-config file goes with it (a later resume writes a fresh one).
+      if (mcpConfigDir && handle.sessionId) await fs.rm(path.join(mcpConfigDir, `${String(handle.sessionId).replace(/[^A-Za-z0-9_-]/g, "_")}.json`), { force: true }).catch(() => {});
     },
 
     onEvent() {},

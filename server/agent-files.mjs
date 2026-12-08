@@ -28,6 +28,8 @@ import { fileURLToPath } from "node:url";
 /** Directories an agent loads wholesale (repo-relative, trailing slash). */
 export const AGENT_DIRS = [
   "server/runner/",
+  // connectors/proxy.mjs: each runtime session starts one per assigned connector.
+  "server/connectors/",
   "server/shims/",
   "server/sandbox/container-bin/",
   "server/sandbox/container-shims/",
