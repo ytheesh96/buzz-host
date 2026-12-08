@@ -13,6 +13,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { semanticSection } from "./framing.mjs";
+import { REPLY_FALLBACK_NOTE } from "../session/fallback.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 export const BUNDLED_BASE_PROMPT = path.join(HERE, "base_prompt.md");
@@ -28,6 +29,16 @@ export function appendSessionModel(basePrompt, sessionPolicy = "thread", { readF
   let model = "";
   try { model = String(readFile(SESSION_MODEL_FILES[sessionPolicy === "channel" ? "channel" : "thread"], "utf8")); } catch { return base; }
   return `${base.trimEnd()}\n\n${model.trimEnd()}`;
+}
+
+/**
+ * buzz-host's own addition to the base prompt (bundled or custom): its reply fallback posts
+ * an addressed turn's final text, so the agent is told how to decline instead. "" stays "".
+ */
+export function appendReplyFallbackNote(basePrompt) {
+  const base = String(basePrompt ?? "");
+  if (!base.trim()) return base;
+  return `${base.trimEnd()}\n\n## Replying\n\n${REPLY_FALLBACK_NOTE}`;
 }
 
 /** `BUZZ_ACP_NO_BASE_PROMPT` disables it; `BUZZ_ACP_BASE_PROMPT_FILE` replaces it (same as buzz-acp). */

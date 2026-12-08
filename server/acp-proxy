@@ -79,6 +79,11 @@
    turn (asked of the relay), this proxy posts that text for it, where its
    reply would go. Stopped and failed turns, wakes and turns nobody addressed
    are left alone, and so is a turn the relay can't be asked about.
+   A turn whose text starts or ends with `[no-reply]` (the agent declining to
+   reply) posts nothing, and a sentinel elsewhere is removed from what is
+   posted; so does a short text that only says the agent is not replying
+   ("I didn't reply because…"), unless the message it was asked is about
+   replying (runner/session/fallback.mjs has the same rules).
 
 8. Computer tools by chat: each new session's `buzz` MCP server gets
    BUZZHOST_CHAT (the chat's key), so the computer tools record which chat used
@@ -333,6 +338,37 @@ aliases = {}         # buzz-acp sid -> proxy-opened ext sid
 alias_of = {}        # proxy-opened ext sid -> buzz-acp sid
 next_id = [0]
 REPLY_LIMIT = 30000  # characters of a fallback reply
+# "[no-reply]" (also `[no-reply]`, [no_reply], any case) at the start or end of a turn's text:
+# the agent declined to reply. Same rules as runner/session/fallback.mjs.
+_SENTINEL = r"`?\[no[-_ ]reply\]`?"
+_SENTINEL_AT_EDGE = re.compile(rf"^\s*{_SENTINEL}|{_SENTINEL}\s*$", re.I)
+_SENTINEL_ANYWHERE = re.compile(rf"(\S?)[ \t]*{_SENTINEL}[ \t]*(\S?)", re.I)
+_SILENCE_OPENERS = [
+    r"i\s*(?:did\s*not|didn['’]t|will\s*not|won['’]t|am\s*not|['’]m\s*not|(?:chose|decided|opted)\s+not\s+to|(?:am|['’]m)\s+(?:not\s+going|choosing\s+not)\s+to)\s+(?:replying|reply|responding|respond)"
+    r"(?:\s+(?:here|again|(?:in|to)\s+(?:the|this|that)\s+(?:dm|thread|chat|channel|conversation|message|ack(?:nowledg\w*)?|sign[- ]?off|one)))?",
+    r"no\s+(?:reply|response|answer)\s+(?:is\s+)?(?:needed|necessary|required|warranted)",
+    r"(?:not\s+(?:replying|responding)|staying\s+(?:silent|quiet))",
+    r"nothing\s+(?:new\s+)?to\s+(?:reply|respond)(?:\s+(?:to|here|to\s+(?:this|that|here)))?",
+]
+_SILENCE_NOTE = re.compile(r"^\W{0,3}(?:" + "|".join(_SILENCE_OPENERS) + r")\s*(?:$|[.,;:—–!-]|\s(?:because|since|as|so|—|–|-))", re.I)
+_ASKS_ABOUT_REPLYING = re.compile(r"\b(?:repl|respon|answer|silen|quiet|ignor)", re.I)
+SILENCE_NOTE_MAX_CHARS = 600
+
+
+def split_no_reply(value):
+    """(text, no_reply): no_reply when it starts or ends with the sentinel; every sentinel removed."""
+    raw = str(value or "")
+    no_reply = bool(_SENTINEL_AT_EDGE.search(raw))
+    if not no_reply and not re.search(_SENTINEL, raw, re.I):
+        return raw.strip(), False
+    text = _SENTINEL_ANYWHERE.sub(lambda m: f"{m.group(1)} {m.group(2)}" if m.group(1) and m.group(2) else m.group(1) + m.group(2), raw)
+    return re.sub(r"\n{3,}", "\n\n", text).strip(), no_reply
+
+
+def is_silence_note(text, asked_about_replying=False):
+    """A short final text that only says the agent is not replying (its private note)."""
+    text = str(text or "").strip()
+    return bool(text) and len(text) <= SILENCE_NOTE_MAX_CHARS and not asked_about_replying and bool(_SILENCE_NOTE.match(text))
 init_params_saved = None  # latest initialize params from buzz-acp, replayed to lazy secondary adapters
 adapters = {}        # runtime_id -> {"runtime": str, "proc": Popen, "lock": Lock, "ready": bool}
 adapter_spawn_lock = threading.Lock()
@@ -1841,7 +1877,12 @@ def current_model_effort(sid):
 def reply_fallback(turn, done_payload=None):
     """Post a finished turn's final text when the agent didn't reply itself."""
     posted = False
-    text = turn["text"].strip()
+    text, no_reply = split_no_reply(turn["text"])
+    if no_reply:
+        text = ""
+    elif is_silence_note(text, turn.get("askedAboutReplying", False)):
+        log(f"{turn['channel']}: the agent's final text reads as a note that it is not replying; not posting it ({len(text)} chars)")
+        text = ""
     if text:
         should_post = False
         try:
@@ -2706,7 +2747,8 @@ def dispatch_client_line(line):
             # didn't invoke `buzz messages send`).
             if key and ((turn and any(addresses_agent(e) for e in events)) or is_worker_chat):
                 turns[msg["id"]] = {"channel": key.split("_", 1)[0], "root": root or None,
-                                    "start": time.time(), "text": ""}
+                                    "start": time.time(), "text": "",
+                                    "askedAboutReplying": any(_ASKS_ABOUT_REPLYING.search(str(e.get("content") or "")) for e in (events or []) if isinstance(e, dict))}
                 s["turn"] = msg["id"]
             if key:
                 turn_notify[msg["id"]] = {

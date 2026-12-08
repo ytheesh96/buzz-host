@@ -19,7 +19,7 @@ import { createMockDriver } from "./drivers/mock/driver.mjs";
 import { CLAUDE_DRIVER_ID, createClaudeDriver } from "./drivers/claude/driver.mjs";
 import { createAcpDriver } from "./drivers/acp/driver.mjs";
 import { ACP_RUNTIMES, formatTarget, hermesProfiles, parseTarget, resolveTarget, runtimeTitle } from "./drivers/acp/targets.mjs";
-import { appendSessionModel, framedSystemPrompt, loadBasePrompt, loadInstructions } from "./prompt/system.mjs";
+import { appendReplyFallbackNote, appendSessionModel, framedSystemPrompt, loadBasePrompt, loadInstructions } from "./prompt/system.mjs";
 import { nativeDriverMode } from "./drivers/registry.mjs";
 import { createTurnNotes } from "./prompt/notes.mjs";
 import { SessionPool } from "./session/pool.mjs";
@@ -228,9 +228,14 @@ async function fetchConversationContext({ relay, scope, events, limit, since = 0
   };
 }
 
+/** The base prompt, its `## Session Model` and buzz-host's reply note; "" when the base prompt is off. */
+export function runnerBasePrompt(env, config) {
+  return appendReplyFallbackNote(appendSessionModel(loadBasePrompt(env), config.sessionPolicy));
+}
+
 /** `<base>` (+ the session model) and `<agent-instructions>` for a runtime that takes no system prompt. */
 export function standingContextFor(env, config) {
-  const base = appendSessionModel(loadBasePrompt(env), config.sessionPolicy);
+  const base = runnerBasePrompt(env, config);
   const instructions = loadInstructions(config.systemPromptFile);
   return [
     ...(String(base ?? "").trim() ? [{ tag: "base", body: String(base).trimEnd() }] : []),
@@ -432,7 +437,7 @@ export async function createRunner(options = {}) {
         effort: modelOverride !== undefined ? "" : env.BUZZ_ACP_EFFORT || "",
         mcp: config.mcpCommand ? { name: "buzz", command: config.mcpCommand, env: scrubMcpEnv(mcpEnv) } : null,
         // Read per session, so an instructions edit applies to the next new session.
-        systemPrompt: framedSystemPrompt({ cwd, basePrompt: appendSessionModel(loadBasePrompt(env), config.sessionPolicy), instructions: loadInstructions(config.systemPromptFile) }),
+        systemPrompt: framedSystemPrompt({ cwd, basePrompt: runnerBasePrompt(env, config), instructions: loadInstructions(config.systemPromptFile) }),
         ...(!fresh && runtimeTarget ? { resumeSessionId: await latestSessionFor(config.agentDir, scope.key, runtimeTarget) } : {}),
       };
     }),

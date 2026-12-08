@@ -12,7 +12,9 @@ import {
   semanticSectionWithAttributes,
 } from "./prompt/framing.mjs";
 import { bech32Npub, formatEventBlock, formatPrompt, formatSteerMessage, formatTimestamp } from "./prompt/format.mjs";
-import { SESSION_MODEL_FILES, appendSessionModel, framedSystemPrompt, loadBasePrompt } from "./prompt/system.mjs";
+import { SESSION_MODEL_FILES, appendReplyFallbackNote, appendSessionModel, framedSystemPrompt, loadBasePrompt } from "./prompt/system.mjs";
+import { REPLY_FALLBACK_NOTE } from "./session/fallback.mjs";
+import { runnerBasePrompt, standingContextFor } from "./main.mjs";
 import {
   NO_SCHEDULER_OFF,
   NO_SCHEDULER_ON,
@@ -310,4 +312,18 @@ test("system prompt: the session policy's ## Session Model follows the base, onc
   const framed = framedSystemPrompt({ cwd: "/w", basePrompt: thread, instructions: "be brief" });
   assert.ok(framed.indexOf("## Session Model") < framed.indexOf("</base>"), "inside <base>");
   assert.ok(framed.indexOf("</base>") < framed.indexOf("<workspace>"));
+});
+
+test("base prompt: buzz-host appends its reply-fallback note ([no-reply]) for every runtime; an off base prompt stays off", () => {
+  assert.equal(appendReplyFallbackNote(""), "");
+  assert.equal(appendReplyFallbackNote("Custom base.\n"), `Custom base.\n\n## Replying\n\n${REPLY_FALLBACK_NOTE}`);
+  const base = runnerBasePrompt({}, { sessionPolicy: "channel" });
+  assert.ok(base.startsWith(appendSessionModel(loadBasePrompt({}), "channel").trimEnd()), "after the base prompt and its Session Model");
+  assert.ok(base.endsWith(REPLY_FALLBACK_NOTE));
+  assert.match(REPLY_FALLBACK_NOTE, /`\[no-reply\]`/);
+  // Claude gets it in the system prompt; ACP runtimes (Hermes, Antigravity) in the standing context.
+  assert.ok(framedSystemPrompt({ cwd: "/w", basePrompt: base }).includes(REPLY_FALLBACK_NOTE));
+  const standing = standingContextFor({}, { sessionPolicy: "thread", systemPromptFile: "" });
+  assert.ok(standing.find((part) => part.tag === "base").body.endsWith(REPLY_FALLBACK_NOTE));
+  assert.equal(runnerBasePrompt({ BUZZ_ACP_NO_BASE_PROMPT: "1" }, { sessionPolicy: "thread" }), "");
 });
