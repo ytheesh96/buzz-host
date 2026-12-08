@@ -103,7 +103,7 @@ import { createRecoveryRpc, hostRecoveryDir, normalizeQuotaRecovery, quotaRecove
 import { allowRuntimeSchedulersEnv, normalizeAllowRuntimeSchedulers, storedAllowRuntimeSchedulers } from "./runtime-schedulers.mjs";
 import { readDenialSummary } from "./runner/scheduler-denials.mjs";
 import { nativeRuntimeStatus, resolveTarget, targetEnv } from "./runner/drivers/acp/targets.mjs";
-import { setChatPick } from "./runner/session/runtimes.mjs";
+import { dropInheritedPicks, setChatPick } from "./runner/session/runtimes.mjs";
 import {
   clientIpFromForwardedFor,
   createFragmentBuffer,
@@ -1304,6 +1304,13 @@ const methods = {
     await checkProfile(next.profile);
     await checkProfile(next.quotaRecovery?.backupProfile);
     await saveMeta(pubkey, next);
+    // Chats that follow the agent's runtime move with it: their saved model
+    // and effort belong to the old one (the composer would show them).
+    const sandboxed = isSandboxed(next);
+    const targetOf = (s) => formatTarget(s.runtime, s.runtime === "hermes" && !sandboxed ? s.profile || "" : "");
+    await dropInheritedPicks(chatSettingsDir(pubkey, sandboxed), targetOf(m), targetOf(next)).catch((error) =>
+      console.error(`settings.set ${pubkey.slice(0, 8)}: chat picks: ${error.message}`),
+    );
     if (m.activated) {
       await writeRuntimeEnv(pubkey, next);
       await services.restart(pubkey);

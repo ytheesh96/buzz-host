@@ -667,7 +667,8 @@ function lineParts({ line, task: t, agent }, now = Date.now()) {
 	const worker = t.workerName || "A worker";
 	const quote = {
 		text: `“${t.label || "a task"}”`,
-		ref: "worker"
+		ref: "chat",
+		truncate: true
 	};
 	if (line === "start") {
 		const parts = [
@@ -878,28 +879,39 @@ function createDelegationLines({ React, client, openChat, canOpenChat, notice, t
 		const worker = task.workerName || "the worker";
 		const link = typeof task.link === "string" ? task.link : "";
 		const openWorker = link && canOpen(link) ? () => open(link) : canOpenChat(task) ? () => openChat(task) : null;
-		const profile = /^[0-9a-f]{64}$/.test(agent.pubkey) ? `buzz:agent-profile:${agent.pubkey}` : "";
-		const openAgent = profile && canOpen(profile) ? () => open(profile) : null;
+		const profileOpener = (pubkey) => {
+			const target = /^[0-9a-f]{64}$/i.test(String(pubkey ?? "")) ? `buzz:agent-profile:${String(pubkey).toLowerCase()}` : "";
+			return target && canOpen(target) ? () => open(target) : null;
+		};
+		const openAgent = profileOpener(agent.pubkey);
+		const openWorkerProfile = profileOpener(task.workerPubkey);
 		const parts = lineParts(data, now).map((part) => {
 			if (typeof part === "string") return part;
-			const onClick = part.ref === "agent" ? openAgent : part.ref === "worker" ? openWorker : null;
+			const onClick = part.ref === "agent" ? openAgent : part.ref === "worker" ? openWorkerProfile : part.ref === "chat" ? openWorker : null;
+			const truncate = part.truncate ? { truncate: true } : {};
 			if (onClick) return {
 				text: part.text,
 				onClick,
-				label: part.ref === "agent" ? `View ${part.text} profile` : `Open ${worker}'s chat`
+				label: part.ref === "chat" ? `Open ${worker}'s chat` : `View ${part.text} profile`,
+				...truncate
 			};
 			return {
 				text: part.text,
-				tone: part.tone ?? (part.name ? "strong" : void 0)
+				tone: part.tone ?? (part.name ? "strong" : void 0),
+				...truncate
 			};
 		});
-		const who = data.line === "start" ? {
-			pubkey: agent.pubkey,
-			name: agent.name
-		} : {
-			pubkey: task.workerPubkey || "",
-			name: worker
-		};
+		const avatarOf = (pubkey, name, onClick) => ({
+			pubkey,
+			name,
+			agent: true,
+			...onClick ? {
+				onClick,
+				label: `View ${name} profile`
+			} : {}
+		});
+		const workerAvatar = task.workerPubkey ? [avatarOf(task.workerPubkey, worker, openWorkerProfile)] : [];
+		const avatars = data.line === "start" ? [...agent.pubkey ? [avatarOf(agent.pubkey, agent.name, openAgent)] : [], ...workerAvatar.filter((w) => w.pubkey.toLowerCase() !== String(agent.pubkey).toLowerCase())] : workerAvatar;
 		const when = new Date(item.at).toLocaleString([], {
 			dateStyle: "medium",
 			timeStyle: "short"
@@ -909,11 +921,7 @@ function createDelegationLines({ React, client, openChat, canOpenChat, notice, t
 			"data-orch-task": task.taskId
 		}, h(Notice, {
 			session,
-			avatars: who.pubkey ? [{
-				pubkey: who.pubkey,
-				name: who.name,
-				agent: true
-			}] : [],
+			avatars,
 			parts,
 			title: `${when} · ${task.status}`
 		}));

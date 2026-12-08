@@ -100,6 +100,30 @@ export async function switchChatRuntime(agentDir, key, target, { model = "", fro
   return dropped;
 }
 
+/**
+ * The agent's own runtime moved from `fromTarget` to `toTarget` (Settings):
+ * every chat that ran on it by inheritance moves too, so its saved model and
+ * effort (the old runtime's) go, as `/runtime` drops them for one chat. A
+ * chat or thread that names its own runtime keeps its picks. Returns the
+ * keys changed.
+ */
+export async function dropInheritedPicks(agentDir, fromTarget, toTarget) {
+  if (!agentDir || !fromTarget || fromTarget === toTarget) return [];
+  const changed = [];
+  await updateChatSettings(settingsFile(agentDir), (all) => {
+    for (const [key, entry] of Object.entries(all)) {
+      if (!entry || typeof entry !== "object" || !(entry.model || entry.effort)) continue;
+      if (chatTarget(all, key, fromTarget) !== fromTarget || chatTarget(all, key, toTarget) === fromTarget) continue;
+      delete entry.model;
+      delete entry.effort;
+      if (!Object.keys(entry).length) delete all[key];
+      changed.push(key);
+    }
+    return all;
+  });
+  return changed;
+}
+
 /** A composer value that clears a chat setting (back to what it inherits). */
 const clears = (value) => value === null || value === "" || String(value).toLowerCase() === "default";
 
