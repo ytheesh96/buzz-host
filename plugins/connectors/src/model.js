@@ -55,7 +55,11 @@ export function formatAge(iso, now = Date.now()) {
   return `${Math.floor(s / 86400)}d ago`;
 }
 
-export const STATUS_TEXT = { ready: "Ready", degraded: "Warning", failed: "Failed", auth_expired: "Auth failed", untested: "Not tested" };
+export const STATUS_TEXT = { ready: "Ready", degraded: "Warning", failed: "Failing", auth_expired: "Auth failed", untested: "Untested" };
+/** Health pill tones: the app's Badge tones (neutral, success) plus warning and danger. */
+export const STATUS_TONE = { ready: "success", degraded: "warning", failed: "danger", auth_expired: "danger", untested: "neutral", disabled: "neutral" };
+export const TRANSPORT_TEXT = { stdio: "Local", http: "HTTP", sse: "SSE" };
+export const RUNTIME_TEXT = { claude: "Claude Code", hermes: "Hermes", antigravity: "Antigravity", codex: "Codex" };
 export const STATUS_COLOR = {
   ready: "var(--success, #2e9e5b)",
   degraded: "var(--warning, #c98a14)",
@@ -88,6 +92,32 @@ export function transportLabel(transport) {
   return transport.url;
 }
 
+/** A path with the home folder as "~". */
+export function tildePath(value) {
+  return String(value ?? "").replace(/^\/(?:home|Users)\/[^/]+(?=\/|$)/, "~");
+}
+
+/** Shown command: the program's base name and its arguments (home as ~); `full` is the exact value. */
+export function commandText(transport) {
+  if (!transport) return { short: "", full: "" };
+  if (transport.type !== "stdio") return { short: transport.url ?? "", full: transport.url ?? "" };
+  const program = String(transport.command ?? "").split(/[\\/]/).pop();
+  const args = (transport.args ?? []).map(tildePath);
+  return { short: [program, ...args].join(" "), full: [transport.command, ...(transport.args ?? [])].join(" ") };
+}
+
+/** An id from a display name: "Chrome DevTools" -> "chrome-devtools". */
+export function slugify(name) {
+  return String(name ?? "")
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 64);
+}
+
+/** Names that usually hold a credential, so a new row starts as Secret. */
+export const looksSecret = (key) => /token|secret|key|password|passwd|auth|credential|cookie/i.test(String(key ?? ""));
+
 /** Tool names from free text: commas, spaces or new lines. */
 export function parseToolList(text) {
   return [...new Set(String(text ?? "").split(/[\s,]+/).map((s) => s.trim()).filter(Boolean))];
@@ -96,6 +126,30 @@ export function parseToolList(text) {
 export function policyText(policy) {
   if (!policy || policy.mode === "all" || !policy.mode) return "All tools";
   return `${policy.mode === "allow" ? "Only" : "All except"} ${policy.tools.join(", ")}`;
+}
+
+function globRe(pattern) {
+  const body = String(pattern).replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*").replace(/\?/g, ".");
+  return new RegExp(`^${body}$`);
+}
+
+/** Whether `name` passes `policy` ({mode, tools}); the host's own rule (store.mjs toolAllowed). */
+export function toolAllowed(policy, name) {
+  if (!policy || policy.mode === "all" || !policy.mode) return true;
+  const hit = (policy.tools ?? []).some((pattern) => globRe(pattern).test(String(name)));
+  return policy.mode === "allow" ? hit : !hit;
+}
+
+/** The policy entry that decides `name` other than its own exact entry (a wildcard), if any. */
+export function patternFor(policy, name) {
+  return (policy?.tools ?? []).find((pattern) => pattern !== name && /[*?]/.test(pattern) && globRe(pattern).test(String(name))) ?? "";
+}
+
+/** `policy` with `name` allowed or not, as an exact entry. */
+export function withTool(policy, name, allowed) {
+  const tools = (policy?.tools ?? []).filter((t) => t !== name);
+  const listed = policy.mode === "allow" ? allowed : !allowed;
+  return { mode: policy.mode, tools: listed ? [...tools, name] : tools };
 }
 
 /** A blank add form. */
@@ -224,3 +278,29 @@ export function validateRoute(params) {
   if (typeof params !== "object" || Array.isArray(params)) return false;
   return Object.entries(params).every(([key, value]) => ["machineId", "serverId"].includes(key) && typeof value === "string" && value.length < 200);
 }
+
+/** An env/header row with Secret switched; the typed value is kept either way. Unsetting a saved secret drops the saved reference. */
+export function setRowSecret(row, secret) {
+  return { ...row, secret: Boolean(secret), touchedSecret: true, ...(secret ? {} : { secretId: undefined, fingerprint: undefined }) };
+}
+
+/** Tools whose name or description contains `query` (case-insensitive). */
+export function filterTools(tools, query) {
+  const q = String(query ?? "").trim().toLowerCase();
+  if (!q) return tools ?? [];
+  return (tools ?? []).filter((t) => String(t.name).toLowerCase().includes(q) || String(t.description ?? "").toLowerCase().includes(q));
+}
+
+/** How many of `tools` agents get under `policy` (or the explicit `allowedNames`), and their schema size. */
+export function toolSummary(tools, policy, allowedNames) {
+  let on = 0;
+  let bytes = 0;
+  for (const tool of tools ?? []) {
+    const allowed = allowedNames ? allowedNames.includes(tool.name) : toolAllowed(policy, tool.name);
+    if (!allowed) continue;
+    on++;
+    bytes += Number(tool.schemaBytes) || 0;
+  }
+  return { on, total: (tools ?? []).length, bytes };
+}
+

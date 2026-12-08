@@ -28,9 +28,14 @@ import {
   policyText,
   probeSummary,
   serverToForm,
+  setRowSecret,
+  filterTools,
+  toolSummary,
+  commandText,
   unpinnedHint,
   validateRoute,
 } from "../plugins/connectors/src/model.js";
+import { catalogMark } from "../plugins/connectors/src/catalog.js";
 
 const app = process.env.BUZZ_APP ?? path.join(os.homedir(), "Work/buzz-app");
 const hasReact = fs.existsSync(path.join(app, "node_modules/react-dom")) && fs.existsSync(path.join(app, "node_modules/jsdom"));
@@ -109,25 +114,76 @@ test("connectorCalls: machine-wide calls name the machine; per-agent calls route
   assert.deepEqual(seen[1].params, { pubkey: HEX("a"), serverId: "github", apply: "next-session" });
 });
 
-test("registration: a sidebar Connectors page (workspace, route, icon, badge) and a Connectors tab on self-hosted agents; built bundle matches", () => {
+test("form helpers: switching Secret keeps the typed value; unsetting a saved secret drops its reference", () => {
+  const typed = { key: "API_KEY", value: "abc123", secret: false };
+  assert.deepEqual(setRowSecret(typed, true), { key: "API_KEY", value: "abc123", secret: true, touchedSecret: true });
+  const saved = { key: "TOKEN", value: "", secret: true, secretId: "sec_1", fingerprint: "sha256:aa" };
+  const plain = setRowSecret(saved, false);
+  assert.equal(plain.secret, false);
+  assert.equal(plain.secretId, undefined);
+  assert.equal(plain.fingerprint, undefined);
+});
+
+test("tool helpers: filter by name or description; summary counts what agents get", () => {
+  const tools = [
+    { name: "get_issue", description: "Read an issue", schemaBytes: 100 },
+    { name: "create_issue", description: "Open an issue", schemaBytes: 200 },
+    { name: "delete_repo", description: "Delete a repository", schemaBytes: 300 },
+  ];
+  assert.deepEqual(filterTools(tools, "ISSUE").map((t) => t.name), ["get_issue", "create_issue"]);
+  assert.deepEqual(filterTools(tools, "repository").map((t) => t.name), ["delete_repo"]);
+  assert.equal(filterTools(tools, " ").length, 3);
+  assert.deepEqual(toolSummary(tools, { mode: "all", tools: [] }), { on: 3, total: 3, bytes: 600 });
+  assert.deepEqual(toolSummary(tools, { mode: "deny", tools: ["delete_*"] }), { on: 2, total: 3, bytes: 300 });
+  assert.deepEqual(toolSummary(tools, null, ["get_issue"]), { on: 1, total: 3, bytes: 100 });
+});
+
+test("display: commands show the program's name and ~ for home, not absolute paths; catalog marks", () => {
+  const stdio = { type: "stdio", command: "/usr/local/bin/npx", args: ["-y", "@modelcontextprotocol/server-filesystem", "/home/someone/Projects"] };
+  assert.equal(commandText(stdio).short, "npx -y @modelcontextprotocol/server-filesystem ~/Projects");
+  assert.equal(commandText(stdio).full, "/usr/local/bin/npx -y @modelcontextprotocol/server-filesystem /home/someone/Projects");
+  assert.equal(catalogMark({ name: "GitHub", transport: { type: "http", url: "https://api.githubcopilot.com/mcp/" } }).mark, "github");
+  assert.equal(catalogMark({ name: "Files", transport: stdio }).mark, "folder");
+  assert.equal(catalogMark({ name: "Chrome DevTools", transport: { type: "stdio", command: "npx", args: ["chrome-devtools-mcp@latest"] } }).mark, "chrome");
+  assert.deepEqual(catalogMark({ name: "Mine", transport: { type: "stdio", command: "my-mcp" } }), { mark: "terminal", hue: "neutral", known: false });
+  assert.equal(catalogMark({ name: "Mine", transport: { type: "http", url: "https://x.example" } }).mark, "world");
+});
+
+test("registration: a Connectors section on the Machines page and a tab on self-hosted agents; the sidebar page only without the slot; built bundle matches", () => {
+  const react = { createElement: () => null, useState: () => [], useEffect: () => {}, useCallback: (f) => f, useRef: () => ({}) };
   for (const mod of [connectorsSrc, connectorsBuilt]) {
     assert.deepEqual(mod.inject, ["react", "agents", "navigation", "pages"]);
-    const pages = [];
-    const tabs = [];
-    const scope = { buzzHostClient: { call: async () => ({}), listMachines: () => [] }, pages: { register: (p) => pages.push(p) }, agents: { registerTab: (t) => tabs.push(t) } };
-    mod.apply({ react: { createElement: () => null, useState: () => [], useEffect: () => {}, useCallback: (f) => f, useRef: () => ({}) }, inject: (_names, fn) => fn(scope) });
-    assert.equal(pages.length, 1);
-    assert.equal(pages[0].id, PAGE_ID);
-    assert.equal(pages[0].title, "Connectors");
-    assert.equal(pages[0].placement, "sidebar");
-    assert.equal(pages[0].primary, true);
-    assert.equal(pages[0].layout, "workspace");
-    assert.match(pages[0].icon, /^data:image\/svg\+xml/);
-    assert.equal(typeof pages[0].badge, "function");
-    assert.equal(pages[0].route.validate({ machineId: "x" }), true);
-    assert.equal(tabs[0].id, "connectors");
-    assert.equal(tabs[0].when({ type: "local.buzz-host/omarchy" }), true);
-    assert.equal(tabs[0].when({ type: "buzz.claude-code" }), false);
+    // With the Machines-page slot: a section, no page; the section is removed with the scope.
+    {
+      const pages = [];
+      const tabs = [];
+      const sections = [];
+      const effects = [];
+      const slot = { version: 1, register: (s) => (sections.push(s), () => sections.splice(sections.indexOf(s), 1)) };
+      const scope = { buzzHostClient: { call: async () => ({}), listMachines: () => [] }, effect: (fn) => effects.push(fn()), pages: { register: (p) => pages.push(p) }, agents: { registerTab: (t) => tabs.push(t) } };
+      mod.apply({ react, reflect: { get: (name) => (name === "machineSections" ? slot : undefined) }, inject: (_names, fn) => fn(scope) });
+      assert.equal(pages.length, 0, "no sidebar page");
+      assert.equal(sections.length, 1);
+      assert.equal(sections[0].id, `${PLUGIN_ID}.machine`);
+      assert.equal(sections[0].title, "Connectors");
+      assert.equal(typeof sections[0].component, "function");
+      assert.equal(tabs[0].id, "connectors");
+      assert.equal(tabs[0].when({ type: "local.buzz-host/omarchy" }), true);
+      assert.equal(tabs[0].when({ type: "buzz.claude-code" }), false);
+      effects[0]();
+      assert.equal(sections.length, 0, "disposing the scope removes the section");
+    }
+    // An older app without the slot keeps the standalone page.
+    {
+      const pages = [];
+      const scope = { buzzHostClient: { call: async () => ({}), listMachines: () => [] }, pages: { register: (p) => pages.push(p) }, agents: { registerTab: () => {} } };
+      mod.apply({ react, inject: (_names, fn) => fn(scope) });
+      assert.equal(pages.length, 1);
+      assert.equal(pages[0].id, PAGE_ID);
+      assert.equal(pages[0].placement, "sidebar");
+      assert.match(pages[0].icon, /^data:image\/svg\+xml/);
+      assert.equal(pages[0].route.validate({ machineId: "x" }), true);
+    }
   }
   const manifest = JSON.parse(fs.readFileSync(path.join(import.meta.dirname, "..", "plugins", "connectors", "manifest.json"), "utf8"));
   assert.equal(manifest.id, PLUGIN_ID);
@@ -173,8 +229,9 @@ async function renderer(t) {
     },
     text: () => container.textContent,
     find,
-    async click(label) {
-      const el = find("button, input[type=checkbox]", (b) => b.textContent === label || b.getAttribute("aria-label") === label);
+    async click(label, { last = false } = {}) {
+      const matches = [...container.querySelectorAll("button, input[type=checkbox]")].filter((b) => b.textContent === label || b.getAttribute("aria-label") === label);
+      const el = last ? matches.at(-1) : matches[0];
       assert.ok(el, `no control ${label}; have ${JSON.stringify([...container.querySelectorAll("button, input[type=checkbox]")].map((b) => b.getAttribute("aria-label") || b.textContent))}`);
       await act(async () => el.dispatchEvent(new dom.window.MouseEvent("click", { bubbles: true })));
       await flush();
@@ -244,76 +301,122 @@ const LIST = {
   capabilities: {},
 };
 
-test("rendered page: machine selector (owned machines only), server list with health, detail with fingerprint not secret, tools, assign checkboxes", { skip: !hasReact && "no buzz-app react/jsdom" }, async (t) => {
+const MACHINE = { id: "omarchy", name: "omarchy", online: true };
+
+test("rendered machine section: rows with catalog marks and health; no native select or checkbox; detail shows agents, tools and masked secrets", { skip: !hasReact && "no buzz-app react/jsdom" }, async (t) => {
   const r = await renderer(t);
-  const client = stubClient({ "connectors.list": LIST, "connectors.assign": { assignment: {} } });
-  const { ConnectorsPage } = createConnectors({ React: r.React, client, uiKit: ui(r.React) });
-  await r.render(r.React.createElement(ConnectorsPage));
-  const machineOptions = [...r.container.querySelectorAll("select option")].map((o) => o.textContent);
-  assert.deepEqual(machineOptions, ["omarchy"], "a guest share isn't offered");
+  const client = stubClient({ "connectors.list": LIST, "connectors.assign": { assignment: {} }, "connectors.unassign": { removed: true } });
+  const { MachineConnectors } = createConnectors({ React: r.React, client, uiKit: ui(r.React) });
+  await r.render(r.React.createElement(MachineConnectors, { machine: MACHINE }));
   assert.equal(client.calls[0].method, "connectors.list");
   assert.equal(client.calls[0].options.machineId, "omarchy");
   assert.ok(r.find("[data-connector-server=github]"));
-  assert.match(r.find("[data-connector-server=linear]").textContent, /HTTP 401/);
-  assert.equal(r.find("[data-connector-server=linear] [data-connector-status]").getAttribute("data-connector-status"), "auth_expired");
+  assert.equal(r.find("[data-connector-mark=github]") !== undefined, true, "GitHub gets its catalog mark");
+  assert.match(r.text(), /HTTP 401/);
+  assert.equal(r.find("[data-connector-status=auth_expired]") !== undefined, true);
+  assert.equal(r.container.querySelector("select, input[type=checkbox]"), null);
+  // Open the detail.
+  await r.click("GitHub: 1 agent · 3 tools");
   const detail = r.find("[data-connector-detail=github]");
-  assert.match(detail.textContent, /sha256:1a2b3c4d/);
+  assert.ok(detail, "detail dialog");
+  assert.match(detail.textContent, /npx -y @modelcontextprotocol\/server-github/);
+  assert.match(detail.textContent, /GITHUB_TOKEN/);
+  assert.match(detail.textContent, /••••/);
+  assert.ok(r.find("[data-secret=GITHUB_TOKEN]"));
+  assert.match(detail.textContent, /ORG/);
+  assert.match(detail.textContent, /acme/);
+  assert.match(detail.textContent, /3 of 3 tools on/);
   assert.match(detail.textContent, /get_issue/);
-  assert.match(detail.textContent, /Assigned agents \(1 of 2\)/);
   assert.match(r.text(), /Pin a version/, "unpinned npx warning");
   assert.ok(!r.text().includes(SECRET));
-  const boxed = r.find("input[aria-label='Assign to Boxed']");
-  assert.equal(boxed.disabled, true, "ineligible agents can't be ticked");
+  assert.equal(r.container.querySelector("select, input[type=checkbox]"), null);
+  const boxed = r.find("button[aria-label='Give GitHub to Boxed']");
+  assert.equal(boxed.disabled, true, "ineligible agents can't be switched on");
   assert.match(r.text(), /Sandboxed agents can't use host connectors yet/);
-  await r.click("Assign to Giraffe");
+  await r.click("Give GitHub to Giraffe");
   const assign = client.calls.find((c) => c.method === "connectors.assign");
   assert.deepEqual(assign.params, { pubkey: HEX("b"), serverId: "github" });
   assert.equal(assign.options.machineId, "omarchy");
-  await r.click("Assign to Octopus");
+  await r.click("Give GitHub to Octopus");
   assert.deepEqual(client.calls.find((c) => c.method === "connectors.unassign").params, { pubkey: HEX("a"), serverId: "github" });
 });
 
-test("rendered page: Add → Test (draft + typed secret) → Save sends the secret only in inlineSecrets", { skip: !hasReact && "no buzz-app react/jsdom" }, async (t) => {
+test("rendered detail: tools panel switches to a selective list, filters, and edits the policy", { skip: !hasReact && "no buzz-app react/jsdom" }, async (t) => {
+  const r = await renderer(t);
+  const client = stubClient({ "connectors.list": LIST, "connectors.update": { server: {} } });
+  const { MachineConnectors } = createConnectors({ React: r.React, client, uiKit: ui(r.React) });
+  await r.render(r.React.createElement(MachineConnectors, { machine: MACHINE }));
+  await r.click("GitHub: 1 agent · 3 tools");
+  await r.click("All except");
+  const update = client.calls.find((c) => c.method === "connectors.update");
+  assert.deepEqual(update.params.patch, { toolPolicy: { mode: "deny", tools: [] } });
+  assert.equal(update.options.machineId, "omarchy");
+});
+
+test("rendered add: Local command → Secret keeps the typed value → Test (draft + typed secret) → Save sends the secret only in inlineSecrets", { skip: !hasReact && "no buzz-app react/jsdom" }, async (t) => {
   const r = await renderer(t);
   const client = stubClient({
     "connectors.list": { ...LIST, servers: [], assignments: {}, probes: {} },
     "connectors.test": { probe: { ...PROBE, serverId: "draft" } },
     "connectors.add": { server: {} },
   });
-  const { ConnectorsPage } = createConnectors({ React: r.React, client, uiKit: ui(r.React) });
-  await r.render(r.React.createElement(ConnectorsPage));
-  assert.match(r.text(), /No MCP servers on this machine yet/);
-  await r.click("+ Add MCP server");
+  const { MachineConnectors } = createConnectors({ React: r.React, client, uiKit: ui(r.React) });
+  await r.render(r.React.createElement(MachineConnectors, { machine: MACHINE }));
+  assert.match(r.text(), /No MCP servers yet/);
+  await r.click("Add server");
   assert.ok(r.find("[data-connector-form=add]"));
-  await r.type("Id", "files");
-  await r.type("Name", "Files");
-  await r.type("Command", "/usr/local/bin/files-mcp");
-  await r.type("Arguments", "--root\n/srv");
-  await r.click("+ Environment variable");
-  await r.type("env name", "API_KEY");
-  await r.click("API_KEY is secret");
+  assert.equal(r.container.querySelector("select, input[type=checkbox]"), null);
+  await r.type("Name", "Filesystem");
+  assert.equal(r.find("input[aria-label=Id]").value, "filesystem", "the id follows the name");
+  await r.type("Command", "npx");
+  await r.type("Arguments", "-y\n@modelcontextprotocol/server-filesystem@2025.1.14\n~/Projects");
+  await r.click("Add variable");
+  await r.type("env name", "ACCESS_LEVEL");
   await r.type("env value", SECRET);
+  assert.equal(r.find("input[aria-label='env value']").type, "text");
+  await r.click("Secret");
   assert.equal(r.find("input[aria-label='env value']").type, "password");
-  await r.click("Test connection");
+  assert.equal(r.find("input[aria-label='env value']").value, SECRET, "switching Secret on keeps what was typed");
+  await r.click("Test");
   const tested = client.calls.find((c) => c.method === "connectors.test");
-  assert.equal(tested.params.draft.id, "files");
-  assert.deepEqual(tested.params.draft.transport.env, { API_KEY: { kind: "secret" } });
-  assert.deepEqual(tested.params.inlineSecrets, { "env:API_KEY": SECRET });
-  assert.match(r.find("[data-connector-probe]").textContent, /Ready · 3 tools · ~2\.0 KB schema · 180 ms/);
+  assert.equal(tested.params.draft.id, "filesystem");
+  assert.deepEqual(tested.params.draft.transport.env, { ACCESS_LEVEL: { kind: "secret" } });
+  assert.deepEqual(tested.params.inlineSecrets, { "env:ACCESS_LEVEL": SECRET });
+  assert.match(r.find("[data-connector-probe]").textContent, /3 tools · ~2\.0 KB schema · 180 ms/);
   assert.match(r.text(), /get_issue/);
-  await r.click("Save");
+  await r.click("Add server", { last: true });
   const added = client.calls.find((c) => c.method === "connectors.add");
-  assert.deepEqual(added.params.server.transport, { type: "stdio", command: "/usr/local/bin/files-mcp", args: ["--root", "/srv"], env: { API_KEY: { kind: "secret" } } });
+  assert.deepEqual(added.params.server.transport, { type: "stdio", command: "npx", args: ["-y", "@modelcontextprotocol/server-filesystem@2025.1.14", "~/Projects"], env: { ACCESS_LEVEL: { kind: "secret" } } });
   assert.ok(!JSON.stringify(added.params.server).includes(SECRET));
-  assert.deepEqual(added.params.inlineSecrets, { "env:API_KEY": SECRET });
+  assert.deepEqual(added.params.inlineSecrets, { "env:ACCESS_LEVEL": SECRET });
   assert.equal(added.options.machineId, "omarchy");
 });
 
-test("rendered page: Edit keeps an untouched secret by id; Remove asks first", { skip: !hasReact && "no buzz-app react/jsdom" }, async (t) => {
+test("rendered add: HTTP with a secret header and the protocol choice", { skip: !hasReact && "no buzz-app react/jsdom" }, async (t) => {
+  const r = await renderer(t);
+  const client = stubClient({ "connectors.list": { ...LIST, servers: [], assignments: {}, probes: {} }, "connectors.add": { server: {} } });
+  const { MachineConnectors } = createConnectors({ React: r.React, client, uiKit: ui(r.React) });
+  await r.render(r.React.createElement(MachineConnectors, { machine: MACHINE }));
+  await r.click("Add server");
+  await r.type("Name", "GitHub");
+  await r.click("HTTP");
+  await r.type("URL", "https://api.githubcopilot.com/mcp/");
+  await r.click("Add header");
+  await r.type("header name", "Authorization");
+  await r.type("header value", `Bearer ${SECRET}`);
+  assert.equal(r.find("input[aria-label='header value']").type, "password", "headers start as Secret");
+  await r.click("Add server", { last: true });
+  const added = client.calls.find((c) => c.method === "connectors.add");
+  assert.deepEqual(added.params.server.transport, { type: "http", url: "https://api.githubcopilot.com/mcp/", headers: { Authorization: { kind: "secret" } } });
+  assert.deepEqual(added.params.inlineSecrets, { "header:Authorization": `Bearer ${SECRET}` });
+});
+
+test("rendered edit: keeps an untouched secret by id; Remove asks first", { skip: !hasReact && "no buzz-app react/jsdom" }, async (t) => {
   const r = await renderer(t);
   const client = stubClient({ "connectors.list": LIST, "connectors.update": { server: {} }, "connectors.remove": { removed: true } });
-  const { ConnectorsPage } = createConnectors({ React: r.React, client, uiKit: ui(r.React) });
-  await r.render(r.React.createElement(ConnectorsPage));
+  const { MachineConnectors } = createConnectors({ React: r.React, client, uiKit: ui(r.React) });
+  await r.render(r.React.createElement(MachineConnectors, { machine: MACHINE }));
+  await r.click("GitHub: 1 agent · 3 tools");
   await r.click("Edit");
   assert.match(r.find("input[aria-label='env value']").placeholder, /Saved \(sha256:1a2b3c4d\)/);
   await r.type("Name", "GitHub (work)");
@@ -323,20 +426,28 @@ test("rendered page: Edit keeps an untouched secret by id; Remove asks first", {
   assert.equal(update.params.expectedUpdatedAt, "t1");
   assert.deepEqual(update.params.patch.transport.env.GITHUB_TOKEN, { kind: "secret", secretId: "sec_0123456789abcdef" });
   assert.deepEqual(update.params.inlineSecrets, {});
+  await r.click("GitHub (work): 1 agent · 3 tools").catch(() => {});
+  await r.click("GitHub: 1 agent · 3 tools");
   await r.click("Remove…");
   assert.equal(client.calls.some((c) => c.method === "connectors.remove"), false);
-  await r.click("Remove from 1 agent and delete");
+  await r.click("Remove server");
   assert.equal(client.calls.find((c) => c.method === "connectors.remove").params.id, "github");
 });
 
-test("rendered page: an old host says to update buzz-host; no machines says to add one", { skip: !hasReact && "no buzz-app react/jsdom" }, async (t) => {
+test("rendered states: offline, an old host says to update, no machines on the fallback page", { skip: !hasReact && "no buzz-app react/jsdom" }, async (t) => {
   const r = await renderer(t);
-  const { ConnectorsPage } = createConnectors({ React: r.React, client: stubClient({ "connectors.list": new Error("Unknown method connectors.list") }), uiKit: ui(r.React) });
-  await r.render(r.React.createElement(ConnectorsPage));
+  const offline = createConnectors({ React: r.React, client: stubClient({ "connectors.list": LIST }), uiKit: ui(r.React) });
+  await r.render(r.React.createElement(offline.MachineConnectors, { machine: { ...MACHINE, online: false } }));
+  assert.match(r.text(), /Connect to this machine/);
+  const old = createConnectors({ React: r.React, client: stubClient({ "connectors.list": new Error("Unknown method connectors.list") }), uiKit: ui(r.React) });
+  await r.render(r.React.createElement(old.MachineConnectors, { machine: MACHINE }));
   assert.match(r.text(), /too old for Connectors/);
+  const guest = createConnectors({ React: r.React, client: stubClient({ "connectors.list": LIST }), uiKit: ui(r.React) });
+  await r.render(r.React.createElement(guest.MachineSection, { machine: { id: "shared", name: "Anu's box", online: true } }));
+  assert.match(r.text(), /admin access/);
   const none = createConnectors({ React: r.React, client: stubClient({}, []), uiKit: ui(r.React) });
   await r.render(r.React.createElement(none.ConnectorsPage));
-  assert.match(r.text(), /Add a machine in Settings/);
+  assert.match(r.text(), /Add a machine on the Machines page/);
 });
 
 const STATUS = {
@@ -351,7 +462,7 @@ const STATUS = {
   },
 };
 
-test("rendered tab: built-in buzz row, per-server switches and health, tool budget, own tool list, apply to active chats; calls route by pubkey", { skip: !hasReact && "no buzz-app react/jsdom" }, async (t) => {
+test("rendered tab: built-in Buzz row, per-server switches and health, tool budget, own tool list, apply to active chats; calls route by pubkey", { skip: !hasReact && "no buzz-app react/jsdom" }, async (t) => {
   const r = await renderer(t);
   const client = stubClient({
     "connectors.list": { ...LIST, assignments: { [HEX("a")]: { github: { enabled: true, overrides: { toolPolicy: { mode: "deny", tools: ["delete_*"] } } } } } },
@@ -364,25 +475,24 @@ test("rendered tab: built-in buzz row, per-server switches and health, tool budg
   const opened = [];
   const { ConnectorsTab } = createConnectors({ React: r.React, client, uiKit: ui(r.React), navigate: (target) => opened.push(target) });
   await r.render(r.React.createElement(ConnectorsTab, { agent: { pubkey: HEX("a"), name: "Octopus", type: "local.buzz-host/omarchy" } }));
-  assert.match(r.text(), /buzz \(built-in\)/);
-  assert.match(r.text(), /Tool budget: 2 tools from connectors/);
-  const gh = r.find("[data-connector-agent-row=github]");
-  assert.match(gh.textContent, /2 \/ 3 tools · ~1\.4 KB · own tool list/);
+  assert.match(r.text(), /BuzzAlways on/);
+  assert.match(r.text(), /2 tools from connectors/);
+  const gh = r.find("[data-connector-agent-row=github]").closest("article");
+  assert.match(gh.textContent, /2 of 3 tools · ~1\.4 KB · own tool list/);
   assert.equal(r.find("button[aria-label='GitHub for Octopus']").getAttribute("aria-checked"), "true");
   assert.equal(r.find("button[aria-label='Linear for Octopus']").getAttribute("aria-checked"), "false");
+  assert.equal(r.container.querySelector("select, input[type=checkbox]"), null);
   for (const c of client.calls) assert.equal(c.options.machineId, undefined, `${c.method} routes by pubkey`);
-  // Tools drawer: allowed first-class, others struck through.
-  await r.click("Tools");
-  const struck = [...r.container.querySelectorAll("[data-connector-tools] li")].filter((li) => li.style.textDecoration === "line-through").map((li) => li.querySelector("code").textContent);
-  assert.deepEqual(struck, ["delete_repo"]);
-  // Own tool list.
-  await r.click("Tool list");
-  await r.type("Tools for this agent", "get_*, search");
-  await r.select("[data-connector-policy=github] select", "allow");
-  await r.click("Save");
+  // Its tools: the agent's own list hides delete_repo.
+  await r.click("Show GitHub tools");
+  const off = [...r.container.querySelectorAll("[data-connector-tool][data-allowed=false]")].map((el) => el.textContent);
+  assert.deepEqual(off, ["delete_repo"]);
+  assert.match(r.find("[data-connector-tool-summary]").textContent, /2 of 3 tools on/);
+  // Back to the server's list.
+  await r.click("Same as server");
   const policy = client.calls.find((c) => c.method === "connectors.assign");
   assert.equal(policy.params.pubkey, HEX("a"));
-  assert.deepEqual(policy.params.overrides.toolPolicy.tools, ["get_*", "search"]);
+  assert.equal(policy.params.overrides, null);
   // Switch Linear on; GitHub off.
   await r.click("Linear for Octopus");
   assert.ok(client.calls.some((c) => c.method === "connectors.assign" && c.params.serverId === "linear"));
@@ -393,9 +503,9 @@ test("rendered tab: built-in buzz row, per-server switches and health, tool budg
   await r.click("Apply to active chats");
   assert.deepEqual(client.calls.find((c) => c.method === "connectors.apply").params, { pubkey: HEX("a"), mode: "restart-idle" });
   assert.match(r.text(), /restarts as soon as its current turns finish/);
-  // Manage all opens the page on this machine.
-  await r.click("Manage all ↗");
-  assert.deepEqual(opened[0], { version: 1, kind: "page", pluginId: PLUGIN_ID, pageId: PAGE_ID, route: { version: 1, params: { machineId: "omarchy" } } });
+  // Manage opens the Machines page.
+  await r.click("Manage on Machines");
+  assert.deepEqual(opened[0], { version: 1, kind: "page", pluginId: "local.buzz-host", pageId: "machines" });
 });
 
 test("rendered tab: an ineligible agent sees why; an old host says to update", { skip: !hasReact && "no buzz-app react/jsdom" }, async (t) => {

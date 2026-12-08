@@ -6,19 +6,23 @@ machines. While Self-hosted Agents is off, Connectors adds nothing.
 
 ## Getting started
 
-1. Open **Connectors** in the sidebar and pick a machine.
-2. **+ Add MCP server**: a local command (stdio) or a remote server
-   (Streamable HTTP or legacy SSE). Mark tokens and API keys as **Secret**.
-3. **Test connection** before saving: you see the tools it offers, how many,
-   how much schema they add to every turn, and how long it took to start.
-4. Tick the agents that should get it. Their next new chat has its tools.
+1. Open **Machines** and select a machine. Its details have a
+   **Connectors** section.
+2. **Add server**: a local command or a remote server over HTTP (Streamable
+   HTTP or legacy SSE). Mark tokens and API keys as **Secret**.
+3. **Test** before saving: you see the tools it offers, how many, how much
+   schema they add to every turn, and how long it took to start.
+4. Open the server and switch on the agents that should get it. Their next
+   new chat has its tools.
 
 ## What it adds
 
-- **Connectors page:** each machine's MCP servers with their health (Ready,
-  Warning, Failed, Auth failed), add/edit/remove, Test, the discovered tools,
-  and the agents each one is assigned to. A dot on the sidebar entry when an
-  enabled connector's last test failed.
+- **Connectors on the Machines page:** each machine's MCP servers with their
+  health (Ready, Warning, Failing, Auth failed). A server's details show which
+  of the machine's agents get it, its tools (with a filter, a summary of how
+  many are on, and all / only selected / all except), and its connection with
+  secrets masked; Test, Edit and Remove are there too. On a Buzz without the
+  Machines-page section, a **Connectors** page in the sidebar stands in.
 - **Connectors tab** on self-hosted agents: a switch per server, its health
   and tool count for that agent, the agent's own tool list (only these / all
   except), the agent's total tool budget with warnings past 20 tools or

@@ -115,6 +115,716 @@ function withBuzzHostClient(ctx, callback) {
 }
 
 //#endregion
+//#region plugins/connectors/src/catalog.js
+const TABLER$1 = {
+	github: ["M9 19c-4.3 1.4 -4.3 -2.5 -6 -3m12 5v-3.5c0 -1 .1 -1.4 -.5 -2c2.8 -.3 5.5 -1.4 5.5 -6a4.6 4.6 0 0 0 -1.3 -3.2a4.2 4.2 0 0 0 -.1 -3.2s-1.1 -.3 -3.5 1.3a12.3 12.3 0 0 0 -6.2 0c-2.4 -1.6 -3.5 -1.3 -3.5 -1.3a4.2 4.2 0 0 0 -.1 3.2a4.6 4.6 0 0 0 -1.3 3.2c0 4.6 2.7 5.7 5.5 6c-.6 .6 -.6 1.2 -.5 2v3.5"],
+	gitlab: ["M21 14l-9 7l-9 -7l3 -11l3 7h6l3 -7l3 11"],
+	folder: ["M5 4h4l3 3h7a2 2 0 0 1 2 2v8a2 2 0 0 1 -2 2h-14a2 2 0 0 1 -2 -2v-11a2 2 0 0 1 2 -2"],
+	chrome: [
+		"M3 12a9 9 0 1 0 18 0a9 9 0 1 0 -18 0",
+		"M9 12a3 3 0 1 0 6 0a3 3 0 1 0 -6 0",
+		"M12 9h8.4",
+		"M14.598 13.5l-4.2 7.275",
+		"M9.402 13.5l-4.2 -7.275"
+	],
+	slack: [
+		"M12 12v-6a2 2 0 0 1 4 0v6m0 -2a2 2 0 1 1 2 2h-6",
+		"M12 12h6a2 2 0 0 1 0 4h-6m2 0a2 2 0 1 1 -2 2v-6",
+		"M12 12v6a2 2 0 0 1 -4 0v-6m0 2a2 2 0 1 1 -2 -2h6",
+		"M12 12h-6a2 2 0 0 1 0 -4h6m-2 0a2 2 0 1 1 2 -2v6"
+	],
+	notion: [
+		"M11 17.5v-6.5h.5l4 6h.5v-6.5",
+		"M19.077 20.071l-11.53 .887a1 1 0 0 1 -.876 -.397l-2.471 -3.294a1 1 0 0 1 -.2 -.6v-10.741a1 1 0 0 1 .923 -.997l11.389 -.876a2 2 0 0 1 1.262 .33l1.535 1.023a2 2 0 0 1 .891 1.664v12.004a1 1 0 0 1 -.923 .997",
+		"M4.5 5.5l2.5 2.5",
+		"M20 7l-13 1v12.5"
+	],
+	figma: [
+		"M12 12a3 3 0 1 0 6 0a3 3 0 1 0 -6 0",
+		"M6 6a3 3 0 0 1 3 -3h6a3 3 0 0 1 3 3a3 3 0 0 1 -3 3h-6a3 3 0 0 1 -3 -3",
+		"M9 9a3 3 0 0 0 0 6h3m-3 0a3 3 0 1 0 3 3v-15"
+	],
+	drive: [
+		"M12 10l-6 10l-3 -5l6 -10l3 5",
+		"M9 15h12l-3 5h-12",
+		"M15 15l-6 -10h6l6 10l-6 0"
+	],
+	stripe: ["M11.453 8.056c0 -.623 .518 -.979 1.442 -.979c1.69 0 3.41 .343 4.605 .923l.5 -4c-.948 -.449 -2.82 -1 -5.5 -1c-1.895 0 -3.373 .087 -4.5 1c-1.172 .956 -2 2.33 -2 4c0 3.03 1.958 4.906 5 6c1.961 .69 3 .743 3 1.5c0 .735 -.851 1.5 -2 1.5c-1.423 0 -3.963 -.609 -5.5 -1.5l-.5 4c1.321 .734 3.474 1.5 6 1.5c2 0 3.957 -.468 5.084 -1.36c1.263 -.979 1.916 -2.268 1.916 -4.14c0 -3.096 -1.915 -4.547 -5 -5.637c-1.646 -.605 -2.544 -1.07 -2.544 -1.807l-.003 0"],
+	database: [
+		"M4 6a8 3 0 1 0 16 0a8 3 0 1 0 -16 0",
+		"M4 6v6a8 3 0 0 0 16 0v-6",
+		"M4 12v6a8 3 0 0 0 16 0v-6"
+	],
+	docker: [
+		"M22 12.54c-1.804 -.345 -2.701 -1.08 -3.523 -2.94c-.487 .696 -1.102 1.568 -.92 2.4c.028 .238 -.32 1 -.557 1h-14c0 5.208 3.164 7 6.196 7c4.124 .022 7.828 -1.376 9.854 -5c1.146 -.101 2.296 -1.505 2.95 -2.46",
+		"M5 10h3v3h-3l0 -3",
+		"M8 10h3v3h-3l0 -3",
+		"M11 10h3v3h-3l0 -3",
+		"M8 7h3v3h-3l0 -3",
+		"M11 7h3v3h-3l0 -3",
+		"M11 4h3v3h-3l0 -3",
+		"M4.571 18c1.5 0 2.047 -.074 2.958 -.78",
+		"M10 16l0 .01"
+	],
+	sentry: ["M3 18a1.93 1.93 0 0 0 .306 1.076a2 2 0 0 0 1.584 .924c.646 .033 -.537 0 .11 0h3a4.992 4.992 0 0 0 -3.66 -4.81c.558 -.973 1.24 -2.149 2.04 -3.531a9 9 0 0 1 5.62 8.341h4c.663 0 2.337 0 3 0a2 2 0 0 0 1.84 -2.75l-7.1 -12.25a2 2 0 0 0 -3.5 0l-1.84 3.176c4.482 2.05 7.6 6.571 7.6 11.824"],
+	vercel: ["M3 19h18l-9 -15l-9 15"],
+	terminal: [
+		"M8 9l3 3l-3 3",
+		"M13 15l3 0",
+		"M3 6a2 2 0 0 1 2 -2h14a2 2 0 0 1 2 2v12a2 2 0 0 1 -2 2h-14a2 2 0 0 1 -2 -2l0 -12"
+	],
+	world: [
+		"M3 12a9 9 0 1 0 18 0a9 9 0 0 0 -18 0",
+		"M3.6 9h16.8",
+		"M3.6 15h16.8",
+		"M11.5 3a17 17 0 0 0 0 18",
+		"M12.5 3a17 17 0 0 1 0 18"
+	]
+};
+/** Known servers: match against "name id command args url" (lowercase). Tint is a categorical hue. */
+const CATALOG = [
+	{
+		mark: "github",
+		hue: "purple",
+		test: /github/
+	},
+	{
+		mark: "gitlab",
+		hue: "orange",
+		test: /gitlab/
+	},
+	{
+		mark: "chrome",
+		hue: "blue",
+		test: /chrome|devtools|puppeteer/
+	},
+	{
+		mark: "folder",
+		hue: "amber",
+		test: /server-filesystem|\bfilesystem\b|\bfiles\b/
+	},
+	{
+		mark: "slack",
+		hue: "purple",
+		test: /slack/
+	},
+	{
+		mark: "notion",
+		hue: "neutral",
+		test: /notion/
+	},
+	{
+		mark: "figma",
+		hue: "orange",
+		test: /figma/
+	},
+	{
+		mark: "drive",
+		hue: "green",
+		test: /gdrive|google-drive|google drive/
+	},
+	{
+		mark: "stripe",
+		hue: "purple",
+		test: /stripe/
+	},
+	{
+		mark: "sentry",
+		hue: "purple",
+		test: /sentry/
+	},
+	{
+		mark: "vercel",
+		hue: "neutral",
+		test: /vercel/
+	},
+	{
+		mark: "docker",
+		hue: "blue",
+		test: /docker/
+	},
+	{
+		mark: "database",
+		hue: "green",
+		test: /postgres|sqlite|mysql|supabase|database/
+	}
+];
+/** The catalog entry for a server, or a generic one by transport. */
+function catalogMark(server) {
+	const t = server?.transport ?? {};
+	const text = [
+		server?.name,
+		server?.id,
+		t.command,
+		...t.args ?? [],
+		t.url
+	].filter(Boolean).join(" ").toLowerCase();
+	const hit = CATALOG.find((entry) => entry.test.test(text));
+	if (hit) return {
+		mark: hit.mark,
+		hue: hit.hue,
+		known: true
+	};
+	return {
+		mark: t.type === "stdio" ? "terminal" : "world",
+		hue: "neutral",
+		known: false
+	};
+}
+function createCatalogIcon(React) {
+	const h = React.createElement;
+	/** A server's mark, filling the row's icon frame on a soft categorical tint. */
+	return function CatalogIcon({ server, size = "100%" }) {
+		const { mark, hue, known } = catalogMark(server);
+		const tint = known && hue !== "neutral";
+		return h("span", {
+			"data-connector-mark": mark,
+			"aria-hidden": "true",
+			style: {
+				display: "grid",
+				placeItems: "center",
+				width: size,
+				height: size,
+				borderRadius: "24%",
+				background: tint ? `var(--surface-categorical-${hue})` : "var(--surface-inset)",
+				color: tint ? `var(--text-categorical-${hue})` : "var(--text-secondary)"
+			}
+		}, h("svg", {
+			xmlns: "http://www.w3.org/2000/svg",
+			width: "60%",
+			height: "60%",
+			viewBox: "0 0 24 24",
+			fill: "none",
+			stroke: "currentColor",
+			strokeWidth: 1.75,
+			strokeLinecap: "round",
+			strokeLinejoin: "round"
+		}, ...TABLER$1[mark].map((d, i) => h("path", {
+			key: i,
+			d
+		}))));
+	};
+}
+
+//#endregion
+//#region plugins/connectors/src/kit.js
+const TABLER = {
+	plus: ["M12 5l0 14", "M5 12l14 0"],
+	x: ["M18 6l-12 12", "M6 6l12 12"],
+	chevronRight: ["M9 6l6 6l-6 6"],
+	chevronLeft: ["M15 6l-6 6l6 6"],
+	chevronDown: ["M6 9l6 6l6 -6"],
+	terminal: ["M5 7l5 5l-5 5", "M12 19l7 0"],
+	world: [
+		"M3 12a9 9 0 1 0 18 0a9 9 0 0 0 -18 0",
+		"M3.6 9h16.8",
+		"M3.6 15h16.8",
+		"M11.5 3a17 17 0 0 0 0 18",
+		"M12.5 3a17 17 0 0 1 0 18"
+	],
+	plug: [
+		"M9 7v-4",
+		"M15 7v-4",
+		"M6 7h12v4a6 6 0 0 1 -12 0z",
+		"M12 17v4"
+	],
+	lock: [
+		"M5 13a2 2 0 0 1 2 -2h10a2 2 0 0 1 2 2v6a2 2 0 0 1 -2 2h-10a2 2 0 0 1 -2 -2v-6",
+		"M11 16a1 1 0 1 0 2 0a1 1 0 0 0 -2 0",
+		"M8 11v-4a4 4 0 1 1 8 0v4"
+	],
+	copy: ["M7 9.667a2.667 2.667 0 0 1 2.667 -2.667h8.666a2.667 2.667 0 0 1 2.667 2.667v8.666a2.667 2.667 0 0 1 -2.667 2.667h-8.666a2.667 2.667 0 0 1 -2.667 -2.667z", "M4.012 16.737a2.005 2.005 0 0 1 -1.012 -1.737v-10c0 -1.1 .9 -2 2 -2h10c.75 0 1.158 .385 1.5 1"],
+	tool: ["M7 10h3v-3l-3.5 -3.5a6 6 0 0 1 8 8l6 6a2 2 0 0 1 -3 3l-6 -6a6 6 0 0 1 -8 -8l3.5 3.5"],
+	sparkles: ["M16 18a2 2 0 0 1 2 2a2 2 0 0 1 2 -2a2 2 0 0 1 -2 -2a2 2 0 0 1 -2 2zm0 -12a2 2 0 0 1 2 2a2 2 0 0 1 2 -2a2 2 0 0 1 -2 -2a2 2 0 0 1 -2 2zm-7 12a6 6 0 0 1 6 -6a6 6 0 0 1 -6 -6a6 6 0 0 1 -6 6a6 6 0 0 1 6 6z"],
+	alert: [
+		"M12 9v4",
+		"M10.363 3.591l-8.106 13.534a1.914 1.914 0 0 0 1.636 2.871h16.214a1.914 1.914 0 0 0 1.636 -2.87l-8.106 -13.536a1.914 1.914 0 0 0 -3.274 0z",
+		"M12 16h.01"
+	]
+};
+/** Categorical colours the app uses for agent cards, picked by a stable hash. */
+const AVATAR_HUES = [
+	"blue",
+	"green",
+	"purple",
+	"amber",
+	"orange"
+];
+function createKit({ React, uiKit, hostUi = () => void 0, agentUi = () => void 0 }) {
+	const h = React.createElement;
+	const Icon = ({ name, size = 16, style }) => h("svg", {
+		xmlns: "http://www.w3.org/2000/svg",
+		width: `${size / 16}rem`,
+		height: `${size / 16}rem`,
+		viewBox: "0 0 24 24",
+		fill: "none",
+		stroke: "currentColor",
+		strokeWidth: 2,
+		strokeLinecap: "round",
+		strokeLinejoin: "round",
+		"aria-hidden": "true",
+		style: {
+			flex: "none",
+			...style
+		}
+	}, ...TABLER[name].map((d, i) => h("path", {
+		key: i,
+		d
+	})));
+	const FallbackButton = ({ children, variant = "subtle", size = "md", loading, disabled, type = "button", form, onClick, title, "aria-label": label }) => h("button", {
+		type,
+		form,
+		title,
+		"aria-label": label,
+		disabled: disabled || loading,
+		"data-buzz-ui": "",
+		className: "buzz-button",
+		"data-variant": variant,
+		"data-size": size,
+		"data-button-shape": "capsule",
+		"data-disabled": disabled || loading ? "" : void 0,
+		onClick: onClick && (() => onClick())
+	}, h("span", { className: "buzz-button-label" }, children));
+	const FallbackSwitch = ({ checked, onCheckedChange, disabled, label, "aria-label": ariaLabel }) => h("button", {
+		type: "button",
+		role: "switch",
+		"aria-checked": Boolean(checked),
+		"aria-label": label ?? ariaLabel,
+		disabled,
+		"data-buzz-ui": "",
+		className: "buzz-switch-control",
+		"data-checked": checked ? "" : void 0,
+		"data-unchecked": checked ? void 0 : "",
+		onClick: () => onCheckedChange?.(!checked)
+	}, h("span", {
+		className: "buzz-switch-thumb",
+		"data-checked": checked ? "" : void 0
+	}));
+	const FallbackDialog = ({ open, title, description, children, actions }) => open ? h("div", {
+		role: "dialog",
+		"aria-modal": "true",
+		"data-buzz-ui": "",
+		className: "buzz-dialog-popup",
+		style: {
+			display: "grid",
+			gap: "var(--space-3)",
+			padding: "var(--space-4)",
+			border: "1px solid var(--border-standard)",
+			borderRadius: "var(--radius-panel)",
+			background: "var(--surface-panel)"
+		}
+	}, h("h2", {
+		className: "text-heading",
+		style: { margin: 0 }
+	}, title), description ? h("p", {
+		className: "text-body-sm text-secondary",
+		style: { margin: 0 }
+	}, description) : null, h("div", {
+		className: "buzz-dialog-body",
+		style: {
+			display: "grid",
+			gap: "var(--space-3)"
+		}
+	}, children), actions ? h("div", {
+		className: "buzz-dialog-actions",
+		style: {
+			display: "flex",
+			gap: "var(--space-2)",
+			justifyContent: "flex-end"
+		}
+	}, actions) : null) : null;
+	const FallbackMenu = ({ items, label, "aria-label": ariaLabel }) => h("span", {
+		role: "group",
+		"aria-label": ariaLabel ?? label,
+		style: {
+			display: "inline-flex",
+			gap: "var(--space-1)"
+		}
+	}, ...items.map((item) => h(FallbackButton, {
+		key: item.label,
+		variant: item.tone === "destructive" ? "destructive" : "ghost",
+		size: "sm",
+		disabled: item.disabled,
+		onClick: item.onSelect
+	}, item.label)));
+	const FallbackField = ({ label, description, error, optional, children }) => h("label", { style: {
+		display: "grid",
+		gap: "var(--space-1)"
+	} }, h("span", {
+		className: "text-body-sm",
+		style: { fontWeight: 600 }
+	}, label, optional ? h("span", {
+		className: "text-secondary",
+		style: { fontWeight: 400 }
+	}, " (optional)") : null), children, error ? h("span", {
+		role: "alert",
+		className: "text-body-sm text-danger"
+	}, error) : description ? h("span", { className: "text-body-sm text-secondary" }, description) : null);
+	const FallbackInput = ({ value, onValueChange, type = "text", placeholder, disabled, readOnly, id, "aria-label": label }) => h(uiKit.Text, {
+		value,
+		type,
+		placeholder,
+		disabled,
+		readOnly,
+		id,
+		autoComplete: "off",
+		"aria-label": label,
+		onChange: (e) => onValueChange?.(e.target.value)
+	});
+	const FallbackTextarea = (props) => h(uiKit.Area, props);
+	const FallbackGroup = ({ children }) => h("div", {
+		"data-buzz-ui": "",
+		className: "buzz-settings-group",
+		"data-layout": "rows",
+		style: { display: "grid" }
+	}, children);
+	const FallbackRow = ({ icon, title, subtitle, trailing, feedback, onClick, disabled, "aria-label": label }) => {
+		const body = [
+			icon ? h("span", {
+				key: "i",
+				className: "buzz-preference-row-icon",
+				"aria-hidden": "true"
+			}, icon) : null,
+			h("span", {
+				key: "c",
+				className: "buzz-preference-row-content",
+				style: {
+					display: "grid",
+					minWidth: 0,
+					flex: 1
+				}
+			}, h("span", { className: "buzz-preference-row-label" }, title), subtitle ? h("span", { className: "buzz-preference-row-description" }, subtitle) : null),
+			trailing != null ? h("span", {
+				key: "t",
+				className: "buzz-preference-row-trailing"
+			}, trailing) : null
+		];
+		const style = {
+			display: "flex",
+			gap: "var(--space-3)",
+			alignItems: "center"
+		};
+		if (onClick) return h("button", {
+			type: "button",
+			"aria-label": label,
+			disabled,
+			className: "buzz-preference-row buzz-preference-row-action",
+			style: {
+				...style,
+				all: void 0
+			},
+			onClick
+		}, ...body);
+		return h("div", { className: "buzz-preference-row" }, h("div", { style }, ...body), feedback ?? null);
+	};
+	/** A Plugins-page row on the design system's row classes. */
+	const FallbackListRow = ({ icon, title, badges, description, meta, actions, onClick, muted, "aria-label": label }) => {
+		const content = h("span", {
+			"data-buzz-ui": "",
+			className: "buzz-choice-row",
+			style: {
+				display: "flex",
+				alignItems: "center",
+				gap: "var(--space-3)",
+				minWidth: 0,
+				flex: 1
+			}
+		}, icon ? h("span", {
+			className: "buzz-choice-row-leading",
+			"aria-hidden": "true"
+		}, icon) : null, h("span", {
+			className: "buzz-choice-row-content",
+			style: {
+				display: "grid",
+				minWidth: 0
+			}
+		}, h("span", {
+			className: "buzz-choice-row-label",
+			style: {
+				display: "inline-flex",
+				alignItems: "center",
+				gap: "var(--space-1)",
+				fontWeight: 700
+			}
+		}, title, badges ?? null), description ? h("span", {
+			className: "buzz-choice-row-description text-body-sm",
+			style: {
+				overflow: "hidden",
+				textOverflow: "ellipsis",
+				whiteSpace: "nowrap"
+			}
+		}, description) : null, meta ? h("span", {
+			className: "text-caption",
+			style: { color: "var(--text-subtle)" }
+		}, meta) : null));
+		return h("article", {
+			"data-buzz-plugin-list-row": "",
+			style: {
+				display: "flex",
+				alignItems: "center",
+				gap: "var(--space-2)",
+				padding: "var(--space-2) 0",
+				opacity: muted ? .7 : 1
+			}
+		}, onClick ? h("button", {
+			type: "button",
+			"aria-label": label,
+			onClick: () => onClick(),
+			style: {
+				all: "unset",
+				display: "flex",
+				flex: 1,
+				minWidth: 0,
+				cursor: "pointer"
+			}
+		}, content) : content, actions ? h("span", { style: {
+			display: "inline-flex",
+			alignItems: "center",
+			gap: "var(--space-2)"
+		} }, actions) : null);
+	};
+	const FallbackSearch = ({ value, onValueChange, label = "Search", placeholder = "Search" }) => h(FallbackInput, {
+		value,
+		onValueChange,
+		placeholder,
+		"aria-label": label
+	});
+	const FallbackHeader = ({ title, subtitle, actions }) => h("div", { style: {
+		display: "flex",
+		alignItems: "center",
+		gap: "var(--space-2)",
+		minHeight: 28
+	} }, h("div", { style: {
+		display: "grid",
+		marginRight: "auto"
+	} }, h("h3", {
+		className: "text-label",
+		style: {
+			margin: 0,
+			fontWeight: 600
+		}
+	}, title), subtitle ? h("span", { className: "text-caption text-secondary" }, subtitle) : null), actions ?? null);
+	/** The controls for this render: host components when offered, stand-ins otherwise. */
+	function kit() {
+		const host = hostUi() ?? {};
+		const agent = agentUi() ?? {};
+		return {
+			Button: host.Button ?? FallbackButton,
+			Switch: host.Switch ?? FallbackSwitch,
+			Dialog: host.Dialog ?? FallbackDialog,
+			Menu: host.Menu ?? FallbackMenu,
+			Field: host.Field ?? FallbackField,
+			Input: host.Input ?? FallbackInput,
+			Textarea: agent.Textarea ?? FallbackTextarea,
+			SettingsGroup: host.SettingsGroup ?? agent.SettingsGroup ?? FallbackGroup,
+			PreferenceRow: agent.PreferenceRow ?? FallbackRow,
+			ListRow: host.ListRow ?? FallbackListRow,
+			SectionHeader: host.SectionHeader ?? FallbackHeader,
+			EmptyState: host.EmptyState ?? EmptyState,
+			SearchField: host.SearchField ?? FallbackSearch,
+			Segmented: host.Segmented ?? Segmented,
+			hasHostDialog: Boolean(host.Dialog)
+		};
+	}
+	const TONE_STYLE = {
+		warning: {
+			background: "var(--surface-categorical-amber)",
+			color: "var(--text-categorical-amber)"
+		},
+		danger: {
+			background: "color-mix(in srgb, var(--text-danger) 14%, transparent)",
+			color: "var(--text-danger)"
+		}
+	};
+	/** The app's Badge (`buzz-badge`); warning and danger tones on the status tokens. */
+	const Badge = ({ tone = "neutral", children, title, dot = false, ...rest }) => h("span", {
+		"data-buzz-ui": "",
+		className: "buzz-badge",
+		"data-size": "xs",
+		"data-tone": tone === "success" ? "success" : "neutral",
+		title,
+		style: {
+			gap: 5,
+			...TONE_STYLE[tone]
+		},
+		...rest
+	}, dot ? h("span", {
+		"aria-hidden": "true",
+		style: {
+			width: 6,
+			height: 6,
+			borderRadius: 999,
+			background: "currentColor",
+			opacity: tone === "neutral" ? .6 : 1
+		}
+	}) : null, children);
+	const hueOf = (key) => {
+		let n = 0;
+		for (const ch of String(key ?? "")) n = n * 31 + ch.charCodeAt(0) >>> 0;
+		return AVATAR_HUES[n % AVATAR_HUES.length];
+	};
+	const initials = (name) => String(name || "?").split(/\s+/).filter(Boolean).slice(0, 2).map((w) => w[0].toUpperCase()).join("");
+	/** The app's Avatar (`buzz-avatar`) with its initials fallback on a categorical surface. */
+	const Avatar = ({ name, id, size = "small", ring = false }) => {
+		const hue = hueOf(id || name);
+		return h("span", {
+			"data-buzz-ui": "",
+			className: "buzz-avatar",
+			"data-size": size,
+			title: name,
+			style: {
+				background: `var(--surface-categorical-${hue})`,
+				color: `var(--text-categorical-${hue})`,
+				fontWeight: 600,
+				...ring ? { boxShadow: "0 0 0 2px var(--surface-panel, var(--background))" } : {}
+			}
+		}, h("span", {
+			"data-avatar-fallback": "",
+			"aria-hidden": "true"
+		}, initials(name)));
+	};
+	const AvatarStack = ({ agents, max = 3 }) => {
+		if (!agents.length) return null;
+		const shown = agents.slice(0, max);
+		const more = agents.length - shown.length;
+		return h("span", {
+			"data-connector-avatars": agents.length,
+			"aria-label": agents.map((a) => a.name).join(", "),
+			style: {
+				display: "inline-flex",
+				alignItems: "center"
+			}
+		}, ...shown.map((a, i) => h("span", {
+			key: a.pubkey,
+			style: {
+				marginLeft: i ? -6 : 0,
+				display: "inline-flex"
+			}
+		}, h(Avatar, {
+			name: a.name,
+			id: a.pubkey,
+			size: "small",
+			ring: true
+		}))), more > 0 ? h("span", {
+			className: "text-caption text-secondary",
+			style: { marginLeft: 4 }
+		}, `+${more}`) : null);
+	};
+	/** The app's EmptyState (`buzz-empty-state`). */
+	const EmptyState = ({ icon, title, description, action, frame }) => h("div", {
+		"data-buzz-ui": "",
+		className: "buzz-empty-state",
+		"data-frame": frame === "none" ? "none" : void 0
+	}, h("div", { className: "buzz-empty-state-content" }, h("span", {
+		className: "buzz-empty-state-icon",
+		"aria-hidden": "true"
+	}, icon), h("div", { className: "buzz-empty-state-copy" }, h("h3", { className: "buzz-empty-state-title" }, title), description ? h("p", { className: "buzz-empty-state-description" }, description) : null), action ? h("div", { className: "buzz-empty-state-action" }, action) : null));
+	/** The app's segmented Tabs look (`buzz-tabs` segmented), as a radio group. */
+	const Segmented = ({ label, value, items, onValueChange, disabled }) => h("div", {
+		"data-buzz-ui": "",
+		className: "buzz-tabs",
+		"data-variant": "segmented",
+		"data-size": "sm",
+		style: {
+			display: "inline-flex",
+			padding: "var(--space-half, 2px)"
+		}
+	}, h("div", {
+		role: "radiogroup",
+		"aria-label": label,
+		className: "buzz-tabs-list",
+		style: {
+			display: "flex",
+			gap: "var(--space-half, 2px)"
+		}
+	}, ...items.map((o) => h("button", {
+		key: o.value,
+		type: "button",
+		role: "radio",
+		"aria-checked": value === o.value,
+		disabled: disabled || o.disabled,
+		className: "buzz-tabs-tab text-body-sm",
+		"data-selected": value === o.value ? "" : void 0,
+		onClick: () => onValueChange(o.value),
+		style: {
+			display: "inline-flex",
+			alignItems: "center",
+			gap: 6,
+			border: 0,
+			cursor: "pointer",
+			font: "inherit",
+			paddingInline: "var(--space-3)",
+			minHeight: 28,
+			borderRadius: "var(--radius-pill)",
+			...value === o.value ? {
+				background: "var(--surface-control-selected)",
+				color: "var(--text-control-selected)",
+				boxShadow: "var(--shadow-xs)"
+			} : {
+				background: "transparent",
+				color: "var(--text-subtle)"
+			}
+		}
+	}, o.icon ? h(Icon, {
+		name: o.icon,
+		size: 14
+	}) : null, o.label))));
+	/** A rounded tile for a server's icon (like the app's row icons). */
+	const Tile = ({ icon, size = 32 }) => h("span", {
+		"aria-hidden": "true",
+		style: {
+			display: "grid",
+			placeItems: "center",
+			width: size,
+			height: size,
+			flex: "none",
+			borderRadius: "var(--radius-control)",
+			background: "var(--surface-inset)",
+			color: "var(--text-subtle)"
+		}
+	}, h(Icon, {
+		name: icon,
+		size: Math.round(size / 2)
+	}));
+	const Mono = ({ children, title, style, ...rest }) => h("code", {
+		...rest,
+		title,
+		style: {
+			fontFamily: "var(--font-mono)",
+			fontSize: "0.92em",
+			...style
+		}
+	}, children);
+	/** Section heading above a group, as Settings pages label theirs. */
+	const SectionTitle = ({ children, trailing }) => h("div", { style: {
+		display: "flex",
+		alignItems: "center",
+		gap: "var(--space-2)",
+		minHeight: 28
+	} }, h("h2", {
+		className: "text-body-sm",
+		style: {
+			margin: 0,
+			fontWeight: 600,
+			color: "var(--text-subtle)",
+			marginRight: "auto"
+		}
+	}, children), trailing ?? null);
+	return {
+		kit,
+		Icon,
+		Badge,
+		Avatar,
+		AvatarStack,
+		EmptyState,
+		Segmented,
+		Tile,
+		Mono,
+		SectionTitle
+	};
+}
+
+//#endregion
 //#region plugins/connectors/src/model.js
 const PLUGIN_ID = "local.buzz-host.connectors";
 const PAGE_ID = "connectors";
@@ -209,17 +919,29 @@ function formatAge(iso, now = Date.now()) {
 const STATUS_TEXT = {
 	ready: "Ready",
 	degraded: "Warning",
-	failed: "Failed",
+	failed: "Failing",
 	auth_expired: "Auth failed",
-	untested: "Not tested"
+	untested: "Untested"
 };
-const STATUS_COLOR = {
-	ready: "var(--success, #2e9e5b)",
-	degraded: "var(--warning, #c98a14)",
-	failed: "var(--danger, #d14343)",
-	auth_expired: "var(--danger, #d14343)",
-	untested: "var(--text-subtle, #888)",
-	disabled: "var(--text-subtle, #888)"
+/** Health pill tones: the app's Badge tones (neutral, success) plus warning and danger. */
+const STATUS_TONE = {
+	ready: "success",
+	degraded: "warning",
+	failed: "danger",
+	auth_expired: "danger",
+	untested: "neutral",
+	disabled: "neutral"
+};
+const TRANSPORT_TEXT = {
+	stdio: "Local",
+	http: "HTTP",
+	sse: "SSE"
+};
+const RUNTIME_TEXT = {
+	claude: "Claude Code",
+	hermes: "Hermes",
+	antigravity: "Antigravity",
+	codex: "Codex"
 };
 const statusOf = (probe) => probe?.status && STATUS_TEXT[probe.status] ? probe.status : "untested";
 /** "3 / 24 tools · ~11.4 KB schema · 180 ms". */
@@ -239,18 +961,57 @@ function budgetWarnings(toolCount, schemaBytes, runtime) {
 	if (schemaBytes > 25600) out.push(`~${formatBytes(schemaBytes)} of tool schema${runtime === "antigravity" ? " (Antigravity's MCP budget is tight)" : ""}.`);
 	return out;
 }
-function transportLabel(transport) {
-	if (!transport) return "";
-	if (transport.type === "stdio") return [transport.command, ...transport.args ?? []].join(" ");
-	return transport.url;
+/** A path with the home folder as "~". */
+function tildePath(value) {
+	return String(value ?? "").replace(/^\/(?:home|Users)\/[^/]+(?=\/|$)/, "~");
 }
+/** Shown command: the program's base name and its arguments (home as ~); `full` is the exact value. */
+function commandText(transport) {
+	if (!transport) return {
+		short: "",
+		full: ""
+	};
+	if (transport.type !== "stdio") return {
+		short: transport.url ?? "",
+		full: transport.url ?? ""
+	};
+	return {
+		short: [String(transport.command ?? "").split(/[\\/]/).pop(), ...(transport.args ?? []).map(tildePath)].join(" "),
+		full: [transport.command, ...transport.args ?? []].join(" ")
+	};
+}
+/** An id from a display name: "Chrome DevTools" -> "chrome-devtools". */
+function slugify(name) {
+	return String(name ?? "").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 64);
+}
+/** Names that usually hold a credential, so a new row starts as Secret. */
+const looksSecret = (key) => /token|secret|key|password|passwd|auth|credential|cookie/i.test(String(key ?? ""));
 /** Tool names from free text: commas, spaces or new lines. */
 function parseToolList(text) {
 	return [...new Set(String(text ?? "").split(/[\s,]+/).map((s) => s.trim()).filter(Boolean))];
 }
-function policyText(policy) {
-	if (!policy || policy.mode === "all" || !policy.mode) return "All tools";
-	return `${policy.mode === "allow" ? "Only" : "All except"} ${policy.tools.join(", ")}`;
+function globRe(pattern) {
+	const body = String(pattern).replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*").replace(/\?/g, ".");
+	return new RegExp(`^${body}$`);
+}
+/** Whether `name` passes `policy` ({mode, tools}); the host's own rule (store.mjs toolAllowed). */
+function toolAllowed(policy, name) {
+	if (!policy || policy.mode === "all" || !policy.mode) return true;
+	const hit = (policy.tools ?? []).some((pattern) => globRe(pattern).test(String(name)));
+	return policy.mode === "allow" ? hit : !hit;
+}
+/** The policy entry that decides `name` other than its own exact entry (a wildcard), if any. */
+function patternFor(policy, name) {
+	return (policy?.tools ?? []).find((pattern) => pattern !== name && /[*?]/.test(pattern) && globRe(pattern).test(String(name))) ?? "";
+}
+/** `policy` with `name` allowed or not, as an exact entry. */
+function withTool(policy, name, allowed) {
+	const tools = (policy?.tools ?? []).filter((t) => t !== name);
+	const listed = policy.mode === "allow" ? allowed : !allowed;
+	return {
+		mode: policy.mode,
+		tools: listed ? [...tools, name] : tools
+	};
 }
 /** A blank add form. */
 function emptyForm() {
@@ -403,62 +1164,62 @@ function validateRoute(params) {
 	if (typeof params !== "object" || Array.isArray(params)) return false;
 	return Object.entries(params).every(([key, value]) => ["machineId", "serverId"].includes(key) && typeof value === "string" && value.length < 200);
 }
+/** An env/header row with Secret switched; the typed value is kept either way. Unsetting a saved secret drops the saved reference. */
+function setRowSecret(row, secret) {
+	return {
+		...row,
+		secret: Boolean(secret),
+		touchedSecret: true,
+		...secret ? {} : {
+			secretId: void 0,
+			fingerprint: void 0
+		}
+	};
+}
+/** Tools whose name or description contains `query` (case-insensitive). */
+function filterTools(tools, query) {
+	const q = String(query ?? "").trim().toLowerCase();
+	if (!q) return tools ?? [];
+	return (tools ?? []).filter((t) => String(t.name).toLowerCase().includes(q) || String(t.description ?? "").toLowerCase().includes(q));
+}
+/** How many of `tools` agents get under `policy` (or the explicit `allowedNames`), and their schema size. */
+function toolSummary(tools, policy, allowedNames) {
+	let on = 0;
+	let bytes = 0;
+	for (const tool of tools ?? []) {
+		if (!(allowedNames ? allowedNames.includes(tool.name) : toolAllowed(policy, tool.name))) continue;
+		on++;
+		bytes += Number(tool.schemaBytes) || 0;
+	}
+	return {
+		on,
+		total: (tools ?? []).length,
+		bytes
+	};
+}
 
 //#endregion
 //#region plugins/connectors/src/connectors.js
-function createConnectors({ React, client, uiKit, agentUi = () => void 0, navigate = () => false, isEligible = () => true, now = () => Date.now() }) {
+const FORM_ID = "buzz-connector-form";
+/** The Machines page (registered by Self-hosted Agents). */
+const MACHINES_PAGE = Object.freeze({
+	version: 1,
+	kind: "page",
+	pluginId: "local.buzz-host",
+	pageId: "machines"
+});
+function createConnectors({ React, client, uiKit, hostUi = () => void 0, agentUi = () => void 0, navigate = () => false, isEligible = () => true, now = () => Date.now() }) {
 	const h = React.createElement;
 	const { useState, useEffect, useCallback, useRef } = React;
-	const { Row, Select, Text, Area, Note, control } = uiKit;
+	const { Note } = uiKit;
 	const calls = connectorCalls(client);
-	const Button = ({ children, variant = "subtle", ...props }) => h("button", {
-		type: "button",
-		"data-buzz-ui": "",
-		className: "buzz-button",
-		"data-variant": variant,
-		"data-size": "sm",
-		"data-button-shape": "capsule",
-		"data-disabled": props.disabled ? "" : void 0,
-		...props
-	}, h("span", { className: "buzz-button-label" }, children));
-	const Dot = ({ status, title }) => h("span", {
-		role: "img",
-		"aria-label": title ?? STATUS_TEXT[status] ?? status,
-		title: title ?? STATUS_TEXT[status] ?? status,
-		"data-connector-status": status,
-		style: {
-			display: "inline-block",
-			width: 8,
-			height: 8,
-			borderRadius: 999,
-			flex: "none",
-			background: STATUS_COLOR[status] ?? STATUS_COLOR.untested
-		}
+	const { kit, Icon, Badge, Avatar, Mono } = createKit({
+		React,
+		uiKit,
+		hostUi,
+		agentUi
 	});
-	const Switch = ({ on, label, disabled, onChange }) => h("button", {
-		type: "button",
-		role: "switch",
-		"aria-checked": on,
-		"aria-label": label,
-		"data-buzz-ui": "",
-		className: "buzz-switch-control",
-		"data-checked": on ? "" : void 0,
-		"data-unchecked": on ? void 0 : "",
-		"data-disabled": disabled ? "" : void 0,
-		disabled,
-		onClick: () => onChange(!on)
-	}, h("span", {
-		className: "buzz-switch-thumb",
-		"data-checked": on ? "" : void 0
-	}));
-	const card = {
-		border: "1px solid var(--border-standard)",
-		borderRadius: "var(--radius-card, 10px)",
-		padding: "var(--space-3)",
-		display: "grid",
-		gap: "var(--space-2)",
-		minWidth: 0
-	};
+	const CatalogIcon = createCatalogIcon(React);
 	const muted = { color: "var(--text-subtle)" };
 	const ellipsis = {
 		overflow: "hidden",
@@ -466,103 +1227,284 @@ function createConnectors({ React, client, uiKit, agentUi = () => void 0, naviga
 		whiteSpace: "nowrap",
 		minWidth: 0
 	};
+	const stack = (gap = "var(--space-3)") => ({
+		display: "grid",
+		gap,
+		minWidth: 0,
+		alignContent: "start"
+	});
+	const inline = (gap = "var(--space-2)") => ({
+		display: "flex",
+		gap,
+		alignItems: "center",
+		minWidth: 0
+	});
+	const plural = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
+	const serverName = (server) => server?.name || server?.id || "Server";
+	const agentName = (agent) => agent?.name || agent?.pubkey?.slice(0, 8) || "Agent";
+	/** Ready / Warning / Failing / Auth failed / Untested / Off. */
+	const Health = ({ status, title }) => h(Badge, {
+		tone: STATUS_TONE[status] ?? "neutral",
+		dot: true,
+		title,
+		"data-connector-status": status
+	}, status === "disabled" ? "Off" : STATUS_TEXT[status] ?? status);
+	const TransportBadge = ({ type }) => h(Badge, { "data-connector-transport": type }, TRANSPORT_TEXT[type] ?? type);
+	const Warning = ({ children }) => h("p", {
+		className: "m-0 text-body-sm",
+		"data-connector-warning": "",
+		style: {
+			...inline("var(--space-1h, 6px)"),
+			alignItems: "flex-start",
+			margin: 0,
+			color: "var(--text-warning, var(--text-subtle))"
+		}
+	}, h(Icon, {
+		name: "alert",
+		size: 14,
+		style: { marginTop: 2 }
+	}), h("span", null, children));
 	const Warnings = ({ list }) => list?.length ? h("div", {
 		"data-connector-warnings": "",
-		style: {
-			display: "grid",
-			gap: 2
-		}
-	}, ...list.map((w, i) => h(Note, { key: i }, `⚠ ${w}`))) : null;
-	/** The discovered tools of a probe, allowed ones first; disallowed struck through. */
-	function ToolList({ probe, allowed }) {
-		const tools = probe?.tools ?? [];
-		if (!tools.length) return null;
-		const isAllowed = (tool) => allowed ? allowed.includes(tool.name) : tool.allowed !== false;
-		return h("ul", {
-			"data-connector-tools": "",
-			style: {
-				margin: 0,
-				paddingLeft: "1.1em",
-				display: "grid",
-				gap: 2,
-				maxHeight: 260,
-				overflow: "auto"
-			}
-		}, ...tools.map((tool) => h("li", {
-			key: tool.name,
-			className: "text-body-sm",
-			style: isAllowed(tool) ? void 0 : {
-				...muted,
-				textDecoration: "line-through"
-			}
-		}, h("code", null, tool.name), tool.description ? ` — ${tool.description}` : "", h("span", { style: muted }, ` (${formatBytes(tool.schemaBytes)})`))));
+		style: stack("var(--space-1)")
+	}, ...list.map((w, i) => h(Warning, { key: i }, w))) : null;
+	/** The plain-language status line for a server row. */
+	const statusLine = (server, probe, agents) => {
+		if (server.enabled === false) return "Turned off on this machine";
+		const status = statusOf(probe);
+		if (status === "failed" || status === "auth_expired") return probe?.error || STATUS_TEXT[status];
+		const who = agents.length ? plural(agents.length, "agent") : "No agents";
+		return probe ? `${who} · ${plural(probe.toolCount ?? 0, "tool")}` : `${who} · not tested yet`;
+	};
+	const onAgents = (data, serverId) => {
+		const byKey = new Map((data?.agents ?? []).map((a) => [a.pubkey, a]));
+		return assignedAgents(data, serverId).filter((a) => a.enabled !== false).map((a) => ({
+			pubkey: a.pubkey,
+			name: agentName(byKey.get(a.pubkey) ?? a)
+		}));
+	};
+	/** Copies `text`; the label flips to "Copied" for a moment. */
+	function CopyButton({ text, label }) {
+		const K = kit();
+		const [copied, setCopied] = useState(false);
+		useEffect(() => {
+			if (!copied) return void 0;
+			const timer = setTimeout(() => setCopied(false), 1800);
+			return () => clearTimeout(timer);
+		}, [copied]);
+		return h(K.Button, {
+			variant: "ghost",
+			size: "sm",
+			title: text,
+			"aria-label": label,
+			onClick: () => void Promise.resolve(globalThis.navigator?.clipboard?.writeText?.(text)).then(() => setCopied(true), () => {})
+		}, copied ? "Copied" : "Copy");
 	}
-	/** Env / header rows: name, value, Secret. A saved secret shows its fingerprint; typing replaces it. */
+	const POLICY_ITEMS = [
+		{
+			value: "all",
+			label: "All tools"
+		},
+		{
+			value: "allow",
+			label: "Only selected"
+		},
+		{
+			value: "deny",
+			label: "All except"
+		}
+	];
+	/**
+	* A server's tools (Hermes-style tool panel): a summary ("12 of 26 on ·
+	* ~18 KB"), which tools agents get (all / only selected / all except), a
+	* filter, and a row per tool with a switch while the list is selective.
+	* `inherit` (an agent's own list) adds "Same as server".
+	*/
+	function ToolsPanel({ tools, policy, base, onPolicy, busy, allowedNames, inherit }) {
+		const K = kit();
+		const [query, setQuery] = useState("");
+		const effective = policy ?? base ?? {
+			mode: "all",
+			tools: []
+		};
+		const mode = inherit && !policy ? "inherit" : effective.mode ?? "all";
+		const editable = Boolean(onPolicy) && mode !== "inherit" && effective.mode !== "all";
+		const summary = toolSummary(tools, effective, allowedNames);
+		const shown = filterTools(tools, query);
+		const change = (next) => {
+			if (next === mode || !onPolicy) return;
+			if (next === "inherit") return onPolicy(null);
+			if (next === "all") return onPolicy({
+				mode: "all",
+				tools: []
+			});
+			const names = tools.map((t) => t.name);
+			if (next === "allow") return onPolicy({
+				mode: "allow",
+				tools: names.length ? names.filter((n) => toolAllowed(effective, n)) : ["*"]
+			});
+			return onPolicy({
+				mode: "deny",
+				tools: names.filter((n) => !toolAllowed(effective, n))
+			});
+		};
+		const patterns = (effective.tools ?? []).filter((t) => /[*?]/.test(t));
+		const items = [...inherit ? [{
+			value: "inherit",
+			label: "Same as server"
+		}] : [], ...POLICY_ITEMS];
+		return h("div", {
+			"data-connector-tools": "",
+			"data-connector-policy": mode,
+			style: stack("var(--space-3)")
+		}, onPolicy ? h("div", null, h(K.Segmented, {
+			label: "Tools agents get",
+			value: mode,
+			items: items.map((i) => ({
+				...i,
+				disabled: busy
+			})),
+			onValueChange: change
+		})) : null, h("span", {
+			className: "text-body-sm",
+			"data-connector-tool-summary": ""
+		}, h("strong", null, `${summary.on} of ${summary.total}`), ` tools on · ~${formatBytes(summary.bytes)} of schema per turn`), inherit && mode === "inherit" ? h("span", {
+			className: "text-caption",
+			style: muted
+		}, `Same as the server: ${inherit}.`) : null, patterns.length ? h("div", { style: {
+			...inline("var(--space-1)"),
+			flexWrap: "wrap"
+		} }, h("span", {
+			className: "text-caption",
+			style: muted
+		}, "Wildcards:"), ...patterns.map((p) => h(Badge, { key: p }, h(Mono, null, p)))) : null, tools.length > 6 ? h(K.SearchField, {
+			label: "Filter tools",
+			placeholder: `Filter ${tools.length} tools…`,
+			value: query,
+			onValueChange: setQuery
+		}) : null, h(K.SettingsGroup, null, ...shown.map((tool) => {
+			const allowed = allowedNames ? allowedNames.includes(tool.name) : toolAllowed(effective, tool.name);
+			const pattern = editable ? patternFor(effective, tool.name) : "";
+			const last = editable && effective.mode === "allow" && allowed && summary.on <= 1;
+			return h(K.ListRow, {
+				key: tool.name,
+				density: "compact",
+				muted: !allowed,
+				title: h(Mono, {
+					"data-connector-tool": tool.name,
+					"data-allowed": allowed ? "true" : "false"
+				}, tool.name),
+				badges: allowed ? null : h(Badge, null, "Off"),
+				description: tool.description || void 0,
+				meta: `~${formatBytes(tool.schemaBytes)}`,
+				actions: editable ? pattern ? h("span", {
+					className: "text-caption",
+					title: `Set by ${pattern} in the tool list`,
+					style: muted
+				}, h(Mono, null, pattern)) : h(K.Switch, {
+					checked: allowed,
+					disabled: busy || last,
+					"aria-label": `Allow ${tool.name}`,
+					onCheckedChange: (on) => onPolicy(withTool(effective, tool.name, on))
+				}) : void 0
+			});
+		})), query && !shown.length ? h(Note, null, `No tool matches “${query}”.`) : null);
+	}
+	/** Env or header rows: name, value, Secret. A saved secret shows its fingerprint; typing replaces it. */
 	function KeyValueRows({ rows, onChange, kind }) {
-		const set = (i, patch) => onChange(rows.map((row, j) => j === i ? {
-			...row,
-			...patch
-		} : row));
-		return h("div", { style: {
-			display: "grid",
-			gap: "var(--space-1)"
-		} }, ...rows.map((row, i) => h("div", {
+		const K = kit();
+		const set = (i, next) => onChange(rows.map((row, j) => j === i ? next(row) : row));
+		const noun = kind === "env" ? "variable" : "header";
+		return h("div", { style: stack("var(--space-2)") }, ...rows.map((row, i) => h("div", {
 			key: i,
 			"data-connector-row": kind,
 			style: {
 				display: "grid",
-				gridTemplateColumns: "minmax(0,1fr) minmax(0,1.6fr) auto auto",
-				gap: "var(--space-1)",
+				gridTemplateColumns: "minmax(0, 0.9fr) minmax(0, 1.4fr) auto auto",
+				gap: "var(--space-2)",
 				alignItems: "center"
 			}
-		}, h(Text, {
+		}, h(K.Input, {
 			"aria-label": `${kind} name`,
 			placeholder: kind === "env" ? "NAME" : "Header",
 			value: row.key,
-			onChange: (e) => set(i, { key: e.target.value })
-		}), h(Text, {
+			onValueChange: (key) => set(i, (r) => ({
+				...r,
+				key,
+				...!r.touchedSecret && !r.secretId && looksSecret(key) !== r.secret ? { secret: looksSecret(key) } : {}
+			}))
+		}), h(K.Input, {
 			"aria-label": `${kind} value`,
 			type: row.secret ? "password" : "text",
-			autoComplete: "off",
-			placeholder: row.secret ? row.secretId ? `Saved (${row.fingerprint || "secret"}); type to replace` : "Secret value" : "value",
+			placeholder: row.secret ? row.secretId ? `Saved (${row.fingerprint || "secret"}); type to replace` : "Secret value" : "Value",
 			value: row.value,
-			onChange: (e) => set(i, { value: e.target.value })
-		}), h("label", {
-			className: "text-body-sm",
-			style: {
-				display: "inline-flex",
-				gap: 4,
-				alignItems: "center"
-			}
-		}, h("input", {
-			type: "checkbox",
-			checked: row.secret,
-			"aria-label": `${row.key || kind} is secret`,
-			onChange: (e) => set(i, {
-				secret: e.target.checked,
-				value: "",
-				secretId: e.target.checked ? row.secretId : void 0
-			})
-		}), "Secret"), h(Button, {
-			"aria-label": `Remove ${row.key || kind}`,
+			onValueChange: (value) => set(i, (r) => ({
+				...r,
+				value
+			}))
+		}), h(K.Switch, {
+			label: "Secret",
+			checked: Boolean(row.secret),
+			onCheckedChange: (secret) => set(i, (r) => setRowSecret(r, secret))
+		}), h(K.Button, {
+			variant: "ghost",
+			size: "sm",
+			"aria-label": `Remove ${row.key || noun}`,
+			title: `Remove ${row.key || noun}`,
 			onClick: () => onChange(rows.filter((_, j) => j !== i))
-		}, "✕"))), h(Button, { onClick: () => onChange([...rows, {
-			key: "",
-			value: "",
-			secret: kind === "header"
-		}]) }, kind === "env" ? "+ Environment variable" : "+ Header"));
+		}, h(Icon, {
+			name: "x",
+			size: 14
+		})))), h("div", null, h(K.Button, {
+			variant: "ghost",
+			size: "sm",
+			onClick: () => onChange([...rows, {
+				key: "",
+				value: "",
+				secret: kind === "header"
+			}])
+		}, h(Icon, {
+			name: "plus",
+			size: 14
+		}), kind === "env" ? "Add variable" : "Add header")));
 	}
-	/** Add / edit form with a Test that runs before saving. */
-	function ServerForm({ machineId, initial, onSaved, onCancel }) {
+	/** The Test result inside the dialog: health, counts, warnings, the first tools. */
+	function ProbeResult({ probe }) {
+		const K = kit();
+		const status = statusOf(probe);
+		const tools = probe.tools ?? [];
+		return h("div", {
+			"data-connector-probe": status,
+			style: stack("var(--space-2)")
+		}, h("div", { style: inline() }, h(Health, { status }), h("span", {
+			className: "text-body-sm",
+			style: ellipsis
+		}, probeSummary(probe))), probe.error && (status === "failed" || status === "auth_expired") ? h(Note, { tone: "error" }, probe.error) : null, h(Warnings, { list: probe.warnings }), tools.length ? h(K.SettingsGroup, null, ...tools.slice(0, 4).map((tool) => h(K.ListRow, {
+			key: tool.name,
+			density: "compact",
+			title: h(Mono, null, tool.name),
+			description: tool.description || void 0
+		})), tools.length > 4 ? h(K.ListRow, {
+			key: "more",
+			density: "compact",
+			title: h("span", { style: muted }, `and ${tools.length - 4} more`)
+		}) : null) : null);
+	}
+	/** Add or edit a server in the host's dialog; Test runs the draft before saving. */
+	function ServerDialog({ machineId, machineName, initial, onClose, onSaved }) {
+		const K = kit();
 		const [form, setForm] = useState(initial);
+		const [idTouched, setIdTouched] = useState(!initial.isNew || Boolean(initial.id));
 		const [busy, setBusy] = useState("");
 		const [error, setError] = useState("");
 		const [probe, setProbe] = useState(null);
+		const [advanced, setAdvanced] = useState(Boolean(initial.cwd || initial.startupMs || initial.policyMode !== "all"));
 		const set = (patch) => setForm((f) => ({
 			...f,
 			...patch
 		}));
 		const built = formToServer(form);
+		const remote = form.type !== "stdio";
 		const test = async () => {
 			setBusy("test");
 			setError("");
@@ -597,164 +1539,381 @@ function createConnectors({ React, client, uiKit, agentUi = () => void 0, naviga
 				onSaved?.(built.server.id);
 			} catch (e) {
 				setError(errorText(e));
-			} finally {
 				setBusy("");
 			}
 		};
 		const hint = unpinnedHint(built.server.transport);
-		return h("form", {
+		const label = (text) => h("span", {
+			className: "text-label-sm",
+			style: { fontWeight: 600 }
+		}, text);
+		const body = h("form", {
+			id: FORM_ID,
 			"data-connector-form": form.isNew ? "add" : "edit",
-			style: {
-				...card,
-				gap: "var(--space-3)"
-			},
+			style: stack("var(--space-4)"),
 			onSubmit: (e) => (e.preventDefault(), void save())
-		}, h("strong", null, form.isNew ? "Add MCP server" : `Edit ${form.name || form.id}`), h("div", { style: {
+		}, h("div", { style: {
 			display: "grid",
-			gridTemplateColumns: "1fr 1fr",
-			gap: "var(--space-2)"
-		} }, h(Row, {
+			gridTemplateColumns: "auto minmax(0, 1.3fr) minmax(0, 1fr)",
+			gap: "var(--space-3)",
+			alignItems: "start"
+		} }, h("span", { style: {
+			width: 40,
+			height: 40,
+			marginTop: 22
+		} }, h(CatalogIcon, { server: built.server })), h(K.Field, { label: "Name" }, h(K.Input, {
+			"aria-label": "Name",
+			placeholder: "GitHub",
+			value: form.name,
+			onValueChange: (name) => set({
+				name,
+				...idTouched ? {} : { id: slugify(name) }
+			})
+		})), h(K.Field, {
 			label: "Id",
-			hint: "Lowercase; becomes the tool prefix (mcp__<id>__…)."
-		}, h(Text, {
+			description: form.id ? `Tools show up as mcp__${form.id}__…` : "Lowercase; prefixes its tools."
+		}, h(K.Input, {
 			"aria-label": "Id",
+			placeholder: "github",
 			value: form.id,
 			disabled: !form.isNew,
-			onChange: (e) => set({ id: e.target.value })
-		})), h(Row, { label: "Name" }, h(Text, {
-			"aria-label": "Name",
-			value: form.name,
-			onChange: (e) => set({ name: e.target.value })
-		}))), h(Row, { label: "Transport" }, h(Select, {
-			value: form.type,
-			onChange: (type) => set({
-				type,
+			onValueChange: (id) => (setIdTouched(true), set({ id }))
+		}))), h("div", { style: stack("var(--space-2)") }, label("Runs as"), h(K.Segmented, {
+			label: "Runs as",
+			value: remote ? "remote" : "stdio",
+			items: [{
+				value: "stdio",
+				label: "Local command"
+			}, {
+				value: "remote",
+				label: "HTTP"
+			}],
+			onValueChange: (next) => set({
+				type: next === "stdio" ? "stdio" : form.type === "sse" ? "sse" : "http",
 				rows: form.rows.map((r) => ({ ...r }))
-			}),
-			options: [
-				{
-					value: "stdio",
-					label: "Local command (stdio)"
-				},
-				{
-					value: "http",
-					label: "Remote (Streamable HTTP)"
-				},
-				{
-					value: "sse",
-					label: "Remote (legacy SSE)"
-				}
-			]
-		})), form.type === "stdio" ? h(React.Fragment, null, h(Row, {
+			})
+		})), !remote ? h(React.Fragment, null, h(K.Field, {
 			label: "Command",
-			hint: "Run directly, never through a shell."
-		}, h(Text, {
+			description: "Runs directly on the machine, never through a shell."
+		}, h(K.Input, {
 			"aria-label": "Command",
 			placeholder: "npx",
 			value: form.command,
-			onChange: (e) => set({ command: e.target.value })
-		})), h(Row, {
+			onValueChange: (command) => set({ command })
+		})), h(K.Field, {
 			label: "Arguments",
-			hint: "One per line."
-		}, h(Area, {
+			description: "One per line."
+		}, h(K.Textarea, {
 			"aria-label": "Arguments",
+			variant: "code",
 			rows: 3,
+			placeholder: "-y\n@modelcontextprotocol/server-filesystem\n~/Projects",
 			value: form.args,
 			onChange: (e) => set({ args: e.target.value })
-		})), h(Row, { label: "Working folder (optional)" }, h(Text, {
-			"aria-label": "Working folder",
-			value: form.cwd,
-			onChange: (e) => set({ cwd: e.target.value })
-		})), h(Row, { label: "Environment" }, h(KeyValueRows, {
+		})), h("div", { style: stack("var(--space-2)") }, label("Environment"), h(KeyValueRows, {
 			kind: "env",
 			rows: form.rows,
 			onChange: (rows) => set({ rows })
-		}))) : h(React.Fragment, null, h(Row, {
+		}))) : h(React.Fragment, null, h(K.Field, {
 			label: "URL",
-			hint: "https:// (http:// only for localhost)."
-		}, h(Text, {
+			description: "https:// (http:// only for localhost)."
+		}, h(K.Input, {
 			"aria-label": "URL",
-			placeholder: "https://mcp.example.com/mcp",
+			placeholder: "https://api.githubcopilot.com/mcp/",
 			value: form.url,
-			onChange: (e) => set({ url: e.target.value })
-		})), h(Row, {
-			label: "Headers",
-			hint: "Mark Authorization and API keys as Secret."
-		}, h(KeyValueRows, {
+			onValueChange: (url) => set({ url })
+		})), h("div", { style: stack("var(--space-2)") }, label("Protocol"), h(K.Segmented, {
+			label: "Protocol",
+			value: form.type,
+			items: [{
+				value: "http",
+				label: "Streamable HTTP"
+			}, {
+				value: "sse",
+				label: "Legacy SSE"
+			}],
+			onValueChange: (type) => set({ type })
+		})), h("div", { style: stack("var(--space-2)") }, label("Headers"), h(KeyValueRows, {
 			kind: "header",
 			rows: form.rows,
 			onChange: (rows) => set({ rows })
-		}))), h("div", { style: {
-			display: "grid",
-			gridTemplateColumns: "auto 1fr",
-			gap: "var(--space-2)",
-			alignItems: "end"
-		} }, h(Row, { label: "Tools" }, h(Select, {
+		}))), hint ? h(Warning, null, hint) : null, h("div", { style: stack("var(--space-3)") }, h("div", null, h(K.Button, {
+			variant: "ghost",
+			size: "sm",
+			onClick: () => setAdvanced(!advanced)
+		}, h(Icon, {
+			name: advanced ? "chevronDown" : "chevronRight",
+			size: 14
+		}), "Advanced")), advanced ? h("div", { style: stack("var(--space-3)") }, !remote ? h(K.Field, {
+			label: "Working folder",
+			optional: true
+		}, h(K.Input, {
+			"aria-label": "Working folder",
+			placeholder: "~/Projects",
+			value: form.cwd,
+			onValueChange: (cwd) => set({ cwd })
+		})) : null, h(K.Field, {
+			label: "Startup timeout (ms)",
+			optional: true
+		}, h(K.Input, {
+			"aria-label": "Startup timeout",
+			placeholder: "15000",
+			value: form.startupMs,
+			onValueChange: (startupMs) => set({ startupMs })
+		})), h("div", { style: stack("var(--space-2)") }, label("Tools agents get"), h(K.Segmented, {
+			label: "Tools agents get",
 			value: form.policyMode,
-			onChange: (policyMode) => set({ policyMode }),
-			options: [
-				{
-					value: "all",
-					label: "All tools"
-				},
-				{
-					value: "allow",
-					label: "Only these"
-				},
-				{
-					value: "deny",
-					label: "All except"
-				}
-			]
-		})), form.policyMode !== "all" ? h(Text, {
+			items: POLICY_ITEMS,
+			onValueChange: (policyMode) => set({ policyMode })
+		})), form.policyMode !== "all" ? h(K.Field, {
+			label: "Tool names",
+			description: "Commas or spaces; * matches any text."
+		}, h(K.Input, {
 			"aria-label": "Tool names",
 			placeholder: "get_*, search_code",
 			value: form.policyTools,
-			onChange: (e) => set({ policyTools: e.target.value })
-		}) : h("span")), h(Row, { label: "Startup timeout (ms, optional)" }, h(Text, {
-			"aria-label": "Startup timeout",
-			inputMode: "numeric",
-			placeholder: "15000",
-			value: form.startupMs,
-			onChange: (e) => set({ startupMs: e.target.value })
-		})), hint ? h(Note, null, `⚠ ${hint}`) : null, probe ? h(ProbeView, { probe }) : null, error ? h(Note, { tone: "error" }, error) : null, h("div", { style: {
-			display: "flex",
-			gap: "var(--space-2)",
-			justifyContent: "flex-end"
-		} }, h(Button, {
-			onClick: onCancel,
-			disabled: Boolean(busy)
-		}, "Cancel"), h(Button, {
-			onClick: () => void test(),
-			disabled: Boolean(busy)
-		}, busy === "test" ? "Testing…" : "Test connection"), h(Button, {
-			variant: "solid",
-			type: "submit",
-			disabled: Boolean(busy)
-		}, busy === "save" ? "Saving…" : "Save")));
-	}
-	function ProbeView({ probe }) {
-		const status = statusOf(probe);
-		return h("div", {
-			"data-connector-probe": status,
+			onValueChange: (policyTools) => set({ policyTools })
+		})) : null) : null), h("section", {
+			"aria-label": "Test",
+			"data-connector-test": "",
 			style: {
-				display: "grid",
-				gap: "var(--space-1)"
+				...stack("var(--space-3)"),
+				padding: "var(--space-3) var(--space-4)",
+				borderRadius: "var(--radius-container)",
+				border: "1px solid var(--border-standard)"
 			}
-		}, h("div", { style: {
-			display: "flex",
-			gap: "var(--space-2)",
-			alignItems: "center"
-		} }, h(Dot, { status }), h("span", { className: "text-body-sm" }, `${STATUS_TEXT[status]} · ${probeSummary(probe)}`)), h(Warnings, { list: probe.warnings }), h(ToolList, { probe }));
+		}, h("div", { style: inline("var(--space-3)") }, h("span", { style: {
+			...stack("var(--space-half, 2px)"),
+			flex: 1
+		} }, label("Test connection"), h("span", {
+			className: "text-caption",
+			style: muted
+		}, busy === "test" ? `Starting it on ${machineName || "the machine"} and listing its tools…` : "Starts the server on the machine and lists its tools, without saving.")), h(K.Button, {
+			size: "sm",
+			loading: busy === "test",
+			disabled: Boolean(busy) && busy !== "test",
+			onClick: () => void test()
+		}, probe ? "Test again" : "Test")), probe ? h(ProbeResult, { probe }) : null), error ? h(Note, { tone: "error" }, error) : null);
+		return h(K.Dialog, {
+			open: true,
+			onOpenChange: (open) => open ? void 0 : onClose(),
+			title: form.isNew ? "Add MCP server" : `Edit ${serverName(initial)}`,
+			description: form.isNew ? `Runs on ${machineName || "this machine"}. Its tools reach only the agents you turn it on for.` : void 0,
+			dismissOnOutsideClick: false,
+			preventClose: busy === "save",
+			actions: h(React.Fragment, null, h(K.Button, {
+				onClick: onClose,
+				disabled: busy === "save"
+			}, "Cancel"), h(K.Button, {
+				variant: "prominent",
+				type: "submit",
+				form: FORM_ID,
+				loading: busy === "save",
+				disabled: Boolean(busy) && busy !== "save"
+			}, form.isNew ? "Add server" : "Save")),
+			children: body
+		});
 	}
-	function useMachineList(machineId, reloadKey) {
+	/** One server, in a wide dialog: identity, who gets it, its tools, its connection. */
+	function ServerDetail({ machineId, machineName, server, data, onClose, onEdit, onRemoved, onChanged }) {
+		const K = kit();
+		const [probe, setProbe] = useState(data.probes?.[server.id] ?? null);
+		const [busy, setBusy] = useState("");
+		const [error, setError] = useState("");
+		const [confirm, setConfirm] = useState(false);
+		useEffect(() => setProbe(data.probes?.[server.id] ?? null), [data, server.id]);
+		const run = async (key, fn) => {
+			setBusy(key);
+			setError("");
+			try {
+				await fn();
+				onChanged?.();
+			} catch (e) {
+				setError(errorText(e));
+			} finally {
+				setBusy("");
+			}
+		};
+		const test = () => run("test", async () => {
+			setProbe((await calls.test(machineId, { id: server.id })).probe);
+		});
+		const assigned = new Map(assignedAgents(data, server.id).map((a) => [a.pubkey, a]));
+		const agents = data.agents ?? [];
+		const eligible = agents.filter((a) => a.eligible);
+		const onCount = [...assigned.values()].filter((a) => a.enabled !== false).length;
+		const t = server.transport;
+		const status = server.enabled === false ? "disabled" : statusOf(probe);
+		const cmd = commandText(t);
+		const entries = Object.entries((t.type === "stdio" ? t.env : t.headers) ?? {});
+		const fingerprintOf = (entry) => data.secrets?.find((s) => s.id === entry.secretId)?.fingerprint ?? "saved";
+		const hint = unpinnedHint(t);
+		const policy = server.toolPolicy ?? {
+			mode: "all",
+			tools: []
+		};
+		const tools = probe?.tools ?? [];
+		const failing = probe && (probe.status === "failed" || probe.status === "auth_expired");
+		const identity = h("div", { style: {
+			...inline("var(--space-4)"),
+			flexWrap: "wrap"
+		} }, h("span", { style: {
+			width: 48,
+			height: 48,
+			flex: "none"
+		} }, h(CatalogIcon, { server })), h("div", { style: {
+			...stack("var(--space-1)"),
+			flex: "1 1 240px"
+		} }, h("div", { style: {
+			...inline(),
+			flexWrap: "wrap"
+		} }, h(TransportBadge, { type: t.type }), h(Health, { status }), h("span", {
+			className: "text-caption",
+			style: muted
+		}, probe?.probedAt ? `Tested ${formatAge(probe.probedAt, now())}` : "Not tested yet")), h(Mono, {
+			title: cmd.full,
+			style: {
+				...ellipsis,
+				display: "block"
+			}
+		}, cmd.short), h("span", {
+			className: "text-caption",
+			style: muted
+		}, `Runs on ${machineName} · tools show up as mcp__${server.id}__…`)), h("div", { style: inline("var(--space-2)") }, h(K.Button, {
+			size: "sm",
+			loading: busy === "test",
+			disabled: Boolean(busy) && busy !== "test",
+			onClick: () => void test()
+		}, "Test"), h(K.Menu, {
+			"aria-label": `More actions for ${serverName(server)}`,
+			align: "end",
+			items: [{
+				label: server.enabled === false ? "Turn on" : "Turn off on this machine",
+				disabled: Boolean(busy),
+				onSelect: () => void run("toggle", () => calls.update(machineId, server.id, { enabled: server.enabled === false }))
+			}, {
+				label: "Remove…",
+				tone: "destructive",
+				onSelect: () => setConfirm(true)
+			}]
+		})));
+		const agentSection = h("section", {
+			"data-connector-assign": server.id,
+			style: stack("var(--space-2)")
+		}, h(K.SectionHeader, {
+			title: "Agents",
+			subtitle: `${onCount} of ${plural(eligible.length, "agent")} on ${machineName} get its tools in new chats`
+		}), agents.length ? h(K.SettingsGroup, null, ...agents.map((agent) => {
+			const a = assigned.get(agent.pubkey);
+			const on = Boolean(a && a.enabled !== false);
+			const own = a?.overrides?.toolPolicy;
+			return h(K.ListRow, {
+				key: agent.pubkey,
+				icon: h(Avatar, {
+					name: agentName(agent),
+					id: agent.pubkey,
+					size: "default"
+				}),
+				title: agentName(agent),
+				badges: h(Badge, null, RUNTIME_TEXT[agent.runtime] ?? agent.runtime),
+				description: !agent.eligible ? agent.reason : own ? `Own tool list: ${own.mode === "allow" ? "only" : "all except"} ${own.tools.join(", ")}` : on ? "Gets its tools" : "Off",
+				muted: !agent.eligible || !on,
+				actions: h(K.Switch, {
+					checked: on,
+					disabled: !agent.eligible || Boolean(busy) || server.enabled === false,
+					"aria-label": `Give ${serverName(server)} to ${agentName(agent)}`,
+					onCheckedChange: (next) => void run(`assign:${agent.pubkey}`, () => next ? calls.assign(machineId, agent.pubkey, server.id) : calls.unassign(machineId, agent.pubkey, server.id))
+				})
+			});
+		})) : h(K.EmptyState, {
+			icon: h(Icon, {
+				name: "sparkles",
+				size: 20
+			}),
+			title: "No agents on this machine",
+			description: "Create an agent on this machine, then turn this server on for it."
+		}));
+		const toolSection = h("section", { style: stack("var(--space-2)") }, h(K.SectionHeader, {
+			title: "Tools",
+			subtitle: "Which of its tools these agents get"
+		}), probe ? h(Warnings, { list: probe.warnings }) : null, failing ? h(Note, { tone: "error" }, probe.error || STATUS_TEXT[probe.status]) : null, tools.length ? h(ToolsPanel, {
+			tools,
+			policy,
+			busy: Boolean(busy),
+			onPolicy: (next) => void run("policy", () => calls.update(machineId, server.id, { toolPolicy: next?.mode === "all" ? null : next }))
+		}) : h(K.EmptyState, {
+			icon: h(Icon, {
+				name: "tool",
+				size: 20
+			}),
+			title: probe ? "No tools listed" : "Not tested yet",
+			description: probe ? "The server answered but offers no tools." : "Test the connection to list the tools this server offers.",
+			action: probe ? void 0 : h(K.Button, {
+				size: "sm",
+				loading: busy === "test",
+				onClick: () => void test()
+			}, "Test")
+		}));
+		const connection = h("section", { style: stack("var(--space-2)") }, h(K.SectionHeader, { title: "Connection" }), h(K.SettingsGroup, null, h(K.ListRow, {
+			title: t.type === "stdio" ? "Command" : "URL",
+			description: h(Mono, { title: cmd.full }, cmd.short),
+			actions: h(CopyButton, {
+				text: cmd.full,
+				label: t.type === "stdio" ? "Copy command" : "Copy URL"
+			})
+		}), t.cwd ? h(K.ListRow, {
+			title: "Working folder",
+			description: h(Mono, null, tildePath(t.cwd))
+		}) : null, ...entries.map(([key, entry]) => h(K.ListRow, {
+			key,
+			title: h(Mono, { "data-secret": entry.kind === "secret" ? key : void 0 }, key),
+			badges: entry.kind === "secret" ? h(Badge, null, h(Icon, {
+				name: "lock",
+				size: 11
+			}), "Secret") : null,
+			description: entry.kind === "secret" ? h("span", { title: `Stored on ${machineName} (${fingerprintOf(entry)})` }, "•••••••• ", h("span", { style: muted }, `· stored on ${machineName}`)) : h(Mono, null, entry.value),
+			meta: t.type === "stdio" ? "Environment variable" : "Header"
+		})), server.timeouts?.startupMs ? h(K.ListRow, {
+			title: "Startup timeout",
+			description: `${server.timeouts.startupMs} ms`
+		}) : null), hint ? h(Warning, null, hint) : null);
+		return h(React.Fragment, null, h(K.Dialog, {
+			open: true,
+			size: "wide",
+			onOpenChange: (open) => open ? void 0 : onClose(),
+			title: serverName(server),
+			actions: h(React.Fragment, null, h(K.Button, {
+				onClick: onEdit,
+				disabled: Boolean(busy)
+			}, "Edit"), h(K.Button, {
+				variant: "prominent",
+				onClick: onClose
+			}, "Done")),
+			children: h("div", {
+				"data-connector-detail": server.id,
+				style: stack("var(--space-6)")
+			}, identity, error ? h(Note, { tone: "error" }, error) : null, agentSection, toolSection, connection)
+		}), h(K.Dialog, {
+			open: confirm,
+			onOpenChange: setConfirm,
+			size: "compact",
+			title: `Remove ${serverName(server)}?`,
+			description: onCount ? `${plural(onCount, "agent")} lose${onCount === 1 ? "s" : ""} its tools in new chats, and its saved secrets are deleted from ${machineName}.` : `Its saved secrets are deleted from ${machineName}.`,
+			preventClose: busy === "remove",
+			actions: h(React.Fragment, null, h(K.Button, { onClick: () => setConfirm(false) }, "Keep"), h(K.Button, {
+				variant: "destructive",
+				loading: busy === "remove",
+				onClick: () => void run("remove", () => calls.remove(machineId, server.id).then(() => (setConfirm(false), onRemoved())))
+			}, "Remove server"))
+		}));
+	}
+	function useMachineList(machineId, enabled, reloadKey) {
 		const [state, setState] = useState({
 			loading: true,
 			data: null,
 			error: ""
 		});
 		useEffect(() => {
-			if (!machineId) return setState({
+			if (!machineId || !enabled) return setState({
 				loading: false,
 				data: null,
 				error: ""
@@ -774,263 +1933,167 @@ function createConnectors({ React, client, uiKit, agentUi = () => void 0, naviga
 				error: errorText(e)
 			}));
 			return () => controller.abort();
-		}, [machineId, reloadKey]);
+		}, [
+			machineId,
+			enabled,
+			reloadKey
+		]);
 		return state;
 	}
+	/**
+	* A machine's MCP servers: rows that open the detail, and Add server.
+	* `compact` for the Machines inspector; the fallback page uses the Plugins
+	* page's full rows.
+	*/
+	function MachineConnectors({ machine, density = "compact", initialServerId = "" }) {
+		const K = kit();
+		const machineId = machine?.id ?? "";
+		const machineName = machine?.name || machineId;
+		const online = machine?.online !== false;
+		const [reloadKey, setReloadKey] = useState(0);
+		const reload = () => setReloadKey((k) => k + 1);
+		const { loading, data, error } = useMachineList(machineId, online, reloadKey);
+		const [selected, setSelected] = useState(initialServerId);
+		const [editing, setEditing] = useState(null);
+		const servers = data?.servers ?? [];
+		const current = selected ? servers.find((s) => s.id === selected) ?? null : null;
+		const compact = density === "compact";
+		const addButton = h(K.Button, {
+			size: "sm",
+			variant: servers.length ? "subtle" : "prominent",
+			disabled: !data,
+			onClick: () => setEditing(emptyForm())
+		}, h(Icon, {
+			name: "plus",
+			size: 14
+		}), "Add server");
+		const wrap = (...children) => h("div", {
+			"data-connectors-machine": machineId,
+			style: stack(compact ? "var(--space-2)" : "var(--space-3)")
+		}, ...children);
+		const caption = (text, tone) => h("p", {
+			className: `m-0 text-caption ${tone === "error" ? "text-danger" : "text-subtle"}`,
+			role: tone === "error" ? "alert" : void 0,
+			style: { margin: 0 }
+		}, text);
+		if (!online) return wrap(caption("Connect to this machine to see its MCP servers."));
+		if (error) return wrap(caption(error, "error"), h("div", null, h(K.Button, {
+			size: "sm",
+			onClick: reload
+		}, "Retry")));
+		if (loading && !data) return wrap(caption("Reading MCP servers…"));
+		const row = (server) => {
+			const probe = data.probes?.[server.id];
+			const status = server.enabled === false ? "disabled" : statusOf(probe);
+			const agents = onAgents(data, server.id);
+			const failing = status === "failed" || status === "auth_expired";
+			const line = statusLine(server, probe, agents);
+			return h(K.ListRow, {
+				key: server.id,
+				density,
+				icon: h(CatalogIcon, { server }),
+				title: h("span", { "data-connector-server": server.id }, serverName(server)),
+				badges: status === "ready" || compact && status === "untested" ? null : h(Health, { status }),
+				description: compact ? h("span", { style: failing ? { color: "var(--text-danger)" } : void 0 }, line) : h(Mono, { title: commandText(server.transport).full }, commandText(server.transport).short),
+				meta: compact ? void 0 : h("span", { style: failing ? { color: "var(--text-danger)" } : void 0 }, line),
+				muted: server.enabled === false,
+				selected: selected === server.id,
+				"aria-label": `${serverName(server)}: ${line}`,
+				onClick: () => setSelected(server.id)
+			});
+		};
+		return wrap(compact ? caption("Tools for this machine's agents. Secrets stay on the machine.") : null, servers.length ? h(K.SettingsGroup, null, ...servers.map(row)) : h(K.EmptyState, {
+			icon: h(Icon, {
+				name: "plug",
+				size: 20
+			}),
+			title: "No MCP servers yet",
+			description: compact ? "Add one, test it, then choose which agents get its tools." : `Add a server to ${machineName}, test it, then choose which agents get its tools.`,
+			action: addButton
+		}), servers.length ? h("div", null, addButton) : null, current ? h(ServerDetail, {
+			key: `${machineId}:${current.id}`,
+			machineId,
+			machineName,
+			server: current,
+			data,
+			onClose: () => setSelected(""),
+			onEdit: () => (setSelected(""), setEditing(serverToForm(current, data.secrets))),
+			onRemoved: () => (setSelected(""), reload()),
+			onChanged: reload
+		}) : null, editing ? h(ServerDialog, {
+			key: editing.id || "new",
+			machineId,
+			machineName,
+			initial: editing,
+			onClose: () => setEditing(null),
+			onSaved: (id) => (setEditing(null), setSelected(id), reload())
+		}) : null);
+	}
+	/** The machine section's body for the app's slot: `{ machine: { id, name, online } }`. */
+	function MachineSection({ machine }) {
+		if (!ownedMachines(client).some((m) => m.id === machine?.id)) return h("p", {
+			className: "m-0 text-caption text-subtle",
+			style: { margin: 0 }
+		}, "Connectors need buzz-host's admin access to this machine.");
+		return h(MachineConnectors, {
+			machine,
+			density: "compact"
+		});
+	}
 	function ConnectorsPage(props = {}) {
+		const K = kit();
 		const machines = ownedMachines(client);
 		const routeParams = props.navigation?.route?.params ?? props.route?.params ?? {};
 		const [machineId, setMachineId] = useState(routeParams.machineId && machines.some((m) => m.id === routeParams.machineId) ? routeParams.machineId : machines[0]?.id ?? "");
-		const [reloadKey, setReloadKey] = useState(0);
-		const reload = () => setReloadKey((k) => k + 1);
-		const { loading, data, error } = useMachineList(machineId, reloadKey);
-		const [selected, setSelected] = useState(routeParams.serverId ?? "");
-		const [editing, setEditing] = useState(null);
-		const [busy, setBusy] = useState("");
-		const [actionError, setActionError] = useState("");
-		const [query, setQuery] = useState("");
-		const servers = (data?.servers ?? []).filter((s) => !query || `${s.id} ${s.name}`.toLowerCase().includes(query.toLowerCase()));
-		const current = data?.servers?.find((s) => s.id === selected) ?? servers[0] ?? null;
-		const run = async (key, fn) => {
-			setBusy(key);
-			setActionError("");
-			try {
-				await fn();
-				reload();
-			} catch (e) {
-				setActionError(errorText(e));
-			} finally {
-				setBusy("");
-			}
-		};
-		if (!machines.length) return h("div", {
-			"data-connectors-page": "",
-			style: { padding: "var(--space-4)" }
-		}, h("h1", { className: "text-title" }, "Connectors"), h(Note, null, "Add a machine in Settings → Agent setup → Machines to manage its MCP connectors."));
-		const header = h("div", { style: {
-			display: "flex",
-			gap: "var(--space-2)",
-			alignItems: "center",
-			flexWrap: "wrap"
-		} }, h("h1", {
-			className: "text-title",
-			style: {
-				margin: 0,
-				marginRight: "auto"
-			}
-		}, "Connectors"), h("label", {
-			className: "text-body-sm",
-			style: {
-				display: "inline-flex",
-				gap: 6,
-				alignItems: "center"
-			}
-		}, "Machine", h(Select, {
-			value: machineId,
-			onChange: (id) => (setMachineId(id), setSelected(""), setEditing(null)),
-			options: machines.map((m) => ({
-				value: m.id,
-				label: m.name || m.id
-			}))
-		})), h(Text, {
-			"aria-label": "Search servers",
-			placeholder: "Search servers…",
-			value: query,
-			onChange: (e) => setQuery(e.target.value)
-		}), h(Button, {
-			variant: "solid",
-			onClick: () => setEditing(emptyForm()),
-			disabled: !data
-		}, "+ Add MCP server"));
-		const agentsById = new Map((data?.agents ?? []).map((a) => [a.pubkey, a]));
-		const serverRow = (server) => {
-			const probe = data.probes?.[server.id];
-			const status = server.enabled === false ? "disabled" : statusOf(probe);
-			const count = assignedAgents(data, server.id).filter((a) => a.enabled !== false).length;
-			const isCurrent = current?.id === server.id;
-			return h("button", {
-				key: server.id,
-				type: "button",
-				"data-connector-server": server.id,
-				"aria-current": isCurrent ? "true" : void 0,
-				onClick: () => (setSelected(server.id), setEditing(null)),
-				style: {
-					all: "unset",
-					cursor: "pointer",
-					display: "grid",
-					gap: 2,
-					padding: "var(--space-2)",
-					borderRadius: "var(--radius-control)",
-					background: isCurrent ? "var(--surface-selected, var(--surface-inset))" : void 0
-				}
-			}, h("span", { style: {
-				display: "flex",
-				gap: 8,
-				alignItems: "center"
-			} }, h(Dot, {
-				status,
-				title: server.enabled === false ? "Disabled" : void 0
-			}), h("strong", { style: ellipsis }, server.name || server.id), h("span", {
-				className: "text-body-sm",
-				style: {
-					...muted,
-					marginLeft: "auto"
-				}
-			}, `${count} agent${count === 1 ? "" : "s"}`)), h("span", {
-				className: "text-body-sm",
-				style: {
-					...muted,
-					...ellipsis
-				}
-			}, server.enabled === false ? "Disabled" : probe ? probeSummary(probe) : server.transport.type));
-		};
-		const detail = current ? h(ServerDetail, {
-			key: `${machineId}:${current.id}`,
-			machineId,
-			server: current,
-			data,
-			agentsById,
-			busy,
-			onEdit: () => setEditing(serverToForm(current, data.secrets)),
-			onRemove: () => run("remove", () => calls.remove(machineId, current.id).then(() => setSelected(""))),
-			onToggle: (enabled) => run("toggle", () => calls.update(machineId, current.id, { enabled })),
-			onAssign: (pubkey, on) => run(`assign:${pubkey}`, () => on ? calls.assign(machineId, pubkey, current.id) : calls.unassign(machineId, pubkey, current.id)),
-			onTested: reload
-		}) : h(Note, null, "No MCP servers on this machine yet. Add one to give your agents its tools.");
+		const machine = machines.find((m) => m.id === machineId);
 		return h("div", {
 			"data-connectors-page": machineId,
 			style: {
-				display: "grid",
-				gap: "var(--space-3)",
-				padding: "var(--space-4)",
-				alignContent: "start",
-				minWidth: 0
+				...stack("var(--space-5)"),
+				padding: "var(--space-6) var(--space-6) var(--space-8)",
+				maxWidth: 880,
+				width: "100%",
+				marginInline: "auto",
+				boxSizing: "border-box"
 			}
-		}, header, h(Note, null, "MCP servers live on each machine and reach only the agents you assign them to. Secrets stay on the machine: Buzz never shows them again or posts them."), error ? h(Note, { tone: "error" }, error) : null, actionError ? h(Note, { tone: "error" }, actionError) : null, loading && !data ? h(Note, null, "Reading connectors…") : null, editing ? h(ServerForm, {
-			key: editing.id || "new",
-			machineId,
-			initial: editing,
-			onCancel: () => setEditing(null),
-			onSaved: (id) => (setEditing(null), setSelected(id), reload())
-		}) : data ? h("div", { style: {
-			display: "grid",
-			gridTemplateColumns: "minmax(200px, 280px) minmax(0, 1fr)",
-			gap: "var(--space-3)",
-			alignItems: "start"
-		} }, h("nav", {
-			"aria-label": "MCP servers",
-			style: {
-				...card,
-				gap: 2
-			}
-		}, h("span", {
-			className: "text-body-sm",
-			style: muted
-		}, `SERVERS · ${machines.find((m) => m.id === machineId)?.name ?? machineId}`), ...servers.map(serverRow)), detail) : null);
-	}
-	function ServerDetail({ machineId, server, data, agentsById, busy, onEdit, onRemove, onToggle, onAssign, onTested }) {
-		const [probe, setProbe] = useState(data.probes?.[server.id] ?? null);
-		const [testing, setTesting] = useState(false);
-		const [error, setError] = useState("");
-		const [confirm, setConfirm] = useState(false);
-		const test = async () => {
-			setTesting(true);
-			setError("");
-			try {
-				setProbe((await calls.test(machineId, { id: server.id })).probe);
-				onTested?.();
-			} catch (e) {
-				setError(errorText(e));
-			} finally {
-				setTesting(false);
-			}
-		};
-		const assigned = new Map(assignedAgents(data, server.id).map((a) => [a.pubkey, a]));
-		const agents = data.agents ?? [];
-		const t = server.transport;
-		const envOrHeaders = Object.entries((t.type === "stdio" ? t.env : t.headers) ?? {});
-		const hint = unpinnedHint(t);
-		return h("section", {
-			"data-connector-detail": server.id,
-			style: {
-				...card,
-				gap: "var(--space-3)"
-			}
-		}, h("div", { style: {
-			display: "flex",
-			gap: "var(--space-2)",
-			alignItems: "center",
-			flexWrap: "wrap"
-		} }, h(Dot, { status: server.enabled === false ? "disabled" : statusOf(probe) }), h("strong", { style: { fontSize: "1.05em" } }, `${server.name || server.id}`), h("span", {
-			className: "text-body-sm",
-			style: muted
-		}, `${server.id} · ${t.type}`), h("span", { style: {
-			marginLeft: "auto",
-			display: "inline-flex",
-			gap: 6,
-			alignItems: "center"
-		} }, h(Switch, {
-			on: server.enabled !== false,
-			label: `${server.name || server.id} enabled on this machine`,
-			disabled: Boolean(busy),
-			onChange: onToggle
-		}))), h("div", { style: {
-			display: "flex",
-			gap: "var(--space-2)",
-			flexWrap: "wrap"
-		} }, h(Button, {
-			onClick: () => void test(),
-			disabled: testing
-		}, testing ? "Testing…" : "Test connection"), h(Button, { onClick: onEdit }, "Edit"), confirm ? h(React.Fragment, null, h(Button, {
-			variant: "danger",
-			onClick: onRemove,
-			disabled: Boolean(busy)
-		}, `Remove from ${assigned.size} agent${assigned.size === 1 ? "" : "s"} and delete`), h(Button, { onClick: () => setConfirm(false) }, "Keep")) : h(Button, { onClick: () => setConfirm(true) }, "Remove…")), error ? h(Note, { tone: "error" }, error) : null, h("dl", {
-			className: "text-body-sm",
-			style: {
-				display: "grid",
-				gridTemplateColumns: "auto 1fr",
-				gap: "2px var(--space-3)",
-				margin: 0
-			}
-		}, h("dt", { style: muted }, t.type === "stdio" ? "Command" : "URL"), h("dd", { style: {
-			margin: 0,
-			...ellipsis
-		} }, h("code", null, transportLabel(t))), ...envOrHeaders.flatMap(([key, entry]) => [h("dt", {
-			key: `k:${key}`,
-			style: muted
-		}, key), h("dd", {
-			key: `v:${key}`,
+		}, h("h1", {
+			className: "text-title",
 			style: { margin: 0 }
-		}, entry.kind === "secret" ? `●●●●●● secret (${data.secrets?.find((s) => s.id === entry.secretId)?.fingerprint ?? "saved"})` : entry.value)]), h("dt", { style: muted }, "Tools"), h("dd", { style: { margin: 0 } }, policyText(server.toolPolicy))), hint ? h(Note, null, `⚠ ${hint}`) : null, h("strong", { className: "text-body-sm" }, `Assigned agents (${[...assigned.values()].filter((a) => a.enabled !== false).length} of ${agents.filter((a) => a.eligible).length})`), h("div", {
-			"data-connector-assign": server.id,
+		}, "Connectors"), h("p", {
+			className: "text-body text-secondary",
 			style: {
-				display: "grid",
-				gap: 4
+				margin: 0,
+				maxWidth: 620
 			}
-		}, ...agents.map((agent) => {
-			const a = assigned.get(agent.pubkey);
-			const on = Boolean(a && a.enabled !== false);
-			return h("label", {
-				key: agent.pubkey,
-				title: agent.reason,
-				className: "text-body-sm",
-				style: {
-					display: "flex",
-					gap: 8,
-					alignItems: "center",
-					...agent.eligible ? {} : muted
-				}
-			}, h("input", {
-				type: "checkbox",
-				checked: on,
-				disabled: !agent.eligible || busy === `assign:${agent.pubkey}`,
-				"aria-label": `Assign to ${agent.name || agent.pubkey.slice(0, 8)}`,
-				onChange: (e) => onAssign(agent.pubkey, e.target.checked)
-			}), h("span", null, `${agent.name || agent.pubkey.slice(0, 8)} (${agent.runtime})`), a?.overrides?.toolPolicy ? h("span", { style: muted }, ` · ${policyText(a.overrides.toolPolicy)}`) : null, !agent.eligible ? h("span", { style: muted }, ` · ${agent.reason}`) : null);
-		}), agents.length ? null : h(Note, null, "No agents on this machine.")), h("strong", { className: "text-body-sm" }, probe?.tools?.length ? `Discovered tools (${probe.rawToolCount ?? probe.tools.length})` : "Discovered tools"), probe ? h(ProbeView, { probe }) : h(Note, null, "Test the connection to list its tools."), probe?.probedAt ? h(Note, null, `Last test ${formatAge(probe.probedAt, now())}.`) : null);
+		}, "MCP servers give your agents extra tools. Each one lives on a machine, keeps its secrets there, and reaches only the agents you turn it on for."), machines.length > 1 ? h(K.Segmented, {
+			label: "Machine",
+			size: "md",
+			value: machineId,
+			items: machines.slice(0, 4).map((m) => ({
+				value: m.id,
+				label: m.name || m.id
+			})),
+			onValueChange: setMachineId
+		}) : null, machine ? h(MachineConnectors, {
+			key: machineId,
+			machine: {
+				id: machine.id,
+				name: machine.name || machine.id,
+				online: true
+			},
+			density: "default",
+			initialServerId: routeParams.serverId ?? ""
+		}) : h(K.EmptyState, {
+			icon: h(Icon, {
+				name: "plug",
+				size: 20
+			}),
+			title: "No machine yet",
+			description: "Add a machine on the Machines page to manage its MCP servers."
+		}));
 	}
 	function ConnectorsTab({ agent }) {
+		const K = kit();
 		const pubkey = agent?.pubkey ?? "";
 		const name = agent?.name || "This agent";
 		const [state, setState] = useState({
@@ -1042,7 +2105,6 @@ function createConnectors({ React, client, uiKit, agentUi = () => void 0, naviga
 		const [busy, setBusy] = useState("");
 		const [note, setNote] = useState("");
 		const [expanded, setExpanded] = useState("");
-		const [policyEdit, setPolicyEdit] = useState(null);
 		const alive = useRef(true);
 		useEffect(() => () => void (alive.current = false), []);
 		const load = useCallback(async () => {
@@ -1089,204 +2151,140 @@ function createConnectors({ React, client, uiKit, agentUi = () => void 0, naviga
 			totalSchemaBytes: 0
 		};
 		const warnings = budgetWarnings(totals.totalTools, totals.totalSchemaBytes, me?.runtime);
-		const openPage = (serverId) => navigate({
-			version: 1,
-			kind: "page",
-			pluginId: PLUGIN_ID,
-			pageId: PAGE_ID,
-			route: {
-				version: 1,
-				params: {
-					...client.machineFor?.(pubkey)?.id ? { machineId: client.machineFor(pubkey).id } : {},
-					...serverId ? { serverId } : {}
-				}
-			}
+		const machineName = client.machineFor?.(pubkey)?.name || "its machine";
+		const wrap = (...children) => h("div", {
+			"data-connectors-tab": pubkey,
+			style: stack("var(--space-5)")
+		}, ...children);
+		const head = h(K.SectionHeader, {
+			title: "Connectors",
+			subtitle: `MCP servers on ${machineName} that ${name} can use. Changes apply to new chats.`,
+			actions: h(K.Button, {
+				variant: "ghost",
+				size: "sm",
+				onClick: () => navigate(MACHINES_PAGE)
+			}, "Manage on Machines", h(Icon, {
+				name: "chevronRight",
+				size: 14
+			}))
 		});
-		const head = h("div", { style: {
-			display: "flex",
-			gap: "var(--space-2)",
-			alignItems: "center",
-			flexWrap: "wrap"
-		} }, h("strong", { style: { marginRight: "auto" } }, `Connectors for ${name}`), h(Button, { onClick: () => openPage("") }, "Manage all ↗"));
-		if (error) return h("div", {
-			"data-connectors-tab": pubkey,
-			style: {
-				display: "grid",
-				gap: "var(--space-2)"
-			}
-		}, head, h(Note, { tone: "error" }, error), h(Button, { onClick: () => void load() }, "Retry"));
-		if (loading || !list) return h("div", { "data-connectors-tab": pubkey }, head, h(Note, null, "Reading connectors…"));
-		if (me && !me.eligible) return h("div", {
-			"data-connectors-tab": pubkey,
-			style: {
-				display: "grid",
-				gap: "var(--space-2)"
-			}
-		}, head, h(Note, null, me.reason));
-		const serverRows = list.servers.map((server) => {
+		if (error) return wrap(head, h(Note, { tone: "error" }, error), h("div", null, h(K.Button, {
+			size: "sm",
+			onClick: () => void load()
+		}, "Retry")));
+		if (loading || !list) return wrap(head, h(Note, null, "Reading connectors…"));
+		if (me && !me.eligible) return wrap(head, h(K.EmptyState, {
+			icon: h(Icon, {
+				name: "plug",
+				size: 20
+			}),
+			title: "Connectors aren't available here",
+			description: me.reason
+		}));
+		const serverRow = (server) => {
 			const a = assignments[server.id];
 			const on = Boolean(a && a.enabled !== false);
 			const row = rowFor(server.id);
 			const probe = list.probes?.[`${server.id}@${pubkey}`] ?? list.probes?.[server.id];
 			const st = server.enabled === false ? "disabled" : on ? row?.status ?? statusOf(probe) : statusOf(probe);
-			const counts = on && row && row.toolCount !== null ? `${row.toolCount}${row.rawToolCount !== null && row.rawToolCount !== row.toolCount ? ` / ${row.rawToolCount}` : ""} tools · ~${formatBytes(row.totalSchemaBytes)}` : probe ? probeSummary(probe) : "Not tested yet";
-			const policy = a?.overrides?.toolPolicy;
-			const editingPolicy = policyEdit?.serverId === server.id ? policyEdit : null;
-			return h("div", {
-				key: server.id,
-				"data-connector-agent-row": server.id,
-				style: { ...card }
-			}, h("div", { style: {
-				display: "flex",
-				gap: "var(--space-2)",
-				alignItems: "center"
-			} }, h(Dot, {
-				status: st,
-				title: server.enabled === false ? "Disabled on this machine" : void 0
-			}), h("strong", { style: ellipsis }, server.name || server.id), h("span", {
-				className: "text-body-sm",
+			const own = a?.overrides?.toolPolicy;
+			const counts = on && row && row.toolCount !== null ? `${row.toolCount}${row.rawToolCount !== null && row.rawToolCount !== row.toolCount ? ` of ${row.rawToolCount}` : ""} tools · ~${formatBytes(row.totalSchemaBytes)}` : probe ? probeSummary(probe) : "Not tested yet";
+			const isOpen = on && expanded === server.id;
+			const tools = probe?.tools ?? [];
+			const machinePolicy = server.toolPolicy ?? {
+				mode: "all",
+				tools: []
+			};
+			const setPolicy = (next) => void run(`policy:${server.id}`, () => calls.assign("", pubkey, server.id, { overrides: !next || next.mode === "all" ? next ? { toolPolicy: {
+				mode: "all",
+				tools: []
+			} } : null : { toolPolicy: next } }), () => `Tool list saved for ${name}: applies to new chats.`);
+			return h(React.Fragment, { key: server.id }, h(K.ListRow, {
+				icon: h(CatalogIcon, { server }),
+				title: h("span", { "data-connector-agent-row": server.id }, serverName(server)),
+				badges: st === "ready" ? null : h(Health, {
+					status: st,
+					title: server.enabled === false ? "Turned off on this machine" : void 0
+				}),
+				description: server.enabled === false ? "Turned off on this machine" : `${counts}${own ? " · own tool list" : ""}`,
+				meta: row?.error && on ? h("span", { style: { color: "var(--text-danger)" } }, row.error) : void 0,
+				muted: !on,
+				selected: isOpen,
+				onClick: on ? () => setExpanded(isOpen ? "" : server.id) : void 0,
+				"aria-label": on ? `${isOpen ? "Hide" : "Show"} ${serverName(server)} tools` : void 0,
+				actions: h(K.Switch, {
+					checked: on,
+					"aria-label": `${serverName(server)} for ${name}`,
+					disabled: Boolean(busy) || server.enabled === false,
+					onCheckedChange: (next) => void run(`toggle:${server.id}`, () => next ? calls.assign("", pubkey, server.id) : calls.unassign("", pubkey, server.id), () => `${next ? "Added" : "Removed"} ${serverName(server)}: applies to ${name}'s new chats.`)
+				})
+			}), isOpen ? h("div", {
+				"data-connector-agent-tools": server.id,
 				style: {
-					...muted,
-					...ellipsis
+					...stack("var(--space-3)"),
+					padding: "var(--space-2) 0 var(--space-4)"
 				}
-			}, server.enabled === false ? "Disabled on this machine" : `${counts}${policy ? " · own tool list" : ""}`), h("span", { style: { marginLeft: "auto" } }, h(Switch, {
-				on,
-				label: `${server.name || server.id} for ${name}`,
-				disabled: Boolean(busy) || server.enabled === false,
-				onChange: (next) => void run(`toggle:${server.id}`, () => next ? calls.assign("", pubkey, server.id) : calls.unassign("", pubkey, server.id), () => `${next ? "Added" : "Removed"} ${server.name || server.id}: applies to ${name}'s new chats.`)
-			}))), row?.error && on ? h(Note, { tone: "error" }, row.error) : null, on ? h("div", { style: {
-				display: "flex",
-				gap: "var(--space-2)",
-				flexWrap: "wrap",
-				alignItems: "center"
-			} }, h("span", {
-				className: "text-body-sm",
-				style: muted
-			}, row?.probedAt ? `Last test ${formatAge(row.probedAt, now())}${row.latencyMs !== null ? ` (${row.latencyMs} ms)` : ""}` : "Not tested for this agent"), h(Button, { onClick: () => setExpanded(expanded === server.id ? "" : server.id) }, expanded === server.id ? "Hide tools" : "Tools"), h(Button, { onClick: () => setPolicyEdit({
-				serverId: server.id,
-				mode: policy?.mode ?? "all",
-				tools: (policy?.tools ?? []).join(", ")
-			}) }, "Tool list"), h(Button, {
+			}, tools.length ? h(ToolsPanel, {
+				tools,
+				policy: own ?? null,
+				base: machinePolicy,
+				allowedNames: own ? void 0 : row?.tools,
+				busy: Boolean(busy),
+				onPolicy: setPolicy,
+				inherit: machinePolicy.mode === "all" ? "all tools" : `${machinePolicy.mode === "allow" ? "only" : "all except"} ${machinePolicy.tools.join(", ")}`
+			}) : h(Note, null, "Test the connection to list its tools."), h("div", null, h(K.Button, {
+				size: "sm",
+				loading: busy === `test:${server.id}`,
 				disabled: Boolean(busy),
 				onClick: () => void run(`test:${server.id}`, () => calls.test("", {
 					id: server.id,
 					pubkey
 				}))
-			}, busy === `test:${server.id}` ? "Testing…" : "Test")) : null, editingPolicy ? h("div", {
-				"data-connector-policy": server.id,
-				style: {
-					display: "grid",
-					gridTemplateColumns: "auto 1fr auto auto",
-					gap: "var(--space-1)",
-					alignItems: "center"
-				}
-			}, h(Select, {
-				value: editingPolicy.mode,
-				onChange: (mode) => setPolicyEdit({
-					...editingPolicy,
-					mode
-				}),
-				options: [
-					{
-						value: "all",
-						label: server.toolPolicy ? "Machine default" : "All tools"
-					},
-					{
-						value: "allow",
-						label: "Only these"
-					},
-					{
-						value: "deny",
-						label: "All except"
-					}
-				]
-			}), editingPolicy.mode === "all" ? h("span", {
-				className: "text-body-sm",
-				style: muted
-			}, policyText(server.toolPolicy)) : h(Text, {
-				"aria-label": "Tools for this agent",
-				placeholder: "get_*, search",
-				value: editingPolicy.tools,
-				onChange: (e) => setPolicyEdit({
-					...editingPolicy,
-					tools: e.target.value
-				})
-			}), h(Button, { onClick: () => setPolicyEdit(null) }, "Cancel"), h(Button, {
-				variant: "solid",
-				disabled: Boolean(busy),
-				onClick: () => void run(`policy:${server.id}`, () => calls.assign("", pubkey, server.id, { overrides: editingPolicy.mode === "all" ? null : { toolPolicy: {
-					mode: editingPolicy.mode,
-					tools: parseToolList(editingPolicy.tools)
-				} } }), () => (setPolicyEdit(null), `Tool list saved for ${name}: applies to new chats.`))
-			}, "Save")) : null, expanded === server.id ? h(ToolList, {
-				probe: probe ?? { tools: [] },
-				allowed: row?.tools
-			}) : null);
-		});
-		return h("div", {
-			"data-connectors-tab": pubkey,
-			className: "grid gap-4 [container-type:inline-size]",
-			style: {
+			}, "Test for this agent"))) : null);
+		};
+		return wrap(head, h(K.SettingsGroup, null, h(K.ListRow, {
+			title: "Tool budget",
+			description: `${plural(totals.totalTools, "tool")} from connectors · ~${formatBytes(totals.totalSchemaBytes)} of schema in every turn`,
+			meta: `Open chats keep their tools until ${name} restarts.`,
+			actions: h(K.Button, {
+				size: "sm",
+				loading: busy === "apply",
+				disabled: Boolean(busy) && busy !== "apply",
+				onClick: () => void run("apply", () => calls.apply("", pubkey, "restart-idle"), () => `${name} restarts as soon as its current turns finish; open chats then resume with the new tools.`)
+			}, "Apply to active chats")
+		})), h(Warnings, { list: warnings }), note ? h(Note, null, note) : null, h("section", { style: stack("var(--space-2)") }, h(K.SectionHeader, {
+			title: "Servers",
+			level: 4
+		}), h(K.SettingsGroup, null, h(K.ListRow, {
+			icon: h("span", { style: {
 				display: "grid",
-				gap: "var(--space-3)"
-			}
-		}, head, h(Note, null, `Tool budget: ${totals.totalTools} tool${totals.totalTools === 1 ? "" : "s"} from connectors (~${formatBytes(totals.totalSchemaBytes)} schema). Changes apply to ${name}'s new chats; chats already open keep their tools until ${name} restarts.`), h(Warnings, { list: warnings }), h("div", { style: {
-			display: "flex",
-			gap: "var(--space-2)",
-			alignItems: "center"
-		} }, h(Button, {
-			disabled: Boolean(busy),
-			onClick: () => void run("apply", () => calls.apply("", pubkey, "restart-idle"), () => `${name} restarts as soon as its current turns finish; open chats then resume with the new tools.`)
-		}, busy === "apply" ? "Applying…" : "Apply to active chats")), note ? h(Note, null, note) : null, h("div", { style: { ...card } }, h("div", { style: {
-			display: "flex",
-			gap: "var(--space-2)",
-			alignItems: "center"
-		} }, h(Dot, {
-			status: "ready",
-			title: "Built in"
-		}), h("strong", null, "buzz (built-in)"), h("span", {
-			className: "text-body-sm",
-			style: muted
-		}, "Always on · memory, Attention, desktop, orchestrator"))), ...serverRows, list.servers.length ? null : h(Note, null, "No MCP servers on this machine yet. Use Manage all to add one."));
-	}
-	/** Sidebar badge: a dot when any enabled connector's last test failed on any machine. */
-	function ConnectorsBadge() {
-		const [failed, setFailed] = useState(0);
-		useEffect(() => {
-			let stop = false;
-			Promise.allSettled(ownedMachines(client).map((m) => calls.list(m.id))).then((results) => {
-				if (stop) return;
-				let n = 0;
-				for (const r of results) {
-					if (r.status !== "fulfilled") continue;
-					for (const s of r.value.servers ?? []) if (s.enabled !== false && ["failed", "auth_expired"].includes(r.value.probes?.[s.id]?.status)) n++;
-				}
-				setFailed(n);
-			});
-			return () => void (stop = true);
-		}, []);
-		return failed ? h("span", {
-			"data-connectors-badge": failed,
-			title: `${failed} connector${failed === 1 ? "" : "s"} failing`,
-			style: {
-				display: "inline-block",
-				width: 8,
-				height: 8,
-				borderRadius: 999,
-				background: STATUS_COLOR.failed
-			}
-		}) : null;
+				placeItems: "center",
+				width: "100%",
+				height: "100%",
+				borderRadius: "24%",
+				background: "var(--surface-inset)"
+			} }, h(Icon, {
+				name: "sparkles",
+				size: 18
+			})),
+			title: "Buzz",
+			badges: h(Badge, { tone: "success" }, "Always on"),
+			description: "Memory, Attention, desktop and orchestrator"
+		}), ...list.servers.map(serverRow)), list.servers.length ? null : h(Note, null, `No MCP servers on ${machineName} yet. Add one on the Machines page.`)));
 	}
 	return {
+		MachineConnectors,
+		MachineSection,
 		ConnectorsPage,
 		ConnectorsTab,
-		ConnectorsBadge,
-		ServerForm
+		ServerDialog,
+		ServerDetail
 	};
 }
 
 //#endregion
 //#region plugins/connectors/src/index.js
+const SECTION_ID = `${PLUGIN_ID}.machine`;
 const inject = [
 	"react",
 	"agents",
@@ -1305,21 +2303,47 @@ function apply(ctx) {
 			return;
 		}
 	};
+	const hostUi = () => {
+		try {
+			return ctx.reflect?.get?.("ui") ?? void 0;
+		} catch {
+			return;
+		}
+	};
 	const navigate = (target) => {
 		if (typeof ctx.navigation?.open !== "function") return false;
 		Promise.resolve(ctx.navigation.open(target)).catch(() => {});
 		return true;
 	};
+	const machineSections = () => {
+		try {
+			const value = ctx.reflect?.get?.("machineSections");
+			return value?.version === 1 && typeof value.register === "function" ? value : void 0;
+		} catch {
+			return;
+		}
+	};
 	withBuzzHostClient(ctx, (scope, client) => {
-		const { ConnectorsPage, ConnectorsTab, ConnectorsBadge } = createConnectors({
+		const { ConnectorsPage, ConnectorsTab, MachineSection } = createConnectors({
 			React,
 			client,
 			uiKit,
+			hostUi,
 			agentUi,
 			navigate,
 			isEligible: isSelfHostedAgent
 		});
-		try {
+		const slot = machineSections();
+		if (slot) {
+			const register = () => slot.register({
+				id: SECTION_ID,
+				title: "Connectors",
+				order: 10,
+				component: MachineSection
+			});
+			if (typeof scope.effect === "function") scope.effect(register);
+			else register();
+		} else try {
 			scope.pages?.register?.({
 				id: PAGE_ID,
 				title: "Connectors",
@@ -1327,7 +2351,6 @@ function apply(ctx) {
 				primary: true,
 				placement: "sidebar",
 				icon: ICON,
-				badge: ConnectorsBadge,
 				route: {
 					version: 1,
 					validate: validateRoute

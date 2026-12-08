@@ -1,137 +1,242 @@
-// Connectors plugin UI: the top-level Connectors page (machine selector,
-// server list, add/edit with write-only secrets, Test, assign to agents) and
-// the per-agent Connectors tab (switches, health, tools the agent gets, its
-// own tool allow list, apply to active chats).
+// Connectors plugin UI, built from the Plugins page's own pieces (ListRow,
+// SettingsGroup, SectionHeader, EmptyState, SearchField, Segmented):
+//
+// - MachineConnectors: a section in each machine's Machines-page inspector
+//   (that machine's MCP servers as compact rows, Add server).
+// - ServerDetail: a wide dialog for one server (who gets it, its tools with
+//   filter and summary, connection with secrets masked, Test/Edit/Remove).
+// - ServerDialog: add/edit (Local command or HTTP, inline Test, Save/Cancel).
+// - ConnectorsTab: the per-agent tab (a switch per server, its tool list,
+//   apply to active chats).
+// - ConnectorsPage: only on hosts without the Machines-page slot.
 //
 // Every call goes through the shared buzzHostClient over the owner's admin
-// connection to that machine: page calls name the machine, tab calls carry
+// connection to that machine: machine calls name the machine, tab calls carry
 // the agent's pubkey (routed to the machine hosting it).
+import { createCatalogIcon } from "./catalog.js";
+import { createKit } from "./kit.js";
 import {
-  PAGE_ID,
-  PLUGIN_ID,
-  STATUS_COLOR,
+  RUNTIME_TEXT,
   STATUS_TEXT,
+  STATUS_TONE,
+  TRANSPORT_TEXT,
   assignedAgents,
   budgetWarnings,
+  commandText,
   connectorCalls,
   emptyForm,
   errorText,
+  filterTools,
   formToServer,
   formatAge,
   formatBytes,
+  looksSecret,
   ownedMachines,
-  parseToolList,
-  policyText,
+  patternFor,
   probeSummary,
   serverToForm,
+  setRowSecret,
+  slugify,
   statusOf,
-  transportLabel,
+  tildePath,
+  toolAllowed,
+  toolSummary,
   unpinnedHint,
+  withTool,
 } from "./model.js";
 
-export function createConnectors({ React, client, uiKit, agentUi = () => undefined, navigate = () => false, isEligible = () => true, now = () => Date.now() }) {
+const FORM_ID = "buzz-connector-form";
+/** The Machines page (registered by Self-hosted Agents). */
+export const MACHINES_PAGE = Object.freeze({ version: 1, kind: "page", pluginId: "local.buzz-host", pageId: "machines" });
+
+export function createConnectors({ React, client, uiKit, hostUi = () => undefined, agentUi = () => undefined, navigate = () => false, isEligible = () => true, now = () => Date.now() }) {
   const h = React.createElement;
   const { useState, useEffect, useCallback, useRef } = React;
-  const { Row, Select, Text, Area, Note, control } = uiKit;
+  const { Note } = uiKit;
   const calls = connectorCalls(client);
-
-  const Button = ({ children, variant = "subtle", ...props }) =>
-    h(
-      "button",
-      { type: "button", "data-buzz-ui": "", className: "buzz-button", "data-variant": variant, "data-size": "sm", "data-button-shape": "capsule", "data-disabled": props.disabled ? "" : undefined, ...props },
-      h("span", { className: "buzz-button-label" }, children),
-    );
-  const Dot = ({ status, title }) =>
-    h("span", {
-      role: "img",
-      "aria-label": title ?? STATUS_TEXT[status] ?? status,
-      title: title ?? STATUS_TEXT[status] ?? status,
-      "data-connector-status": status,
-      style: { display: "inline-block", width: 8, height: 8, borderRadius: 999, flex: "none", background: STATUS_COLOR[status] ?? STATUS_COLOR.untested },
-    });
-  const Switch = ({ on, label, disabled, onChange }) =>
-    h(
-      "button",
-      {
-        type: "button",
-        role: "switch",
-        "aria-checked": on,
-        "aria-label": label,
-        "data-buzz-ui": "",
-        className: "buzz-switch-control",
-        "data-checked": on ? "" : undefined,
-        "data-unchecked": on ? undefined : "",
-        "data-disabled": disabled ? "" : undefined,
-        disabled,
-        onClick: () => onChange(!on),
-      },
-      h("span", { className: "buzz-switch-thumb", "data-checked": on ? "" : undefined }),
-    );
-  const card = { border: "1px solid var(--border-standard)", borderRadius: "var(--radius-card, 10px)", padding: "var(--space-3)", display: "grid", gap: "var(--space-2)", minWidth: 0 };
+  const { kit, Icon, Badge, Avatar, Mono } = createKit({ React, uiKit, hostUi, agentUi });
+  const CatalogIcon = createCatalogIcon(React);
   const muted = { color: "var(--text-subtle)" };
   const ellipsis = { overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", minWidth: 0 };
-  const Warnings = ({ list }) => (list?.length ? h("div", { "data-connector-warnings": "", style: { display: "grid", gap: 2 } }, ...list.map((w, i) => h(Note, { key: i }, `⚠ ${w}`))) : null);
+  const stack = (gap = "var(--space-3)") => ({ display: "grid", gap, minWidth: 0, alignContent: "start" });
+  const inline = (gap = "var(--space-2)") => ({ display: "flex", gap, alignItems: "center", minWidth: 0 });
+  const plural = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
+  const serverName = (server) => server?.name || server?.id || "Server";
+  const agentName = (agent) => agent?.name || agent?.pubkey?.slice(0, 8) || "Agent";
 
-  /** The discovered tools of a probe, allowed ones first; disallowed struck through. */
-  function ToolList({ probe, allowed }) {
-    const tools = probe?.tools ?? [];
-    if (!tools.length) return null;
-    const isAllowed = (tool) => (allowed ? allowed.includes(tool.name) : tool.allowed !== false);
+  /** Ready / Warning / Failing / Auth failed / Untested / Off. */
+  const Health = ({ status, title }) => h(Badge, { tone: STATUS_TONE[status] ?? "neutral", dot: true, title, "data-connector-status": status }, status === "disabled" ? "Off" : STATUS_TEXT[status] ?? status);
+  const TransportBadge = ({ type }) => h(Badge, { "data-connector-transport": type }, TRANSPORT_TEXT[type] ?? type);
+  const Warning = ({ children }) => h("p", { className: "m-0 text-body-sm", "data-connector-warning": "", style: { ...inline("var(--space-1h, 6px)"), alignItems: "flex-start", margin: 0, color: "var(--text-warning, var(--text-subtle))" } }, h(Icon, { name: "alert", size: 14, style: { marginTop: 2 } }), h("span", null, children));
+  const Warnings = ({ list }) => (list?.length ? h("div", { "data-connector-warnings": "", style: stack("var(--space-1)") }, ...list.map((w, i) => h(Warning, { key: i }, w))) : null);
+  /** The plain-language status line for a server row. */
+  const statusLine = (server, probe, agents) => {
+    if (server.enabled === false) return "Turned off on this machine";
+    const status = statusOf(probe);
+    if (status === "failed" || status === "auth_expired") return probe?.error || STATUS_TEXT[status];
+    const who = agents.length ? plural(agents.length, "agent") : "No agents";
+    return probe ? `${who} · ${plural(probe.toolCount ?? 0, "tool")}` : `${who} · not tested yet`;
+  };
+  const onAgents = (data, serverId) => {
+    const byKey = new Map((data?.agents ?? []).map((a) => [a.pubkey, a]));
+    return assignedAgents(data, serverId)
+      .filter((a) => a.enabled !== false)
+      .map((a) => ({ pubkey: a.pubkey, name: agentName(byKey.get(a.pubkey) ?? a) }));
+  };
+
+  /** Copies `text`; the label flips to "Copied" for a moment. */
+  function CopyButton({ text, label }) {
+    const K = kit();
+    const [copied, setCopied] = useState(false);
+    useEffect(() => {
+      if (!copied) return undefined;
+      const timer = setTimeout(() => setCopied(false), 1800);
+      return () => clearTimeout(timer);
+    }, [copied]);
+    return h(K.Button, { variant: "ghost", size: "sm", title: text, "aria-label": label, onClick: () => void Promise.resolve(globalThis.navigator?.clipboard?.writeText?.(text)).then(() => setCopied(true), () => {}) }, copied ? "Copied" : "Copy");
+  }
+
+  // ---------- tools ----------
+
+  const POLICY_ITEMS = [
+    { value: "all", label: "All tools" },
+    { value: "allow", label: "Only selected" },
+    { value: "deny", label: "All except" },
+  ];
+
+  /**
+   * A server's tools (Hermes-style tool panel): a summary ("12 of 26 on ·
+   * ~18 KB"), which tools agents get (all / only selected / all except), a
+   * filter, and a row per tool with a switch while the list is selective.
+   * `inherit` (an agent's own list) adds "Same as server".
+   */
+  function ToolsPanel({ tools, policy, base, onPolicy, busy, allowedNames, inherit }) {
+    const K = kit();
+    const [query, setQuery] = useState("");
+    const effective = policy ?? base ?? { mode: "all", tools: [] };
+    const mode = inherit && !policy ? "inherit" : effective.mode ?? "all";
+    const editable = Boolean(onPolicy) && mode !== "inherit" && effective.mode !== "all";
+    const summary = toolSummary(tools, effective, allowedNames);
+    const shown = filterTools(tools, query);
+    const change = (next) => {
+      if (next === mode || !onPolicy) return;
+      if (next === "inherit") return onPolicy(null);
+      if (next === "all") return onPolicy({ mode: "all", tools: [] });
+      const names = tools.map((t) => t.name);
+      // Start from what agents get now, so switching changes nothing until a tool is switched.
+      if (next === "allow") return onPolicy({ mode: "allow", tools: names.length ? names.filter((n) => toolAllowed(effective, n)) : ["*"] });
+      return onPolicy({ mode: "deny", tools: names.filter((n) => !toolAllowed(effective, n)) });
+    };
+    const patterns = (effective.tools ?? []).filter((t) => /[*?]/.test(t));
+    const items = [...(inherit ? [{ value: "inherit", label: "Same as server" }] : []), ...POLICY_ITEMS];
     return h(
-      "ul",
-      { "data-connector-tools": "", style: { margin: 0, paddingLeft: "1.1em", display: "grid", gap: 2, maxHeight: 260, overflow: "auto" } },
-      ...tools.map((tool) =>
-        h(
-          "li",
-          { key: tool.name, className: "text-body-sm", style: isAllowed(tool) ? undefined : { ...muted, textDecoration: "line-through" } },
-          h("code", null, tool.name),
-          tool.description ? ` — ${tool.description}` : "",
-          h("span", { style: muted }, ` (${formatBytes(tool.schemaBytes)})`),
-        ),
+      "div",
+      { "data-connector-tools": "", "data-connector-policy": mode, style: stack("var(--space-3)") },
+      onPolicy ? h("div", null, h(K.Segmented, { label: "Tools agents get", value: mode, items: items.map((i) => ({ ...i, disabled: busy })), onValueChange: change })) : null,
+      h("span", { className: "text-body-sm", "data-connector-tool-summary": "" }, h("strong", null, `${summary.on} of ${summary.total}`), ` tools on · ~${formatBytes(summary.bytes)} of schema per turn`),
+      inherit && mode === "inherit" ? h("span", { className: "text-caption", style: muted }, `Same as the server: ${inherit}.`) : null,
+      patterns.length
+        ? h("div", { style: { ...inline("var(--space-1)"), flexWrap: "wrap" } }, h("span", { className: "text-caption", style: muted }, "Wildcards:"), ...patterns.map((p) => h(Badge, { key: p }, h(Mono, null, p))))
+        : null,
+      tools.length > 6 ? h(K.SearchField, { label: "Filter tools", placeholder: `Filter ${tools.length} tools…`, value: query, onValueChange: setQuery }) : null,
+      h(
+        K.SettingsGroup,
+        null,
+        ...shown.map((tool) => {
+          const allowed = allowedNames ? allowedNames.includes(tool.name) : toolAllowed(effective, tool.name);
+          const pattern = editable ? patternFor(effective, tool.name) : "";
+          // An allow list needs one tool; the last one stays on.
+          const last = editable && effective.mode === "allow" && allowed && summary.on <= 1;
+          return h(K.ListRow, {
+            key: tool.name,
+            density: "compact",
+            muted: !allowed,
+            title: h(Mono, { "data-connector-tool": tool.name, "data-allowed": allowed ? "true" : "false" }, tool.name),
+            badges: allowed ? null : h(Badge, null, "Off"),
+            description: tool.description || undefined,
+            meta: `~${formatBytes(tool.schemaBytes)}`,
+            actions: editable
+              ? pattern
+                ? h("span", { className: "text-caption", title: `Set by ${pattern} in the tool list`, style: muted }, h(Mono, null, pattern))
+                : h(K.Switch, { checked: allowed, disabled: busy || last, "aria-label": `Allow ${tool.name}`, onCheckedChange: (on) => onPolicy(withTool(effective, tool.name, on)) })
+              : undefined,
+          });
+        }),
       ),
+      query && !shown.length ? h(Note, null, `No tool matches “${query}”.`) : null,
     );
   }
 
-  /** Env / header rows: name, value, Secret. A saved secret shows its fingerprint; typing replaces it. */
+  // ---------- add / edit dialog ----------
+
+  /** Env or header rows: name, value, Secret. A saved secret shows its fingerprint; typing replaces it. */
   function KeyValueRows({ rows, onChange, kind }) {
-    const set = (i, patch) => onChange(rows.map((row, j) => (j === i ? { ...row, ...patch } : row)));
+    const K = kit();
+    const set = (i, next) => onChange(rows.map((row, j) => (j === i ? next(row) : row)));
+    const noun = kind === "env" ? "variable" : "header";
     return h(
       "div",
-      { style: { display: "grid", gap: "var(--space-1)" } },
+      { style: stack("var(--space-2)") },
       ...rows.map((row, i) =>
         h(
           "div",
-          { key: i, "data-connector-row": kind, style: { display: "grid", gridTemplateColumns: "minmax(0,1fr) minmax(0,1.6fr) auto auto", gap: "var(--space-1)", alignItems: "center" } },
-          h(Text, { "aria-label": `${kind} name`, placeholder: kind === "env" ? "NAME" : "Header", value: row.key, onChange: (e) => set(i, { key: e.target.value }) }),
-          h(Text, {
+          { key: i, "data-connector-row": kind, style: { display: "grid", gridTemplateColumns: "minmax(0, 0.9fr) minmax(0, 1.4fr) auto auto", gap: "var(--space-2)", alignItems: "center" } },
+          h(K.Input, {
+            "aria-label": `${kind} name`,
+            placeholder: kind === "env" ? "NAME" : "Header",
+            value: row.key,
+            // A new row named like a credential starts as Secret; the typed value stays.
+            onValueChange: (key) => set(i, (r) => ({ ...r, key, ...(!r.touchedSecret && !r.secretId && looksSecret(key) !== r.secret ? { secret: looksSecret(key) } : {}) })),
+          }),
+          h(K.Input, {
             "aria-label": `${kind} value`,
             type: row.secret ? "password" : "text",
-            autoComplete: "off",
-            placeholder: row.secret ? (row.secretId ? `Saved (${row.fingerprint || "secret"}); type to replace` : "Secret value") : "value",
+            placeholder: row.secret ? (row.secretId ? `Saved (${row.fingerprint || "secret"}); type to replace` : "Secret value") : "Value",
             value: row.value,
-            onChange: (e) => set(i, { value: e.target.value }),
+            onValueChange: (value) => set(i, (r) => ({ ...r, value })),
           }),
-          h(
-            "label",
-            { className: "text-body-sm", style: { display: "inline-flex", gap: 4, alignItems: "center" } },
-            h("input", { type: "checkbox", checked: row.secret, "aria-label": `${row.key || kind} is secret`, onChange: (e) => set(i, { secret: e.target.checked, value: "", secretId: e.target.checked ? row.secretId : undefined }) }),
-            "Secret",
-          ),
-          h(Button, { "aria-label": `Remove ${row.key || kind}`, onClick: () => onChange(rows.filter((_, j) => j !== i)) }, "✕"),
+          h(K.Switch, { label: "Secret", checked: Boolean(row.secret), onCheckedChange: (secret) => set(i, (r) => setRowSecret(r, secret)) }),
+          h(K.Button, { variant: "ghost", size: "sm", "aria-label": `Remove ${row.key || noun}`, title: `Remove ${row.key || noun}`, onClick: () => onChange(rows.filter((_, j) => j !== i)) }, h(Icon, { name: "x", size: 14 })),
         ),
       ),
-      h(Button, { onClick: () => onChange([...rows, { key: "", value: "", secret: kind === "header" }]) }, kind === "env" ? "+ Environment variable" : "+ Header"),
+      h("div", null, h(K.Button, { variant: "ghost", size: "sm", onClick: () => onChange([...rows, { key: "", value: "", secret: kind === "header" }]) }, h(Icon, { name: "plus", size: 14 }), kind === "env" ? "Add variable" : "Add header")),
     );
   }
 
-  /** Add / edit form with a Test that runs before saving. */
-  function ServerForm({ machineId, initial, onSaved, onCancel }) {
+  /** The Test result inside the dialog: health, counts, warnings, the first tools. */
+  function ProbeResult({ probe }) {
+    const K = kit();
+    const status = statusOf(probe);
+    const tools = probe.tools ?? [];
+    return h(
+      "div",
+      { "data-connector-probe": status, style: stack("var(--space-2)") },
+      h("div", { style: inline() }, h(Health, { status }), h("span", { className: "text-body-sm", style: ellipsis }, probeSummary(probe))),
+      probe.error && (status === "failed" || status === "auth_expired") ? h(Note, { tone: "error" }, probe.error) : null,
+      h(Warnings, { list: probe.warnings }),
+      tools.length
+        ? h(
+            K.SettingsGroup,
+            null,
+            ...tools.slice(0, 4).map((tool) => h(K.ListRow, { key: tool.name, density: "compact", title: h(Mono, null, tool.name), description: tool.description || undefined })),
+            tools.length > 4 ? h(K.ListRow, { key: "more", density: "compact", title: h("span", { style: muted }, `and ${tools.length - 4} more`) }) : null,
+          )
+        : null,
+    );
+  }
+
+  /** Add or edit a server in the host's dialog; Test runs the draft before saving. */
+  function ServerDialog({ machineId, machineName, initial, onClose, onSaved }) {
+    const K = kit();
     const [form, setForm] = useState(initial);
+    const [idTouched, setIdTouched] = useState(!initial.isNew || Boolean(initial.id));
     const [busy, setBusy] = useState("");
     const [error, setError] = useState("");
     const [probe, setProbe] = useState(null);
+    const [advanced, setAdvanced] = useState(Boolean(initial.cwd || initial.startupMs || initial.policyMode !== "all"));
     const set = (patch) => setForm((f) => ({ ...f, ...patch }));
     const built = formToServer(form);
+    const remote = form.type !== "stdio";
     const test = async () => {
       setBusy("test");
       setError("");
@@ -159,74 +264,261 @@ export function createConnectors({ React, client, uiKit, agentUi = () => undefin
         onSaved?.(built.server.id);
       } catch (e) {
         setError(errorText(e));
-      } finally {
         setBusy("");
       }
     };
     const hint = unpinnedHint(built.server.transport);
-    return h(
+    const label = (text) => h("span", { className: "text-label-sm", style: { fontWeight: 600 } }, text);
+    const body = h(
       "form",
-      { "data-connector-form": form.isNew ? "add" : "edit", style: { ...card, gap: "var(--space-3)" }, onSubmit: (e) => (e.preventDefault(), void save()) },
-      h("strong", null, form.isNew ? "Add MCP server" : `Edit ${form.name || form.id}`),
+      { id: FORM_ID, "data-connector-form": form.isNew ? "add" : "edit", style: stack("var(--space-4)"), onSubmit: (e) => (e.preventDefault(), void save()) },
       h(
         "div",
-        { style: { display: "grid", gridTemplateColumns: "1fr 1fr", gap: "var(--space-2)" } },
-        h(Row, { label: "Id", hint: "Lowercase; becomes the tool prefix (mcp__<id>__…)." }, h(Text, { "aria-label": "Id", value: form.id, disabled: !form.isNew, onChange: (e) => set({ id: e.target.value }) })),
-        h(Row, { label: "Name" }, h(Text, { "aria-label": "Name", value: form.name, onChange: (e) => set({ name: e.target.value }) })),
+        { style: { display: "grid", gridTemplateColumns: "auto minmax(0, 1.3fr) minmax(0, 1fr)", gap: "var(--space-3)", alignItems: "start" } },
+        h("span", { style: { width: 40, height: 40, marginTop: 22 } }, h(CatalogIcon, { server: built.server })),
+        h(K.Field, { label: "Name" }, h(K.Input, { "aria-label": "Name", placeholder: "GitHub", value: form.name, onValueChange: (name) => set({ name, ...(idTouched ? {} : { id: slugify(name) }) }) })),
+        h(K.Field, { label: "Id", description: form.id ? `Tools show up as mcp__${form.id}__…` : "Lowercase; prefixes its tools." }, h(K.Input, { "aria-label": "Id", placeholder: "github", value: form.id, disabled: !form.isNew, onValueChange: (id) => (setIdTouched(true), set({ id })) })),
       ),
-      h(Row, { label: "Transport" }, h(Select, { value: form.type, onChange: (type) => set({ type, rows: form.rows.map((r) => ({ ...r })) }), options: [{ value: "stdio", label: "Local command (stdio)" }, { value: "http", label: "Remote (Streamable HTTP)" }, { value: "sse", label: "Remote (legacy SSE)" }] })),
-      form.type === "stdio"
+      h(
+        "div",
+        { style: stack("var(--space-2)") },
+        label("Runs as"),
+        h(K.Segmented, {
+          label: "Runs as",
+          value: remote ? "remote" : "stdio",
+          items: [
+            { value: "stdio", label: "Local command" },
+            { value: "remote", label: "HTTP" },
+          ],
+          onValueChange: (next) => set({ type: next === "stdio" ? "stdio" : form.type === "sse" ? "sse" : "http", rows: form.rows.map((r) => ({ ...r })) }),
+        }),
+      ),
+      !remote
         ? h(
             React.Fragment,
             null,
-            h(Row, { label: "Command", hint: "Run directly, never through a shell." }, h(Text, { "aria-label": "Command", placeholder: "npx", value: form.command, onChange: (e) => set({ command: e.target.value }) })),
-            h(Row, { label: "Arguments", hint: "One per line." }, h(Area, { "aria-label": "Arguments", rows: 3, value: form.args, onChange: (e) => set({ args: e.target.value }) })),
-            h(Row, { label: "Working folder (optional)" }, h(Text, { "aria-label": "Working folder", value: form.cwd, onChange: (e) => set({ cwd: e.target.value }) })),
-            h(Row, { label: "Environment" }, h(KeyValueRows, { kind: "env", rows: form.rows, onChange: (rows) => set({ rows }) })),
+            h(K.Field, { label: "Command", description: "Runs directly on the machine, never through a shell." }, h(K.Input, { "aria-label": "Command", placeholder: "npx", value: form.command, onValueChange: (command) => set({ command }) })),
+            h(K.Field, { label: "Arguments", description: "One per line." }, h(K.Textarea, { "aria-label": "Arguments", variant: "code", rows: 3, placeholder: "-y\n@modelcontextprotocol/server-filesystem\n~/Projects", value: form.args, onChange: (e) => set({ args: e.target.value }) })),
+            h("div", { style: stack("var(--space-2)") }, label("Environment"), h(KeyValueRows, { kind: "env", rows: form.rows, onChange: (rows) => set({ rows }) })),
           )
         : h(
             React.Fragment,
             null,
-            h(Row, { label: "URL", hint: "https:// (http:// only for localhost)." }, h(Text, { "aria-label": "URL", placeholder: "https://mcp.example.com/mcp", value: form.url, onChange: (e) => set({ url: e.target.value }) })),
-            h(Row, { label: "Headers", hint: "Mark Authorization and API keys as Secret." }, h(KeyValueRows, { kind: "header", rows: form.rows, onChange: (rows) => set({ rows }) })),
+            h(K.Field, { label: "URL", description: "https:// (http:// only for localhost)." }, h(K.Input, { "aria-label": "URL", placeholder: "https://api.githubcopilot.com/mcp/", value: form.url, onValueChange: (url) => set({ url }) })),
+            h(
+              "div",
+              { style: stack("var(--space-2)") },
+              label("Protocol"),
+              h(K.Segmented, { label: "Protocol", value: form.type, items: [{ value: "http", label: "Streamable HTTP" }, { value: "sse", label: "Legacy SSE" }], onValueChange: (type) => set({ type }) }),
+            ),
+            h("div", { style: stack("var(--space-2)") }, label("Headers"), h(KeyValueRows, { kind: "header", rows: form.rows, onChange: (rows) => set({ rows }) })),
           ),
+      hint ? h(Warning, null, hint) : null,
       h(
         "div",
-        { style: { display: "grid", gridTemplateColumns: "auto 1fr", gap: "var(--space-2)", alignItems: "end" } },
-        h(Row, { label: "Tools" }, h(Select, { value: form.policyMode, onChange: (policyMode) => set({ policyMode }), options: [{ value: "all", label: "All tools" }, { value: "allow", label: "Only these" }, { value: "deny", label: "All except" }] })),
-        form.policyMode !== "all" ? h(Text, { "aria-label": "Tool names", placeholder: "get_*, search_code", value: form.policyTools, onChange: (e) => set({ policyTools: e.target.value }) }) : h("span"),
+        { style: stack("var(--space-3)") },
+        h("div", null, h(K.Button, { variant: "ghost", size: "sm", onClick: () => setAdvanced(!advanced) }, h(Icon, { name: advanced ? "chevronDown" : "chevronRight", size: 14 }), "Advanced")),
+        advanced
+          ? h(
+              "div",
+              { style: stack("var(--space-3)") },
+              !remote ? h(K.Field, { label: "Working folder", optional: true }, h(K.Input, { "aria-label": "Working folder", placeholder: "~/Projects", value: form.cwd, onValueChange: (cwd) => set({ cwd }) })) : null,
+              h(K.Field, { label: "Startup timeout (ms)", optional: true }, h(K.Input, { "aria-label": "Startup timeout", placeholder: "15000", value: form.startupMs, onValueChange: (startupMs) => set({ startupMs }) })),
+              h("div", { style: stack("var(--space-2)") }, label("Tools agents get"), h(K.Segmented, { label: "Tools agents get", value: form.policyMode, items: POLICY_ITEMS, onValueChange: (policyMode) => set({ policyMode }) })),
+              form.policyMode !== "all" ? h(K.Field, { label: "Tool names", description: "Commas or spaces; * matches any text." }, h(K.Input, { "aria-label": "Tool names", placeholder: "get_*, search_code", value: form.policyTools, onValueChange: (policyTools) => set({ policyTools }) })) : null,
+            )
+          : null,
       ),
-      h(Row, { label: "Startup timeout (ms, optional)" }, h(Text, { "aria-label": "Startup timeout", inputMode: "numeric", placeholder: "15000", value: form.startupMs, onChange: (e) => set({ startupMs: e.target.value }) })),
-      hint ? h(Note, null, `⚠ ${hint}`) : null,
-      probe ? h(ProbeView, { probe }) : null,
+      h(
+        "section",
+        { "aria-label": "Test", "data-connector-test": "", style: { ...stack("var(--space-3)"), padding: "var(--space-3) var(--space-4)", borderRadius: "var(--radius-container)", border: "1px solid var(--border-standard)" } },
+        h(
+          "div",
+          { style: inline("var(--space-3)") },
+          h("span", { style: { ...stack("var(--space-half, 2px)"), flex: 1 } }, label("Test connection"), h("span", { className: "text-caption", style: muted }, busy === "test" ? `Starting it on ${machineName || "the machine"} and listing its tools…` : "Starts the server on the machine and lists its tools, without saving.")),
+          h(K.Button, { size: "sm", loading: busy === "test", disabled: Boolean(busy) && busy !== "test", onClick: () => void test() }, probe ? "Test again" : "Test"),
+        ),
+        probe ? h(ProbeResult, { probe }) : null,
+      ),
       error ? h(Note, { tone: "error" }, error) : null,
+    );
+    return h(K.Dialog, {
+      open: true,
+      onOpenChange: (open) => (open ? undefined : onClose()),
+      title: form.isNew ? "Add MCP server" : `Edit ${serverName(initial)}`,
+      description: form.isNew ? `Runs on ${machineName || "this machine"}. Its tools reach only the agents you turn it on for.` : undefined,
+      dismissOnOutsideClick: false,
+      preventClose: busy === "save",
+      actions: h(
+        React.Fragment,
+        null,
+        h(K.Button, { onClick: onClose, disabled: busy === "save" }, "Cancel"),
+        h(K.Button, { variant: "prominent", type: "submit", form: FORM_ID, loading: busy === "save", disabled: Boolean(busy) && busy !== "save" }, form.isNew ? "Add server" : "Save"),
+      ),
+      children: body,
+    });
+  }
+
+  // ---------- server detail ----------
+
+  /** One server, in a wide dialog: identity, who gets it, its tools, its connection. */
+  function ServerDetail({ machineId, machineName, server, data, onClose, onEdit, onRemoved, onChanged }) {
+    const K = kit();
+    const [probe, setProbe] = useState(data.probes?.[server.id] ?? null);
+    const [busy, setBusy] = useState("");
+    const [error, setError] = useState("");
+    const [confirm, setConfirm] = useState(false);
+    useEffect(() => setProbe(data.probes?.[server.id] ?? null), [data, server.id]);
+    const run = async (key, fn) => {
+      setBusy(key);
+      setError("");
+      try {
+        await fn();
+        onChanged?.();
+      } catch (e) {
+        setError(errorText(e));
+      } finally {
+        setBusy("");
+      }
+    };
+    const test = () =>
+      run("test", async () => {
+        setProbe((await calls.test(machineId, { id: server.id })).probe);
+      });
+    const assigned = new Map(assignedAgents(data, server.id).map((a) => [a.pubkey, a]));
+    const agents = data.agents ?? [];
+    const eligible = agents.filter((a) => a.eligible);
+    const onCount = [...assigned.values()].filter((a) => a.enabled !== false).length;
+    const t = server.transport;
+    const status = server.enabled === false ? "disabled" : statusOf(probe);
+    const cmd = commandText(t);
+    const entries = Object.entries((t.type === "stdio" ? t.env : t.headers) ?? {});
+    const fingerprintOf = (entry) => data.secrets?.find((s) => s.id === entry.secretId)?.fingerprint ?? "saved";
+    const hint = unpinnedHint(t);
+    const policy = server.toolPolicy ?? { mode: "all", tools: [] };
+    const tools = probe?.tools ?? [];
+    const failing = probe && (probe.status === "failed" || probe.status === "auth_expired");
+
+    const identity = h(
+      "div",
+      { style: { ...inline("var(--space-4)"), flexWrap: "wrap" } },
+      h("span", { style: { width: 48, height: 48, flex: "none" } }, h(CatalogIcon, { server })),
       h(
         "div",
-        { style: { display: "flex", gap: "var(--space-2)", justifyContent: "flex-end" } },
-        h(Button, { onClick: onCancel, disabled: Boolean(busy) }, "Cancel"),
-        h(Button, { onClick: () => void test(), disabled: Boolean(busy) }, busy === "test" ? "Testing…" : "Test connection"),
-        h(Button, { variant: "solid", type: "submit", disabled: Boolean(busy) }, busy === "save" ? "Saving…" : "Save"),
+        { style: { ...stack("var(--space-1)"), flex: "1 1 240px" } },
+        h("div", { style: { ...inline(), flexWrap: "wrap" } }, h(TransportBadge, { type: t.type }), h(Health, { status }), h("span", { className: "text-caption", style: muted }, probe?.probedAt ? `Tested ${formatAge(probe.probedAt, now())}` : "Not tested yet")),
+        h(Mono, { title: cmd.full, style: { ...ellipsis, display: "block" } }, cmd.short),
+        h("span", { className: "text-caption", style: muted }, `Runs on ${machineName} · tools show up as mcp__${server.id}__…`),
+      ),
+      h(
+        "div",
+        { style: inline("var(--space-2)") },
+        h(K.Button, { size: "sm", loading: busy === "test", disabled: Boolean(busy) && busy !== "test", onClick: () => void test() }, "Test"),
+        h(K.Menu, {
+          "aria-label": `More actions for ${serverName(server)}`,
+          align: "end",
+          items: [
+            { label: server.enabled === false ? "Turn on" : "Turn off on this machine", disabled: Boolean(busy), onSelect: () => void run("toggle", () => calls.update(machineId, server.id, { enabled: server.enabled === false })) },
+            { label: "Remove…", tone: "destructive", onSelect: () => setConfirm(true) },
+          ],
+        }),
       ),
     );
-  }
 
-  function ProbeView({ probe }) {
-    const status = statusOf(probe);
+    const agentSection = h(
+      "section",
+      { "data-connector-assign": server.id, style: stack("var(--space-2)") },
+      h(K.SectionHeader, { title: "Agents", subtitle: `${onCount} of ${plural(eligible.length, "agent")} on ${machineName} get its tools in new chats` }),
+      agents.length
+        ? h(
+            K.SettingsGroup,
+            null,
+            ...agents.map((agent) => {
+              const a = assigned.get(agent.pubkey);
+              const on = Boolean(a && a.enabled !== false);
+              const own = a?.overrides?.toolPolicy;
+              return h(K.ListRow, {
+                key: agent.pubkey,
+                icon: h(Avatar, { name: agentName(agent), id: agent.pubkey, size: "default" }),
+                title: agentName(agent),
+                badges: h(Badge, null, RUNTIME_TEXT[agent.runtime] ?? agent.runtime),
+                description: !agent.eligible ? agent.reason : own ? `Own tool list: ${own.mode === "allow" ? "only" : "all except"} ${own.tools.join(", ")}` : on ? "Gets its tools" : "Off",
+                muted: !agent.eligible || !on,
+                actions: h(K.Switch, { checked: on, disabled: !agent.eligible || Boolean(busy) || server.enabled === false, "aria-label": `Give ${serverName(server)} to ${agentName(agent)}`, onCheckedChange: (next) => void run(`assign:${agent.pubkey}`, () => (next ? calls.assign(machineId, agent.pubkey, server.id) : calls.unassign(machineId, agent.pubkey, server.id))) }),
+              });
+            }),
+          )
+        : h(K.EmptyState, { icon: h(Icon, { name: "sparkles", size: 20 }), title: "No agents on this machine", description: "Create an agent on this machine, then turn this server on for it." }),
+    );
+
+    const toolSection = h(
+      "section",
+      { style: stack("var(--space-2)") },
+      h(K.SectionHeader, { title: "Tools", subtitle: "Which of its tools these agents get" }),
+      probe ? h(Warnings, { list: probe.warnings }) : null,
+      failing ? h(Note, { tone: "error" }, probe.error || STATUS_TEXT[probe.status]) : null,
+      tools.length
+        ? h(ToolsPanel, { tools, policy, busy: Boolean(busy), onPolicy: (next) => void run("policy", () => calls.update(machineId, server.id, { toolPolicy: next?.mode === "all" ? null : next })) })
+        : h(K.EmptyState, { icon: h(Icon, { name: "tool", size: 20 }), title: probe ? "No tools listed" : "Not tested yet", description: probe ? "The server answered but offers no tools." : "Test the connection to list the tools this server offers.", action: probe ? undefined : h(K.Button, { size: "sm", loading: busy === "test", onClick: () => void test() }, "Test") }),
+    );
+
+    const connection = h(
+      "section",
+      { style: stack("var(--space-2)") },
+      h(K.SectionHeader, { title: "Connection" }),
+      h(
+        K.SettingsGroup,
+        null,
+        h(K.ListRow, { title: t.type === "stdio" ? "Command" : "URL", description: h(Mono, { title: cmd.full }, cmd.short), actions: h(CopyButton, { text: cmd.full, label: t.type === "stdio" ? "Copy command" : "Copy URL" }) }),
+        t.cwd ? h(K.ListRow, { title: "Working folder", description: h(Mono, null, tildePath(t.cwd)) }) : null,
+        ...entries.map(([key, entry]) =>
+          h(K.ListRow, {
+            key,
+            title: h(Mono, { "data-secret": entry.kind === "secret" ? key : undefined }, key),
+            badges: entry.kind === "secret" ? h(Badge, null, h(Icon, { name: "lock", size: 11 }), "Secret") : null,
+            description: entry.kind === "secret" ? h("span", { title: `Stored on ${machineName} (${fingerprintOf(entry)})` }, "•••••••• ", h("span", { style: muted }, `· stored on ${machineName}`)) : h(Mono, null, entry.value),
+            meta: t.type === "stdio" ? "Environment variable" : "Header",
+          }),
+        ),
+        server.timeouts?.startupMs ? h(K.ListRow, { title: "Startup timeout", description: `${server.timeouts.startupMs} ms` }) : null,
+      ),
+      hint ? h(Warning, null, hint) : null,
+    );
+
     return h(
-      "div",
-      { "data-connector-probe": status, style: { display: "grid", gap: "var(--space-1)" } },
-      h("div", { style: { display: "flex", gap: "var(--space-2)", alignItems: "center" } }, h(Dot, { status }), h("span", { className: "text-body-sm" }, `${STATUS_TEXT[status]} · ${probeSummary(probe)}`)),
-      h(Warnings, { list: probe.warnings }),
-      h(ToolList, { probe }),
+      React.Fragment,
+      null,
+      h(K.Dialog, {
+        open: true,
+        size: "wide",
+        onOpenChange: (open) => (open ? undefined : onClose()),
+        title: serverName(server),
+        actions: h(React.Fragment, null, h(K.Button, { onClick: onEdit, disabled: Boolean(busy) }, "Edit"), h(K.Button, { variant: "prominent", onClick: onClose }, "Done")),
+        children: h("div", { "data-connector-detail": server.id, style: stack("var(--space-6)") }, identity, error ? h(Note, { tone: "error" }, error) : null, agentSection, toolSection, connection),
+      }),
+      h(K.Dialog, {
+        open: confirm,
+        onOpenChange: setConfirm,
+        size: "compact",
+        title: `Remove ${serverName(server)}?`,
+        description: onCount ? `${plural(onCount, "agent")} lose${onCount === 1 ? "s" : ""} its tools in new chats, and its saved secrets are deleted from ${machineName}.` : `Its saved secrets are deleted from ${machineName}.`,
+        preventClose: busy === "remove",
+        actions: h(
+          React.Fragment,
+          null,
+          h(K.Button, { onClick: () => setConfirm(false) }, "Keep"),
+          h(K.Button, { variant: "destructive", loading: busy === "remove", onClick: () => void run("remove", () => calls.remove(machineId, server.id).then(() => (setConfirm(false), onRemoved()))) }, "Remove server"),
+        ),
+      }),
     );
   }
 
-  // ---------- page ----------
+  // ---------- one machine's servers ----------
 
-  function useMachineList(machineId, reloadKey) {
+  function useMachineList(machineId, enabled, reloadKey) {
     const [state, setState] = useState({ loading: true, data: null, error: "" });
     useEffect(() => {
-      if (!machineId) return setState({ loading: false, data: null, error: "" });
+      if (!machineId || !enabled) return setState({ loading: false, data: null, error: "" });
       const controller = new AbortController();
       setState((s) => ({ ...s, loading: true }));
       calls
@@ -234,198 +526,122 @@ export function createConnectors({ React, client, uiKit, agentUi = () => undefin
         .then((data) => !controller.signal.aborted && setState({ loading: false, data, error: "" }))
         .catch((e) => !controller.signal.aborted && setState({ loading: false, data: null, error: errorText(e) }));
       return () => controller.abort();
-    }, [machineId, reloadKey]);
+    }, [machineId, enabled, reloadKey]);
     return state;
   }
 
-  function ConnectorsPage(props = {}) {
-    const machines = ownedMachines(client);
-    const routeParams = props.navigation?.route?.params ?? props.route?.params ?? {};
-    const [machineId, setMachineId] = useState(routeParams.machineId && machines.some((m) => m.id === routeParams.machineId) ? routeParams.machineId : machines[0]?.id ?? "");
+  /**
+   * A machine's MCP servers: rows that open the detail, and Add server.
+   * `compact` for the Machines inspector; the fallback page uses the Plugins
+   * page's full rows.
+   */
+  function MachineConnectors({ machine, density = "compact", initialServerId = "" }) {
+    const K = kit();
+    const machineId = machine?.id ?? "";
+    const machineName = machine?.name || machineId;
+    const online = machine?.online !== false;
     const [reloadKey, setReloadKey] = useState(0);
     const reload = () => setReloadKey((k) => k + 1);
-    const { loading, data, error } = useMachineList(machineId, reloadKey);
-    const [selected, setSelected] = useState(routeParams.serverId ?? "");
+    const { loading, data, error } = useMachineList(machineId, online, reloadKey);
+    const [selected, setSelected] = useState(initialServerId);
     const [editing, setEditing] = useState(null);
-    const [busy, setBusy] = useState("");
-    const [actionError, setActionError] = useState("");
-    const [query, setQuery] = useState("");
-    const servers = (data?.servers ?? []).filter((s) => !query || `${s.id} ${s.name}`.toLowerCase().includes(query.toLowerCase()));
-    const current = data?.servers?.find((s) => s.id === selected) ?? servers[0] ?? null;
+    const servers = data?.servers ?? [];
+    const current = selected ? servers.find((s) => s.id === selected) ?? null : null;
+    const compact = density === "compact";
+    const addButton = h(K.Button, { size: "sm", variant: servers.length ? "subtle" : "prominent", disabled: !data, onClick: () => setEditing(emptyForm()) }, h(Icon, { name: "plus", size: 14 }), "Add server");
+    const wrap = (...children) => h("div", { "data-connectors-machine": machineId, style: stack(compact ? "var(--space-2)" : "var(--space-3)") }, ...children);
+    const caption = (text, tone) => h("p", { className: `m-0 text-caption ${tone === "error" ? "text-danger" : "text-subtle"}`, role: tone === "error" ? "alert" : undefined, style: { margin: 0 } }, text);
 
-    const run = async (key, fn) => {
-      setBusy(key);
-      setActionError("");
-      try {
-        await fn();
-        reload();
-      } catch (e) {
-        setActionError(errorText(e));
-      } finally {
-        setBusy("");
-      }
-    };
+    if (!online) return wrap(caption("Connect to this machine to see its MCP servers."));
+    if (error) return wrap(caption(error, "error"), h("div", null, h(K.Button, { size: "sm", onClick: reload }, "Retry")));
+    if (loading && !data) return wrap(caption("Reading MCP servers…"));
 
-    if (!machines.length)
-      return h("div", { "data-connectors-page": "", style: { padding: "var(--space-4)" } }, h("h1", { className: "text-title" }, "Connectors"), h(Note, null, "Add a machine in Settings → Agent setup → Machines to manage its MCP connectors."));
-
-    const header = h(
-      "div",
-      { style: { display: "flex", gap: "var(--space-2)", alignItems: "center", flexWrap: "wrap" } },
-      h("h1", { className: "text-title", style: { margin: 0, marginRight: "auto" } }, "Connectors"),
-      h("label", { className: "text-body-sm", style: { display: "inline-flex", gap: 6, alignItems: "center" } }, "Machine", h(Select, { value: machineId, onChange: (id) => (setMachineId(id), setSelected(""), setEditing(null)), options: machines.map((m) => ({ value: m.id, label: m.name || m.id })) })),
-      h(Text, { "aria-label": "Search servers", placeholder: "Search servers…", value: query, onChange: (e) => setQuery(e.target.value) }),
-      h(Button, { variant: "solid", onClick: () => setEditing(emptyForm()), disabled: !data }, "+ Add MCP server"),
-    );
-
-    const agentsById = new Map((data?.agents ?? []).map((a) => [a.pubkey, a]));
-    const serverRow = (server) => {
+    const row = (server) => {
       const probe = data.probes?.[server.id];
       const status = server.enabled === false ? "disabled" : statusOf(probe);
-      const count = assignedAgents(data, server.id).filter((a) => a.enabled !== false).length;
-      const isCurrent = current?.id === server.id;
-      return h(
-        "button",
-        {
-          key: server.id,
-          type: "button",
-          "data-connector-server": server.id,
-          "aria-current": isCurrent ? "true" : undefined,
-          onClick: () => (setSelected(server.id), setEditing(null)),
-          style: { all: "unset", cursor: "pointer", display: "grid", gap: 2, padding: "var(--space-2)", borderRadius: "var(--radius-control)", background: isCurrent ? "var(--surface-selected, var(--surface-inset))" : undefined },
-        },
-        h("span", { style: { display: "flex", gap: 8, alignItems: "center" } }, h(Dot, { status, title: server.enabled === false ? "Disabled" : undefined }), h("strong", { style: ellipsis }, server.name || server.id), h("span", { className: "text-body-sm", style: { ...muted, marginLeft: "auto" } }, `${count} agent${count === 1 ? "" : "s"}`)),
-        h("span", { className: "text-body-sm", style: { ...muted, ...ellipsis } }, server.enabled === false ? "Disabled" : probe ? probeSummary(probe) : server.transport.type),
-      );
+      const agents = onAgents(data, server.id);
+      const failing = status === "failed" || status === "auth_expired";
+      const line = statusLine(server, probe, agents);
+      return h(K.ListRow, {
+        key: server.id,
+        density,
+        icon: h(CatalogIcon, { server }),
+        title: h("span", { "data-connector-server": server.id }, serverName(server)),
+        badges: status === "ready" || (compact && status === "untested") ? null : h(Health, { status }),
+        description: compact ? h("span", { style: failing ? { color: "var(--text-danger)" } : undefined }, line) : h(Mono, { title: commandText(server.transport).full }, commandText(server.transport).short),
+        meta: compact ? undefined : h("span", { style: failing ? { color: "var(--text-danger)" } : undefined }, line),
+        muted: server.enabled === false,
+        selected: selected === server.id,
+        "aria-label": `${serverName(server)}: ${line}`,
+        onClick: () => setSelected(server.id),
+      });
     };
 
-    const detail = current
-      ? h(ServerDetail, {
-          key: `${machineId}:${current.id}`,
-          machineId,
-          server: current,
-          data,
-          agentsById,
-          busy,
-          onEdit: () => setEditing(serverToForm(current, data.secrets)),
-          onRemove: () => run("remove", () => calls.remove(machineId, current.id).then(() => setSelected(""))),
-          onToggle: (enabled) => run("toggle", () => calls.update(machineId, current.id, { enabled })),
-          onAssign: (pubkey, on) => run(`assign:${pubkey}`, () => (on ? calls.assign(machineId, pubkey, current.id) : calls.unassign(machineId, pubkey, current.id))),
-          onTested: reload,
-        })
-      : h(Note, null, "No MCP servers on this machine yet. Add one to give your agents its tools.");
-
-    return h(
-      "div",
-      { "data-connectors-page": machineId, style: { display: "grid", gap: "var(--space-3)", padding: "var(--space-4)", alignContent: "start", minWidth: 0 } },
-      header,
-      h(Note, null, "MCP servers live on each machine and reach only the agents you assign them to. Secrets stay on the machine: Buzz never shows them again or posts them."),
-      error ? h(Note, { tone: "error" }, error) : null,
-      actionError ? h(Note, { tone: "error" }, actionError) : null,
-      loading && !data ? h(Note, null, "Reading connectors…") : null,
-      editing
-        ? h(ServerForm, { key: editing.id || "new", machineId, initial: editing, onCancel: () => setEditing(null), onSaved: (id) => (setEditing(null), setSelected(id), reload()) })
-        : data
-          ? h(
-              "div",
-              { style: { display: "grid", gridTemplateColumns: "minmax(200px, 280px) minmax(0, 1fr)", gap: "var(--space-3)", alignItems: "start" } },
-              h("nav", { "aria-label": "MCP servers", style: { ...card, gap: 2 } }, h("span", { className: "text-body-sm", style: muted }, `SERVERS · ${machines.find((m) => m.id === machineId)?.name ?? machineId}`), ...servers.map(serverRow)),
-              detail,
-            )
-          : null,
+    return wrap(
+      compact ? caption("Tools for this machine's agents. Secrets stay on the machine.") : null,
+      servers.length
+        ? h(K.SettingsGroup, null, ...servers.map(row))
+        : h(K.EmptyState, {
+            icon: h(Icon, { name: "plug", size: 20 }),
+            title: "No MCP servers yet",
+            description: compact ? "Add one, test it, then choose which agents get its tools." : `Add a server to ${machineName}, test it, then choose which agents get its tools.`,
+            action: addButton,
+          }),
+      servers.length ? h("div", null, addButton) : null,
+      current
+        ? h(ServerDetail, {
+            key: `${machineId}:${current.id}`,
+            machineId,
+            machineName,
+            server: current,
+            data,
+            onClose: () => setSelected(""),
+            onEdit: () => (setSelected(""), setEditing(serverToForm(current, data.secrets))),
+            onRemoved: () => (setSelected(""), reload()),
+            onChanged: reload,
+          })
+        : null,
+      editing ? h(ServerDialog, { key: editing.id || "new", machineId, machineName, initial: editing, onClose: () => setEditing(null), onSaved: (id) => (setEditing(null), setSelected(id), reload()) }) : null,
     );
   }
 
-  function ServerDetail({ machineId, server, data, agentsById, busy, onEdit, onRemove, onToggle, onAssign, onTested }) {
-    const [probe, setProbe] = useState(data.probes?.[server.id] ?? null);
-    const [testing, setTesting] = useState(false);
-    const [error, setError] = useState("");
-    const [confirm, setConfirm] = useState(false);
-    const test = async () => {
-      setTesting(true);
-      setError("");
-      try {
-        setProbe((await calls.test(machineId, { id: server.id })).probe);
-        onTested?.();
-      } catch (e) {
-        setError(errorText(e));
-      } finally {
-        setTesting(false);
-      }
-    };
-    const assigned = new Map(assignedAgents(data, server.id).map((a) => [a.pubkey, a]));
-    const agents = data.agents ?? [];
-    const t = server.transport;
-    const envOrHeaders = Object.entries((t.type === "stdio" ? t.env : t.headers) ?? {});
-    const hint = unpinnedHint(t);
+  /** The machine section's body for the app's slot: `{ machine: { id, name, online } }`. */
+  function MachineSection({ machine }) {
+    // Guests can't use Connectors; the slot already hides it for them.
+    if (!ownedMachines(client).some((m) => m.id === machine?.id)) return h("p", { className: "m-0 text-caption text-subtle", style: { margin: 0 } }, "Connectors need buzz-host's admin access to this machine.");
+    return h(MachineConnectors, { machine, density: "compact" });
+  }
+
+  // ---------- fallback page (hosts without the Machines-page slot) ----------
+
+  function ConnectorsPage(props = {}) {
+    const K = kit();
+    const machines = ownedMachines(client);
+    const routeParams = props.navigation?.route?.params ?? props.route?.params ?? {};
+    const [machineId, setMachineId] = useState(routeParams.machineId && machines.some((m) => m.id === routeParams.machineId) ? routeParams.machineId : machines[0]?.id ?? "");
+    const machine = machines.find((m) => m.id === machineId);
     return h(
-      "section",
-      { "data-connector-detail": server.id, style: { ...card, gap: "var(--space-3)" } },
-      h(
-        "div",
-        { style: { display: "flex", gap: "var(--space-2)", alignItems: "center", flexWrap: "wrap" } },
-        h(Dot, { status: server.enabled === false ? "disabled" : statusOf(probe) }),
-        h("strong", { style: { fontSize: "1.05em" } }, `${server.name || server.id}`),
-        h("span", { className: "text-body-sm", style: muted }, `${server.id} · ${t.type}`),
-        h("span", { style: { marginLeft: "auto", display: "inline-flex", gap: 6, alignItems: "center" } }, h(Switch, { on: server.enabled !== false, label: `${server.name || server.id} enabled on this machine`, disabled: Boolean(busy), onChange: onToggle })),
-      ),
-      h(
-        "div",
-        { style: { display: "flex", gap: "var(--space-2)", flexWrap: "wrap" } },
-        h(Button, { onClick: () => void test(), disabled: testing }, testing ? "Testing…" : "Test connection"),
-        h(Button, { onClick: onEdit }, "Edit"),
-        confirm
-          ? h(React.Fragment, null, h(Button, { variant: "danger", onClick: onRemove, disabled: Boolean(busy) }, `Remove from ${assigned.size} agent${assigned.size === 1 ? "" : "s"} and delete`), h(Button, { onClick: () => setConfirm(false) }, "Keep"))
-          : h(Button, { onClick: () => setConfirm(true) }, "Remove…"),
-      ),
-      error ? h(Note, { tone: "error" }, error) : null,
-      h(
-        "dl",
-        { className: "text-body-sm", style: { display: "grid", gridTemplateColumns: "auto 1fr", gap: "2px var(--space-3)", margin: 0 } },
-        h("dt", { style: muted }, t.type === "stdio" ? "Command" : "URL"),
-        h("dd", { style: { margin: 0, ...ellipsis } }, h("code", null, transportLabel(t))),
-        ...envOrHeaders.flatMap(([key, entry]) => [
-          h("dt", { key: `k:${key}`, style: muted }, key),
-          h("dd", { key: `v:${key}`, style: { margin: 0 } }, entry.kind === "secret" ? `●●●●●● secret (${data.secrets?.find((s) => s.id === entry.secretId)?.fingerprint ?? "saved"})` : entry.value),
-        ]),
-        h("dt", { style: muted }, "Tools"),
-        h("dd", { style: { margin: 0 } }, policyText(server.toolPolicy)),
-      ),
-      hint ? h(Note, null, `⚠ ${hint}`) : null,
-      h("strong", { className: "text-body-sm" }, `Assigned agents (${[...assigned.values()].filter((a) => a.enabled !== false).length} of ${agents.filter((a) => a.eligible).length})`),
-      h(
-        "div",
-        { "data-connector-assign": server.id, style: { display: "grid", gap: 4 } },
-        ...agents.map((agent) => {
-          const a = assigned.get(agent.pubkey);
-          const on = Boolean(a && a.enabled !== false);
-          return h(
-            "label",
-            { key: agent.pubkey, title: agent.reason, className: "text-body-sm", style: { display: "flex", gap: 8, alignItems: "center", ...(agent.eligible ? {} : muted) } },
-            h("input", { type: "checkbox", checked: on, disabled: !agent.eligible || busy === `assign:${agent.pubkey}`, "aria-label": `Assign to ${agent.name || agent.pubkey.slice(0, 8)}`, onChange: (e) => onAssign(agent.pubkey, e.target.checked) }),
-            h("span", null, `${agent.name || agent.pubkey.slice(0, 8)} (${agent.runtime})`),
-            a?.overrides?.toolPolicy ? h("span", { style: muted }, ` · ${policyText(a.overrides.toolPolicy)}`) : null,
-            !agent.eligible ? h("span", { style: muted }, ` · ${agent.reason}`) : null,
-          );
-        }),
-        agents.length ? null : h(Note, null, "No agents on this machine."),
-      ),
-      h("strong", { className: "text-body-sm" }, probe?.tools?.length ? `Discovered tools (${probe.rawToolCount ?? probe.tools.length})` : "Discovered tools"),
-      probe ? h(ProbeView, { probe }) : h(Note, null, "Test the connection to list its tools."),
-      probe?.probedAt ? h(Note, null, `Last test ${formatAge(probe.probedAt, now())}.`) : null,
+      "div",
+      { "data-connectors-page": machineId, style: { ...stack("var(--space-5)"), padding: "var(--space-6) var(--space-6) var(--space-8)", maxWidth: 880, width: "100%", marginInline: "auto", boxSizing: "border-box" } },
+      h("h1", { className: "text-title", style: { margin: 0 } }, "Connectors"),
+      h("p", { className: "text-body text-secondary", style: { margin: 0, maxWidth: 620 } }, "MCP servers give your agents extra tools. Each one lives on a machine, keeps its secrets there, and reaches only the agents you turn it on for."),
+      machines.length > 1 ? h(K.Segmented, { label: "Machine", size: "md", value: machineId, items: machines.slice(0, 4).map((m) => ({ value: m.id, label: m.name || m.id })), onValueChange: setMachineId }) : null,
+      machine
+        ? h(MachineConnectors, { key: machineId, machine: { id: machine.id, name: machine.name || machine.id, online: true }, density: "default", initialServerId: routeParams.serverId ?? "" })
+        : h(K.EmptyState, { icon: h(Icon, { name: "plug", size: 20 }), title: "No machine yet", description: "Add a machine on the Machines page to manage its MCP servers." }),
     );
   }
 
   // ---------- agent tab ----------
 
   function ConnectorsTab({ agent }) {
+    const K = kit();
     const pubkey = agent?.pubkey ?? "";
     const name = agent?.name || "This agent";
     const [state, setState] = useState({ loading: true, list: null, status: null, error: "" });
     const [busy, setBusy] = useState("");
     const [note, setNote] = useState("");
     const [expanded, setExpanded] = useState("");
-    const [policyEdit, setPolicyEdit] = useState(null);
     const alive = useRef(true);
     useEffect(() => () => void (alive.current = false), []);
     const load = useCallback(async () => {
@@ -459,125 +675,101 @@ export function createConnectors({ React, client, uiKit, agentUi = () => undefin
     const rowFor = (id) => rows.find((r) => r.serverId === id);
     const totals = status?.perAgent?.[pubkey] ?? { totalTools: 0, totalSchemaBytes: 0 };
     const warnings = budgetWarnings(totals.totalTools, totals.totalSchemaBytes, me?.runtime);
-    const openPage = (serverId) => navigate({ version: 1, kind: "page", pluginId: PLUGIN_ID, pageId: PAGE_ID, route: { version: 1, params: { ...(client.machineFor?.(pubkey)?.id ? { machineId: client.machineFor(pubkey).id } : {}), ...(serverId ? { serverId } : {}) } } });
+    const machineName = client.machineFor?.(pubkey)?.name || "its machine";
 
-    const head = h(
-      "div",
-      { style: { display: "flex", gap: "var(--space-2)", alignItems: "center", flexWrap: "wrap" } },
-      h("strong", { style: { marginRight: "auto" } }, `Connectors for ${name}`),
-      h(Button, { onClick: () => openPage("") }, "Manage all ↗"),
-    );
-    if (error) return h("div", { "data-connectors-tab": pubkey, style: { display: "grid", gap: "var(--space-2)" } }, head, h(Note, { tone: "error" }, error), h(Button, { onClick: () => void load() }, "Retry"));
-    if (loading || !list) return h("div", { "data-connectors-tab": pubkey }, head, h(Note, null, "Reading connectors…"));
-    if (me && !me.eligible) return h("div", { "data-connectors-tab": pubkey, style: { display: "grid", gap: "var(--space-2)" } }, head, h(Note, null, me.reason));
+    const wrap = (...children) => h("div", { "data-connectors-tab": pubkey, style: stack("var(--space-5)") }, ...children);
+    const head = h(K.SectionHeader, {
+      title: "Connectors",
+      subtitle: `MCP servers on ${machineName} that ${name} can use. Changes apply to new chats.`,
+      actions: h(K.Button, { variant: "ghost", size: "sm", onClick: () => navigate(MACHINES_PAGE) }, "Manage on Machines", h(Icon, { name: "chevronRight", size: 14 })),
+    });
+    if (error) return wrap(head, h(Note, { tone: "error" }, error), h("div", null, h(K.Button, { size: "sm", onClick: () => void load() }, "Retry")));
+    if (loading || !list) return wrap(head, h(Note, null, "Reading connectors…"));
+    if (me && !me.eligible) return wrap(head, h(K.EmptyState, { icon: h(Icon, { name: "plug", size: 20 }), title: "Connectors aren't available here", description: me.reason }));
 
-    const serverRows = list.servers.map((server) => {
+    const serverRow = (server) => {
       const a = assignments[server.id];
       const on = Boolean(a && a.enabled !== false);
       const row = rowFor(server.id);
       const probe = list.probes?.[`${server.id}@${pubkey}`] ?? list.probes?.[server.id];
       const st = server.enabled === false ? "disabled" : on ? row?.status ?? statusOf(probe) : statusOf(probe);
-      const counts = on && row && row.toolCount !== null ? `${row.toolCount}${row.rawToolCount !== null && row.rawToolCount !== row.toolCount ? ` / ${row.rawToolCount}` : ""} tools · ~${formatBytes(row.totalSchemaBytes)}` : probe ? probeSummary(probe) : "Not tested yet";
-      const policy = a?.overrides?.toolPolicy;
-      const editingPolicy = policyEdit?.serverId === server.id ? policyEdit : null;
+      const own = a?.overrides?.toolPolicy;
+      const counts =
+        on && row && row.toolCount !== null
+          ? `${row.toolCount}${row.rawToolCount !== null && row.rawToolCount !== row.toolCount ? ` of ${row.rawToolCount}` : ""} tools · ~${formatBytes(row.totalSchemaBytes)}`
+          : probe
+            ? probeSummary(probe)
+            : "Not tested yet";
+      const isOpen = on && expanded === server.id;
+      const tools = probe?.tools ?? [];
+      const machinePolicy = server.toolPolicy ?? { mode: "all", tools: [] };
+      const setPolicy = (next) =>
+        void run(
+          `policy:${server.id}`,
+          () => calls.assign("", pubkey, server.id, { overrides: !next || next.mode === "all" ? (next ? { toolPolicy: { mode: "all", tools: [] } } : null) : { toolPolicy: next } }),
+          () => `Tool list saved for ${name}: applies to new chats.`,
+        );
       return h(
-        "div",
-        { key: server.id, "data-connector-agent-row": server.id, style: { ...card } },
-        h(
-          "div",
-          { style: { display: "flex", gap: "var(--space-2)", alignItems: "center" } },
-          h(Dot, { status: st, title: server.enabled === false ? "Disabled on this machine" : undefined }),
-          h("strong", { style: ellipsis }, server.name || server.id),
-          h("span", { className: "text-body-sm", style: { ...muted, ...ellipsis } }, server.enabled === false ? "Disabled on this machine" : `${counts}${policy ? " · own tool list" : ""}`),
-          h(
-            "span",
-            { style: { marginLeft: "auto" } },
-            h(Switch, {
-              on,
-              label: `${server.name || server.id} for ${name}`,
-              disabled: Boolean(busy) || server.enabled === false,
-              onChange: (next) => void run(`toggle:${server.id}`, () => (next ? calls.assign("", pubkey, server.id) : calls.unassign("", pubkey, server.id)), () => `${next ? "Added" : "Removed"} ${server.name || server.id}: applies to ${name}'s new chats.`),
-            }),
-          ),
-        ),
-        row?.error && on ? h(Note, { tone: "error" }, row.error) : null,
-        on
+        React.Fragment,
+        { key: server.id },
+        h(K.ListRow, {
+          icon: h(CatalogIcon, { server }),
+          title: h("span", { "data-connector-agent-row": server.id }, serverName(server)),
+          badges: st === "ready" ? null : h(Health, { status: st, title: server.enabled === false ? "Turned off on this machine" : undefined }),
+          description: server.enabled === false ? "Turned off on this machine" : `${counts}${own ? " · own tool list" : ""}`,
+          meta: row?.error && on ? h("span", { style: { color: "var(--text-danger)" } }, row.error) : undefined,
+          muted: !on,
+          selected: isOpen,
+          onClick: on ? () => setExpanded(isOpen ? "" : server.id) : undefined,
+          "aria-label": on ? `${isOpen ? "Hide" : "Show"} ${serverName(server)} tools` : undefined,
+          actions: h(K.Switch, {
+            checked: on,
+            "aria-label": `${serverName(server)} for ${name}`,
+            disabled: Boolean(busy) || server.enabled === false,
+            onCheckedChange: (next) => void run(`toggle:${server.id}`, () => (next ? calls.assign("", pubkey, server.id) : calls.unassign("", pubkey, server.id)), () => `${next ? "Added" : "Removed"} ${serverName(server)}: applies to ${name}'s new chats.`),
+          }),
+        }),
+        isOpen
           ? h(
               "div",
-              { style: { display: "flex", gap: "var(--space-2)", flexWrap: "wrap", alignItems: "center" } },
-              h("span", { className: "text-body-sm", style: muted }, row?.probedAt ? `Last test ${formatAge(row.probedAt, now())}${row.latencyMs !== null ? ` (${row.latencyMs} ms)` : ""}` : "Not tested for this agent"),
-              h(Button, { onClick: () => setExpanded(expanded === server.id ? "" : server.id) }, expanded === server.id ? "Hide tools" : "Tools"),
-              h(Button, { onClick: () => setPolicyEdit({ serverId: server.id, mode: policy?.mode ?? "all", tools: (policy?.tools ?? []).join(", ") }) }, "Tool list"),
-              h(Button, { disabled: Boolean(busy), onClick: () => void run(`test:${server.id}`, () => calls.test("", { id: server.id, pubkey })) }, busy === `test:${server.id}` ? "Testing…" : "Test"),
+              { "data-connector-agent-tools": server.id, style: { ...stack("var(--space-3)"), padding: "var(--space-2) 0 var(--space-4)" } },
+              tools.length
+                ? h(ToolsPanel, { tools, policy: own ?? null, base: machinePolicy, allowedNames: own ? undefined : row?.tools, busy: Boolean(busy), onPolicy: setPolicy, inherit: machinePolicy.mode === "all" ? "all tools" : `${machinePolicy.mode === "allow" ? "only" : "all except"} ${machinePolicy.tools.join(", ")}` })
+                : h(Note, null, "Test the connection to list its tools."),
+              h("div", null, h(K.Button, { size: "sm", loading: busy === `test:${server.id}`, disabled: Boolean(busy), onClick: () => void run(`test:${server.id}`, () => calls.test("", { id: server.id, pubkey })) }, "Test for this agent")),
             )
           : null,
-        editingPolicy
-          ? h(
-              "div",
-              { "data-connector-policy": server.id, style: { display: "grid", gridTemplateColumns: "auto 1fr auto auto", gap: "var(--space-1)", alignItems: "center" } },
-              h(Select, { value: editingPolicy.mode, onChange: (mode) => setPolicyEdit({ ...editingPolicy, mode }), options: [{ value: "all", label: server.toolPolicy ? "Machine default" : "All tools" }, { value: "allow", label: "Only these" }, { value: "deny", label: "All except" }] }),
-              editingPolicy.mode === "all" ? h("span", { className: "text-body-sm", style: muted }, policyText(server.toolPolicy)) : h(Text, { "aria-label": "Tools for this agent", placeholder: "get_*, search", value: editingPolicy.tools, onChange: (e) => setPolicyEdit({ ...editingPolicy, tools: e.target.value }) }),
-              h(Button, { onClick: () => setPolicyEdit(null) }, "Cancel"),
-              h(
-                Button,
-                {
-                  variant: "solid",
-                  disabled: Boolean(busy),
-                  onClick: () =>
-                    void run(
-                      `policy:${server.id}`,
-                      () => calls.assign("", pubkey, server.id, { overrides: editingPolicy.mode === "all" ? null : { toolPolicy: { mode: editingPolicy.mode, tools: parseToolList(editingPolicy.tools) } } }),
-                      () => (setPolicyEdit(null), `Tool list saved for ${name}: applies to new chats.`),
-                    ),
-                },
-                "Save",
-              ),
-            )
-          : null,
-        expanded === server.id ? h(ToolList, { probe: probe ?? { tools: [] }, allowed: row?.tools }) : null,
       );
-    });
+    };
 
-    return h(
-      "div",
-      { "data-connectors-tab": pubkey, className: "grid gap-4 [container-type:inline-size]", style: { display: "grid", gap: "var(--space-3)" } },
+    return wrap(
       head,
-      h(Note, null, `Tool budget: ${totals.totalTools} tool${totals.totalTools === 1 ? "" : "s"} from connectors (~${formatBytes(totals.totalSchemaBytes)} schema). Changes apply to ${name}'s new chats; chats already open keep their tools until ${name} restarts.`),
-      h(Warnings, { list: warnings }),
       h(
-        "div",
-        { style: { display: "flex", gap: "var(--space-2)", alignItems: "center" } },
-        h(Button, { disabled: Boolean(busy), onClick: () => void run("apply", () => calls.apply("", pubkey, "restart-idle"), () => `${name} restarts as soon as its current turns finish; open chats then resume with the new tools.`) }, busy === "apply" ? "Applying…" : "Apply to active chats"),
+        K.SettingsGroup,
+        null,
+        h(K.ListRow, {
+          title: "Tool budget",
+          description: `${plural(totals.totalTools, "tool")} from connectors · ~${formatBytes(totals.totalSchemaBytes)} of schema in every turn`,
+          meta: `Open chats keep their tools until ${name} restarts.`,
+          actions: h(K.Button, { size: "sm", loading: busy === "apply", disabled: Boolean(busy) && busy !== "apply", onClick: () => void run("apply", () => calls.apply("", pubkey, "restart-idle"), () => `${name} restarts as soon as its current turns finish; open chats then resume with the new tools.`) }, "Apply to active chats"),
+        }),
       ),
+      h(Warnings, { list: warnings }),
       note ? h(Note, null, note) : null,
       h(
-        "div",
-        { style: { ...card } },
-        h("div", { style: { display: "flex", gap: "var(--space-2)", alignItems: "center" } }, h(Dot, { status: "ready", title: "Built in" }), h("strong", null, "buzz (built-in)"), h("span", { className: "text-body-sm", style: muted }, "Always on · memory, Attention, desktop, orchestrator")),
+        "section",
+        { style: stack("var(--space-2)") },
+        h(K.SectionHeader, { title: "Servers", level: 4 }),
+        h(
+          K.SettingsGroup,
+          null,
+          h(K.ListRow, { icon: h("span", { style: { display: "grid", placeItems: "center", width: "100%", height: "100%", borderRadius: "24%", background: "var(--surface-inset)" } }, h(Icon, { name: "sparkles", size: 18 })), title: "Buzz", badges: h(Badge, { tone: "success" }, "Always on"), description: "Memory, Attention, desktop and orchestrator" }),
+          ...list.servers.map(serverRow),
+        ),
+        list.servers.length ? null : h(Note, null, `No MCP servers on ${machineName} yet. Add one on the Machines page.`),
       ),
-      ...serverRows,
-      list.servers.length ? null : h(Note, null, "No MCP servers on this machine yet. Use Manage all to add one."),
     );
   }
 
-  /** Sidebar badge: a dot when any enabled connector's last test failed on any machine. */
-  function ConnectorsBadge() {
-    const [failed, setFailed] = useState(0);
-    useEffect(() => {
-      let stop = false;
-      Promise.allSettled(ownedMachines(client).map((m) => calls.list(m.id))).then((results) => {
-        if (stop) return;
-        let n = 0;
-        for (const r of results) {
-          if (r.status !== "fulfilled") continue;
-          for (const s of r.value.servers ?? []) if (s.enabled !== false && ["failed", "auth_expired"].includes(r.value.probes?.[s.id]?.status)) n++;
-        }
-        setFailed(n);
-      });
-      return () => void (stop = true);
-    }, []);
-    return failed ? h("span", { "data-connectors-badge": failed, title: `${failed} connector${failed === 1 ? "" : "s"} failing`, style: { display: "inline-block", width: 8, height: 8, borderRadius: 999, background: STATUS_COLOR.failed } }) : null;
-  }
-
-  return { ConnectorsPage, ConnectorsTab, ConnectorsBadge, ServerForm };
+  return { MachineConnectors, MachineSection, ConnectorsPage, ConnectorsTab, ServerDialog, ServerDetail };
 }
