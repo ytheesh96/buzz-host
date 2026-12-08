@@ -118,7 +118,7 @@ test("access control enforces per-owner isolation, guest method restrictions, an
   assert.doesNotThrow(() => assertMethodAllowed(guestA, "provision"));
   assert.throws(() => assertMethodAllowed(guestA, "desktop.status"), /not permitted for guest/);
   // Orchestrator is open to guests; buzz-host checks they own the agent.
-  for (const m of ["orchestrator.set", "orchestrator.tasks", "orchestrator.cancel"])
+  for (const m of ["orchestrator.set", "orchestrator.tasks", "orchestrator.cancel", "orchestrator.retry"])
     assert.doesNotThrow(() => assertMethodAllowed(guestA, m));
   assert.throws(() => assertMethodAllowed(guestA, "tokens.create"), /not permitted for guest/);
 

@@ -143,11 +143,16 @@ function orchestratorCalls(client, pubkey) {
 		pubkey,
 		taskId
 	}, { timeoutMs: 2e4 });
+	const retry = (taskId) => client.call("orchestrator.retry", {
+		pubkey,
+		taskId
+	}, { timeoutMs: 9e4 });
 	const stopAll = (list) => Promise.all((list ?? []).filter((t) => ORCH_LIVE_STATUSES.has(t.status)).map((t) => cancel(t.taskId)));
 	return {
 		tasks,
 		set,
 		cancel,
+		retry,
 		stopAll
 	};
 }
@@ -192,22 +197,6 @@ function taskStep(task) {
 	}
 	if (task.error) return clip(task.error, RESULT_MAX_CHARS);
 	return clip(task.result?.text, RESULT_MAX_CHARS) || clip(task.stopReason, RESULT_MAX_CHARS);
-}
-/** "Running · 4m 12s · Running vitest shard 3 of 8" / "Done · 7m 02s · PR #12 opened". */
-function taskActivity(task, now = Date.now()) {
-	return [
-		statusText(task.status),
-		formatElapsed(taskElapsed(task, now)),
-		taskStep(task)
-	].filter(Boolean).join(" · ");
-}
-/** Who runs it: worker agent, harness, model. */
-function taskSubtitle(task) {
-	return [
-		task.workerName,
-		task.runtime,
-		task.model
-	].filter(Boolean).join(" · ");
 }
 /** The worker's Solo-chat channel: workerChannelId, else the channel in its buzz:// link. */
 function workerChannelOf(task) {
@@ -313,17 +302,62 @@ function createTaskPoller({ load, onData, onError, intervalMs = POLL_LIVE_MS, is
 		}
 	};
 }
-const PULSE_CSS = "@keyframes buzz-orch-pulse{0%,100%{opacity:1}50%{opacity:.35}}[data-buzz-orch-dot=live]{animation:buzz-orch-pulse 1.6s ease-in-out infinite}@media (prefers-reduced-motion:reduce){[data-buzz-orch-dot=live]{animation:none}}";
-const DOT_COLOR = {
-	live: "var(--text-success, #30a46c)",
-	done: "var(--text-subtle, #8b8d98)",
-	failed: "var(--text-danger, #e5484d)"
-};
-/** live / done / failed: the dot and tone for a task. */
+/** live / done / failed / stopped: the status dot's tone for a task. */
 function taskTone(task) {
 	if (ORCH_LIVE_STATUSES.has(task.status)) return "live";
-	return task.status === "completed" || task.status === "cancelled" ? "done" : "failed";
+	if (task.status === "completed") return "done";
+	if (task.status === "cancelled") return "stopped";
+	return "failed";
 }
+const TONE_COLOR = {
+	live: "var(--affordance-accent-prominent)",
+	done: "var(--text-success, #30a46c)",
+	stopped: "var(--text-subtle, #8b8d98)",
+	failed: "var(--text-danger, #e5484d)"
+};
+/** The status chip's text: "Running · 4m 12s" while live, else the status. */
+function chipText(task, now = Date.now()) {
+	if (!ORCH_LIVE_STATUSES.has(task.status)) return statusText(task.status);
+	return `${statusText(task.status)} · ${formatElapsed(taskElapsed(task, now))}`;
+}
+/** The line under a task's title: its live step, why it stopped, or nothing (a result has its own row). */
+function taskSummary(task) {
+	if (ORCH_LIVE_STATUSES.has(task.status)) return taskStep(task);
+	if (task.error) return clip(task.error, RESULT_MAX_CHARS);
+	if (task.status === "completed" && task.result?.text) return "";
+	return clip(task.stopReason && task.stopReason !== task.status ? task.stopReason : "", RESULT_MAX_CHARS);
+}
+/** "4m ago", "2h ago", "Dec 3": when a task was handed out. */
+function startedAgo(task, now = Date.now()) {
+	const at = Number(task?.createdAt) || Number(task?.startedAt) || 0;
+	if (!at) return "";
+	const secs = Math.max(0, Math.round((now - at) / 1e3));
+	if (secs < 60) return "just now";
+	if (secs < 3600) return `${Math.floor(secs / 60)}m ago`;
+	if (secs < 86400) return `${Math.floor(secs / 3600)}h ago`;
+	return new Date(at).toLocaleDateString([], {
+		month: "short",
+		day: "numeric"
+	});
+}
+/** Failed, stopped or finished tasks can run again (the same brief, worker and chat). */
+const canRetry = (task) => Boolean(task) && !ORCH_LIVE_STATUSES.has(task.status);
+const TAB_CSS = [
+	"@keyframes buzz-orch-pulse{0%,100%{opacity:1}50%{opacity:.55}}",
+	"[data-buzz-orch-dot=live]:not([data-queued]){animation:buzz-orch-pulse 1.8s ease-in-out infinite}",
+	"@media (prefers-reduced-motion:reduce){[data-buzz-orch-dot=live]{animation:none}}",
+	".buzz-orch-cell{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}",
+	".buzz-orch-time{font-variant-numeric:tabular-nums;text-align:end;white-space:nowrap}",
+	".buzz-orch-worker{display:inline-flex;align-items:center;gap:var(--space-2);min-width:0;max-width:100%;padding:0;border:0;background:none;color:inherit;font:inherit;text-align:start}",
+	"button.buzz-orch-worker{cursor:pointer}",
+	"button.buzz-orch-worker:hover>span:last-child,button.buzz-orch-title:hover{text-decoration:underline}",
+	".buzz-orch-worker>span:last-child{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}",
+	".buzz-orch-title{min-width:0;padding:0;border:0;background:none;color:inherit;font:inherit;text-align:start;cursor:pointer;overflow-wrap:anywhere}",
+	".buzz-orch-summary[data-tone=failed]{color:var(--text-danger)}",
+	".buzz-orch-avatar{display:grid;place-items:center;width:64px;height:64px;flex-shrink:0}",
+	".buzz-orch-result{margin:0;white-space:pre-wrap;overflow-wrap:anywhere}",
+	".buzz-orch-more{justify-self:start}"
+].join("");
 /**
 * `openChat(task)` opens a worker's Solo chat in the app and returns whether it
 * did; `canOpenChat(task)` says whether it can. Either may be absent.
@@ -331,6 +365,186 @@ function taskTone(task) {
 */
 function createOrchestrator({ React, client, uiKit, agentUi, openChat, canOpenChat, isEligible }) {
 	const { h, Note } = uiKit;
+	/** The app's Button when it has one, else a plain button. */
+	function Btn({ ui, variant, size, children, ...props }) {
+		if (ui?.Button) return h(ui.Button, {
+			variant,
+			size,
+			...props
+		}, children);
+		return h("button", {
+			type: "button",
+			...props
+		}, children);
+	}
+	function Dot({ ui, task }) {
+		const tone = taskTone(task);
+		const queued = task.status === "queued";
+		const style = {
+			color: queued ? TONE_COLOR.stopped : TONE_COLOR[tone],
+			flex: "none"
+		};
+		const common = {
+			"data-buzz-orch-dot": tone,
+			role: "img",
+			"aria-label": statusText(task.status),
+			...queued ? { "data-queued": "" } : tone === "live" ? {
+				"data-accent": "citrus",
+				"data-color-mode": "light"
+			} : {}
+		};
+		const Circle = ui?.icons?.CircleIcon;
+		if (Circle) return h("span", {
+			...common,
+			style: {
+				display: "inline-flex",
+				...style
+			}
+		}, h(Circle, {
+			size: 12,
+			fill: "currentColor",
+			strokeWidth: 0,
+			"aria-hidden": "true"
+		}));
+		return h("span", {
+			...common,
+			style: {
+				...style,
+				display: "inline-block",
+				width: 8,
+				height: 8,
+				borderRadius: 999,
+				background: "currentColor"
+			}
+		});
+	}
+	/** The status chip (as Attention's Active / Paused): a menu of the task's actions where the app has menus. */
+	function StatusChip({ ui, task, now, label, actions }) {
+		const text = chipText(task, now);
+		const Menu = ui?.Menu;
+		const chip = (props = {}) => h(Btn, {
+			ui,
+			variant: "subtle",
+			size: "xs",
+			"data-buzz-orch-status": task.status,
+			...props
+		}, h(Dot, {
+			ui,
+			task
+		}), text);
+		if (!Menu || actions.length === 0) return h("div", { className: "attention-actions" }, ...actions.map((a) => a.href ? h("a", {
+			key: a.id,
+			href: a.href,
+			className: "text-body-sm",
+			"aria-label": a.aria
+		}, a.text) : h(Btn, {
+			key: a.id,
+			ui,
+			variant: "ghost",
+			size: "sm",
+			disabled: a.disabled,
+			"aria-label": a.aria,
+			onClick: a.onClick
+		}, a.text)), h("span", {
+			"data-buzz-orch-status": task.status,
+			className: "text-body-sm",
+			style: {
+				display: "inline-flex",
+				alignItems: "center",
+				gap: "var(--space-1)",
+				whiteSpace: "nowrap"
+			}
+		}, h(Dot, {
+			ui,
+			task
+		}), text));
+		const safe = actions.filter((a) => !a.danger);
+		const danger = actions.filter((a) => a.danger);
+		const item = (a) => a.href ? h(Menu.Item, {
+			key: a.id,
+			onClick: () => window.open?.(a.href)
+		}, a.text) : h(Menu.Item, {
+			key: a.id,
+			tone: a.danger ? "danger" : void 0,
+			disabled: a.disabled,
+			onClick: a.onClick
+		}, a.text);
+		return h("div", { className: "attention-actions" }, h(Menu.Root, null, h(Menu.Trigger, { render: chip({ "aria-label": `Task status for ${label}` }) }), h(Menu.Popup, {
+			size: "compact",
+			align: "end",
+			"aria-label": `Task status for ${label}`
+		}, h(Menu.Group, null, h(Menu.GroupLabel, null, "Task"), ...safe.map(item), safe.length > 0 && danger.length > 0 ? h(Menu.Separator, { key: "sep" }) : null, ...danger.map(item)))));
+	}
+	function Worker({ ui, task, openProfile }) {
+		const name = task.workerName || "Worker";
+		const inner = [ui?.ProfileAvatar && task.workerPubkey ? h(ui.ProfileAvatar, {
+			pubkey: task.workerPubkey,
+			name,
+			agent: true,
+			size: "compact"
+		}) : null, h("span", {
+			key: "n",
+			className: "text-body-sm"
+		}, name)];
+		if (!openProfile) return h("span", { className: "buzz-orch-worker" }, ...inner);
+		return h("button", {
+			type: "button",
+			className: "buzz-orch-worker",
+			"aria-label": `View ${name} profile`,
+			onClick: openProfile
+		}, ...inner);
+	}
+	/** One delegated task, as Attention shows an Interest: title and status, summary, a table row, and a disclosure. */
+	function TaskCard({ ui, task: t, now, actions, openTitle, openProfile }) {
+		const label = t.label || t.taskId;
+		const summary = taskSummary(t);
+		const tone = taskTone(t);
+		const result = !ORCH_LIVE_STATUSES.has(t.status) ? String(t.result?.text ?? "").trim() : "";
+		const preview = result.split("\n").find((line) => line.trim()) ?? "";
+		const caret = ui?.icons?.CaretRightIcon ? h(ui.icons.CaretRightIcon, {
+			size: 16,
+			"aria-hidden": true
+		}) : null;
+		const runtime = [
+			t.runtime,
+			t.model,
+			t.host?.name ? `on ${t.host.name}` : ""
+		].filter(Boolean).join(" · ");
+		const card = h("section", {
+			className: "attention-interest",
+			"aria-label": `Task ${label}`,
+			"data-buzz-orch-task": t.taskId
+		}, h("div", { className: "attention-interest-head" }, h("h4", { className: "text-label" }, openTitle ? h("button", {
+			type: "button",
+			className: "buzz-orch-title",
+			"aria-label": `Open the worker chat for ${label}`,
+			onClick: openTitle
+		}, label) : label), h(StatusChip, {
+			ui,
+			task: t,
+			now,
+			label,
+			actions
+		})), summary ? h("p", {
+			className: "attention-interest-summary buzz-orch-summary text-body-sm text-subtle",
+			"data-tone": tone,
+			"data-buzz-orch-activity": ""
+		}, summary) : null, h("div", { className: "attention-column-headings text-caption text-subtle" }, h("h5", { className: "text-caption" }, "Worker"), h("span", null, "Runtime"), h("span", null, "Started"), h("span", { style: { textAlign: "end" } }, ORCH_LIVE_STATUSES.has(t.status) ? "Elapsed" : "Took")), h("ul", {
+			className: "attention-list",
+			"aria-label": `${label} worker`
+		}, h("li", { className: "attention-card" }, h("div", { className: "attention-table-row" }, h("span", { className: "buzz-orch-cell" }, h(Worker, {
+			ui,
+			task: t,
+			openProfile
+		})), h("span", {
+			className: "buzz-orch-cell text-body-sm text-subtle",
+			title: runtime
+		}, runtime || "—"), h("span", { className: "buzz-orch-cell text-body-sm text-subtle" }, startedAgo(t, now) || "—"), h("span", { className: "buzz-orch-time text-body-sm text-subtle" }, formatElapsed(taskElapsed(t, now)))))), result ? h(React.Fragment, null, h("h5", { className: "attention-section-label text-caption text-subtle" }, t.resultTruncated ? "Result (start)" : "Result"), h("details", { className: "attention-instructions" }, h("summary", { className: "attention-disclosure text-body-sm text-subtle" }, h("span", { className: "attention-instructions-preview" }, clip(preview, RESULT_MAX_CHARS)), caret), h("div", { className: "attention-markdown" }, h("p", { className: "buzz-orch-result text-body-sm" }, result)))) : null);
+		return ui?.SettingsGroup ? h(ui.SettingsGroup, { layout: "cards" }, card) : h("div", { style: {
+			border: "1px solid var(--border-standard)",
+			borderRadius: 12
+		} }, card);
+	}
 	function OrchestratorSettings({ ui, agent, open, canOpen }) {
 		const pubkey = agent.pubkey;
 		const name = agent.name || "the agent";
@@ -338,6 +552,7 @@ function createOrchestrator({ React, client, uiKit, agentUi, openChat, canOpenCh
 		const [info, setInfo] = React.useState();
 		const [busy, setBusy] = React.useState("");
 		const [error, setError] = React.useState("");
+		const [showAll, setShowAll] = React.useState(false);
 		const [now, setNow] = React.useState(() => Date.now());
 		const calls = React.useMemo(() => orchestratorCalls(client, pubkey), [pubkey]);
 		const poller = React.useRef(null);
@@ -396,172 +611,169 @@ function createOrchestrator({ React, client, uiKit, agentUi, openChat, canOpenCh
 			await calls.cancel(taskId);
 			await refresh();
 		});
+		const retry = (taskId) => act(`retry:${taskId}`, async () => {
+			await calls.retry(taskId);
+			await refresh();
+		});
 		const opener = (t) => {
 			const link = typeof t.link === "string" ? t.link : "";
 			if (link && open && canOpen?.(link)) return () => open(link);
 			if (openChat && (canOpenChat?.(t) ?? true) && workerChannelOf(t)) return () => openChat(t);
 			return null;
 		};
+		const profileOpener = (t) => {
+			const pk = String(t.workerPubkey ?? "").toLowerCase();
+			const target = /^[0-9a-f]{64}$/.test(pk) ? `buzz:agent-profile:${pk}` : "";
+			return target && open && canOpen?.(target) ? () => open(target) : null;
+		};
 		const on = info?.enabled === true;
 		const working = Boolean(busy);
-		const state = !info ? "" : liveCount > 0 ? ` ${liveCount} worker${liveCount === 1 ? "" : "s"} active now.` : tasks.length > 0 ? ` ${tasks.length} recent task${tasks.length === 1 ? "" : "s"}.` : " No worker tasks yet.";
-		const lineStyle = {
-			display: "block",
-			overflow: "hidden",
-			textOverflow: "ellipsis",
-			whiteSpace: "nowrap",
-			maxWidth: "100%"
-		};
-		const taskRow = (t) => {
-			const tone = taskTone(t);
-			const activity = taskActivity(t, now);
-			const meta = taskSubtitle(t);
+		const taskActions = (t) => {
+			const title = t.label || t.taskId;
 			const openFn = opener(t);
 			const link = typeof t.link === "string" && t.link ? t.link : "";
-			const title = t.label || t.taskId;
-			return {
-				key: `task:${t.taskId}`,
-				icon: h("span", {
-					role: "img",
-					"aria-label": statusText(t.status),
-					title: statusText(t.status),
-					"data-buzz-orch-dot": tone,
-					style: {
-						display: "inline-block",
-						width: 8,
-						height: 8,
-						borderRadius: 999,
-						flex: "none",
-						background: DOT_COLOR[tone]
-					}
-				}),
-				title,
-				subtitle: h("span", {
-					"data-buzz-orch-task": t.taskId,
-					style: {
-						display: "grid",
-						gap: 1,
-						minWidth: 0
-					}
-				}, h("span", {
-					"data-buzz-orch-activity": "",
-					title: activity,
-					style: {
-						...lineStyle,
-						...tone === "failed" ? { color: DOT_COLOR.failed } : {}
-					}
-				}, activity), meta && h("span", { style: {
-					...lineStyle,
-					color: "var(--text-subtle)"
-				} }, meta)),
-				actions: [openFn ? {
-					label: "Open",
+			const live = ORCH_LIVE_STATUSES.has(t.status);
+			return [
+				openFn ? {
+					id: "open",
+					text: "Open worker chat",
 					aria: `Open the worker chat for ${title}`,
-					onClick: openFn,
-					always: true
+					onClick: openFn
 				} : link ? {
-					href: link,
-					label: "Open",
-					aria: `Open the worker chat for ${title}`
-				} : null, ORCH_LIVE_STATUSES.has(t.status) && {
-					label: busy === `cancel:${t.taskId}` ? "Cancelling…" : "Cancel",
+					id: "open",
+					text: "Open worker chat",
+					aria: `Open the worker chat for ${title}`,
+					href: link
+				} : null,
+				live && {
+					id: "cancel",
+					danger: true,
+					text: busy === `cancel:${t.taskId}` ? "Cancelling…" : "Cancel task",
 					aria: `Cancel ${title}`,
-					onClick: () => void cancel(t.taskId)
-				}].filter(Boolean)
-			};
-		};
-		const rows = [
-			{
-				key: "orchestrator",
-				title: "Orchestrator",
-				subtitle: error ? error : !info ? "Reading from buzz-host…" : busy === "toggle" ? `Restarting ${name}…` : on ? `${name} delegates tasks as real Solo chats (on itself or any remote agent) across Claude, Codex, Hermes, and Antigravity.${state} Turning it off restarts ${name}.` : `Off: ${name} has no orchestration tools. Turning it on restarts ${name} and adds 7 orch_* tools to its sessions.`,
-				trailing: info ? h("button", {
-					type: "button",
-					role: "switch",
-					"aria-checked": on,
-					"aria-label": `Orchestrator for ${name}`,
-					"data-buzz-ui": "",
-					className: "buzz-switch-control",
-					"data-checked": on ? "" : void 0,
-					"data-unchecked": on ? void 0 : "",
-					"data-disabled": working ? "" : void 0,
 					disabled: working,
-					onClick: () => void toggle()
-				}, h("span", {
-					className: "buzz-switch-thumb",
-					"data-checked": on ? "" : void 0
-				})) : error ? h(ui?.Button ?? "button", {
-					size: "sm",
-					type: "button",
-					onClick: () => refresh()
-				}, "Retry") : null
-			},
-			liveCount > 0 && {
-				key: "stop-workers",
-				title: "Stop active workers",
-				subtitle: `Cancels all ${liveCount} running or queued worker task${liveCount === 1 ? "" : "s"} for ${name}.`,
-				actions: [{
-					label: busy === "stop" ? "Stopping…" : "Stop all",
-					onClick: () => void stopAll()
-				}]
-			},
-			...tasks.slice(0, MAX_TASK_ROWS).map(taskRow)
-		].filter(Boolean);
-		const Btn = ui?.Button ?? "button";
-		const actionsOf = (row) => row.trailing ?? (row.actions?.length ? h("span", { style: {
-			display: "inline-flex",
-			gap: "var(--space-2)",
-			alignItems: "center"
-		} }, ...row.actions.map((a) => a.href ? h("a", {
-			key: a.label,
-			href: a.href,
-			className: "text-body-sm",
-			"aria-label": a.aria
-		}, a.label) : h(Btn, {
-			key: a.label,
+					onClick: () => void cancel(t.taskId)
+				},
+				canRetry(t) && on && {
+					id: "retry",
+					text: busy === `retry:${t.taskId}` ? "Starting…" : t.status === "completed" ? "Run again" : "Retry",
+					aria: `${t.status === "completed" ? "Run again" : "Retry"} ${title}`,
+					disabled: working,
+					onClick: () => void retry(t.taskId)
+				}
+			].filter(Boolean);
+		};
+		const subtitle = error && !info ? error : !info ? "Reading from buzz-host…" : busy === "toggle" ? `Restarting ${name}…` : on ? `${name} hands self-contained tasks to Solo-chat workers on your self-hosted agents (itself included), on Claude, Codex, Hermes or Antigravity. Turning it off restarts ${name}.` : `Off: ${name} has no orchestration tools. Turning it on restarts ${name} and adds the orch_* tools to its sessions.`;
+		const switchControl = info ? ui?.Switch ? h(ui.Switch, {
+			"aria-label": `Orchestrator for ${name}`,
+			checked: on,
+			disabled: working,
+			onCheckedChange: () => void toggle()
+		}) : h("button", {
 			type: "button",
-			...ui ? {
-				size: "sm",
-				variant: a.always ? "outline" : void 0
-			} : {},
-			disabled: working && !a.always,
-			"aria-label": a.aria,
-			onClick: a.onClick
-		}, a.label))) : null);
-		const pulse = liveCount > 0 ? h("style", { key: "pulse" }, PULSE_CSS) : null;
-		if (ui) return h(React.Fragment, null, pulse, h(ui.SettingsGroup, null, ...rows.map((row) => h(ui.PreferenceRow, {
-			key: row.key,
-			icon: row.icon,
-			title: row.title,
-			subtitle: row.subtitle,
-			trailing: actionsOf(row)
-		}))));
-		return h("div", { style: {
-			display: "grid",
-			gap: "var(--space-2)"
-		} }, pulse, ...rows.map((row) => h("div", {
-			key: row.key,
-			style: {
-				display: "flex",
-				gap: "var(--space-3)",
-				alignItems: "center",
-				justifyContent: "space-between"
-			}
-		}, row.icon ?? null, h("div", { style: {
+			role: "switch",
+			"aria-checked": on,
+			"aria-label": `Orchestrator for ${name}`,
+			"data-buzz-ui": "",
+			className: "buzz-switch-control",
+			"data-checked": on ? "" : void 0,
+			"data-unchecked": on ? void 0 : "",
+			"data-disabled": working ? "" : void 0,
+			disabled: working,
+			onClick: () => void toggle()
+		}, h("span", {
+			className: "buzz-switch-thumb",
+			"data-checked": on ? "" : void 0
+		})) : error ? h(Btn, {
+			ui,
+			size: "sm",
+			onClick: () => refresh()
+		}, "Retry") : null;
+		const headerArt = tasks.length === 0 ? null : liveCount > 0 && ui?.AttentionSonar ? h(ui.AttentionSonar, {
+			name,
+			picture: agent.picture
+		}) : ui?.ProfileAvatar && pubkey ? h("span", { className: "buzz-orch-avatar" }, h(ui.ProfileAvatar, {
+			pubkey,
+			name,
+			picture: agent.picture,
+			agent: true,
+			size: "default"
+		})) : null;
+		const header = h("section", {
+			className: "attention-setting",
+			"aria-label": "Orchestrator settings"
+		}, headerArt, ui?.PreferenceRow ? h(ui.PreferenceRow, {
+			title: "Orchestrator",
+			subtitle,
+			trailing: switchControl
+		}) : h("div", { style: {
+			display: "flex",
+			gap: "var(--space-3)",
+			alignItems: "center",
+			justifyContent: "space-between",
+			flex: 1,
+			minWidth: 0
+		} }, h("div", { style: {
 			display: "grid",
 			gap: 2,
-			minWidth: 0,
-			flex: 1
-		} }, h("strong", null, row.title), typeof row.subtitle === "string" ? h(Note, { tone: row.key === "orchestrator" && error ? "error" : void 0 }, row.subtitle) : row.subtitle), actionsOf(row))));
+			minWidth: 0
+		} }, h("strong", null, "Orchestrator"), h(Note, { tone: error ? "error" : void 0 }, subtitle)), switchControl));
+		const recent = tasks.length - liveCount;
+		const counts = [liveCount > 0 && `${liveCount} running`, recent > 0 && `${recent} finished`].filter(Boolean).join(" · ");
+		const toolbar = tasks.length > 0 ? h("div", { className: "attention-agent-head" }, h("h3", { className: "text-label" }, "Worker tasks", counts ? h("span", { className: "text-body-sm text-subtle" }, ` · ${counts}`) : null), liveCount > 0 ? h(Btn, {
+			ui,
+			variant: "ghost",
+			size: "sm",
+			disabled: working,
+			"aria-label": `Stop all ${liveCount} running or queued workers`,
+			onClick: () => void stopAll()
+		}, busy === "stop" ? "Stopping…" : "Stop all") : null) : null;
+		const shown = showAll ? tasks : tasks.slice(0, MAX_TASK_ROWS);
+		const hidden = tasks.length - shown.length;
+		const empty = info && tasks.length === 0 ? ui?.EmptyState ? h("section", { "aria-label": "No worker tasks" }, h(ui.EmptyState, {
+			icon: ui.ProfileAvatar && pubkey ? h(ui.ProfileAvatar, {
+				pubkey,
+				name,
+				picture: agent.picture,
+				agent: true,
+				size: "large"
+			}) : null,
+			title: "Orchestrator",
+			description: on ? `${name} hasn't handed out any tasks yet. Ask ${name} to give a self-contained task to a worker, and it shows up here with its worker, status and result.` : `Turn on Orchestrator to let ${name} hand self-contained tasks to Solo-chat workers on your self-hosted agents. Each task shows up here with its worker, status and result.`
+		})) : h(Note, null, on ? "No worker tasks yet." : "Orchestrator is off.") : null;
+		return h("div", {
+			className: "attention-agent",
+			"data-buzz-orch-tab": ""
+		}, h("style", null, TAB_CSS), ui?.SettingsGroup ? h(ui.SettingsGroup, { layout: "cards" }, header) : header, error && info ? h("p", {
+			className: "text-body-sm text-danger",
+			role: "alert"
+		}, error) : null, toolbar, ...shown.map((t) => h(TaskCard, {
+			key: t.taskId,
+			ui,
+			task: t,
+			now,
+			actions: taskActions(t),
+			openTitle: opener(t),
+			openProfile: profileOpener(t)
+		})), hidden > 0 ? h(Btn, {
+			ui,
+			variant: "ghost",
+			size: "sm",
+			className: "buzz-orch-more",
+			onClick: () => setShowAll(true)
+		}, `Show ${hidden} more`) : null, empty);
 	}
 	function OrchestratorTab({ agent, open, canOpen }) {
 		const ui = agentUi?.();
-		return h("div", { className: "grid gap-4 [container-type:inline-size]" }, h(OrchestratorSettings, {
+		return h("section", {
+			"data-buzz-ui": "",
+			className: "attention-page",
+			"aria-label": "Orchestrator"
+		}, h("div", { className: "attention-content" }, h(OrchestratorSettings, {
 			ui,
 			agent,
 			open,
 			canOpen
-		}));
+		})));
 	}
 	return {
 		OrchestratorSettings,

@@ -75,6 +75,7 @@ await orchestrator.call(pubkey, name, args) // string (JSON) for attention.sock
 await orchestrator.capabilities(pubkey, { retry })
 await orchestrator.tasks({ pubkey, channelId, threadRootId, taskId, since, full })
 await orchestrator.cancel({ pubkey, taskId })
+await orchestrator.retry({ pubkey, taskId })   // a finished task again: same brief, worker, runtime, chat
 await orchestrator.forget(pubkey)
 await orchestrator.close()
 ```
@@ -167,6 +168,9 @@ Over `attention.sock` (internal only; never listed in `ORCHESTRATOR_TOOLS`):
 - `orchestrator.tasks { pubkey, channelId?, threadRootId?, taskId?, since?, full? }` →
   `{ enabled, tasks, task? }`.
 - `orchestrator.cancel { pubkey, taskId }` → `{ task }`.
+- `orchestrator.retry { pubkey, taskId }` → `{ task }` (the new task). Starts a finished task again
+  with the same brief, worker, runtime, model and place, in the same chat, through the same checks
+  as `orch_delegate`. The Orchestrator tab's Retry.
 - `tokens.createDelegate` and `links.add | links.list | links.update | links.remove | links.test`
   (admin-only) manage cross-machine delegation links (`docs/cross-machine-delegation.md`).
 - `delegate.hello | delegate.start | delegate.followup | delegate.cancel | delegate.release | delegate.sync`

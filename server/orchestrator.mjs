@@ -3062,6 +3062,35 @@ export function createOrchestrator({
     return { task };
   }
 
+  // The owner's Retry in the app: the same brief, worker, runtime, model and
+  // place as a finished task, started again as a new task in the same chat.
+  // It goes through delegate(), so every orch_delegate check still applies
+  // (Orchestrator on, owner-initiated chat, worker, runtime, sandbox and host).
+  async function retry({ pubkey: rawPubkey, taskId } = {}) {
+    const pubkey = checkPubkey(rawPubkey);
+    if (typeof taskId !== "string" || !taskId) throw new Error("taskId is required");
+    const state = await loadAgent(pubkey);
+    const old = state.tasks.get(taskId);
+    if (!old) throw new Error(`Unknown taskId: ${taskId}`);
+    if (!TERMINAL_STATUSES.has(old.status)) throw new Error("This task is still running.");
+    if (typeof old.prompt !== "string" || !old.prompt.trim()) throw new Error("This task's brief is no longer stored.");
+    const task = await delegate(pubkey, {
+      chat: old.chat,
+      runtime: old.runtime,
+      prompt: old.prompt,
+      context: old.context ?? "",
+      label: old.label ?? "",
+      agent: old.workerPubkey,
+      ...(old.host?.name ? { host: old.host.name } : {}),
+      model: old.model ?? "",
+      effort: old.effort ?? "",
+      ...(old.workspace ? { workspace: old.workspace } : {}),
+      ...(Number.isFinite(Number(old.timeoutMs)) ? { timeoutMs: Number(old.timeoutMs) } : {}),
+      wakeOnDone: old.wakeOnDone === true,
+    });
+    return { task };
+  }
+
   async function forget(rawPubkey) {
     const pubkey = checkPubkey(rawPubkey);
     forgetting.add(pubkey);
@@ -3245,6 +3274,7 @@ export function createOrchestrator({
     capabilities,
     tasks,
     cancel,
+    retry,
     forget,
     close,
   };

@@ -25,12 +25,18 @@ Self-hosted Agents is off, Orchestrator adds nothing.
   task and the chat name take you back to the message that asked for it.
   They are local to the app: nothing is posted. Needs a Buzz build with
   timeline items.
-- **Orchestrator** tab on self-hosted agents: the per-agent switch, recent
-  worker tasks, and **Stop all** for running or queued workers. While a
-  worker runs, its row shows a live dot, a ticking elapsed time and its
-  latest step, and the tab re-reads every few seconds (only while a worker
-  is live and the window is visible). Finished rows show how long they took
-  and the result or error. **Open** takes you to the worker's Solo chat.
+- **Orchestrator** tab on self-hosted agents, laid out like Buzz's Attention
+  tab: the per-agent switch, then one card per worker task with the worker's
+  avatar and name, runtime, when it started and how long it ran, and a status
+  chip (Queued, Running with a ticking elapsed time, Done, Failed, Cancelled).
+  A live card shows the worker's latest step; a finished one its result or
+  error. The chip's menu has **Open worker chat**, **Cancel task** (while it
+  runs) and **Retry** / **Run again** (once it ended: the same brief, worker
+  and runtime, as a new task in the same chat). **Stop all** stops running or
+  queued workers. The tab re-reads every few seconds only while a worker is
+  live and the window is visible. The worker's name opens its agent profile.
+  Needs a Buzz build whose `agentUi` exposes the Attention controls; older
+  builds get a plainer layout.
 - **Workers on any machine:** calls go to the machine that hosts the agent,
   so an agent on one machine can use workers on another.
 - **Sandboxed agents too:** an agent in the Docker sandbox, including one on

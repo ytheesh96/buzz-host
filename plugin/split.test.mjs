@@ -572,10 +572,14 @@ test("rendered: Orchestrator tab shows the per-agent switch (off by default), li
   const sw = r.container.querySelector('[role="switch"]');
   assert.equal(sw.getAttribute("aria-checked"), "false");
   assert.match(r.text(), /Off: Po has no orchestration tools/);
-  assert.match(r.text(), /Fix testsRunning · \d+s · Starting the worker…codex/);
+  const card = r.container.querySelector("[data-buzz-orch-task=t1]");
+  assert.match(card.textContent, /Fix tests/);
+  assert.match(card.textContent, /Running · \d+s/);
+  assert.match(card.textContent, /Starting the worker…/);
+  assert.match(card.textContent, /codex/);
   await r.click("Orchestrator for Po");
   assert.equal(r.container.querySelector('[role="switch"]').getAttribute("aria-checked"), "true");
-  await r.click("Cancel");
+  await r.click("Cancel task");
   assert.deepEqual(
     client.calls.filter((c) => c.method.startsWith("orchestrator.") && c.method !== "orchestrator.tasks").map((c) => [c.method, c.params]),
     [
