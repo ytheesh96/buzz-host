@@ -143,7 +143,7 @@ test("only Self-hosted Agents constructs a client; consumer sources and bundles 
 // Module surfaces with a mock ctx (always runs)
 
 function mockCtx({ provideTo, withService } = {}) {
-  const registered = { types: [], tabs: [], cards: [], messages: [], overlays: [], pages: [], accessories: [], provided: [] };
+  const registered = { types: [], tabs: [], cards: [], messages: [], overlays: [], pages: [], accessories: [], timelineItems: [], provided: [] };
   const cleanups = [];
   const services = {
     agents: { register: (t) => registered.types.push(t), registerTab: (t) => registered.tabs.push(t) },
@@ -152,6 +152,7 @@ function mockCtx({ provideTo, withService } = {}) {
     conversation: {
       registerMessage: (m) => registered.messages.push(m),
       registerAccessory: (a) => registered.accessories.push(a),
+      registerTimelineItems: (s) => registered.timelineItems.push(s),
     },
     pages: { register: (p) => registered.pages.push(p), registerOverlay: (o) => registered.overlays.push(o) },
     panels: { resolve: () => undefined, snapshot: () => [], subscribe: () => () => {} },
@@ -210,7 +211,7 @@ test("Self-hosted Agents: provides buzzHostClient, a link-only card, passive inv
 });
 
 const CONSUMERS = [
-  ["Orchestrator", orchestratorSrc, orchestratorBuilt, ["react", "agents", "navigation"], (r) => r.tabs.map((t) => [t.id, t.title]), [["orchestrator", "Orchestrator"]]],
+  ["Orchestrator", orchestratorSrc, orchestratorBuilt, ["react", "agents", "navigation"], (r) => [...r.tabs, ...r.timelineItems].map((t) => [t.id, t.title]), [["orchestrator", "Orchestrator"], ["orchestrator-delegations", "Worker delegations"]]],
   ["Viewport", viewportSrc, viewportBuilt, ["react", "agents", "conversation", "pages", "navigation"], (r) => [...r.pages.map((p) => p.id), ...r.overlays.map((o) => o.id), ...r.tabs.map((t) => t.id), ...r.accessories.map((a) => a.id)], ["desktops", "desktop-popup", "desktop", "desktop-preview"]],
 ];
 
@@ -278,7 +279,7 @@ test("Cordis: one provider, deferred consumers; disable tears down consumers and
   rootCtx.provide("panels", { resolve: () => undefined, snapshot: () => [], subscribe: () => () => {} });
   rootCtx.plugin(makeService("agents", { register: id, registerTab: id }));
   rootCtx.plugin(makeService("settingsCards", { register: id }));
-  rootCtx.plugin(makeService("conversation", { registerMessage: id, registerAccessory: id }));
+  rootCtx.plugin(makeService("conversation", { registerMessage: id, registerAccessory: id, registerTimelineItems: id }));
   rootCtx.plugin(makeService("pages", { register: id, registerOverlay: id }));
   await tick();
 
@@ -287,6 +288,7 @@ test("Cordis: one provider, deferred consumers; disable tears down consumers and
     rootCtx.extend({ pluginOwner: { id: name } }).plugin({ name, inject: mod.inject, apply: (ctx) => mod.apply(ctx) });
   const consumerKeys = [
     "agents.registerTab:orchestrator",
+    "conversation.registerTimelineItems:orchestrator-delegations",
     "pages.registerOverlay:desktop-popup",
     "agents.registerTab:desktop",
     "conversation.registerAccessory:desktop-preview",

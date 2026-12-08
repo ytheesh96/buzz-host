@@ -1,7 +1,8 @@
 // Orchestrator: an Orchestrator tab in each self-hosted agent's settings —
 // the per-agent switch (off until you turn it on for that agent), its
 // Solo-chat worker tasks with their live step and elapsed time, an Open
-// action for each worker's Solo chat, and cancel / stop-all.
+// action for each worker's Solo chat, and cancel / stop-all; plus delegation
+// lines in each chat's timeline ("Giraffe started Po on …", "Po finished …").
 //
 // Uses the `buzzHostClient` service provided by Self-hosted Agents; never
 // constructs or closes a client. While Self-hosted Agents is disabled this
@@ -11,6 +12,7 @@ import { ui } from "../../../plugin/src/ui.js";
 import { isSelfHostedAgent } from "../../../plugin/src/config.js";
 import { withBuzzHostClient } from "../../../plugin/src/service.js";
 import { ORCH_LIVE_STATUSES, createOrchestrator, workerChatTarget } from "./orchestrator.js";
+import { createDelegationLines } from "./timeline.js";
 
 export { ORCH_LIVE_STATUSES };
 
@@ -61,5 +63,23 @@ export function apply(ctx) {
       when: (agent) => isSelfHostedAgent(agent),
       component: OrchestratorTab,
     });
+
+    // Delegation lines in chat timelines. `conversation` is optional so the
+    // plugin still loads where it is absent, and hosts without timeline
+    // items (registerTimelineItems) just don't get the lines.
+    const registerLines = (s) => {
+      if (typeof s.conversation?.registerTimelineItems !== "function") return;
+      const lines = createDelegationLines({
+        React,
+        client,
+        openChat,
+        canOpenChat,
+        notice: () => s.conversation.ui?.TimelineNotice,
+      });
+      s.conversation.registerTimelineItems(lines.source);
+      s.effect?.(() => () => lines.stopAll());
+    };
+    if (typeof scope.inject === "function") scope.inject(["conversation"], registerLines);
+    else if (scope.conversation) registerLines(scope);
   });
 }
