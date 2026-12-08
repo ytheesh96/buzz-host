@@ -26,7 +26,7 @@ import { WakeScanner, validateWakeRequest } from "./session/wake.mjs";
 import { serveControl } from "./session/control.mjs";
 import { SessionPool } from "./session/pool.mjs";
 import { createMockDriver } from "./drivers/mock/driver.mjs";
-import { REPLY_LIMIT, addressesAgent, createReplyFallback } from "./session/fallback.mjs";
+import { NO_REPLY_SENTINEL, REPLY_FALLBACK_NOTE, REPLY_LIMIT, addressesAgent, createReplyFallback, isSilenceNote, splitNoReply } from "./session/fallback.mjs";
 import { CANVAS_TTL_MS, createWorkspaceProvider, localPath } from "./session/workspace.mjs";
 import { proxyControl } from "../control.mjs";
 
@@ -731,4 +731,119 @@ test("default effort: a new session gets the agent's effort through setEffort; a
   await pool.runTurn({ kind: "channel", channelId: other, key: other }, { prompt: "hi" });
   assert.deepEqual(calls, ["high"]);
   assert.equal(pool.scopes.get(other).effort, "", "a refused level isn't reported as the session's");
+});
+
+test("reply fallback: the [no-reply] sentinel posts nothing and is never posted", async () => {
+  const posts = [];
+  const queries = [];
+  const relay = { async query(filter) { queries.push(filter); return []; } };
+  const fallback = createReplyFallback({ relay, agentPubkey: AGENT, post: async (...args) => { posts.push(args); }, log: { warn() {}, log() {} } });
+  const scope = { kind: "channel", channelId: CHANNEL, key: CHANNEL, replyTo: "" };
+  const asked = { events: [{ pubkey: OWNER, content: "got it. good night", tags: [["p", AGENT]] }] };
+  const startedAtMs = 1_796_000_000_000;
+
+  assert.equal(NO_REPLY_SENTINEL, "[no-reply]");
+  for (const text of [
+    "[no-reply]",
+    "  [no-reply]  \n\n",
+    "`[no-reply]`",
+    "[NO-REPLY]",
+    "[no_reply]",
+    "Overnight work is still going; the report comes at 8am.\n\n[no-reply]",
+    "Overnight work is still going; the report comes at 8am. [no-reply]   \n",
+    "[no-reply]\nThe owner signed off, nothing to add.",
+  ]) {
+    assert.equal(await fallback({ scope, batch: asked, result: { text }, startedAtMs }), false, JSON.stringify(text));
+  }
+  assert.equal(await fallback({ scope, batch: asked, result: { text: "note", noReply: true }, startedAtMs }), false, "the pool's noReply flag");
+  assert.deepEqual(posts, [], "nothing posted");
+  assert.equal(queries.length, 0, "no relay read either");
+
+  // A sentinel in the middle of a real reply is not a decline: the reply goes out without it.
+  assert.equal(await fallback({ scope, batch: asked, result: { text: "Use [no-reply] mid-sentence\nand more" }, startedAtMs }), true);
+  assert.deepEqual(posts.pop(), [CHANNEL, "Use mid-sentence\nand more", ""]);
+  // Without a sentinel the fallback is unchanged.
+  assert.equal(await fallback({ scope, batch: asked, result: { text: "Good night!" }, startedAtMs }), true);
+  assert.deepEqual(posts.pop(), [CHANNEL, "Good night!", ""]);
+
+  assert.deepEqual(splitNoReply("Nothing new.\n\n[no-reply]  \n"), { text: "Nothing new.", noReply: true, found: true });
+  assert.deepEqual(splitNoReply("[no-reply]"), { text: "", noReply: true, found: true });
+  assert.deepEqual(splitNoReply("  plain answer \n"), { text: "plain answer", noReply: false, found: false });
+  assert.deepEqual(splitNoReply("a [no-reply] b"), { text: "a b", noReply: false, found: true });
+  assert.deepEqual(splitNoReply("no-reply without brackets"), { text: "no-reply without brackets", noReply: false, found: false });
+  assert.match(REPLY_FALLBACK_NOTE, /\[no-reply\]/);
+});
+
+test("reply fallback: a short note that the agent isn't replying stays private; real replies still post", async () => {
+  const posts = [];
+  const relay = { async query() { return []; } };
+  const fallback = createReplyFallback({ relay, agentPubkey: AGENT, post: async (...args) => { posts.push(args); }, log: { warn() {}, log() {} } });
+  const scope = { kind: "channel", channelId: CHANNEL, key: CHANNEL, replyTo: "" };
+  const signOff = { events: [{ pubkey: OWNER, content: "@Giraffe got it. good night", tags: [["p", AGENT]] }] };
+  const startedAtMs = 1_796_000_000_000;
+
+  const notes = [
+    "I didn't reply in the DM because there was nothing new to tell him. Overnight work is still going, and the update comes in the report at about 8am ET.",
+    "I did not reply — it was a sign-off.",
+    "I'm not replying.",
+    "I won't respond to the sign-off.",
+    "I chose not to reply here since it was only an acknowledgement.",
+    "I decided not to respond, because nothing new came up.",
+    "**No reply needed.** The owner said good night.",
+    "No response is necessary.",
+    "Not replying — this is a bare acknowledgement.",
+    "Staying silent.",
+    "Nothing to reply to here.",
+  ];
+  for (const text of notes) {
+    assert.equal(isSilenceNote(text, signOff.events), true, text);
+    assert.equal(await fallback({ scope, batch: signOff, result: { text }, startedAtMs }), false, text);
+  }
+  assert.deepEqual(posts, []);
+
+  const replies = [
+    "Good night! The overnight report lands at about 8am ET.",
+    "I didn't reply to Bob because he was asleep.",
+    "I didn't post the PR yet because CI is red.",
+    "I haven't posted because CI is red.",
+    "I don't think so.",
+    "I'm not sure, let me check.",
+    "Nothing new to add, but here is the summary: all green.",
+    "Not replying to recruiters is fine for now.",
+    "No reply from the vendor yet.",
+    `I didn't reply because ${"there is a long explanation ".repeat(30)}`,
+  ];
+  for (const text of replies) {
+    assert.equal(isSilenceNote(text, signOff.events), false, text);
+    assert.equal(await fallback({ scope, batch: signOff, result: { text }, startedAtMs }), true, text);
+  }
+  assert.equal(posts.length, replies.length);
+
+  // Asked about replying: the note may be the answer, so it is posted.
+  const why = { events: [{ pubkey: OWNER, content: "why didn't you answer me last night?", tags: [["p", AGENT]] }] };
+  assert.equal(isSilenceNote(notes[0], why.events), false);
+  assert.equal(await fallback({ scope, batch: why, result: { text: "I didn't reply because it was a sign-off." }, startedAtMs }), true);
+});
+
+test("pool: a [no-reply] turn strips the marker from the result, skips the fallback and the host's finalText", async (t) => {
+  const driver = createMockDriver({ script: [{ text: "Nothing new since the sign-off.\n[no-reply]" }, { text: "the answer" }] });
+  const fallbacks = [];
+  const host = [];
+  const pool = new SessionPool({ driverFactory: async () => driver, replyFallback: async (info) => { fallbacks.push(info.result.text); return true; }, notifyHost: async (name, args) => { host.push({ name, args }); } });
+  t.after(() => pool.close());
+  const scope = { kind: "channel", channelId: CHANNEL, key: CHANNEL };
+
+  const declined = await pool.runTurn(scope, { prompt: "good night" });
+  assert.equal(declined.noReply, true);
+  assert.equal(declined.text, "Nothing new since the sign-off.");
+  assert.equal(declined.fallbackPosted, false);
+  assert.deepEqual(fallbacks, [], "the fallback is not asked");
+  const done = host.filter((event) => event.name === "_acp_turn_done").at(-1);
+  assert.equal(done.args.finalText, "Nothing new since the sign-off.");
+  assert.doesNotMatch(JSON.stringify(host), /no-reply/);
+
+  const answered = await pool.runTurn(scope, { prompt: "status?" });
+  assert.equal(answered.noReply, undefined);
+  assert.equal(answered.text, "the answer");
+  assert.deepEqual(fallbacks, ["the answer"]);
 });

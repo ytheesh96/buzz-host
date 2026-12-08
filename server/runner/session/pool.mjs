@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { forgetSessionChats, moveModelRestore, recordTurnAuthor, requestFresh, touchSessionChat, writeSessionChat } from "./chat-settings.mjs";
+import { splitNoReply } from "./fallback.mjs";
 import { applyModelEffortToSession } from "./picks.mjs";
 import { UsageTracker, usageOfTurn } from "../activity/usage.mjs";
 import { consumeFreshMarker, threadRoot } from "../intake/scope.mjs";
@@ -340,6 +341,12 @@ export class SessionPool {
           await this.bestEffort("session chat", async () => writeSessionChat(this.agentDir, state.sessionId, { key: state.key, runtime: state.runtime, chatSettings: await this.settingsProvider(scope), at: this.clock() }));
         }
       }
+      // "[no-reply]": the agent declined to reply. The marker never leaves the runner, and the
+      // reply fallback posts nothing for this turn.
+      if (result.text) {
+        const { text: kept, noReply, found } = splitNoReply(result.text);
+        if (found) result = { ...result, text: kept, ...(noReply ? { noReply: true } : {}) };
+      }
       if (result.text && !emittedMessage) emit({ type: "message", text: result.text });
       const usage = usageOfTurn({
         sessionId: state.sessionId,
@@ -353,7 +360,7 @@ export class SessionPool {
       });
       if (usage) await this.bestEffort("usage publish", () => this.usagePublisher?.(usage));
       await this.bestEffort("activity result", () => this.activity?.result?.(stopReason === "error" ? { error: result.error ?? "turn error" } : { result: { stopReason } }, context));
-      const fallbackPosted = stopReason === "end_turn" && result.text
+      const fallbackPosted = stopReason === "end_turn" && result.text && !result.noReply
         ? await this.replyFallback({ scope, batch, session, result, startedAtMs }).catch((fallbackError) => { this.log.warn?.(`reply fallback: ${fallbackError.message}`); return false; })
         : false;
       // The session has seen the chat up to this turn's start (a switch back is given what came after).
