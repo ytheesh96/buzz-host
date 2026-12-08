@@ -21,6 +21,7 @@ import { CLIENT_SERVICE, createClientService } from "./service.js";
 import { createAgentRecordSync } from "./agent-records.js";
 import { createShareAccess } from "./share.js";
 import { createMachineSharing } from "./machine-share.js";
+import { createMcpMachineSection, registerMcpMachineSection } from "./mcp-machine.js";
 
 export { catalogKey, catalogParams, chatPickParams, composerModels } from "./composer.js";
 
@@ -93,6 +94,10 @@ export function apply(ctx) {
 
   // Machines (connect, share, per-agent desktops) live on Buzz's Machines
   // page, so this plugin adds no Settings card of its own.
+
+  // ----- Machines page: each machine's MCP servers, read only (plan D6) -----
+  const { McpMachineSection } = createMcpMachineSection({ React, client });
+  ctx.effect(() => registerMcpMachineSection(ctx, McpMachineSection));
 
   // ----- Passive 1:1 DM invites: inline card + automatic Accept overlay -----
   // Recipient side only, so invites can be accepted while Host Sharing is off.

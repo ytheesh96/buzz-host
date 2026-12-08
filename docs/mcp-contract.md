@@ -52,6 +52,7 @@ routes by: a call for an agent on m1 goes to m1's host (or pass
 | `mcp.values.set` | `{pubkey, rows?: [{name, value}], remove?: string[]}` | `{names: string[]}` |
 | `mcp.inherited` | `{pubkey, runtime?}` | `{servers: [{name, source}], runtime, error?}` |
 | `mcp.test` | `{pubkey, name}` | `{name, status, latencyMs, toolCount, tools: string[], warnings, error?}` |
+| `mcp.machine` | `{}` | `{inherited: [{name, source, runtime, offeredTo: pubkey[], usedBy: pubkey[]}], agents: [{pubkey, name, runtime, sandboxed, servers: [{name, enabled, transport, tools?: {mode, count}}], enabledInherited, listError?}]}` |
 
 ```ts
 type View = {
@@ -116,6 +117,15 @@ type View = {
   name gives way to it. Names and sources only: definitions never leave the host.
 - **`mcp.test`** starts one of the agent's own servers on the host and lists
   its tools (host-run agents only). Its error is redacted against the agent's values.
+  The Self-hosted settings' Tools picker lists these names.
+- **`mcp.machine`** is the Machines page's read-only view (plan D6): per
+  harness config on this host, the servers it defines and which agents
+  switched each on, plus each agent's own server names. It never returns a
+  command, URL or value. Owner (admin) only.
+- **`tools`** on a server (`{mode: "allow"|"deny", names}`; `*`/`?` match
+  any run/one character) reaches every runtime through connectors-proxy:
+  `tools/list` answers carry only the allowed tools, and a `tools/call` for
+  another is refused.
 
 ## Who may call them
 
@@ -125,6 +135,8 @@ type View = {
 | guest (`bhg_`), its own agent | refused | `get/set/values.*`; `enabledInherited` refused; `inherited` empty; no `mcp.test` |
 | guest, another's agent | "Agent not found" | "Agent not found" |
 | delegate (`bhd_`) | refused (not in `DELEGATE_ALLOWED_METHODS`) | refused |
+
+`mcp.machine` is admin-only: guests and delegates are refused.
 
 **Provenance.** The record keeps who last wrote the list (`mcpServersBy`:
 `"owner"` or `"guest"`); a guest's `mcp.set` or `mcp.values.set` makes it
