@@ -155,12 +155,15 @@ test("a values file others can read is refused: servers start without values, wi
   assert.equal((await proxy.handshake()).result.serverInfo.version, "no-secret");
 });
 
-test("in a sandbox the runner reads the mirrored file pair, not the record; a custom McpSource plugs in", async (t) => {
+test("in a sandbox the runner reads the mirrored file pair (BUZZ_HOST_MCP_DIR), not the record; a custom McpSource plugs in", async (t) => {
   const dir = await agentDir(t);
+  const mirror = path.join(dir, "sandbox-mcp");
+  await fs.mkdir(mirror, { mode: 0o700 });
+  const env = { BUZZ_HOST_SANDBOX: "1", BUZZ_HOST_MCP_DIR: mirror };
   await writeList(dir, [files()]);
-  assert.equal(await prepareSessionMcp({ agentDir: dir }, { env: { BUZZ_HOST_SANDBOX: "1" } }), null, "no mirrored list: none");
-  await fs.writeFile(path.join(dir, LIST_FILE), JSON.stringify({ servers: [files({ name: "mirrored" })], enabledInherited: [] }), { mode: 0o600 });
-  const [mirrored] = await prepareSessionMcp({ agentDir: dir }, { env: { BUZZ_HOST_SANDBOX: "1" }, log: quietLog() });
+  assert.equal(await prepareSessionMcp({ agentDir: dir }, { env }), null, "no mirrored list: none (the agent folder's own list is ignored)");
+  await fs.writeFile(path.join(mirror, LIST_FILE), JSON.stringify({ servers: [files({ name: "mirrored" })], enabledInherited: [] }), { mode: 0o600 });
+  const [mirrored] = await prepareSessionMcp({ agentDir: dir }, { env, log: quietLog() });
   assert.equal(mirrored.name, "mirrored");
   assert.ok(fileMcpSource());
 

@@ -13,10 +13,11 @@
 //
 // Nothing here returns a value: lists carry names only, `mcp.values.names`
 // names only, and failures/probe errors are redacted against the agent's values.
-import path from "node:path";
-import { assertNoSymlinkBelow, readJsonObjectSafe } from "../file-lock.mjs";
+import { constants as fsc } from "node:fs";
 import fs from "node:fs/promises";
-import { checkList, checkValueRows, listFromMeta, McpInputError, saveAgentMcp, setValues, valueNames, valuesFor } from "./agent-mcp.mjs";
+import path from "node:path";
+import { readJsonObjectSafe } from "../file-lock.mjs";
+import { checkList, checkValueRows, listFromMeta, McpInputError, saveAgentMcp, setValues, usesSlot, valueNames, valuesFor, WRITTEN_BY_GUEST, WRITTEN_BY_OWNER } from "./agent-mcp.mjs";
 import { inheritedServers, INHERITED_RUNTIMES } from "./inherited.mjs";
 import { EMPTY_LIST, envName, toolPolicyOf, valueKeys } from "./mcp-list.mjs";
 import { probeServer } from "./probe.mjs";
@@ -52,6 +53,36 @@ export function reportMcpFailures(list, reported, values = {}) {
       .filter(([name]) => own.has(name))
       .map(([name, why]) => [name, sanitizeMcpError(why, secrets)]),
   );
+}
+
+/**
+ * The JSON files of `rel` below `root`, a folder a sandbox can write, read
+ * without following any link it planted: each folder is opened with
+ * O_NOFOLLOW through the one before it (/proc/self/fd, openat's stand-in),
+ * so a folder swapped for a symlink mid-read is refused, not followed.
+ * Linux only (where sandboxes run); elsewhere, nothing.
+ */
+export async function readSandboxJsonFiles(root, rel) {
+  const handles = [];
+  try {
+    let handle = await fs.open(root, fsc.O_RDONLY | fsc.O_DIRECTORY | fsc.O_NOFOLLOW);
+    handles.push(handle);
+    for (const part of rel.split("/").filter(Boolean)) {
+      handle = await fs.open(`/proc/self/fd/${handle.fd}/${part}`, fsc.O_RDONLY | fsc.O_DIRECTORY | fsc.O_NOFOLLOW);
+      handles.push(handle);
+    }
+    const dir = `/proc/self/fd/${handle.fd}`;
+    const out = {};
+    for (const name of await fs.readdir(dir)) {
+      if (!name.endsWith(".json")) continue;
+      out[name.slice(0, -5)] = await readJsonObjectSafe(path.join(dir, name), {});
+    }
+    return out;
+  } catch {
+    return {};
+  } finally {
+    for (const handle of handles.reverse()) await handle.close().catch(() => {});
+  }
 }
 
 /** Refuse anyone but the agent's owner; for guests, only sandboxed agents (plan D4). */
@@ -110,18 +141,10 @@ export function createMcpRpc({
     if (isSandboxed(m)) {
       if (!sandboxAgentDir) return {};
       const { root, dir } = sandboxAgentDir(pubkey);
-      const failuresDir = runPaths(dir).failures;
-      try {
-        await assertNoSymlinkBelow(root, failuresDir);
-      } catch {
-        return {};
-      }
+      const rel = path.relative(root, runPaths(dir).failures);
       const out = {};
-      for (const name of await fs.readdir(failuresDir).catch(() => [])) {
-        if (!name.endsWith(".json")) continue;
-        // The sandbox can write here: never follow a link it planted.
-        const record = await readJsonObjectSafe(path.join(failuresDir, name), {});
-        if (typeof record.reason === "string") out[name.slice(0, -5)] = record.reason;
+      for (const [name, record] of Object.entries(await readSandboxJsonFiles(root, rel))) {
+        if (typeof record.reason === "string") out[name] = record.reason;
       }
       return out;
     }
@@ -145,8 +168,9 @@ export function createMcpRpc({
     const dir = agentDir(pubkey);
     const [names, reported, values] = await Promise.all([valueNames(dir).catch(() => []), rawFailures(pubkey, m), allValues(pubkey)]);
     const secrets = Object.values(values);
-    const listError = error || [reported[LIST_FAILURE], reported[INHERITED_FAILURE]].filter(Boolean).map((why) => sanitizeMcpError(why, secrets)).join("; ");
     const sandboxed = isSandboxed(m);
+    const guestsOnHost = !sandboxed && m.mcpServersBy === WRITTEN_BY_GUEST && list.servers.length ? "A guest set these MCP servers, and they run only in a sandbox; save them again (re-entering their values) to run them on this host" : "";
+    const listError = [error, guestsOnHost, reported[LIST_FAILURE], reported[INHERITED_FAILURE]].filter(Boolean).map((why) => sanitizeMcpError(why, secrets)).filter((v, i, a) => a.indexOf(v) === i).join("; ");
     return {
       list,
       valueNames: names,
@@ -181,7 +205,7 @@ export function createMcpRpc({
       await saveAgentMcp(
         { agentDir: agentDir(pubkey), readMeta: () => readMeta(pubkey), writeMeta: (next) => writeMeta(pubkey, next) },
         checked,
-        { values, removeUnused: removeUnused === true },
+        { values, removeUnused: removeUnused === true, by: session.role === "admin" ? WRITTEN_BY_OWNER : WRITTEN_BY_GUEST },
       );
       if (isSandboxed(m)) await syncSandbox(pubkey).catch((error) => log.warn?.(`mcp: agent ${pubkey.slice(0, 8)}: sandbox copy not refreshed: ${error.message}`));
       // A new list starts with no failures until a session reports some (upstream clearMcpFailures).
@@ -199,6 +223,15 @@ export function createMcpRpc({
     async "mcp.values.set"(_config, { pubkey, rows = [], remove = [] } = {}, session) {
       const m = await access(pubkey, session);
       const checked = checkValueRows(rows, remove);
+      // New values only for servers in the agent's list (mcp.set stages a new server's).
+      const { list } = safeList(m);
+      const stray = checked.rows.find((row) => !usesSlot(list, row.name));
+      if (stray) throw new McpInputError(`${stray.name} isn't a value of any server in this agent's list`);
+      // A guest's values make the list the guest's too: it runs only in a sandbox
+      // (plan D4). Marked before the values are written, so a failure can't skip it.
+      if (session.role !== "admin" && m.mcpServersBy !== WRITTEN_BY_GUEST && checked.rows.length) {
+        await writeMeta(pubkey, { ...(await readMeta(pubkey)), mcpServersBy: WRITTEN_BY_GUEST });
+      }
       await setValues(agentDir(pubkey), checked.rows, checked.remove);
       if (isSandboxed(m)) await syncSandbox(pubkey).catch(() => {});
       return { names: await valueNames(agentDir(pubkey)) };
@@ -225,6 +258,7 @@ export function createMcpRpc({
     async "mcp.test"(_config, { pubkey, name } = {}, session) {
       const m = await access(pubkey, session);
       if (isSandboxed(m)) throw new Error("A sandboxed agent's MCP servers start only inside its sandbox; start a session to try them");
+      if (m.mcpServersBy === WRITTEN_BY_GUEST) throw new Error("A guest set these MCP servers, and they run only in a sandbox; save them again to try them on this host");
       const { list } = safeList(m);
       const server = list.servers.find((s) => s.name === name);
       if (!server) throw new Error("No MCP server of that name in this agent's list");

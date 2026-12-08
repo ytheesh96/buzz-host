@@ -88,7 +88,7 @@ function collect(tables, env) {
     for (const [name, def] of Object.entries(plain(table) ? table : {})) {
       if (seen.has(name)) continue;
       seen.add(name);
-      if (def?.disabled === true || def?.enabled === false || extraOff.includes(name)) continue;
+      if (def?.disabled === true || def?.enabled === false || def?.enabled === "false" || extraOff.includes(name)) continue;
       if (RESERVED_NAMES.has(name)) continue;
       const transport = transportOf(def, env);
       if (!transport) continue;
@@ -147,7 +147,9 @@ async function claudePlugins(configDir) {
     const inline = await manifestServers(root, manifest?.mcpServers);
     if (!listed || !inline) return null;
     const name = typeof manifest?.name === "string" && manifest.name ? manifest.name : id.split("@")[0];
+    if (!NAME.test(name)) continue; // a name that couldn't be a key (or a file name) here
     for (const [server, def] of Object.entries({ ...listed, ...inline })) {
+      if (!NAME.test(server)) continue;
       const d = rooted(def, root);
       servers[`plugin:${name}:${server}`] = plain(d) && d.url === undefined ? { ...d, env: { ...(plain(d.env) ? d.env : {}), CLAUDE_PLUGIN_ROOT: root } } : d;
     }
@@ -192,7 +194,12 @@ async function hermesInherited({ home, env, profile }) {
     if (error.code === "ENOENT") return NONE;
     throw new Error("Hermes' config.yaml can't be read");
   }
-  const table = yamlBlock(text, "mcp_servers");
+  let table;
+  try {
+    table = yamlBlock(text, "mcp_servers");
+  } catch (error) {
+    throw new Error(`Hermes' config.yaml mcp_servers can't be read (${error.message})`);
+  }
   return collect([[table, SOURCES.hermes]], env);
 }
 
@@ -214,7 +221,7 @@ export function yamlBlock(text, key) {
     body.push(line);
   }
   const rows = body
-    .map((line) => ({ indent: line.length - line.trimStart().length, text: stripComment(line).trimEnd() }))
+    .map((line, n) => ({ indent: line.length - line.trimStart().length, text: stripComment(line).trimEnd(), line: start + n + 2 }))
     .filter((row) => row.text.trim() !== "");
   if (rows.some((row) => /\t/.test(row.text.slice(0, row.indent)))) throw new Error("tabs in indentation");
   const [value, next] = parseNode(rows, 0, rows[0]?.indent ?? 0);
@@ -244,7 +251,8 @@ function parseMap(rows, i, indent) {
   while (i < rows.length && rows[i].indent === indent) {
     const text = rows[i].text.trim();
     const m = /^("[^"]*"|'[^']*'|[^:]+?)\s*:(?:\s+(.*))?$/.exec(text);
-    if (!m) throw new Error(`can't read "${text.slice(0, 40)}"`);
+    // Never the line itself in the error: it may hold a token.
+    if (!m) throw new Error(`can't read line ${rows[i].line ?? "?"}`);
     const key = unquote(m[1]);
     const rest = (m[2] ?? "").trim();
     i++;
@@ -283,7 +291,13 @@ function parseSeq(rows, i, indent) {
 
 function unquote(text) {
   const t = text.trim();
-  if (t.startsWith('"') && t.endsWith('"') && t.length >= 2) return JSON.parse(t);
+  if (t.startsWith('"') && t.endsWith('"') && t.length >= 2) {
+    try {
+      return JSON.parse(t);
+    } catch {
+      throw new Error("a quoted value can't be read"); // never the parser's message: it quotes the text
+    }
+  }
   if (t.startsWith("'") && t.endsWith("'") && t.length >= 2) return t.slice(1, -1).replace(/''/g, "'");
   return t;
 }
@@ -327,7 +341,9 @@ function scalarOrFlow(text) {
     );
   }
   if (t.startsWith("|") || t.startsWith(">")) throw new Error("block scalars aren't supported");
-  if (t === "true" || t === "false") return t === "true";
+  // YAML 1.1 booleans, as PyYAML (and so Hermes) reads them.
+  if (/^(?:true|True|TRUE|yes|Yes|YES|on|On|ON)$/.test(t)) return true;
+  if (/^(?:false|False|FALSE|no|No|NO|off|Off|OFF)$/.test(t)) return false;
   if (t === "null" || t === "~") return null;
   return unquote(t);
 }
@@ -358,7 +374,7 @@ export async function inheritedServers({ runtime, profile = "", cwd = "", home =
   else if (runtime === "hermes") found = await hermesInherited({ home, env, profile });
   else if (runtime === "antigravity") found = await antigravityInherited({ home, env });
   // Only names a harness can take as a key, and never Buzz's own.
-  const ok = (name) => (NAME.test(name) || name.startsWith("plugin:")) && !RESERVED_NAMES.has(name);
+  const ok = (name) => (NAME.test(name) || /^plugin:[A-Za-z0-9_-]{1,64}:[A-Za-z0-9_-]{1,64}$/.test(name)) && !RESERVED_NAMES.has(name);
   return {
     servers: found.servers.filter((s) => ok(s.name)),
     definitions: Object.fromEntries(Object.entries(found.definitions).filter(([name]) => ok(name))),

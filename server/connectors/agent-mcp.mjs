@@ -16,8 +16,8 @@
 // runner reads them with `fileMcpSource` (Phase 1's file pair).
 import fs from "node:fs/promises";
 import path from "node:path";
-import { assertNoSymlinkBelow, updateJsonLocked, withFileLock } from "../file-lock.mjs";
-import { readPrivateJson } from "./files.mjs";
+import { withFileLock } from "../file-lock.mjs";
+import { readPrivateJson, writePrivateJson } from "./files.mjs";
 import { EMPTY_LIST, listOf, RESERVED_NAMES, slotPrefix, SLOT, VALUE_NAME } from "./mcp-list.mjs";
 import { inheritedServers } from "./inherited.mjs";
 import { fileMcpSource, LIST_FILE, VALUES_FILE } from "./source.mjs";
@@ -26,6 +26,16 @@ export const META_FILE = "meta.json";
 /** The largest value kept (a PEM or a long JWT fits). */
 export const MAX_VALUE_BYTES = 16 * 1024;
 export const MAX_SERVERS = 64;
+/** The most a saved list may take in the record (meta.json is read by every RPC). */
+export const MAX_LIST_BYTES = 256 * 1024;
+/** At most this many values per agent, and this many bytes of them (a store, not a dump). */
+export const MAX_VALUES = 256;
+export const MAX_VALUES_BYTES = 1024 * 1024;
+/** A sandboxed agent's copy of its list and values: host-only, mounted read-only at /run/buzz-sandbox/mcp. */
+export const MCP_SANDBOX_DIR = "sandbox-mcp";
+/** Who last wrote the list (`mcpServersBy`): a guest's runs only in a sandbox. */
+export const WRITTEN_BY_GUEST = "guest";
+export const WRITTEN_BY_OWNER = "owner";
 
 export class McpInputError extends Error {}
 
@@ -49,7 +59,7 @@ export function checkList(input) {
     throw new McpInputError("enabledInherited must be distinct server names");
   }
   // A clean copy: only the fields upstream's shape has (plus `tools`).
-  return {
+  const clean = {
     servers: list.servers.map((s) => {
       const base = { name: s.name, enabled: s.enabled, slot: s.slot, transport: s.transport };
       const shape = s.transport === "stdio" ? { command: s.command, args: [...s.args], env: [...s.env] } : { url: s.url, headers: [...s.headers] };
@@ -57,6 +67,8 @@ export function checkList(input) {
     }),
     enabledInherited: [...list.enabledInherited],
   };
+  if (Buffer.byteLength(JSON.stringify(clean)) > MAX_LIST_BYTES) throw new McpInputError(`An agent's MCP server list may take at most ${MAX_LIST_BYTES / 1024} KiB`);
+  return clean;
 }
 
 /** Check `[{name, value}]` rows and `remove` names. */
@@ -90,16 +102,29 @@ export async function valuesFor(agentDir, names) {
   return out;
 }
 
-/** Add `rows` and delete `remove`, leaving every other value (upstream `agent_mcp_env_set`). */
+/**
+ * Add `rows` and delete `remove`, leaving every other value (upstream
+ * `agent_mcp_env_set`), under the values file's lock. A file that's there
+ * but can't be read (not ours, not private, not JSON) is never replaced, so
+ * a bad read can't wipe the values; and the store stays under
+ * MAX_VALUES / MAX_VALUES_BYTES.
+ */
 export async function setValues(agentDir, rows, remove = []) {
   if (!rows.length && !remove.length) return;
-  // The values file must be ours and private before we add to it.
-  await readPrivateJson(valuesFile(agentDir), null, { secret: true });
-  await updateJsonLocked(valuesFile(agentDir), (current) => {
-    const values = current?.values && typeof current.values === "object" ? { ...current.values } : {};
+  const file = valuesFile(agentDir);
+  await withFileLock(file, async () => {
+    const current = await readPrivateJson(file, null, { secret: true });
+    if (current !== null && (!current || typeof current !== "object" || (current.values !== undefined && (typeof current.values !== "object" || current.values === null)))) {
+      throw new Error(`${VALUES_FILE} isn't a values file; nothing was changed`);
+    }
+    const values = { ...(current?.values ?? {}) };
     for (const name of remove) delete values[name];
     for (const { name, value } of rows) values[name] = value;
-    return { version: 1, values };
+    const names = Object.keys(values);
+    if (names.length > MAX_VALUES) throw new McpInputError(`At most ${MAX_VALUES} MCP values per agent`);
+    const bytes = names.reduce((sum, name) => sum + Buffer.byteLength(name) + Buffer.byteLength(String(values[name])), 0);
+    if (bytes > MAX_VALUES_BYTES) throw new McpInputError(`An agent's MCP values may hold at most ${MAX_VALUES_BYTES / 1024} KiB`);
+    await writePrivateJson(file, { version: 1, values });
   });
 }
 
@@ -113,7 +138,7 @@ export async function setValues(agentDir, rows, remove = []) {
  * A failure before 2 deletes nothing, and staged values for a list that never
  * got written are only orphans the next cleanup removes.
  */
-export async function saveAgentMcp({ agentDir, readMeta, writeMeta }, input, { values = [], removeUnused = false } = {}) {
+export async function saveAgentMcp({ agentDir, readMeta, writeMeta }, input, { values = [], removeUnused = false, by = WRITTEN_BY_OWNER } = {}) {
   const list = checkList(input);
   const { rows } = checkValueRows(values);
   const slots = new Set(list.servers.map((s) => slotPrefix(s.slot)));
@@ -127,14 +152,23 @@ export async function saveAgentMcp({ agentDir, readMeta, writeMeta }, input, { v
       if (!rows.every((r) => saved.has(r.name))) throw new Error("These values couldn't be saved on this host");
     }
     const meta = await readMeta();
-    await writeMeta({ ...meta, mcpServers: list });
+    const owner = by !== WRITTEN_BY_GUEST;
+    // The owner taking over a guest's list doesn't take over the guest's values:
+    // every value not entered in this save is dropped first (they'd run on the host).
     let removed = [];
+    if (owner && meta?.mcpServersBy === WRITTEN_BY_GUEST) {
+      const entered = new Set(rows.map((r) => r.name));
+      removed = (await valueNames(agentDir)).filter((name) => !entered.has(name));
+      if (removed.length) await setValues(agentDir, [], removed);
+    }
+    await writeMeta({ ...meta, mcpServers: list, mcpServersBy: owner ? WRITTEN_BY_OWNER : WRITTEN_BY_GUEST });
     if (removeUnused) {
       const after = listFromMeta(await readMeta());
       if (after && JSON.stringify(after) === JSON.stringify(list)) {
         const used = list.servers.map((s) => slotPrefix(s.slot));
-        removed = (await valueNames(agentDir)).filter((name) => !used.some((prefix) => name.startsWith(prefix)));
-        if (removed.length) await setValues(agentDir, [], removed);
+        const unused = (await valueNames(agentDir)).filter((name) => !used.some((prefix) => name.startsWith(prefix)));
+        if (unused.length) await setValues(agentDir, [], unused);
+        removed = [...removed, ...unused];
       }
     }
     return { list, removed };
@@ -153,8 +187,20 @@ export function agentMcpSource({ inherited } = {}) {
   return {
     async list({ agentDir }) {
       if (!agentDir) return null;
-      const meta = await readPrivateJson(path.join(agentDir, META_FILE), null);
-      return meta ? listFromMeta(meta) : null;
+      const file = path.join(agentDir, META_FILE);
+      // No list: exactly as before lists existed, whatever the file's mode
+      // (dropping a list can only give the harness's own servers back).
+      const peek = await fs.readFile(file, "utf8").then(
+        (text) => (text.includes('"mcpServers"') ? text : null),
+        () => null,
+      );
+      if (peek === null) return null;
+      // A list is used only from a record no one else could have written.
+      const meta = await readPrivateJson(file, null);
+      if (!meta || meta.mcpServers === undefined || meta.mcpServers === null) return null;
+      // A guest's list runs only in a sandbox (plan D4): the agent was moved to the host since.
+      if (meta.mcpServersBy === WRITTEN_BY_GUEST) throw new Error("A guest set these MCP servers, and they run only in a sandbox; the owner must save them again to run them on this host");
+      return listFromMeta(meta);
     },
     async values({ agentDir }, names) {
       if (!agentDir) return {};
@@ -170,20 +216,35 @@ export function agentMcpSource({ inherited } = {}) {
  * on the host, the agent's record and the harness configs of this machine.
  */
 export function defaultMcpSource(env = process.env) {
-  if (env.BUZZ_HOST_SANDBOX === "1") return fileMcpSource();
+  if (env.BUZZ_HOST_SANDBOX === "1") return fileMcpSource({ dir: env.BUZZ_HOST_MCP_DIR || "/run/buzz-sandbox/mcp" });
   return agentMcpSource({ inherited: (ctx) => inheritedServers({ ...ctx, env }) });
 }
 
 /**
- * Copy a sandboxed agent's list and the values its servers use into its
- * sandbox's agent folder (`fileMcpSource`'s pair), or remove them when it has
- * no list. The folder is the sandbox's to write, so: no symlinks between
- * `root` and it, and each file a fresh O_EXCL temp file renamed into place.
- * Sandboxed agents get no inherited servers (plan D4): `enabledInherited` is
- * dropped from the copy.
+ * Copy a sandboxed agent's list and the values its servers use into `target`
+ * (`fileMcpSource`'s pair), or remove them when it has no list. `target` is
+ * `<agentDir>/sandbox-mcp`: only the host writes it, and the container gets it
+ * read-only (never write into a folder the container can write: it could
+ * swap the folder for a symlink between our check and our write). Sandboxed
+ * agents get no inherited servers (plan D4): `enabledInherited` is dropped.
  */
-export async function mirrorToSandbox({ agentDir, root, target }) {
-  await assertNoSymlinkBelow(root, target);
+export async function mirrorToSandbox({ agentDir, target }) {
+  if (path.dirname(target) !== agentDir) throw new Error("The sandbox's MCP copy must be in the agent's own folder");
+  await fs.mkdir(target, { recursive: true, mode: 0o700 });
+  // Under saveAgentMcp's lock, so an older copy can't land over a newer one;
+  // on any failure the copy is cleared (a stale list or value never stays).
+  return withFileLock(path.join(agentDir, "mcp-save"), async () => {
+    try {
+      return await copyToSandbox(agentDir, target);
+    } catch (error) {
+      await fs.rm(path.join(target, LIST_FILE), { force: true }).catch(() => {});
+      await fs.rm(path.join(target, VALUES_FILE), { force: true }).catch(() => {});
+      throw error;
+    }
+  });
+}
+
+async function copyToSandbox(agentDir, target) {
   const meta = await readPrivateJson(path.join(agentDir, META_FILE), null);
   let list = null;
   try {
@@ -200,20 +261,9 @@ export async function mirrorToSandbox({ agentDir, root, target }) {
   }
   const names = (await valueNames(agentDir)).filter((name) => usesSlot(list, name));
   const values = await valuesFor(agentDir, names);
-  await writeExclusive(valuesPath, { version: 1, values });
-  await writeExclusive(listPath, { servers: list.servers, enabledInherited: [] });
+  await writePrivateJson(valuesPath, { version: 1, values });
+  await writePrivateJson(listPath, { servers: list.servers, enabledInherited: [] });
   return { servers: list.servers.length };
-}
-
-async function writeExclusive(file, value) {
-  const tmp = `${file}.${process.pid}.${Math.random().toString(16).slice(2)}.tmp`;
-  await fs.writeFile(tmp, `${JSON.stringify(value, null, 2)}\n`, { mode: 0o600, flag: "wx" });
-  try {
-    await fs.rename(tmp, file);
-  } catch (error) {
-    await fs.rm(tmp, { force: true }).catch(() => {});
-    throw error;
-  }
 }
 
 export { EMPTY_LIST, SLOT };

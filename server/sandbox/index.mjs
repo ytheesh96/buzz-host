@@ -27,7 +27,7 @@ import {
 import { openshellRunner } from "./openshell.mjs";
 import { remove as removeDesktopSidecar } from "./desktop-sidecar.mjs";
 import { GUEST_TOKEN_ID, guestSandboxDir } from "../fs.mjs";
-import { mirrorToSandbox } from "../connectors/agent-mcp.mjs";
+import { MCP_SANDBOX_DIR, mirrorToSandbox } from "../connectors/agent-mcp.mjs";
 
 const HEX64 = /^[0-9a-f]{64}$/;
 export const MAX_ALLOWLIST = 200;
@@ -198,16 +198,19 @@ export function createRunnerManager({
   const sandboxRunDir = (pubkey) => path.join(runDir, "sandbox", pubkey.slice(0, 16));
   const controlDirFor = (pubkey) => path.join(runDir, `${pubkey.slice(0, 16)}.d`);
 
-  /** Copy a sandboxed agent's MCP list and values into its sandbox's agent folder (or clear them). */
+  /**
+   * Copy a sandboxed agent's MCP list and values into `<agentDir>/sandbox-mcp`
+   * (or clear them): a host-only folder the container gets read-only at
+   * /run/buzz-sandbox/mcp, so a new list reaches its next new session.
+   */
   async function syncMcp(pubkey) {
-    const root = sandboxRunDir(pubkey);
-    const target = path.join(root, "agent");
+    const agentDir = path.join(dataDir, pubkey);
     try {
-      await fs.access(target);
+      await fs.access(agentDir);
     } catch {
-      return { servers: 0, running: false }; // not prepared yet: the next start copies them
+      return { servers: 0 };
     }
-    return mirrorToSandbox({ agentDir: path.join(dataDir, pubkey), root, target });
+    return mirrorToSandbox({ agentDir, target: path.join(agentDir, MCP_SANDBOX_DIR) });
   }
 
   /** Where a sandboxed agent's runner keeps its MCP run files (failures), as the host sees it. */
@@ -253,6 +256,8 @@ export function createRunnerManager({
 
     // The agent's own MCP servers: its runner (in the container) reads this copy
     // of its list and values each new session (connectors/agent-mcp.mjs).
+    // It must exist before `docker run` binds it (docker would create it root-owned).
+    await fs.mkdir(path.join(agentDir, MCP_SANDBOX_DIR), { recursive: true, mode: 0o700 });
     await syncMcp(pubkey).catch((error) => log.error?.(`sandbox mcp ${pubkey.slice(0, 8)}: ${error.message}`));
 
     const [{ token }, _mcp, agyProjectId, useGeminiApiKey] = await Promise.all([

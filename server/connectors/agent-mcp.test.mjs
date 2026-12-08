@@ -15,6 +15,8 @@ import {
   checkValueRows,
   defaultMcpSource,
   listFromMeta,
+  MAX_LIST_BYTES,
+  MAX_VALUES,
   mirrorToSandbox,
   saveAgentMcp,
   setValues,
@@ -144,33 +146,77 @@ test("agentMcpSource: the list from meta.json, values only for the names asked; 
   assert.equal(defaultMcpSource({ BUZZ_HOST_SANDBOX: "1" }).inherited, undefined);
 });
 
-test("mirrorToSandbox: the list (no inherited) and only its servers' values; cleared with no list; no symlinked folder", async (t) => {
+test("mirrorToSandbox: a host-only copy (no inherited) with only its servers' values; cleared with no list; only in the agent's own folder", async (t) => {
   const a = await agent(t);
-  const root = await fs.mkdtemp(path.join(os.tmpdir(), "bh-sbx-"));
-  t.after(() => fs.rm(root, { recursive: true, force: true }));
-  const target = path.join(root, "agent");
-  await fs.mkdir(target, { mode: 0o700 });
+  const target = path.join(a.dir, "sandbox-mcp");
   await saveAgentMcp(a, { servers: [docs()], enabledInherited: ["github"] }, { values: [{ name: envName(SLOT_A, "TOKEN"), value: SECRET }] });
   await setValues(a.dir, [{ name: envName(SLOT_B, "Authorization"), value: "not-for-the-sandbox" }]);
-  assert.deepEqual(await mirrorToSandbox({ agentDir: a.dir, root, target }), { servers: 1 });
+  assert.deepEqual(await mirrorToSandbox({ agentDir: a.dir, target }), { servers: 1 });
+  assert.equal((await fs.stat(target)).mode & 0o777, 0o700);
   const copied = JSON.parse(await fs.readFile(path.join(target, LIST_FILE), "utf8"));
   assert.deepEqual(copied.enabledInherited, [], "no inherited servers in a sandbox");
   const values = JSON.parse(await fs.readFile(path.join(target, VALUES_FILE), "utf8")).values;
   assert.deepEqual(Object.keys(values), [envName(SLOT_A, "TOKEN")]);
   assert.equal((await fs.stat(path.join(target, VALUES_FILE))).mode & 0o777, 0o600);
-  // The container's runner reads this pair with Phase 1's file source.
+  // The container's runner reads this pair (mounted read-only at BUZZ_HOST_MCP_DIR) with the file source.
+  const inSandbox = defaultMcpSource({ BUZZ_HOST_SANDBOX: "1", BUZZ_HOST_MCP_DIR: target });
+  assert.equal((await inSandbox.list({ agentDir: "/run/buzz-sandbox/agent" })).servers[0].name, "docs");
+  assert.deepEqual(await inSandbox.values({ agentDir: "/x" }, [envName(SLOT_A, "TOKEN")]), { [envName(SLOT_A, "TOKEN")]: SECRET });
   assert.equal((await fileMcpSource().list({ agentDir: target })).servers[0].name, "docs");
 
   await a.writeMeta({ name: "a" });
-  await mirrorToSandbox({ agentDir: a.dir, root, target });
+  await mirrorToSandbox({ agentDir: a.dir, target });
   assert.deepEqual(await fs.readdir(target), []);
+  await assert.rejects(mirrorToSandbox({ agentDir: a.dir, target: path.join(os.tmpdir(), "elsewhere") }), /agent's own folder/);
+});
 
-  // A sandbox that swaps its folder for a link to elsewhere gets nothing written there.
-  const elsewhere = await fs.mkdtemp(path.join(os.tmpdir(), "bh-elsewhere-"));
-  t.after(() => fs.rm(elsewhere, { recursive: true, force: true }));
-  await fs.rm(target, { recursive: true });
-  await fs.symlink(elsewhere, target);
+test("a guest's list is the sandbox's only: the host source refuses it until the owner saves it again", async (t) => {
+  const a = await agent(t, { name: "a", runner: "docker" });
+  await saveAgentMcp(a, { servers: [docs()], enabledInherited: [] }, { by: "guest" });
+  assert.equal((await a.readMeta()).mcpServersBy, "guest");
+  // The sandbox copy has it…
+  await mirrorToSandbox({ agentDir: a.dir, target: path.join(a.dir, "sandbox-mcp") });
+  assert.equal((await fileMcpSource().list({ agentDir: path.join(a.dir, "sandbox-mcp") })).servers.length, 1);
+  // …but moved to the host runner, it doesn't start.
+  await assert.rejects(agentMcpSource().list({ agentDir: a.dir }), /run only in a sandbox/);
   await saveAgentMcp(a, { servers: [docs()], enabledInherited: [] });
-  await assert.rejects(mirrorToSandbox({ agentDir: a.dir, root, target }), /not a plain directory/);
-  assert.deepEqual(await fs.readdir(elsewhere), []);
+  assert.equal((await agentMcpSource().list({ agentDir: a.dir })).servers.length, 1);
+});
+
+test("values: capped in number and size; a values file that can't be read is never replaced", async (t) => {
+  const a = await agent(t);
+  const many = Array.from({ length: MAX_VALUES + 1 }, (_, i) => ({ name: envName(SLOT_A, `K${i}`), value: "v" }));
+  await assert.rejects(setValues(a.dir, many), /At most/);
+  const big = Array.from({ length: 80 }, (_, i) => ({ name: envName(SLOT_A, `B${i}`), value: "x".repeat(15 * 1024) }));
+  await assert.rejects(setValues(a.dir, big), /KiB/);
+  assert.deepEqual(await valueNames(a.dir), [], "a refused save writes nothing");
+  await fs.writeFile(path.join(a.dir, VALUES_FILE), "{ not json", { mode: 0o600 });
+  await assert.rejects(setValues(a.dir, [{ name: envName(SLOT_A, "TOKEN"), value: "x" }]), /isn't valid JSON/);
+  assert.equal(await fs.readFile(path.join(a.dir, VALUES_FILE), "utf8"), "{ not json", "left as it was");
+});
+
+test("agentMcpSource: a record without a list is no list, even one others could write (as before lists)", async (t) => {
+  const a = await agent(t, { name: "a" });
+  await fs.chmod(path.join(a.dir, "meta.json"), 0o666);
+  assert.equal(await agentMcpSource().list({ agentDir: a.dir }), null);
+  await fs.writeFile(path.join(a.dir, "meta.json"), JSON.stringify({ name: "a", mcpServers: { servers: [docs()], enabledInherited: [] } }));
+  await fs.chmod(path.join(a.dir, "meta.json"), 0o666);
+  await assert.rejects(agentMcpSource().list({ agentDir: a.dir }), /writable by other users/);
+});
+
+test("checkList: a list over MAX_LIST_BYTES is refused", () => {
+  const big = { ...docs(), args: Array.from({ length: 100 }, () => "a".repeat(4 * 1024)) };
+  assert.ok(JSON.stringify(big).length > MAX_LIST_BYTES);
+  assert.throws(() => checkList({ servers: [big], enabledInherited: [] }), /at most/);
+});
+
+test("mirrorToSandbox: a record it can't read clears the copy (no stale list or values stay)", async (t) => {
+  const a = await agent(t);
+  const target = path.join(a.dir, "sandbox-mcp");
+  await saveAgentMcp(a, { servers: [docs()], enabledInherited: [] }, { values: [{ name: envName(SLOT_A, "TOKEN"), value: SECRET }] });
+  await mirrorToSandbox({ agentDir: a.dir, target });
+  assert.equal((await fs.readdir(target)).length, 2);
+  await fs.chmod(path.join(a.dir, "meta.json"), 0o666);
+  await assert.rejects(mirrorToSandbox({ agentDir: a.dir, target }));
+  assert.deepEqual(await fs.readdir(target), []);
 });

@@ -28,9 +28,10 @@ export const VALUES_FILE = "mcp-values.json";
  * <agentDir>/mcp-servers.json  McpList (no values), not writable by others.
  * <agentDir>/mcp-values.json   {"version":1,"values":{"BUZZMCP_…":"…"}}, 0600.
  */
-export function fileMcpSource({ listFile = LIST_FILE, valuesFile = VALUES_FILE } = {}) {
+export function fileMcpSource({ listFile = LIST_FILE, valuesFile = VALUES_FILE, dir = "" } = {}) {
   return {
-    async list({ agentDir }) {
+    async list({ agentDir: own }) {
+      const agentDir = dir || own;
       if (!agentDir) return null;
       const raw = await readPrivateJson(path.join(agentDir, listFile), null);
       if (raw === null) return null;
@@ -38,7 +39,8 @@ export function fileMcpSource({ listFile = LIST_FILE, valuesFile = VALUES_FILE }
       if (!list) throw new Error(`${listFile} isn't a valid MCP server list`);
       return list;
     },
-    async values({ agentDir }, names) {
+    async values({ agentDir: own }, names) {
+      const agentDir = dir || own;
       if (!agentDir || !names.length) return {};
       const raw = await readPrivateJson(path.join(agentDir, valuesFile), null, { secret: true });
       const all = raw?.values && typeof raw.values === "object" ? raw.values : {};

@@ -31,7 +31,7 @@ async function setup(t, meta = {}) {
     writeMeta: async (_pk, next) => {
       m = structuredClone(next);
     },
-    canAccessAgent: (session) => session.role === "admin",
+    canAccessAgent: (session) => session.role === "admin" || session.role === "guest",
     isSandboxed: (x) => x.runner !== "host",
     sandboxAgentDir: () => ({ root: sandboxRoot, dir: path.join(sandboxRoot, "agent") }),
     probe: async (spec, opts) => {
@@ -105,4 +105,48 @@ test("refused: unauthenticated, delegates, bad pubkeys", async (t) => {
   await assert.rejects(rpc["mcp.get"]({}, { pubkey: PK }, { authenticated: false }), /Authentication required/);
   await assert.rejects(rpc["mcp.get"]({}, { pubkey: PK }, { authenticated: true, role: "delegate" }), /owner only/);
   await assert.rejects(rpc["mcp.get"]({}, { pubkey: "nope" }, admin), /Invalid agent pubkey/);
+});
+
+test("provenance: a guest's list or values mark it guest-written; on the host runner mcp.get says so until the owner saves it", async (t) => {
+  const guest = { authenticated: true, role: "guest", tokenId: "tok_123456789abc" };
+  const { rpc, meta, probes } = await setup(t, { runner: "docker" });
+  await rpc["mcp.set"]({}, { pubkey: PK, list: { servers: [docs], enabledInherited: [] } }, admin);
+  assert.equal(meta().mcpServersBy, "owner");
+  // A guest adding values to the owner's list makes it the guest's.
+  await rpc["mcp.values.set"]({}, { pubkey: PK, rows: [{ name: envName(SLOT, "TOKEN"), value: "guest-value" }] }, guest);
+  assert.equal(meta().mcpServersBy, "guest");
+  // The owner's save takes the list back, but not the guest's values (not re-entered: dropped).
+  await rpc["mcp.set"]({}, { pubkey: PK, list: { servers: [docs], enabledInherited: [] } }, admin);
+  assert.equal(meta().mcpServersBy, "owner");
+  assert.deepEqual((await rpc["mcp.values.names"]({}, { pubkey: PK }, admin)).names, []);
+  await rpc["mcp.set"]({}, { pubkey: PK, list: { servers: [docs], enabledInherited: [] }, values: [{ name: envName(SLOT, "TOKEN"), value: "guest-value" }] }, guest);
+  assert.equal(meta().mcpServersBy, "guest");
+  // Moved to the host runner: the guest can't touch it, the owner sees why it won't run, and Test won't start it.
+  meta().runner = "host";
+  await assert.rejects(rpc["mcp.get"]({}, { pubkey: PK }, guest), /only in a sandbox/);
+  assert.match((await rpc["mcp.get"]({}, { pubkey: PK }, admin)).listError, /A guest set these MCP servers/);
+  await assert.rejects(rpc["mcp.test"]({}, { pubkey: PK, name: "docs" }, admin), /only in a sandbox/);
+  assert.equal(probes.length, 0, "the guest's command never ran on the host");
+  // Re-saved by the owner with a value entered in that save: kept, and it runs.
+  await rpc["mcp.set"]({}, { pubkey: PK, list: { servers: [docs], enabledInherited: [] }, values: [{ name: envName(SLOT, "TOKEN"), value: SECRET }] }, admin);
+  assert.equal((await rpc["mcp.get"]({}, { pubkey: PK }, admin)).listError, undefined);
+  assert.deepEqual((await rpc["mcp.values.names"]({}, { pubkey: PK }, admin)).names, [envName(SLOT, "TOKEN")]);
+  await rpc["mcp.test"]({}, { pubkey: PK, name: "docs" }, admin);
+  assert.equal(probes[0].spec.env.TOKEN, SECRET);
+});
+
+test("mcp.values.set: only names of servers in the list", async (t) => {
+  const { rpc } = await setup(t);
+  await rpc["mcp.set"]({}, { pubkey: PK, list: { servers: [docs], enabledInherited: [] } }, admin);
+  await assert.rejects(rpc["mcp.values.set"]({}, { pubkey: PK, rows: [{ name: envName("bbbbbbbbbbbbbbbb", "TOKEN"), value: "x" }] }, admin), /isn't a value of any server/);
+  assert.deepEqual((await rpc["mcp.values.set"]({}, { pubkey: PK, rows: [{ name: envName(SLOT, "TOKEN"), value: "x" }] }, admin)).names, [envName(SLOT, "TOKEN")]);
+});
+
+test("mcp.values.set by a guest: marked guest-written before the values land (a failed write can't skip it)", async (t) => {
+  const guest = { authenticated: true, role: "guest", tokenId: "tok_123456789abc" };
+  const { rpc, meta, dir } = await setup(t, { runner: "docker" });
+  await rpc["mcp.set"]({}, { pubkey: PK, list: { servers: [docs], enabledInherited: [] } }, admin);
+  await fs.writeFile(path.join(dir, "mcp-values.json"), "{ broken", { mode: 0o600 });
+  await assert.rejects(rpc["mcp.values.set"]({}, { pubkey: PK, rows: [{ name: envName(SLOT, "TOKEN"), value: "x" }] }, guest));
+  assert.equal(meta().mcpServersBy, "guest");
 });

@@ -74,7 +74,9 @@ type View = {
   A failure before the list write deletes nothing. A value for a slot that's
   not in `list` is refused. It also clears the agent's recorded failures.
 - **`mcp.values.set`** adds `rows` and deletes `remove`, leaving every other
-  value (upstream `agent_mcp_env_set`). Values are strings up to 16 KiB.
+  value (upstream `agent_mcp_env_set`). Values are strings up to 16 KiB, at
+  most 256 per agent and 1 MiB in all; a new value must belong to a server in
+  the agent's list (`mcp.set` stages a new server's values).
 - **`mcp.inherited`**: the servers the harness's own config on this machine
   defines, by the agent's runtime (or `runtime`): Claude `~/.claude.json`
   (the workspace folder's local scope, then user scope, then the servers of
@@ -96,6 +98,18 @@ type View = {
 | guest (`bhg_`), its own agent | refused | `get/set/values.*`; `enabledInherited` refused; `inherited` empty; no `mcp.test` |
 | guest, another's agent | "Agent not found" | "Agent not found" |
 | delegate (`bhd_`) | refused (not in `DELEGATE_ALLOWED_METHODS`) | refused |
+
+**Provenance.** The record keeps who last wrote the list (`mcpServersBy`:
+`"owner"` or `"guest"`); a guest's `mcp.set` or `mcp.values.set` makes it
+`"guest"`. A guest-written list runs only in a sandbox: if the agent is moved to
+the host runner, its sessions start without it (reported as `listError`) and
+`mcp.test` refuses it, until the owner saves the list again. That owner save
+drops every stored value not entered in the same save, so a guest's value
+never runs on the host unseen. Lists are capped at 256 KiB.
+
+A sandboxed agent's list and the values its servers use are copied by the host
+into `<agent>/sandbox-mcp` (a folder only the host writes) and mounted
+read-only at `/run/buzz-sandbox/mcp` (`BUZZ_HOST_MCP_DIR`).
 
 A sandboxed agent's stdio servers run inside its container (the runner is
 there), and its HTTP servers go through the sandbox's egress like anything
