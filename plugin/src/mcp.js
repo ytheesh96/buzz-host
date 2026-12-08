@@ -34,6 +34,18 @@ export function hostedMcpBackend({ view, pubkey, call, where, onView }) {
     },
     where,
     appliesNextSession: view.appliesTo === "next-session",
+    // The Tools picker's names: the host starts the saved server and lists
+    // its tools (mcp.test). A sandboxed agent's servers start only in its
+    // sandbox, so its owner types names.
+    ...(view.sandboxed
+      ? {}
+      : {
+          toolNames: async (server) => {
+            const probe = await call("mcp.test", { pubkey, name: server.name });
+            if (probe.error && !probe.tools?.length) throw new Error(probe.error);
+            return probe.tools ?? [];
+          },
+        }),
     ...(view.listError ? { notice: view.listError } : {}),
   };
 }

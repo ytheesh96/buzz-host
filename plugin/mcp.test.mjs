@@ -77,3 +77,36 @@ test("a host without mcp.* hides the section", () => {
   assert.equal(mcpUnsupported(new Error("Unknown method mcp.get")), true);
   assert.equal(mcpUnsupported(new Error("Agent not found on this host")), false);
 });
+
+test("the Tools picker's names come from the host's probe of the saved server; a sandboxed agent's owner types them", async () => {
+  const { calls, call } = recorder({ "mcp.test": { name: "github", status: "ok", tools: ["search", "get_issue"], toolCount: 2, warnings: [] } });
+  const backend = hostedMcpBackend({ view: view(), pubkey, call, where: "omarchy", onView: () => {} });
+  assert.deepEqual(await backend.toolNames(server), ["search", "get_issue"]);
+  assert.deepEqual(calls, [["mcp.test", { pubkey, name: "github" }]]);
+  const failing = hostedMcpBackend({ view: view(), pubkey, call: async () => ({ status: "failed", tools: [], error: "401" }), where: "x", onView: () => {} });
+  await assert.rejects(failing.toolNames(server), /401/);
+  assert.equal(hostedMcpBackend({ view: view({ sandboxed: true }), pubkey, call, where: "x", onView: () => {} }).toolNames, undefined);
+});
+
+test("Machines section: names agents and summarizes each one's own servers", async () => {
+  const { agentNames, serversLine, registerMcpMachineSection, MACHINE_SECTION_ID } = await import("./src/mcp-machine.js");
+  const agents = [{ pubkey: "a".repeat(64), name: "Ada" }, { pubkey: "b".repeat(64), name: "" }];
+  assert.equal(agentNames(["a".repeat(64), "b".repeat(64), "c".repeat(64)], agents), "Ada, bbbbbbbb…, cccccccc…");
+  assert.equal(agentNames([], agents, "nobody"), "nobody");
+  assert.equal(
+    serversLine([
+      { name: "docs", enabled: true },
+      { name: "files", enabled: true, tools: { mode: "allow", count: 2 } },
+      { name: "gh", enabled: false, tools: { mode: "deny", count: 1 } },
+    ]),
+    "docs, files (only 2 tools), gh (off, 1 tool off)",
+  );
+  const registered = [];
+  const ctx = { reflect: { get: (name) => (name === "machineSections" ? { version: 1, register: (s) => (registered.push(s), () => "removed") } : undefined) } };
+  const remove = registerMcpMachineSection(ctx, () => null);
+  assert.equal(registered[0].id, MACHINE_SECTION_ID);
+  assert.equal(registered[0].title, "MCP servers");
+  assert.equal(remove(), "removed");
+  assert.equal(registerMcpMachineSection({ reflect: { get: () => undefined } }, () => null), undefined, "an older Buzz: nothing");
+  assert.equal(registerMcpMachineSection({ reflect: { get: () => { throw new Error("not provided"); } } }, () => null), undefined);
+});

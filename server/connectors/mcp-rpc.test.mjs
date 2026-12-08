@@ -38,6 +38,7 @@ async function setup(t, meta = {}) {
       probes.push({ spec, opts });
       return { status: "failed", latencyMs: 3, tools: [], toolCount: 0, warnings: [], error: `server exited (code 1): bad token ${spec.env.TOKEN}` };
     },
+    listMetas: async () => [structuredClone(m), { pubkey: "b".repeat(64), name: "Boxed", runtime: "claude", runner: "docker", mcpServers: { servers: [{ ...docs, tools: { mode: "allow", names: ["read_*", "list"] } }], enabledInherited: [] } }],
     inherited: async () => ({ servers: [{ name: "gh", source: "From your Claude Code config" }], definitions: { gh: { type: "http", url: "https://x", headers: { Authorization: "Bearer hidden-config-value" } } } }),
   });
   return { rpc, dir, sandboxRoot, probes, meta: () => m };
@@ -149,4 +150,23 @@ test("mcp.values.set by a guest: marked guest-written before the values land (a 
   await fs.writeFile(path.join(dir, "mcp-values.json"), "{ broken", { mode: 0o600 });
   await assert.rejects(rpc["mcp.values.set"]({}, { pubkey: PK, rows: [{ name: envName(SLOT, "TOKEN"), value: "x" }] }, guest));
   assert.equal(meta().mcpServersBy, "guest");
+});
+
+test("mcp.machine: the owner's read-only view of the machine: harness servers, who switched each on, agents' own server names; never values or targets", async (t) => {
+  const { rpc } = await setup(t, { name: "Ada" });
+  await rpc["mcp.set"]({}, { pubkey: PK, list: { servers: [{ ...docs, tools: { mode: "deny", names: ["delete_*"] } }], enabledInherited: ["gh"] }, values: [{ name: envName(SLOT, "TOKEN"), value: SECRET }] }, admin);
+  const view = await rpc["mcp.machine"]({}, {}, admin);
+  assert.deepEqual(view.inherited, [{ name: "gh", source: "From your Claude Code config", runtime: "claude", offeredTo: [PK], usedBy: [PK] }], "a sandboxed agent is never offered the host's servers");
+  assert.deepEqual(
+    view.agents.map((a) => [a.name, a.sandboxed, a.servers, a.enabledInherited]),
+    [
+      ["Ada", false, [{ name: "docs", enabled: true, transport: "stdio", tools: { mode: "deny", count: 1 } }], ["gh"]],
+      ["Boxed", true, [{ name: "docs", enabled: true, transport: "stdio", tools: { mode: "allow", count: 2 } }], []],
+    ],
+  );
+  const text = JSON.stringify(view);
+  for (const hidden of [SECRET, "hidden-config-value", docs.command]) assert.ok(!text.includes(hidden), `no ${hidden.slice(0, 6)}…`);
+  for (const session of [{ authenticated: true, role: "guest" }, { authenticated: true, role: "delegate" }, { authenticated: false }]) {
+    await assert.rejects(rpc["mcp.machine"]({}, {}, session), /Only the machine's owner/);
+  }
 });

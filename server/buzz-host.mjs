@@ -959,6 +959,7 @@ const mcpRpc = createMcpRpc({
   syncSandbox: (pubkey) => runnerManager.syncMcp(pubkey),
   sandboxAgentDir: (pubkey) => runnerManager.sandboxAgentDir(pubkey),
   workspaceOf: (pubkey, m) => workspaceDirOf(pubkey, m),
+  listMetas: () => listAllMetas(),
 });
 
 const methods = {
