@@ -14,6 +14,13 @@ Self-hosted Agents is off, Orchestrator adds nothing.
 
 ## What it adds
 
+- **Delegation lines** in the chat where an agent delegated: "Giraffe
+  started Po on “Fix flaky tests” · running 4m" right after the message that
+  asked for it, and "Po finished “Fix flaky tests” · 15m 00s" (or failed,
+  timed out, cancelled) when it ends. They read like "joined the chat" lines:
+  the agent's name opens its profile, the worker's name and the task open the
+  worker's Solo chat. They are local to the app: nothing is posted. Needs a
+  Buzz build with timeline items.
 - **Orchestrator** tab on self-hosted agents: the per-agent switch, recent
   worker tasks, and **Stop all** for running or queued workers. While a
   worker runs, its row shows a live dot, a ticking elapsed time and its
