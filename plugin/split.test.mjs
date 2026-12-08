@@ -210,7 +210,7 @@ test("Self-hosted Agents: provides buzzHostClient, a link-only card, passive inv
 });
 
 const CONSUMERS = [
-  ["Orchestrator", orchestratorSrc, orchestratorBuilt, ["react", "agents"], (r) => r.tabs.map((t) => [t.id, t.title]), [["orchestrator", "Orchestrator"]]],
+  ["Orchestrator", orchestratorSrc, orchestratorBuilt, ["react", "agents", "navigation"], (r) => r.tabs.map((t) => [t.id, t.title]), [["orchestrator", "Orchestrator"]]],
   ["Viewport", viewportSrc, viewportBuilt, ["react", "agents", "conversation", "pages", "navigation"], (r) => [...r.pages.map((p) => p.id), ...r.overlays.map((o) => o.id), ...r.tabs.map((t) => t.id), ...r.accessories.map((a) => a.id)], ["desktops", "desktop-popup", "desktop", "desktop-preview"]],
 ];
 
@@ -422,7 +422,7 @@ test("Orchestrator calls route by the worker's pubkey to its own machine (omarch
     owner.close();
   }
 
-  assert.equal(taskSubtitle({ status: "failed", runtime: "codex", model: "", error: "boom" }), "failed · codex · boom");
+  assert.equal(taskSubtitle({ workerName: "Po", runtime: "codex", model: "" }), "Po · codex");
 });
 
 // ---------------------------------------------------------------------------
@@ -570,7 +570,7 @@ test("rendered: Orchestrator tab shows the per-agent switch (off by default), li
   const sw = r.container.querySelector('[role="switch"]');
   assert.equal(sw.getAttribute("aria-checked"), "false");
   assert.match(r.text(), /Off: Po has no orchestration tools/);
-  assert.match(r.text(), /Fix testsrunning · codex/);
+  assert.match(r.text(), /Fix testsRunning · \d+s · Starting the worker…codex/);
   await r.click("Orchestrator for Po");
   assert.equal(r.container.querySelector('[role="switch"]').getAttribute("aria-checked"), "true");
   await r.click("Cancel");
