@@ -263,6 +263,7 @@ test("source: buzz-host wires the handlers, the unserialized reads, the hello ca
   assert.match(hostSource, /\.\.\.CONNECTOR_UNSERIALIZED,/);
   assert.match(hostSource, /connectors: \{ version: CONNECTORS_VERSION \}/);
   assert.match(hostSource, /await connectors\.forgetAgent\(pubkey\)/);
+  assert.match(hostSource, /connectors\.syncAgents\(Object\.keys\(store\.assignments/, "agents' files are rewritten at start");
   for (const name of await fs.readdir(here)) {
     if (!name.endsWith(".mjs") || name.endsWith(".test.mjs")) continue;
     const text = await fs.readFile(path.join(here, name), "utf8");

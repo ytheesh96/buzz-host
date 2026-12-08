@@ -982,6 +982,12 @@ const connectors = createConnectorsRpc({
   },
   restartNow: (pubkey) => services.restart(pubkey),
 });
+// Rewrite every assigned agent's files at start: they name this node and this
+// install's connectors/proxy.mjs, which an update may have moved.
+void connectorStore
+  .load()
+  .then((store) => connectors.syncAgents(Object.keys(store.assignments ?? {})))
+  .catch((error) => console.error(`connectors: startup sync failed: ${error.message}`));
 
 const methods = {
   ...connectors.methods,
