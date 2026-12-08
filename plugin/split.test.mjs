@@ -599,3 +599,64 @@ test("rendered: Orchestrator tab shows the per-agent switch (off by default), li
   assert.equal(r.container.querySelector('[role="switch"]').getAttribute("aria-checked"), "false");
   assert.doesNotMatch(r.text(), /only to this machine's admin|runs in a sandbox/);
 });
+
+// ---------------------------------------------------------------------------
+// MCP servers (Connectors v2): mcp.* reach the machine that runs the agent
+
+test("mcp.* calls route by the agent's pubkey (or an explicit machineId) to its own machine (omarchy → m1 shape)", async (t) => {
+  const { createClient } = await import("./src/client.js");
+  const { MACHINES_KEY, AGENT_HOSTS_KEY, ACTIVE_MACHINE_KEY } = await import("./src/config.js");
+  installStorage(t);
+  const prevWs = globalThis.WebSocket;
+  t.after(() => {
+    globalThis.WebSocket = prevWs;
+  });
+  const sent = [];
+  class MockWebSocket {
+    static OPEN = 1;
+    readyState = 1;
+    constructor(url) {
+      this.url = url;
+      queueMicrotask(() => this.onopen?.());
+    }
+    send(raw) {
+      const msg = JSON.parse(raw);
+      if (msg.method !== "auth") sent.push({ url: this.url, method: msg.method });
+      this.onmessage?.({ data: JSON.stringify({ id: msg.id, result: msg.method === "auth" ? { ok: true, role: "admin" } : { names: [] } }) });
+    }
+    close() {
+      this.readyState = 3;
+      this.onclose?.();
+    }
+  }
+  globalThis.WebSocket = MockWebSocket;
+  const omarchyAgent = HEX("1");
+  const m1Agent = HEX("2");
+  localStorage.setItem(
+    MACHINES_KEY,
+    JSON.stringify([
+      { id: "omarchy", name: "omarchy", url: "wss://one.example:8447", token: "bha_1", routes: [{ type: "wss", url: "wss://one.example:8447" }] },
+      { id: "m1", name: "m1", url: "wss://two.example:8447", token: "bha_2", routes: [{ type: "wss", url: "wss://two.example:8447" }] },
+    ]),
+  );
+  localStorage.setItem(ACTIVE_MACHINE_KEY, "omarchy");
+  localStorage.setItem(AGENT_HOSTS_KEY, JSON.stringify({ [omarchyAgent]: "omarchy", [m1Agent]: "m1" }));
+  const client = createClient();
+  try {
+    await client.call("mcp.get", { pubkey: m1Agent });
+    await client.call("mcp.set", { pubkey: m1Agent, list: { servers: [], enabledInherited: [] }, values: [], removeUnused: true });
+    await client.call("mcp.values.names", { pubkey: omarchyAgent });
+    await client.call("mcp.inherited", { pubkey: omarchyAgent }, { machineId: "m1" });
+    assert.deepEqual(
+      sent.map((s) => [s.url, s.method]),
+      [
+        ["wss://two.example:8447", "mcp.get"],
+        ["wss://two.example:8447", "mcp.set"],
+        ["wss://one.example:8447", "mcp.values.names"],
+        ["wss://two.example:8447", "mcp.inherited"],
+      ],
+    );
+  } finally {
+    client.close?.();
+  }
+});

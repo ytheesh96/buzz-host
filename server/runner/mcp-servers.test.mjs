@@ -15,7 +15,7 @@ import { sessionMcp } from "./main.mjs";
 import { createClaudeDriver } from "./drivers/claude/driver.mjs";
 import { createAcpDriver } from "./drivers/acp/driver.mjs";
 import { envName } from "../connectors/mcp-list.mjs";
-import { LIST_FILE, VALUES_FILE } from "../connectors/source.mjs";
+import { VALUES_FILE } from "../connectors/source.mjs";
 import { startFakeHttp } from "../connectors/testing/fake-http.mjs";
 import { startMcpEntry } from "../connectors/testing/mcp-client.mjs";
 
@@ -35,7 +35,7 @@ async function agentWithList(t, servers, values = {}) {
   await fs.chmod(dir, 0o700);
   t.after(() => fs.rm(dir, { recursive: true, force: true }));
   if (servers) {
-    await fs.writeFile(path.join(dir, LIST_FILE), JSON.stringify({ servers, enabledInherited: [] }), { mode: 0o600 });
+    await fs.writeFile(path.join(dir, "meta.json"), JSON.stringify({ mcpServers: { servers, enabledInherited: [] } }), { mode: 0o600 });
     await fs.writeFile(path.join(dir, VALUES_FILE), JSON.stringify({ version: 1, values }), { mode: 0o600 });
   }
   return dir;

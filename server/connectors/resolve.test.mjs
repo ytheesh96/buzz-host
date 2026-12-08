@@ -10,7 +10,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { envName } from "./mcp-list.mjs";
-import { LIST_FILE, VALUES_FILE } from "./source.mjs";
+import { fileMcpSource, LIST_FILE, VALUES_FILE } from "./source.mjs";
 import { LIST_FAILURE, PROXY_PATH, prepareSessionMcp, readMcpFailures, runPaths } from "./resolve.mjs";
 import { startFakeHttp } from "./testing/fake-http.mjs";
 import { startMcpEntry } from "./testing/mcp-client.mjs";
@@ -33,9 +33,10 @@ async function agentDir(t) {
   return dir;
 }
 
+// The agent's record holds its list (Connectors v2 Phase 2): meta.json `mcpServers`.
 async function writeList(dir, servers, { mode = 0o600, enabledInherited = [] } = {}) {
-  const file = path.join(dir, LIST_FILE);
-  await fs.writeFile(file, JSON.stringify({ servers, enabledInherited }), { mode });
+  const file = path.join(dir, "meta.json");
+  await fs.writeFile(file, JSON.stringify({ name: "agent", mcpServers: { servers, enabledInherited } }), { mode });
   await fs.chmod(file, mode);
 }
 
@@ -154,10 +155,17 @@ test("a values file others can read is refused: servers start without values, wi
   assert.equal((await proxy.handshake()).result.serverInfo.version, "no-secret");
 });
 
-test("sandboxed agents get none in Phase 1; a custom McpSource (Phase 2's store) plugs in", async (t) => {
+test("in a sandbox the runner reads the mirrored file pair (BUZZ_HOST_MCP_DIR), not the record; a custom McpSource plugs in", async (t) => {
   const dir = await agentDir(t);
+  const mirror = path.join(dir, "sandbox-mcp");
+  await fs.mkdir(mirror, { mode: 0o700 });
+  const env = { BUZZ_HOST_SANDBOX: "1", BUZZ_HOST_MCP_DIR: mirror };
   await writeList(dir, [files()]);
-  assert.equal(await prepareSessionMcp({ agentDir: dir }, { env: { BUZZ_HOST_SANDBOX: "1" } }), null);
+  assert.equal(await prepareSessionMcp({ agentDir: dir }, { env }), null, "no mirrored list: none (the agent folder's own list is ignored)");
+  await fs.writeFile(path.join(mirror, LIST_FILE), JSON.stringify({ servers: [files({ name: "mirrored" })], enabledInherited: [] }), { mode: 0o600 });
+  const [mirrored] = await prepareSessionMcp({ agentDir: dir }, { env, log: quietLog() });
+  assert.equal(mirrored.name, "mirrored");
+  assert.ok(fileMcpSource());
 
   const asked = [];
   const source = {

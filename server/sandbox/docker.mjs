@@ -292,6 +292,8 @@ export async function writeSandboxEnv({
     BUZZ_MANAGED_AGENT: pubkey,
     BUZZ_HOST_LIB: "/opt/buzz-host",
     BUZZ_HOST_AGENT_DIR: "/run/buzz-sandbox/agent",
+    // The agent's own MCP servers: a host-only copy, mounted read-only (connectors/agent-mcp.mjs).
+    BUZZ_HOST_MCP_DIR: "/run/buzz-sandbox/mcp",
     BUZZ_HOST_CONTROL_DIR: "/run/buzz-sandbox/control",
     BUZZ_HOST_CONTROL_SOCK: "/run/buzz-sandbox/control.sock",
     BUZZ_HOST_MCP_SOCK: "/run/buzz-sandbox/mcp.sock",
@@ -438,6 +440,10 @@ export function buildDockerArgs({
     `${path.join(agentDir, "wake")}:/run/buzz-sandbox/wake:rw`,
     "-v",
     `${libDir}:/opt/buzz-host:ro`,
+    // Written only by the host (never a folder the container can write, so a
+    // symlink it plants can't redirect the host's writes); read-only inside.
+    "-v",
+    `${path.join(agentDir, "sandbox-mcp")}:/run/buzz-sandbox/mcp:ro`,
   ];
 
   if (hasInstructions) {
