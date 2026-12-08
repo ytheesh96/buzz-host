@@ -15,10 +15,13 @@ import {
   createOrchestrator,
   createTaskPoller,
   formatElapsed,
+  chipText,
+  startedAgo,
   taskActivity,
   taskElapsed,
   taskStep,
   taskSubtitle,
+  taskSummary,
   workerChannelOf,
   workerChatTarget,
 } from "../plugins/orchestrator/src/orchestrator.js";
@@ -55,6 +58,17 @@ test("row text: live step or result, status line, and who runs it", () => {
   assert.equal(taskActivity({ status: "failed", startedAt: NOW - 3_000, endedAt: NOW, error: "quota exceeded" }, NOW), "Failed · 3s · quota exceeded");
   assert.equal(taskActivity({ status: "cancelled", startedAt: NOW - 30_000, endedAt: NOW }, NOW), "Cancelled · 30s");
   assert.equal(taskSubtitle({ workerName: "Octopus", runtime: "claude", model: "opus" }), "Octopus · claude · opus");
+});
+
+test("card text: chip with live elapsed time, summary (step, error or nothing beside a result), started", () => {
+  const running = { status: "running", startedAt: NOW - 252_000, createdAt: NOW - 260_000, latestStep: { title: "Running vitest" } };
+  assert.equal(chipText(running, NOW), "Running · 4m 12s");
+  assert.equal(chipText({ status: "failed" }, NOW), "Failed");
+  assert.equal(taskSummary(running), "Running vitest");
+  assert.equal(taskSummary({ status: "failed", error: "quota exceeded" }), "quota exceeded");
+  assert.equal(taskSummary({ status: "completed", result: { text: "PR #12" } }), "", "the result has its own row");
+  assert.equal(startedAgo(running, NOW), "4m ago");
+  assert.equal(startedAgo({ createdAt: NOW - 3 * 3600_000 }, NOW), "3h ago");
 });
 
 test("workerChatTarget: the worker channel in the viewer's community, or null", () => {
@@ -284,6 +298,7 @@ test("rendered: live rows show status, elapsed and step; Open goes to the worker
       ],
     }),
     "orchestrator.cancel": () => ((status = "cancelled"), { ok: true }),
+    "orchestrator.retry": { task: {} },
   });
   const opened = [];
   const { OrchestratorTab } = createOrchestrator({
@@ -296,13 +311,18 @@ test("rendered: live rows show status, elapsed and step; Open goes to the worker
   // The app's own opener only takes profile links here (as on the Agents page).
   await r.render(r.React.createElement(OrchestratorTab, { agent: AGENT, open: () => assert.fail("not a profile link"), canOpen: () => false }));
 
-  assert.match(r.text(), /1 worker active now/);
-  assert.match(r.text(), /Running · 1m 0\ds · Running vitest shard 3 of 8/);
-  assert.match(r.text(), /Octopus · claude/);
-  assert.match(r.text(), /Done · 8s · Docs done/);
+  assert.match(r.text(), /1 running · 1 finished/);
+  const live = r.container.querySelector("[data-buzz-orch-task=t1]");
+  assert.match(live.textContent, /Running · 1m 0\ds/);
+  assert.match(live.textContent, /Running vitest shard 3 of 8/);
+  assert.match(live.textContent, /Octopus/);
+  assert.match(live.textContent, /claude/);
+  const done = r.container.querySelector("[data-buzz-orch-task=t0]");
+  assert.match(done.textContent, /Done/);
+  assert.match(done.textContent, /8s/);
+  assert.match(done.textContent, /Docs done/);
   assert.equal(r.container.querySelector("[data-buzz-orch-dot=live]")?.getAttribute("aria-label"), "Running");
   assert.equal(r.container.querySelectorAll("[data-buzz-orch-dot=done]").length, 1);
-  assert.ok(r.container.querySelector("style"), "pulse keyframes while a worker is live");
   assert.equal(
     r.container.querySelectorAll("button[aria-label='Open the worker chat for Old docs pass']").length,
     0,
@@ -314,9 +334,13 @@ test("rendered: live rows show status, elapsed and step; Open goes to the worker
 
   await r.click("Cancel Fix flaky tests");
   assert.deepEqual(client.calls.filter((c) => c.method === "orchestrator.cancel").map((c) => c.params), [{ pubkey: AGENT.pubkey, taskId: "t1" }]);
-  assert.match(r.text(), /Cancelled · /);
+  assert.match(r.container.querySelector("[data-buzz-orch-task=t1]").textContent, /Cancelled/);
   assert.doesNotMatch(r.text(), /Stop all/);
-  assert.equal(r.container.querySelector("style"), null, "no pulse when nothing is live");
+  assert.equal(r.container.querySelector("[data-buzz-orch-dot=live]"), null);
+
+  // A finished task runs again: the same task id goes to orchestrator.retry, then a re-read.
+  await r.click("Retry Fix flaky tests");
+  assert.deepEqual(client.calls.filter((c) => c.method === "orchestrator.retry").map((c) => c.params), [{ pubkey: AGENT.pubkey, taskId: "t1" }]);
   const reads = client.calls.filter((c) => c.method === "orchestrator.tasks");
   assert.ok(reads.every((c) => c.params.pubkey === AGENT.pubkey));
 });
@@ -372,7 +396,8 @@ test("rendered: polls while live and not when idle or for non-self-hosted agents
   await r.flush();
   assert.equal(client.calls.length, 3, "the read that saw it finish, plus one re-read");
   assert.equal(scheduled.length, 1, "nothing live: no next read");
-  assert.match(r.text(), /Done · /);
+  assert.match(r.text(), /Done/);
+  assert.doesNotMatch(r.text(), /Running/);
 
   // An action re-reads; a live task resumes polling; unmount clears the pending tick.
   live = true;

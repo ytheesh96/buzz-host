@@ -1752,6 +1752,11 @@ const methods = {
     if (typeof taskId !== "string" || !taskId) throw new Error("taskId is required");
     return orchestrator.cancel({ pubkey, taskId });
   },
+  async "orchestrator.retry"(config, { pubkey, taskId }, session) {
+    await ownedMeta(pubkey, session);
+    if (typeof taskId !== "string" || !taskId) throw new Error("taskId is required");
+    return orchestrator.retry({ pubkey, taskId });
+  },
 
   // Admin-only guest token management (multi-tenant hosting). Sandboxed
   // guests only: a host-access guest or an admin token comes from the
