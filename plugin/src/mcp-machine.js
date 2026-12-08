@@ -33,11 +33,11 @@ export function createMcpMachineSection({ React, client }) {
   const row = "flex items-start justify-between gap-3 py-1.5";
   const caption = "m-0 text-caption text-subtle";
 
-  function Row({ title, subtitle, trailing }) {
+  function Row({ title, subtitle, trailing, mono = true }) {
     return h(
       "div",
       { className: row, role: "listitem" },
-      h("span", { className: "flex min-w-0 flex-col" }, h("span", { className: "truncate font-mono text-body-sm", title }, title), subtitle ? h("span", { className: "text-caption text-subtle" }, subtitle) : null),
+      h("span", { className: "flex min-w-0 flex-col" }, h("span", { className: `truncate text-body-sm${mono ? " font-mono" : ""}`, title }, title), subtitle ? h("span", { className: "text-caption text-subtle" }, subtitle) : null),
       trailing ? h("span", { className: "shrink-0 text-right text-caption text-subtle" }, trailing) : null,
     );
   }
@@ -107,6 +107,7 @@ export function createMcpMachineSection({ React, client }) {
               own.map((a) =>
                 h(Row, {
                   key: a.pubkey,
+                  mono: false,
                   title: a.name || `${a.pubkey.slice(0, 8)}…`,
                   subtitle: a.listError ? a.listError : serversLine(a.servers),
                   trailing: [RUNTIME_LABEL[a.runtime] ?? a.runtime, a.sandboxed ? "sandboxed" : ""].filter(Boolean).join(" · "),
