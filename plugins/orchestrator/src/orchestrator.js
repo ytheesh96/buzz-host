@@ -101,7 +101,11 @@ export function workerChannelOf(task) {
  * community (`relaySnapshot` is the relay service's snapshot), or null.
  */
 export function workerChatTarget(task, relaySnapshot) {
-  const channelId = workerChannelOf(task);
+  return chatTarget(workerChannelOf(task), relaySnapshot);
+}
+
+/** The app navigation target for a chat by channel id, in the viewer's current community, or null. */
+export function chatTarget(channelId, relaySnapshot) {
   const viewer = String(relaySnapshot?.viewer ?? "").toLowerCase();
   const origin = relaySnapshot?.origin;
   if (!channelId || relaySnapshot?.status !== "ready" || !/^[0-9a-f]{64}$/.test(viewer) || typeof origin !== "string" || !origin)

@@ -2,7 +2,8 @@
 // the per-agent switch (off until you turn it on for that agent), its
 // Solo-chat worker tasks with their live step and elapsed time, an Open
 // action for each worker's Solo chat, and cancel / stop-all; plus delegation
-// lines in each chat's timeline ("Giraffe started Po on …", "Po finished …").
+// lines in each chat's timeline ("Giraffe started Po on …", "Po finished …"),
+// mirrored in each worker's Solo chat ("Giraffe delegated … from <chat>").
 //
 // Uses the `buzzHostClient` service provided by Self-hosted Agents; never
 // constructs or closes a client. While Self-hosted Agents is disabled this
@@ -11,7 +12,7 @@
 import { ui } from "../../../plugin/src/ui.js";
 import { isSelfHostedAgent } from "../../../plugin/src/config.js";
 import { withBuzzHostClient } from "../../../plugin/src/service.js";
-import { ORCH_LIVE_STATUSES, createOrchestrator, workerChatTarget } from "./orchestrator.js";
+import { ORCH_LIVE_STATUSES, chatTarget, createOrchestrator, workerChatTarget } from "./orchestrator.js";
 import { createDelegationLines } from "./timeline.js";
 
 export { ORCH_LIVE_STATUSES };
@@ -40,12 +41,15 @@ export function apply(ctx) {
     }
   };
   const canOpenChat = (task) => typeof ctx.navigation?.open === "function" && workerChatTarget(task, relaySnapshot()) !== null;
-  const openChat = (task) => {
-    const target = workerChatTarget(task, relaySnapshot());
+  const navigate = (target) => {
     if (!target || typeof ctx.navigation?.open !== "function") return false;
     void Promise.resolve(ctx.navigation.open(target)).catch(() => {});
     return true;
   };
+  const openChat = (task) => navigate(workerChatTarget(task, relaySnapshot()));
+  // The chat that delegated a task (from its worker's chat).
+  const canOpenParentChat = (task) => typeof ctx.navigation?.open === "function" && chatTarget(task?.channelId, relaySnapshot()) !== null;
+  const openParentChat = (task) => navigate(chatTarget(task?.channelId, relaySnapshot()));
 
   withBuzzHostClient(ctx, (scope, client) => {
     const { OrchestratorTab } = createOrchestrator({
@@ -74,6 +78,8 @@ export function apply(ctx) {
         client,
         openChat,
         canOpenChat,
+        openParentChat,
+        canOpenParentChat,
         notice: () => s.conversation.ui?.TimelineNotice,
       });
       s.conversation.registerTimelineItems(lines.source);

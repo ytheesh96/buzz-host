@@ -1723,10 +1723,11 @@ const methods = {
     }
     return { enabled: next.orchestrate };
   },
-  async "orchestrator.tasks"(config, { pubkey, channelId, threadRootId, taskId, since, full }, session) {
+  async "orchestrator.tasks"(config, { pubkey, channelId, threadRootId, workerChannelId, taskId, since, full }, session) {
     checkPubkey(pubkey);
     await ownedMeta(pubkey, session);
     if (channelId != null) checkPlace(channelId, threadRootId);
+    if (workerChannelId != null && (typeof workerChannelId !== "string" || !UUID.test(workerChannelId))) throw new Error("Invalid worker channel id");
     if (taskId != null && (typeof taskId !== "string" || !taskId)) throw new Error("Invalid taskId");
     const parsedSince = since != null ? Number(since) : undefined;
     if (since != null && !Number.isFinite(parsedSince)) throw new Error("Invalid since timestamp");
@@ -1735,6 +1736,7 @@ const methods = {
       pubkey,
       channelId: channelId || undefined,
       threadRootId: threadRootId || undefined,
+      workerChannelId: workerChannelId || undefined,
       taskId: taskId || undefined,
       since: parsedSince,
       full: full === true,

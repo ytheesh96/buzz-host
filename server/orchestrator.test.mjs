@@ -698,6 +698,22 @@ test("persistence across restart marks active tasks interrupted and keeps comple
   }
 });
 
+test("tasks: workerChannelId finds the one task whose Solo chat it is", async () => {
+  const h = await setupHarness();
+  try {
+    const t1 = await h.call("orch_delegate", { runtime: "claude", prompt: "one", chat: CHAT, cwd: h.workDir });
+    const t2 = await h.call("orch_delegate", { runtime: "claude", prompt: "two", chat: CHAT, cwd: h.workDir });
+    assert.ok(t1.workerChannelId && t2.workerChannelId && t1.workerChannelId !== t2.workerChannelId);
+    const view = await h.orch.tasks({ pubkey: CONDUCTOR, workerChannelId: t2.workerChannelId });
+    assert.deepEqual(view.tasks.map((t) => t.taskId), [t2.taskId]);
+    assert.equal(view.tasks[0].originEventId, t2.originEventId);
+    assert.deepEqual((await h.orch.tasks({ pubkey: CONDUCTOR, workerChannelId: "00000000-0000-4000-8000-000000000000" })).tasks, []);
+    assert.equal((await h.orch.tasks({ pubkey: CONDUCTOR })).tasks.length, 2, "no filter: every task");
+  } finally {
+    await h.cleanup();
+  }
+});
+
 test("summary view clips long result text to 2000 chars with resultTruncated flag", async () => {
   const h = await setupHarness();
   try {
