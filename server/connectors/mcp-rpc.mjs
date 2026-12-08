@@ -193,10 +193,11 @@ export function createMcpRpc({
       return view(pubkey, m, session);
     },
 
-    // {pubkey, list, values:[{name, value}], removeUnused} → the new view.
-    // One transaction, as upstream's saveMcp: stage values, check, write the
-    // list, then (removeUnused) delete values no server in it uses.
-    async "mcp.set"(_config, { pubkey, list, values = [], removeUnused = false } = {}, session) {
+    // {pubkey, list, values:[{name, value}], carry:[{from, to}], removeUnused} → the new view.
+    // One transaction, as upstream's saveMcp: stage values (and the saved ones
+    // an edited server carries to its new slot), check, write the list, then
+    // (removeUnused) delete values no server in it uses.
+    async "mcp.set"(_config, { pubkey, list, values = [], carry = [], removeUnused = false } = {}, session) {
       const m = await access(pubkey, session);
       const checked = checkList(list);
       if (checked.enabledInherited.length && (session.role !== "admin" || isSandboxed(m))) {
@@ -205,7 +206,7 @@ export function createMcpRpc({
       await saveAgentMcp(
         { agentDir: agentDir(pubkey), readMeta: () => readMeta(pubkey), writeMeta: (next) => writeMeta(pubkey, next) },
         checked,
-        { values, removeUnused: removeUnused === true, by: session.role === "admin" ? WRITTEN_BY_OWNER : WRITTEN_BY_GUEST },
+        { values, carry, removeUnused: removeUnused === true, by: session.role === "admin" ? WRITTEN_BY_OWNER : WRITTEN_BY_GUEST },
       );
       if (isSandboxed(m)) await syncSandbox(pubkey).catch((error) => log.warn?.(`mcp: agent ${pubkey.slice(0, 8)}: sandbox copy not refreshed: ${error.message}`));
       // A new list starts with no failures until a session reports some (upstream clearMcpFailures).

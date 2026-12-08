@@ -220,3 +220,62 @@ test("mirrorToSandbox: a record it can't read clears the copy (no stale list or 
   await assert.rejects(mirrorToSandbox({ agentDir: a.dir, target }));
   assert.deepEqual(await fs.readdir(target), []);
 });
+
+test("saveAgentMcp carry: an edited server's values move to its new slot (upstream submit), only for the names it still lists", async (t) => {
+  const a = await agent(t);
+  const SLOT_C = "cccccccccccccccc";
+  const SLOT_D = "dddddddddddddddd";
+  const stdio2 = docs({ env: ["TOKEN", "REGION"] });
+  await saveAgentMcp(a, { servers: [stdio2, web()], enabledInherited: [] }, {
+    values: [
+      { name: envName(SLOT_A, "TOKEN"), value: SECRET },
+      { name: envName(SLOT_A, "REGION"), value: "eu-west-1" },
+      { name: envName(SLOT_B, "Authorization"), value: "Bearer webtokenvalue1" },
+    ],
+  });
+  // Renamed, new command, REGION dropped, LEVEL added: TOKEN carries, REGION doesn't, LEVEL has none.
+  const edited = docs({ name: "docs2", slot: SLOT_C, command: "other-mcp", env: ["TOKEN", "LEVEL"] });
+  // web: new URL, and a typed value wins over the carried one.
+  const moved = web({ slot: SLOT_D, url: "https://elsewhere.example.org/mcp" });
+  await saveAgentMcp(
+    a,
+    { servers: [edited, moved], enabledInherited: [] },
+    { values: [{ name: envName(SLOT_D, "Authorization"), value: "Bearer typednew" }], carry: [{ from: SLOT_A, to: SLOT_C }, { from: SLOT_B, to: SLOT_D }], removeUnused: true },
+  );
+  assert.deepEqual(await valueNames(a.dir), [envName(SLOT_C, "TOKEN"), envName(SLOT_D, "Authorization")].sort(), "old slots removed; only listed names carried");
+  assert.deepEqual(await valuesFor(a.dir, [envName(SLOT_C, "TOKEN"), envName(SLOT_D, "Authorization")]), {
+    [envName(SLOT_C, "TOKEN")]: SECRET,
+    [envName(SLOT_D, "Authorization")]: "Bearer typednew",
+  });
+});
+
+test("saveAgentMcp carry: refuses bad, unknown or overlapping slots and changes nothing", async (t) => {
+  const a = await agent(t);
+  const SLOT_C = "cccccccccccccccc";
+  await saveAgentMcp(a, { servers: [docs()], enabledInherited: [] }, { values: [{ name: envName(SLOT_A, "TOKEN"), value: SECRET }] });
+  const next = { servers: [docs({ slot: SLOT_C })], enabledInherited: [] };
+  const cases = [
+    [[{ from: "AAAAAAAAAAAAAAAA", to: SLOT_C }], /16 lowercase hex/],
+    [[{ from: SLOT_A, to: "BUZZMCP_x" }], /16 lowercase hex/],
+    [{ from: SLOT_A, to: SLOT_C }, /slot pairs/],
+    [[{ from: "eeeeeeeeeeeeeeee", to: SLOT_C }], /No saved MCP server has slot/],
+    [[{ from: SLOT_A, to: "ffffffffffffffff" }], /only be carried to a server in this list/],
+    [[{ from: SLOT_A, to: SLOT_C }, { from: SLOT_A, to: SLOT_C }], /carried twice/],
+  ];
+  for (const [carry, why] of cases) await assert.rejects(saveAgentMcp(a, next, { carry, removeUnused: true }), why, JSON.stringify(carry));
+  // `from` kept in the new list, or `to` already saved: no copying into another server.
+  await assert.rejects(saveAgentMcp(a, { servers: [docs(), web({ slot: SLOT_C })], enabledInherited: [] }, { carry: [{ from: SLOT_A, to: SLOT_C }] }), /server this save replaces/);
+  await saveAgentMcp(a, { servers: [docs(), web()], enabledInherited: [] });
+  await assert.rejects(saveAgentMcp(a, { servers: [web()], enabledInherited: [] }, { carry: [{ from: SLOT_A, to: SLOT_B }] }), /already belongs to a saved MCP server/);
+  assert.deepEqual(listFromMeta(await a.readMeta()).servers.map((s) => s.slot), [SLOT_A, SLOT_B]);
+  assert.deepEqual(await valueNames(a.dir), [envName(SLOT_A, "TOKEN")], "a refused carry stages nothing");
+});
+
+test("saveAgentMcp carry: the owner taking over a guest's list carries none of the guest's values", async (t) => {
+  const a = await agent(t, { name: "a", runner: "docker" });
+  const SLOT_C = "cccccccccccccccc";
+  await saveAgentMcp(a, { servers: [docs()], enabledInherited: [] }, { values: [{ name: envName(SLOT_A, "TOKEN"), value: SECRET }], by: "guest" });
+  await saveAgentMcp(a, { servers: [docs({ slot: SLOT_C })], enabledInherited: [] }, { carry: [{ from: SLOT_A, to: SLOT_C }], removeUnused: true });
+  assert.deepEqual(await valueNames(a.dir), [], "nothing carried, the guest's value dropped");
+  assert.equal((await a.readMeta()).mcpServersBy, "owner");
+});

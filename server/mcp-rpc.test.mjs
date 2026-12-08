@@ -240,6 +240,12 @@ test("buzz-host mcp.*: owner-only per agent; guests only for their sandboxed age
   // Dropping `web` with removeUnused deletes its value only after the list is written.
   const dropped = keep(await asAdminToken.call("mcp.set", { pubkey: mine.pubkey, list: { servers: [docs], enabledInherited: [] }, removeUnused: true }));
   assert.deepEqual(dropped.valueNames, [token]);
+  // An edit moves `docs` to a new slot; `carry` brings its saved TOKEN along on the host.
+  const SLOT_E = "eeeeeeeeeeeeeeee";
+  const carried = keep(await admin.call("mcp.set", { pubkey: mine.pubkey, list: { servers: [{ ...docs, slot: SLOT_E, command: "docs-mcp-v2" }], enabledInherited: [] }, carry: [{ from: SLOT_A, to: SLOT_E }], removeUnused: true }));
+  assert.deepEqual(carried.valueNames, [envName(SLOT_E, "TOKEN")]);
+  await assert.rejects(admin.call("mcp.set", { pubkey: mine.pubkey, list: { servers: [docs], enabledInherited: [] }, carry: [{ from: "ffffffffffffffff", to: SLOT_A }] }), /No saved MCP server has slot/);
+  await admin.call("mcp.set", { pubkey: mine.pubkey, list: { servers: [docs], enabledInherited: [] }, carry: [{ from: SLOT_E, to: SLOT_A }], removeUnused: true });
   await assert.rejects(admin.call("mcp.set", { pubkey: mine.pubkey, list: { servers: [{ ...docs, name: "buzz" }], enabledInherited: [] } }), /Buzz's own/);
   await assert.rejects(admin.call("mcp.set", { pubkey: mine.pubkey, list: { servers: [{ ...docs, slot: "nope" }], enabledInherited: [] } }), /isn't valid/);
 

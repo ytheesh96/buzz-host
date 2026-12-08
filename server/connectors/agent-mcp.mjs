@@ -18,7 +18,7 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { withFileLock } from "../file-lock.mjs";
 import { readPrivateJson, writePrivateJson } from "./files.mjs";
-import { EMPTY_LIST, listOf, RESERVED_NAMES, slotPrefix, SLOT, VALUE_NAME } from "./mcp-list.mjs";
+import { EMPTY_LIST, envName, listOf, RESERVED_NAMES, slotPrefix, SLOT, VALUE_NAME, valueKeys } from "./mcp-list.mjs";
 import { inheritedServers } from "./inherited.mjs";
 import { fileMcpSource, LIST_FILE, VALUES_FILE } from "./source.mjs";
 
@@ -137,26 +137,40 @@ export async function setValues(agentDir, rows, remove = []) {
  *      list written, delete values whose slot no server in it uses.
  * A failure before 2 deletes nothing, and staged values for a list that never
  * got written are only orphans the next cleanup removes.
+ *
+ * `carry: [{from, to}]` is upstream's edit (AgentMcpServers `submit`): an
+ * edited server moves to a new slot `to`, taking the saved values of its old
+ * slot `from` for each env/header name `to`'s server still lists, read and
+ * staged here because values never leave the host. `from` must be a slot of
+ * the saved list that the new list drops, `to` a slot the new list adds; a
+ * value in `values` for the same name wins. The owner taking over a guest's
+ * list carries nothing (see below).
  */
-export async function saveAgentMcp({ agentDir, readMeta, writeMeta }, input, { values = [], removeUnused = false, by = WRITTEN_BY_OWNER } = {}) {
+export async function saveAgentMcp({ agentDir, readMeta, writeMeta }, input, { values = [], carry = [], removeUnused = false, by = WRITTEN_BY_OWNER } = {}) {
   const list = checkList(input);
   const { rows } = checkValueRows(values);
+  const moves = checkCarry(carry, list);
   const slots = new Set(list.servers.map((s) => slotPrefix(s.slot)));
   for (const { name } of rows) {
     if (![...slots].some((prefix) => name.startsWith(prefix))) throw new McpInputError(`${name} isn't a value of any server in this list`);
   }
   return withFileLock(path.join(agentDir, "mcp-save"), async () => {
-    if (rows.length) {
-      await setValues(agentDir, rows);
-      const saved = new Set(await valueNames(agentDir));
-      if (!rows.every((r) => saved.has(r.name))) throw new Error("These values couldn't be saved on this host");
-    }
     const meta = await readMeta();
     const owner = by !== WRITTEN_BY_GUEST;
+    const takeover = owner && meta?.mcpServersBy === WRITTEN_BY_GUEST;
+    // Carried values: read under the lock, from the list saved now.
+    const carried = moves.length && !takeover ? await carryRows(agentDir, meta, list, moves, rows) : [];
+    const staged = [...rows, ...carried];
+    if (staged.length) {
+      await setValues(agentDir, staged);
+      const saved = new Set(await valueNames(agentDir));
+      if (!staged.every((r) => saved.has(r.name))) throw new Error("These values couldn't be saved on this host");
+    }
     // The owner taking over a guest's list doesn't take over the guest's values:
-    // every value not entered in this save is dropped first (they'd run on the host).
+    // every value not entered in this save is dropped first (they'd run on the host),
+    // and nothing is carried.
     let removed = [];
-    if (owner && meta?.mcpServersBy === WRITTEN_BY_GUEST) {
+    if (takeover) {
       const entered = new Set(rows.map((r) => r.name));
       removed = (await valueNames(agentDir)).filter((name) => !entered.has(name));
       if (removed.length) await setValues(agentDir, [], removed);
@@ -173,6 +187,53 @@ export async function saveAgentMcp({ agentDir, readMeta, writeMeta }, input, { v
     }
     return { list, removed };
   });
+}
+
+/** Check `carry` against the new list: distinct slot pairs, each `to` a slot of the list, no `from` in it. */
+export function checkCarry(carry, list) {
+  if (!Array.isArray(carry) || carry.length > MAX_SERVERS) throw new McpInputError("carry must be [{from, to}] slot pairs");
+  const listed = new Set(list.servers.map((s) => s.slot));
+  const froms = new Set();
+  const tos = new Set();
+  for (const move of carry) {
+    if (!move || typeof move !== "object" || typeof move.from !== "string" || typeof move.to !== "string" || !SLOT.test(move.from) || !SLOT.test(move.to)) {
+      throw new McpInputError("A carried slot must be 16 lowercase hex digits");
+    }
+    if (froms.has(move.from) || tos.has(move.to)) throw new McpInputError("A slot is carried twice");
+    if (!listed.has(move.to)) throw new McpInputError(`Values can only be carried to a server in this list (${move.to})`);
+    if (listed.has(move.from)) throw new McpInputError(`Values can only be carried from a server this save replaces (${move.from})`);
+    froms.add(move.from);
+    tos.add(move.to);
+  }
+  return carry.map(({ from, to }) => ({ from, to }));
+}
+
+/**
+ * The rows `moves` copy: for each `to` server's env/header names, the value
+ * saved under `from` for the same name, unless `rows` sets it. Refuses a
+ * `from` the saved list doesn't have, or a `to` it already has.
+ */
+async function carryRows(agentDir, meta, list, moves, rows) {
+  let saved;
+  try {
+    saved = listFromMeta(meta) ?? EMPTY_LIST;
+  } catch {
+    throw new McpInputError("The saved MCP server list can't be read, so nothing can be carried from it");
+  }
+  const savedSlots = new Set(saved.servers.map((s) => s.slot));
+  const entered = new Set(rows.map((r) => r.name));
+  const wanted = [];
+  for (const { from, to } of moves) {
+    if (!savedSlots.has(from)) throw new McpInputError(`No saved MCP server has slot ${from}`);
+    if (savedSlots.has(to)) throw new McpInputError(`Slot ${to} already belongs to a saved MCP server`);
+    const server = list.servers.find((s) => s.slot === to);
+    for (const key of valueKeys(server)) {
+      const name = envName(to, key);
+      if (!entered.has(name)) wanted.push({ name, from: envName(from, key) });
+    }
+  }
+  const found = await valuesFor(agentDir, wanted.map((w) => w.from));
+  return wanted.filter((w) => typeof found[w.from] === "string").map((w) => ({ name: w.name, value: found[w.from] }));
 }
 
 /** Every value name the list's servers (enabled or not) could use, by slot prefix. */
