@@ -178,6 +178,18 @@ deploy_local() {
     mv "$sandbox_tmp" "$lib_dir/sandbox"
   fi
 
+  # MCP servers (connectors-proxy, resolve, probe; exclude tests).
+  # The runner loads resolve.mjs; agents' runtimes start connectors/proxy.mjs.
+  if [ -d "$SERVER_DIR/connectors" ]; then
+    local connectors_tmp
+    connectors_tmp="$(mktemp -d "$lib_dir/.connectors.tmp.XXXXXX")"
+    cp -r "$SERVER_DIR/connectors/." "$connectors_tmp/"
+    find "$connectors_tmp" -name '*.test.mjs' -delete
+    find "$connectors_tmp" -type d -name testing -prune -exec rm -rf {} +
+    rm -rf "$lib_dir/connectors"
+    mv "$connectors_tmp" "$lib_dir/connectors"
+  fi
+
   # Native runner core (flag-gated via meta.json harness="native"; exclude tests).
   if [ -d "$SERVER_DIR/runner" ]; then
     local runner_tmp
@@ -324,6 +336,12 @@ deploy_ssh() {
     ssh "$host" 'rm -rf ~/.local/lib/buzz-host/sandbox && mkdir -p ~/.local/lib/buzz-host/sandbox'
     scp -q -r sandbox/* "$host":.local/lib/buzz-host/sandbox/
     ssh "$host" 'find ~/.local/lib/buzz-host/sandbox -name "*.test.mjs" -delete'
+  fi
+  if [ -d connectors ]; then
+    ssh "$host" 'rm -rf ~/.local/lib/buzz-host/connectors && mkdir -p ~/.local/lib/buzz-host/connectors'
+    scp -q -r connectors/* "$host":.local/lib/buzz-host/connectors/
+    ssh "$host" 'find ~/.local/lib/buzz-host/connectors -name "*.test.mjs" -delete
+      find ~/.local/lib/buzz-host/connectors -type d -name testing -prune -exec rm -rf {} +'
   fi
   if [ -d runner ]; then
     ssh "$host" 'rm -rf ~/.local/lib/buzz-host/runner && mkdir -p ~/.local/lib/buzz-host/runner'
