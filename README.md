@@ -504,16 +504,37 @@ With Buzz patch `0006-models-for-hosted.patch`, a hosted type may offer `models`
   background; the plugin caches per conversation and invalidates when `session.state` reports that
   the chat's runtime, model, or effort changed in `chat-settings.json`. Hermes models carry `group`
   = provider; Buzz lists each provider as a submenu.
-- **Picks:** Buzz puts `["model"|"effort", <agent>, value]` tags on the owner's message.
-  `acp-proxy` applies the latest owner message's picks to that turn only (ahead of `/model`,
-  `/effort`); the next turn without one goes back to the chat setting, else to what the session ran
-  before (`model-restore.json` in the agent dir keeps that across restarts). In a Solo chat Buzz
-  resends the chat's pick with every message until it's reset.
+- **Picks are the chat's setting:** a pick in the composer (any conversation, Solo or not) calls
+  the plugin's `savePick`, which calls buzz-host `chat.settings.set` (below). That writes the very
+  `chat-settings.json` entry `/model`, `/effort` and `/runtime` write, so the gauge button shows it
+  and every later turn in that conversation runs on it, whoever starts the turn (the owner, a timer,
+  a watch or an orchestrator worker). A pick in a channel's composer is the channel's setting (its
+  threads inherit it); in a thread's composer, that thread's. Reset clears the chat's model and
+  effort.
+- **Picks also ride the message:** Buzz still puts `["model"|"effort"|"runtime", <agent>, value]`
+  tags on the owner's message. The runner applies the latest owner message's picks to that turn
+  (ahead of the chat setting); the next turn without one goes back to the chat setting, else to what
+  the session ran before (`model-restore.json` in the agent dir keeps that across restarts). A tag
+  naming another runtime moves the chat there. In a Solo chat Buzz resends the chat's pick with
+  every message until it's reset. With an older buzz-host that has no `chat.settings.set`, the tags
+  are all there is: a pick holds for the next run only.
+- **`chat.settings.set { pubkey, channelId, threadRootId?, runtime?, model?, effort? }` →
+  `{ chat }`:** saves a conversation's pick (`setChatPick` in `runner/session/runtimes.mjs`). A
+  field left out stays as it is; `null`, `""` or `"default"` clears it back to what the chat
+  inherits (its channel's, then the agent's). A `runtime` other than the chat's moves the chat as
+  `/runtime` does (handoff note; the old runtime's model and effort go, a `model` given with it is
+  kept); worker chats (`noOrchestrate`) refuse to move. `model` never names a runtime (`codex::…`
+  is refused: give `runtime`). Any owner of the agent may call it (the admin, or the guest whose
+  token owns the agent); another owner's guest gets "Agent not found". A guest may only move to its
+  token's runtimes and never to a host Hermes profile. `chat` is the conversation's resolved
+  settings, as `session.state` returns them. The `catalog` for a conversation answers
+  `savesPicks: true` (this buzz-host saves picks) and `saved: { model?, effort? }` (the chat's own
+  pick, apart from the runtime default in `current`).
 - **Session buttons:** `sessionControls` state comes from buzz-host `session.state` (the plugin
   polls every 2–5 s while Buzz reads it); `session.control` maps Compact to the session's own
   `/compact` (Claude, Codex, Antigravity) or `/compress` (Hermes) run as acp-proxy's turn (buzz-acp never sees
   it; its next prompt waits), New session to `/new`, Interrupt to the Stop path. `catalog`,
-  `session.*` and `interrupt` skip buzz-host's per-agent call queue.
+  `chat.settings.set`, `session.*` and `interrupt` skip buzz-host's per-agent call queue.
 - On stock Buzz the type refuses `models`; the plugin then registers without them.
 
 ## Workspaces

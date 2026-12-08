@@ -156,6 +156,10 @@ Over `attention.sock` (internal only; never listed in `ORCHESTRATOR_TOOLS`):
 
 - `settings.get { pubkey }` → `{ runtime, model, profile, concurrency, status }`
 - `settings.set { pubkey, runtime, model, profile, concurrency? }` → `{ status }`
+- `chat.settings.set { pubkey, channelId, threadRootId?, runtime?, model?, effort? }` → `{ chat }`
+  (any owner of the agent): the composer's pick saved in `chat-settings.json`, the entry `/model`,
+  `/effort` and `/runtime` write. A worker chat (`noOrchestrate: true`) may change its model and
+  effort but never its runtime. See README "Model, effort and session controls in the composer".
 - `orchestrator.set { pubkey, enabled }` → `{ enabled }`. Toggling `enabled`
   rewrites the MCP wrapper and restarts the agent.
 - `orchestrator.tasks { pubkey, channelId?, threadRootId?, taskId?, since?, full? }` →
