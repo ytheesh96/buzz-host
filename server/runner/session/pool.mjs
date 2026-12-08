@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { forgetSessionChats, moveModelRestore, recordTurnAuthor, requestFresh, touchSessionChat, writeSessionChat } from "./chat-settings.mjs";
 import { applyModelEffortToSession } from "./picks.mjs";
 import { UsageTracker, usageOfTurn } from "../activity/usage.mjs";
-import { consumeFreshMarker, threadRoot } from "../intake/scope.mjs";
+import { consumeFreshMarker, inChannelScope, threadRoot } from "../intake/scope.mjs";
 
 function normalizeStopReason(result) {
   if (result?.error || result?.stopReason === "error") return "error";
@@ -397,8 +397,13 @@ export class SessionPool {
     return { state: state.active?.compacting ? "compacting" : state.active ? "active" : "idle", hasSession: Boolean(state.session), lastUsed: state.lastUsed ?? 0 };
   }
 
-  cancel(key, { all = false } = {}) {
-    const targets = all ? [...this.scopes.values()] : [this.scopes.get(key)].filter(Boolean);
+  /**
+   * Interrupt the running turn under `key`. With `inChannel`, `key` is a
+   * channel and every conversation in it is interrupted: the channel's own
+   * session plus its `channel_<root>` thread/Solo scopes. Never agent-wide.
+   */
+  cancel(key, { inChannel = false } = {}) {
+    const targets = inChannel ? [...this.scopes].filter(([k]) => inChannelScope(k, key)).map(([, state]) => state) : [this.scopes.get(key)].filter(Boolean);
     let cancelled = false;
     for (const state of targets) {
       if (!state.active) continue;
