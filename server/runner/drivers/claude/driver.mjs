@@ -9,7 +9,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { ClaudeSession, DEFAULT_HARD_TIMEOUT_MS, DEFAULT_IDLE_TIMEOUT_MS } from "./session.mjs";
-import { cliFeatures, disallowedToolsFor, launchArgs, launchEnv } from "./spawn.mjs";
+import { cliFeatures, disallowedToolsFor, launchArgs, launchEnv, mcpConfigFor, writeMcpConfigFile } from "./spawn.mjs";
 import { catalogModels, normalizeEffort, normalizeModel } from "./protocol.mjs";
 import { claudeTokenEnv } from "../../claude-token.mjs";
 
@@ -65,6 +65,7 @@ export function createClaudeDriver({
   callTimeoutMs,
   sessionExists = (sessionId) => claudeSessionExists(sessionId, env),
   tokenEnv = claudeTokenEnv,
+  mcpConfigDir = "",
   log = console,
 } = {}) {
   let features;
@@ -75,18 +76,49 @@ export function createClaudeDriver({
     });
     return features;
   };
+  // --mcp-config files: one per spawn of a session with an MCP server list.
+  // The first spawn clears what an earlier runner left (one runner per agent).
+  let sweptConfigs;
+  async function sessionConfigFile(handle, sessionId, mcp) {
+    if (!mcpConfigDir) return "";
+    sweptConfigs ??= fs.readdir(mcpConfigDir)
+      .then((names) => Promise.all(names.filter((name) => /\.json(\.tmp)?$/.test(name)).map((name) => fs.rm(path.join(mcpConfigDir, name), { force: true }))))
+      .catch(() => {});
+    await sweptConfigs;
+    await dropConfigFile(handle);
+    try {
+      handle.mcpConfigFile = await writeMcpConfigFile(mcpConfigDir, sessionId, mcpConfigFor(mcp));
+    } catch (error) {
+      // The entries hold no values, so argv JSON is the safe fallback: the session still starts.
+      log.warn?.(`claude: can't write the --mcp-config file (${error.message}); passing it on argv`);
+      return "";
+    }
+    if (handle.closed) await dropConfigFile(handle);
+    return handle.mcpConfigFile ?? "";
+  }
+  async function dropConfigFile(handle) {
+    const file = handle.mcpConfigFile;
+    handle.mcpConfigFile = "";
+    if (file) await fs.rm(file, { force: true }).catch(() => {});
+  }
+
   const resolveValue = async (value, ...args) => (typeof value === "function" ? value(...args) : value);
 
   async function spawnSession(handle, { resume }) {
     const options = handle.options;
     const sessionId = resume ? handle.sessionId : (handle.sessionId || randomUUID());
+    const mcp = options.mcp ?? options.mcpServers ?? null;
+    const strictMcp = Boolean(options.mcpStrict);
+    const mcpConfigFile = strictMcp ? await sessionConfigFile(handle, sessionId, mcp) : "";
     const args = [...commandArgs, ...launchArgs({
       model: handle.launchModel,
       effort: handle.launchEffort,
       resume: resume ? sessionId : "",
       sessionId: resume ? "" : sessionId,
       directories: options.additionalDirectories ?? options.directories ?? [],
-      mcp: options.mcp ?? options.mcpServers ?? null,
+      mcp,
+      mcpConfigFile,
+      strictMcp,
       disallowedTools: disallowedToolsFor(env),
       features: await featuresOf(),
     })];
@@ -295,6 +327,8 @@ export function createClaudeDriver({
       handle.closed = true;
       handle.closing ??= Promise.resolve(handle.process?.close());
       await handle.closing;
+      // The session's --mcp-config file goes with it (a later resume writes a fresh one).
+      await dropConfigFile(handle);
     },
 
     onEvent() {},

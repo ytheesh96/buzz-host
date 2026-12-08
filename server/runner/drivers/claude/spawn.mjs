@@ -1,5 +1,9 @@
 // `claude` launch contract: argv, environment and the `--mcp-config` entry
-// for the agent's `buzz` MCP server. Pure; `session.mjs` spawns it.
+// for the agent's `buzz` MCP server (plus, with an MCP server list, its listed
+// servers in a 0600 file). Pure but for `writeMcpConfigFile`; `session.mjs` spawns it.
+import fs from "node:fs/promises";
+import path from "node:path";
+import { randomBytes } from "node:crypto";
 import { CRON_GUARD_TOOLS, normalizeEffort, normalizeModel } from "./protocol.mjs";
 import { runtimeSchedulersAllowed } from "../../../runtime-schedulers.mjs";
 
@@ -55,6 +59,29 @@ export function mcpConfigFor(mcp) {
 }
 
 /**
+ * Write a session's `--mcp-config` to `<dir>/<sessionId>-<random>.json` (0600
+ * in a 0700 dir) and return its path, so the listed servers' launch lines
+ * never sit in argv (/proc/<pid>/cmdline is world-readable). Each spawn gets
+ * its own file, so two handles of one session never remove each other's.
+ */
+export async function writeMcpConfigFile(dir, sessionId, config) {
+  if (!dir || !config) return "";
+  await fs.mkdir(dir, { recursive: true, mode: 0o700 });
+  await fs.chmod(dir, 0o700);
+  const base = String(sessionId || "session").replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 80);
+  const file = path.join(dir, `${base}-${randomBytes(4).toString("hex")}.json`);
+  const tmp = `${file}.tmp`;
+  try {
+    await fs.writeFile(tmp, JSON.stringify(config), { mode: 0o600 });
+    await fs.rename(tmp, file);
+  } catch (error) {
+    await fs.rm(tmp, { force: true }).catch(() => {});
+    throw error;
+  }
+  return file;
+}
+
+/**
  * Feature flags drop launch options an older CLI rejects:
  * `--system-prompt-snapshot` needs ≥ 2.1.267; `--thinking-display` is version-gated too.
  */
@@ -80,6 +107,8 @@ export function launchArgs({
   sessionId = "",
   directories = [],
   mcp = null,
+  mcpConfigFile = "",
+  strictMcp = false,
   disallowedTools = CRON_GUARD_TOOLS,
   permissionMode = "bypassPermissions",
   features = cliFeatures(),
@@ -105,7 +134,9 @@ export function launchArgs({
   if (resume) args.push("--resume", String(resume));
   else if (sessionId) args.push("--session-id", String(sessionId));
   const config = mcpConfigFor(mcp);
-  if (config) args.push("--mcp-config", JSON.stringify(config));
+  if (config) args.push("--mcp-config", mcpConfigFile || JSON.stringify(config));
+  // An agent with an MCP server list starts only `buzz` and that list, not ~/.claude.json's servers (as upstream).
+  if (config && strictMcp) args.push("--strict-mcp-config");
   args.push(...(extraArgs ?? []).map(String));
   return args;
 }

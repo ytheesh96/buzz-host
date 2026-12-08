@@ -34,6 +34,8 @@ test("agent-files: the real tree's agent set covers the runner and its top-level
     "server/noble.mjs",
     "server/nip44.mjs",
     "server/attention-relay.mjs",
+    "server/connectors/proxy.mjs",
+    "server/connectors/resolve.mjs",
   ]) {
     assert.ok(loaded.has(p), `${p} should be agent-loaded`);
   }
@@ -46,6 +48,7 @@ test("agent-files: the real tree's agent set covers the runner and its top-level
     "server/sandbox/build-image.sh",
     "server/sandbox/firewall/buzz-sandbox.nft",
     "deploy.sh",
+    "server/connectors/testing/fake-mcp.mjs",
   ]) {
     assert.ok(!loaded.has(p), `${p} is host-only`);
   }
