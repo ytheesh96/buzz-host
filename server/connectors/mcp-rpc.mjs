@@ -24,9 +24,9 @@ import { probeServer } from "./probe.mjs";
 import { redact } from "./redact.mjs";
 import { INHERITED_FAILURE, LIST_FAILURE, materialize, runPaths } from "./resolve.mjs";
 
-export const MCP_METHODS = Object.freeze(["mcp.get", "mcp.set", "mcp.values.names", "mcp.values.set", "mcp.inherited", "mcp.test"]);
+export const MCP_METHODS = Object.freeze(["mcp.get", "mcp.set", "mcp.values.names", "mcp.values.set", "mcp.inherited", "mcp.test", "mcp.machine"]);
 /** Reads that must not wait behind an agent's slow calls (a compaction). */
-export const MCP_UNSERIALIZED = Object.freeze(["mcp.get", "mcp.values.names", "mcp.inherited", "mcp.test"]);
+export const MCP_UNSERIALIZED = Object.freeze(["mcp.get", "mcp.values.names", "mcp.inherited", "mcp.test", "mcp.machine"]);
 /** What the Self-hosted type offers (upstream `AgentType.mcpServers.transports`). */
 export const MCP_TRANSPORTS = Object.freeze(["stdio", "http"]);
 
@@ -104,6 +104,7 @@ export function assertMcpAccess(session, m, { canAccessAgent, isSandboxed }) {
  * @param {(pk:string)=>Promise<object>} [deps.syncSandbox]  mirror a sandboxed agent's list into its container
  * @param {(pk:string)=>{root:string, dir:string}} [deps.sandboxAgentDir]
  * @param {(pk:string)=>string} [deps.workspaceOf]   the agent's default workspace (Claude's local scope)
+ * @param {()=>Promise<object[]>} [deps.listMetas]   every agent record on this host (mcp.machine)
  */
 export function createMcpRpc({
   agentDir,
@@ -114,6 +115,7 @@ export function createMcpRpc({
   syncSandbox = async () => ({}),
   sandboxAgentDir = null,
   workspaceOf = () => "",
+  listMetas = async () => [],
   inherited = inheritedServers,
   probe = probeServer,
   env = process.env,
@@ -258,6 +260,47 @@ export function createMcpRpc({
       } catch (error) {
         return { servers: [], runtime: target, error: sanitizeMcpError(error.message) };
       }
+    },
+
+    // {} → the machine's MCP picture for the Machines page (plan D6, read
+    // only): the servers each harness config here defines, which agents
+    // switched each on, and each agent's own servers (names, never values or
+    // commands). The owner's only: it spans every agent on the host.
+    async "mcp.machine"(_config, _params, session) {
+      if (!session?.authenticated || session.role !== "admin") throw new Error("Only the machine's owner can see its MCP servers");
+      const inheritedByKey = new Map();
+      const agents = [];
+      for (const m of await listMetas()) {
+        if (!m?.pubkey || !canAccessAgent(session, m)) continue;
+        const { list, error } = safeList(m);
+        const sandboxed = isSandboxed(m);
+        agents.push({
+          pubkey: m.pubkey,
+          name: typeof m.name === "string" ? m.name : "",
+          runtime: typeof m.runtime === "string" ? m.runtime : "",
+          sandboxed,
+          servers: list.servers.map((s) => ({ name: s.name, enabled: s.enabled, transport: s.transport, ...(s.tools ? { tools: { mode: s.tools.mode, count: s.tools.names.length } } : {}) })),
+          enabledInherited: [...list.enabledInherited],
+          ...(error ? { listError: sanitizeMcpError(error) } : {}),
+        });
+        // Sandboxed agents never get the harness's own servers (plan D4).
+        if (sandboxed || !INHERITED_RUNTIMES.includes(m.runtime)) continue;
+        let found;
+        try {
+          found = await inherited({ runtime: m.runtime, profile: m.profile || "", cwd: workspaceOf(m.pubkey, m), env });
+        } catch {
+          continue;
+        }
+        for (const { name, source } of found.servers ?? []) {
+          const key = `${m.runtime}\u0000${name}\u0000${source}`;
+          const row = inheritedByKey.get(key) ?? { name, source, runtime: m.runtime, offeredTo: [], usedBy: [] };
+          row.offeredTo.push(m.pubkey);
+          if (list.enabledInherited.includes(name)) row.usedBy.push(m.pubkey);
+          inheritedByKey.set(key, row);
+        }
+      }
+      const inheritedRows = [...inheritedByKey.values()].sort((a, b) => a.runtime.localeCompare(b.runtime) || a.name.localeCompare(b.name));
+      return { inherited: inheritedRows, agents: agents.sort((a, b) => a.name.localeCompare(b.name)) };
     },
 
     // {pubkey, name} → a probe of one of the agent's own servers: status, tool

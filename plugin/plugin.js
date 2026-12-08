@@ -2465,6 +2465,14 @@ function hostedMcpBackend({ view, pubkey, call, where, onView }) {
 		},
 		where,
 		appliesNextSession: view.appliesTo === "next-session",
+		...view.sandboxed ? {} : { toolNames: async (server) => {
+			const probe = await call("mcp.test", {
+				pubkey,
+				name: server.name
+			});
+			if (probe.error && !probe.tools?.length) throw new Error(probe.error);
+			return probe.tools ?? [];
+		} },
 		...view.listError ? { notice: view.listError } : {}
 	};
 }
@@ -4770,6 +4778,116 @@ function createMachineSharing({ client, relay, timeoutMs = 2e4 }) {
 }
 
 //#endregion
+//#region plugin/src/mcp-machine.js
+const MACHINE_SECTION_ID = "buzz-host.mcp-servers";
+/** "Ada, Bo" for `pubkeys`, by the agents' names, or `fallback`. */
+function agentNames(pubkeys, agents, fallback = "") {
+	const byKey = new Map((agents ?? []).map((a) => [a.pubkey, a.name || `${a.pubkey.slice(0, 8)}…`]));
+	const names = (pubkeys ?? []).map((pk) => byKey.get(pk) ?? `${pk.slice(0, 8)}…`);
+	return names.length ? names.join(", ") : fallback;
+}
+/** One agent's own servers as a line: "docs, files (only 2 tools), old (off)". */
+function serversLine(servers) {
+	return (servers ?? []).map((s) => {
+		const notes = [];
+		if (!s.enabled) notes.push("off");
+		if (s.tools) notes.push(s.tools.mode === "allow" ? `only ${s.tools.count} ${s.tools.count === 1 ? "tool" : "tools"}` : `${s.tools.count} ${s.tools.count === 1 ? "tool" : "tools"} off`);
+		return notes.length ? `${s.name} (${notes.join(", ")})` : s.name;
+	}).join(", ");
+}
+const RUNTIME_LABEL = {
+	claude: "Claude Code",
+	hermes: "Hermes",
+	antigravity: "Antigravity"
+};
+function createMcpMachineSection({ React, client }) {
+	const h = React.createElement;
+	const row = "flex items-start justify-between gap-3 py-1.5";
+	const caption = "m-0 text-caption text-subtle";
+	function Row({ title, subtitle, trailing, mono = true }) {
+		return h("div", {
+			className: row,
+			role: "listitem"
+		}, h("span", { className: "flex min-w-0 flex-col" }, h("span", {
+			className: `truncate text-body-sm${mono ? " font-mono" : ""}`,
+			title
+		}, title), subtitle ? h("span", { className: "text-caption text-subtle" }, subtitle) : null), trailing ? h("span", { className: "shrink-0 text-right text-caption text-subtle" }, trailing) : null);
+	}
+	function McpMachineSection({ machine }) {
+		const [state, setState] = React.useState({ loading: true });
+		const [revision, setRevision] = React.useState(0);
+		React.useEffect(() => {
+			if (!machine?.online) {
+				setState({ offline: true });
+				return;
+			}
+			let live = true;
+			setState({ loading: true });
+			client.call("mcp.machine", {}, machine.id ? { machineId: machine.id } : {}).then((view) => live && setState({ view }), (error) => live && setState(mcpUnsupported(error) ? { unsupported: true } : { error: String(error?.message ?? error) }));
+			return () => {
+				live = false;
+			};
+		}, [
+			machine?.id,
+			machine?.online,
+			revision
+		]);
+		if (state.offline) return h("p", { className: caption }, "Offline. Its MCP servers show when it's back.");
+		if (state.unsupported) return h("p", { className: caption }, "This machine's buzz-host doesn't list MCP servers yet. Update it to see them here.");
+		if (state.error) return h("div", { className: "flex items-center justify-between gap-3" }, h("p", {
+			role: "alert",
+			className: "m-0 text-body-sm"
+		}, `Couldn't read its MCP servers: ${state.error}`), h("button", {
+			type: "button",
+			className: "buzz-button",
+			"data-size": "sm",
+			onClick: () => setRevision((r) => r + 1)
+		}, "Retry"));
+		if (!state.view) return h("p", {
+			role: "status",
+			className: caption
+		}, "Loading MCP servers…");
+		const { inherited = [], agents = [] } = state.view;
+		const own = agents.filter((a) => a.servers?.length || a.listError);
+		return h("div", { className: "flex flex-col gap-3" }, h("div", { className: "flex flex-col" }, h("h4", { className: "m-0 text-body-sm font-medium" }, "From this machine's harness configs"), inherited.length ? h("div", {
+			role: "list",
+			"aria-label": "Harness config servers"
+		}, inherited.map((i) => h(Row, {
+			key: `${i.runtime}:${i.name}:${i.source}`,
+			title: i.name,
+			subtitle: `${RUNTIME_LABEL[i.runtime] ?? i.runtime} · ${i.source}`,
+			trailing: i.usedBy.length ? `On for ${agentNames(i.usedBy, agents)}` : "Off for every agent"
+		}))) : h("p", { className: caption }, "None. Servers in a harness's own config (like ~/.claude.json) show here.")), h("div", { className: "flex flex-col" }, h("h4", { className: "m-0 text-body-sm font-medium" }, "Agents' own servers"), own.length ? h("div", {
+			role: "list",
+			"aria-label": "Agents' own servers"
+		}, own.map((a) => h(Row, {
+			key: a.pubkey,
+			mono: false,
+			title: a.name || `${a.pubkey.slice(0, 8)}…`,
+			subtitle: a.listError ? a.listError : serversLine(a.servers),
+			trailing: [RUNTIME_LABEL[a.runtime] ?? a.runtime, a.sandboxed ? "sandboxed" : ""].filter(Boolean).join(" · ")
+		}))) : h("p", { className: caption }, "No agent here has MCP servers of its own.")), h("p", { className: caption }, "Add or change an agent's servers in its Settings."));
+	}
+	return { McpMachineSection };
+}
+/** Registers the section where Buzz offers machine sections; returns the remover. */
+function registerMcpMachineSection(ctx, component) {
+	let sections;
+	try {
+		sections = ctx.reflect?.get?.("machineSections");
+	} catch {
+		return;
+	}
+	if (sections?.version !== 1 || typeof sections.register !== "function") return void 0;
+	return sections.register({
+		id: MACHINE_SECTION_ID,
+		title: "MCP servers",
+		component,
+		order: 10
+	});
+}
+
+//#endregion
 //#region plugin/src/index.js
 const inject = [
 	"react",
@@ -4844,6 +4962,11 @@ function apply(ctx) {
 		when: (agent) => isSelfHostedAgent(agent) && attention.available(),
 		component: attention.AttentionTab
 	});
+	const { McpMachineSection } = createMcpMachineSection({
+		React,
+		client
+	});
+	ctx.effect(() => registerMcpMachineSection(ctx, McpMachineSection));
 	ctx.inject?.(["conversation"], (scope) => {
 		scope.conversation?.registerMessage?.({
 			id: "guest-invite",

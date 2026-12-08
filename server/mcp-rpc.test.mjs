@@ -258,7 +258,8 @@ test("buzz-host mcp.*: owner-only per agent; guests only for their sandboxed age
   assert.deepEqual(keep(await asFriend.call("mcp.inherited", { pubkey: friends.pubkey })).servers, [], "a guest never sees the host's config");
   await assert.rejects(asFriend.call("mcp.test", { pubkey: friends.pubkey, name: "docs" }), /only inside its sandbox/);
   // …and not on anyone else's.
-  for (const method of MCP_METHODS) {
+  await assert.rejects(asFriend.call("mcp.machine", {}), /Only the machine's owner/);
+  for (const method of MCP_METHODS.filter((m) => m !== "mcp.machine")) {
     await assert.rejects(asFriend.call(method, { pubkey: mine.pubkey, list: { servers: [], enabledInherited: [] }, name: "docs" }), /Agent not found/, `friend ${method}`);
     await assert.rejects(asStranger.call(method, { pubkey: friends.pubkey, list: { servers: [], enabledInherited: [] }, name: "docs" }), /Agent not found/, `stranger ${method}`);
   }
