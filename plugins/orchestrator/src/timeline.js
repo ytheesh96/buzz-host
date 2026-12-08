@@ -250,7 +250,7 @@ export function createDelegationLines({
     let lookupUntil = 0;
     let lookupAgents = null;
     const lookingUp = () => !origin && clock() < lookupUntil;
-    const originLive = () => !!origin && (ORCH_LIVE_STATUSES.has(origin.task.status) || !Number(origin.task.endedAt));
+    const originLive = () => !!origin && ORCH_LIVE_STATUSES.has(origin.task.status);
     const startLookup = () => {
       const all = orchAgents.snapshot();
       if (origin || !all.size || all === lookupAgents) return;
