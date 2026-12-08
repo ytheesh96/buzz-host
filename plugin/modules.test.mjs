@@ -826,15 +826,16 @@ test("all plugin bundles match their sources via plugin/build.mjs --check", { sk
   execFileSync(process.execPath, [path.join(here, "build.mjs"), "--check", app], { stdio: "pipe" });
 });
 
-test("public build emits Self-hosted Agents, Host Sharing, Orchestrator and Viewport only, private-free and self-contained", { skip: !hasRolldown && "no buzz-app rolldown" }, (t) => {
+test("public build emits Self-hosted Agents, Host Sharing, Orchestrator, Connectors and Viewport only, private-free and self-contained", { skip: !hasRolldown && "no buzz-app rolldown" }, (t) => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "buzz-public-plugins-"));
   t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
   execFileSync(process.execPath, [path.join(here, "build.mjs"), "--public", "--out-public", tmp, app], { stdio: "pipe" });
-  assert.deepEqual(fs.readdirSync(tmp).sort(), ["orchestrator", "remote-agents", "sharing", "viewport"]);
+  assert.deepEqual(fs.readdirSync(tmp).sort(), ["connectors", "orchestrator", "remote-agents", "sharing", "viewport"]);
   const local = {
     "remote-agents": path.join(here, "plugin.js"),
     sharing: path.join(here, "..", "plugins", "sharing", "plugin.js"),
     orchestrator: path.join(here, "..", "plugins", "orchestrator", "plugin.js"),
+    connectors: path.join(here, "..", "plugins", "connectors", "plugin.js"),
     viewport: path.join(here, "..", "plugins", "viewport", "plugin.js"),
   };
   for (const dir of Object.keys(local)) {

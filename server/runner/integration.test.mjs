@@ -691,7 +691,7 @@ test("host plumbing: buzz-host harness migrate / rollback move agents, rewrite r
   assert.ok((await meta(AGENT_PK)).harnessMigration.rolledBackAt);
 });
 
-test("host plumbing: deploy.sh --local copies runner/ (excluding tests) and installs working bin/git-sign-nostr", async (t) => {
+test("host plumbing: deploy.sh --local copies runner/ and connectors/ (excluding tests) and installs working bin/git-sign-nostr", async (t) => {
   const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "runner-deploy-"));
   t.after(() => fs.rm(tmp, { recursive: true, force: true }));
   const libDir = path.join(tmp, "lib");
@@ -709,6 +709,10 @@ test("host plumbing: deploy.sh --local copies runner/ (excluding tests) and inst
   assert.equal(res.status, 0, `deploy.sh --local failed: ${res.stderr}`);
   assert.equal(await fs.stat(path.join(libDir, "runner", "main.mjs")).then(() => true, () => false), true);
   assert.equal(await fs.stat(path.join(libDir, "runner", "core.test.mjs")).then(() => true, () => false), false);
+  // Connectors: the proxy agents' runtimes start, without tests or test fixtures.
+  assert.equal(await fs.stat(path.join(libDir, "connectors", "proxy.mjs")).then(() => true, () => false), true);
+  assert.equal(await fs.stat(path.join(libDir, "connectors", "store.test.mjs")).then(() => true, () => false), false);
+  assert.equal(await fs.stat(path.join(libDir, "connectors", "testing")).then(() => true, () => false), false);
   const gsn = path.join(libDir, "bin", "git-sign-nostr");
   assert.equal((await fs.stat(gsn)).mode & 0o111 ? true : false, true);
 

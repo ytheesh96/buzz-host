@@ -43,6 +43,9 @@ import {
   readRoutes,
 } from "./discovery.mjs";
 import { createLinkManager } from "./links.mjs";
+import { createConnectorStore } from "./connectors/store.mjs";
+import { CONNECTOR_UNSERIALIZED, CONNECTORS_VERSION, createConnectorsRpc } from "./connectors/rpc.mjs";
+import { restartAgentsWhenIdle } from "./agent-restart.mjs";
 import {
   autoPairPolicy,
   createPairingService,
@@ -846,6 +849,8 @@ const UNSERIALIZED = new Set([
   "delegate.cancel",
   "delegate.release",
   "delegate.sync",
+  // MCP probes can take seconds; reads and tests never queue behind agent calls.
+  ...CONNECTOR_UNSERIALIZED,
 ]);
 
 // ---------- agent desktops (desktop/) ----------
@@ -947,7 +952,39 @@ async function ownedMeta(pubkey, session) {
   return m;
 }
 
+// ---------- connectors (server/connectors/) ----------
+// MCP servers the owner assigns to agents. Definitions and write-only secrets
+// stay on this host (~/.config/buzz-host/connectors*.json, 0600); each agent
+// gets <agentDir>/connectors.{resolved,mcp}.json, which the native runner reads
+// for every new session. Owner only: every connectors.* is in ADMIN_ONLY_METHODS.
+const connectorStore = createConnectorStore({ dir: path.dirname(CONFIG) });
+const connectorRestarts = new Set(); // pubkeys with an idle restart pending
+const connectors = createConnectorsRpc({
+  store: connectorStore,
+  agentDir: (pubkey) => dir(checkPubkey(pubkey)),
+  agentMeta: meta,
+  listAgents: listAllMetas,
+  harnessOf,
+  isSandboxed,
+  // "Apply to active chats": restart once its turns end; chats resume (--resume / session/load) with the new tools.
+  restartWhenIdle(pubkeys) {
+    const fresh = pubkeys.filter((pk) => !connectorRestarts.has(pk));
+    if (!fresh.length) return { state: "queued-idle" };
+    for (const pk of fresh) connectorRestarts.add(pk);
+    void (async () => {
+      const metas = await Promise.all(fresh.map((pk) => meta(pk).catch(() => ({ pubkey: pk }))));
+      const rows = await restartAgentsWhenIdle({ agents: metas.map((m) => ({ pubkey: m.pubkey, name: m.name })), services, runDir: RUN_DIR });
+      for (const row of rows) console.log(`connectors: idle restart ${row.pubkey.slice(0, 8)}: ${row.result}`);
+    })()
+      .catch((error) => console.error(`connectors: idle restart failed: ${error.message}`))
+      .finally(() => fresh.forEach((pk) => connectorRestarts.delete(pk)));
+    return { state: "queued-idle" };
+  },
+  restartNow: (pubkey) => services.restart(pubkey),
+});
+
 const methods = {
+  ...connectors.methods,
   async auth(config, { token }, session) {
     if (session.role === "admin" && session.authenticated) {
       return {
@@ -1066,7 +1103,14 @@ const methods = {
       // fs/fsWrite: remote file browsing, preview and editing (fs.*). Admins
       // see this host's home; a guest sees only its shared sandbox folder
       // (~/buzz-sandboxes/<tokenId>, shown as /workspace).
-      capabilities: { desktop: DESKTOP_SUPPORTED, sandboxDesktop: DESKTOP_SUPPORTED, fs: true, fsWrite: true },
+      capabilities: {
+        desktop: DESKTOP_SUPPORTED,
+        sandboxDesktop: DESKTOP_SUPPORTED,
+        fs: true,
+        fsWrite: true,
+        // MCP connectors (owner only; guests never get connectors.*).
+        ...((session?.role ?? "admin") === "admin" ? { connectors: { version: CONNECTORS_VERSION } } : {}),
+      },
       // Which access token this connection uses (never the secret).
       ...(session?.tokenId ? { tokenId: session.tokenId } : {}),
       ...(isGuest
@@ -1938,6 +1982,7 @@ const methods = {
     await services.disableAndStop(pubkey).catch(() => {});
     await runnerManager.cleanupAgent(pubkey).catch(() => {});
     await orchestrator.forget(pubkey).catch(() => {});
+    await connectors.forgetAgent(pubkey);
     if (DESKTOP_SUPPORTED) await desktop.stop(pubkey).catch(() => {});
     await fs.rm(dir(pubkey), { recursive: true, force: true });
     watcher.sync(pubkey, null);

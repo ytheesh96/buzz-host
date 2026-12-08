@@ -145,6 +145,30 @@ test("launch: argv/env contract (stream-json pair with --print, cron guard, fold
   assert.equal(init.in.request.appendSystemPrompt, "<base>\nyou are an agent\n</base>", "system prompt goes over stdin");
 });
 
+test("launch: with an mcpConfigDir, --mcp-config is a 0600 file (buzz + connectors), never JSON on argv; removed on close", async (t) => {
+  const configDir = path.join(os.tmpdir(), `claude-mcp-${process.pid}-${Date.now()}`);
+  t.after(() => fs.rm(configDir, { recursive: true, force: true }));
+  const h = await harness(t, { mcpConfigDir: configDir });
+  const connector = { name: "github", command: process.execPath, args: ["/lib/connectors/proxy.mjs", "--resolved", "/agents/x/connectors.resolved.json", "--server", "github"], env: [] };
+  const handle = await h.open({
+    mcp: [{ name: "buzz", command: "/agents/x/mcp/buzz", env: [{ name: "BUZZHOST_CHAT", value: "chan_root" }, { name: "BUZZ_PRIVATE_KEY", value: SECRET }] }, connector],
+  });
+  const [launch] = (await h.readLog()).filter((entry) => entry.argv);
+  const file = launch.argv[launch.argv.indexOf("--mcp-config") + 1];
+  assert.equal(path.dirname(file), configDir);
+  assert.equal(path.basename(file), `${handle.sessionId}.json`);
+  assert.equal((await fs.stat(file)).mode & 0o777, 0o600);
+  assert.equal((await fs.stat(configDir)).mode & 0o777, 0o700);
+  const config = JSON.parse(await fs.readFile(file, "utf8"));
+  assert.deepEqual(Object.keys(config.mcpServers), ["buzz", "github"], "Claude keeps its buzz server next to the connectors");
+  assert.deepEqual(config.mcpServers.buzz.env, { BUZZHOST_CHAT: "chan_root" });
+  assert.deepEqual(config.mcpServers.github.args, connector.args);
+  assert.ok(!launch.argv.join(" ").includes("mcpServers"), "no MCP JSON on argv");
+  assert.ok(!(await fs.readFile(file, "utf8")).includes(SECRET));
+  await h.driver.close(handle);
+  assert.equal(existsSync(file), false, "the file goes with the session");
+});
+
 test("launch: an agent whose owner allowed runtime schedulers launches without the cron guard (#1); others keep it", async (t) => {
   const allowed = await harness(t, { env: { BUZZ_HOST_ALLOW_RUNTIME_SCHEDULERS: "1", CLAUDE_CODE_DISABLE_CRON: "1" } });
   await allowed.open();

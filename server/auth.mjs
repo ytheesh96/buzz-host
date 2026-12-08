@@ -29,6 +29,7 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { withFileLock } from "./file-lock.mjs";
 import { enforceGuestQuotaRecovery } from "./quota-recovery.mjs";
+import { CONNECTOR_METHODS } from "./connectors/rpc.mjs";
 
 const HEX64 = /^[0-9a-f]{64}$/;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
@@ -94,6 +95,8 @@ export const ADMIN_ONLY_METHODS = new Set([
   "pairing.set",
   "host.update.status",
   "host.update.start",
+  // MCP connectors define host commands, env and secrets: owner only.
+  ...CONNECTOR_METHODS,
 ]);
 
 export function hashToken(token) {
