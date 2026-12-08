@@ -916,6 +916,41 @@ class ParallelAndMultiRuntime(Base):
         self.assertTrue(self.p._is_orch_prompt({"tags": [["h", CHANNEL], ["t", "buzz.orch.prompt"]]}))
         self.assertFalse(self.p._is_orch_prompt({"tags": [["h", CHANNEL]]}))
 
+    def _fallback_turn(self, rid, content, chunks):
+        self.p.handle_client_line(session_new(f"n-{rid}", self.own))
+        self.p.handle_adapter_line(line({"jsonrpc": "2.0", "id": f"n-{rid}", "result": {"sessionId": f"s-{rid}"}}))
+        self.p.handle_client_line(prompt_meta(rid, f"s-{rid}", [ev(content, OWNER, tags=[("p", AGENT)])]))
+        for chunk in chunks:
+            self.p.handle_adapter_line(line({"jsonrpc": "2.0", "method": "session/update", "params": {
+                "sessionId": f"s-{rid}", "update": {"sessionUpdate": "agent_message_chunk",
+                                                   "content": {"type": "text", "text": chunk}}}}))
+        self.p.handle_adapter_line(line({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn"}}))
+
+    def test_reply_fallback_honours_no_reply_sentinel_and_silence_notes(self):
+        self.p.agent_pubkey = AGENT
+        posted = []
+        self.p.reply = lambda channel, root, text: posted.append(text)
+        self.p.spawn = lambda fn, *args: fn(*args)
+        self.p.agent_posted = lambda ch, since: False
+
+        # Split across chunks, trailing whitespace: nothing posted.
+        self._fallback_turn("p-a", "got it. good night", ["Overnight work continues.\n\n[no-", "reply]  \n"])
+        self._fallback_turn("p-b", "got it. good night", ["`[NO_REPLY]`"])
+        self._fallback_turn("p-c", "got it. good night", ["I didn't reply in the DM because there was nothing new to tell him."])
+        self.assertEqual(posted, [])
+        # A real reply still goes out; a mid-text sentinel is removed from it.
+        self._fallback_turn("p-d", "status?", ["All green; ", "use [no-reply] later"])
+        self.assertEqual(posted, ["All green; use later"])
+        # Asked about replying: the note may be the answer.
+        self._fallback_turn("p-e", "why didn't you answer?", ["I didn't reply because it was a sign-off."])
+        self.assertEqual(posted[-1], "I didn't reply because it was a sign-off.")
+
+        self.assertEqual(self.p.split_no_reply("x\n[no-reply]"), ("x", True))
+        self.assertEqual(self.p.split_no_reply(" plain "), ("plain", False))
+        self.assertFalse(self.p.is_silence_note("I didn't reply to Bob because he was asleep."))
+        self.assertFalse(self.p.is_silence_note("I haven't posted because CI is red."))
+        self.assertTrue(self.p.is_silence_note("No reply needed."))
+
 
 def codex_options(model="gpt-5", effort="medium"):
     return [
