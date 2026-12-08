@@ -283,9 +283,11 @@ test("worker chat words: delegated from the asking chat, then the same finish li
     [
       ["Giraffe", "agent", false],
       ["“Fix flaky tests”", "origin", true],
-      ["Release prep", "origin", true],
+      ["Release prep", "origin", false],
     ],
   );
+  const longName = lineParts({ line: "from", task: task(), agent: GIRAFFE, chatName: "A very long chat name that goes on and on" }, NOW);
+  assert.equal(longName.at(-2).text, "A very long chat name that goes…", "a long chat name is cut, not the line's one shortening part");
   const done = task({ status: "completed", endedAt: NOW - 240_000 + 900_000 });
   assert.equal(text(lineParts({ line: "from", task: done, agent: GIRAFFE }, NOW)), "Giraffe delegated “Fix flaky tests” from its chat");
   const end = lineParts({ line: "done", task: done, agent: GIRAFFE }, NOW);
@@ -398,7 +400,7 @@ test("rendered worker chat: the agent opens its profile, the task and chat name 
   assert.equal(r.container.textContent, "Giraffe delegated “Fix flaky tests” from Release prep");
   assert.equal(r.container.querySelector("p").dataset.avatars, "Giraffe", "the orchestrating agent alone");
   assert.deepEqual(r.labels(), ["View Giraffe profile", "View Giraffe profile", "Back to Release prep", "Back to Release prep"]);
-  assert.deepEqual([...r.container.querySelectorAll("[data-truncate]")].map((e) => e.textContent), ["“Fix flaky tests”", "Release prep"]);
+  assert.deepEqual([...r.container.querySelectorAll("[data-truncate]")].map((e) => e.textContent), ["“Fix flaky tests”"]);
   for (const b of r.container.querySelectorAll("button")) b.dispatchEvent(new window.MouseEvent("click", { bubbles: true }));
   const back = `buzz://message?channel=dm&id=${ORIGIN}`;
   assert.deepEqual(opened, [`buzz:agent-profile:${GIRAFFE.pubkey}`, `buzz:agent-profile:${GIRAFFE.pubkey}`, back, back]);

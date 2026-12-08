@@ -689,6 +689,11 @@ const BAD = /* @__PURE__ */ new Set([
 	"timed_out",
 	"interrupted"
 ]);
+const CHAT_NAME_MAX = 32;
+const shortName = (name) => {
+	const chars = [...String(name ?? "")];
+	return chars.length > CHAT_NAME_MAX ? `${chars.slice(0, 31).join("").trimEnd()}…` : chars.join("");
+};
 /**
 * The words of one line, for `ui.TimelineNotice`: strings and named parts.
 * A part's `ref` says what it opens: "agent" / "worker" that agent's profile,
@@ -730,9 +735,9 @@ function lineParts({ line, task: t, agent, chatName }, now = Date.now()) {
 			quote,
 			" from ",
 			{
-				text: chatName || "its chat",
+				text: shortName(chatName) || "its chat",
 				ref: "origin",
-				truncate: true
+				name: true
 			}
 		];
 		const suffix = clock();

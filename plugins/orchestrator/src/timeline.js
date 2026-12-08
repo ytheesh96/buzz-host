@@ -111,6 +111,12 @@ export function delegationItems(entries, previous = new Map()) {
 
 const BAD = new Set(["failed", "timed_out", "interrupted"]);
 
+const CHAT_NAME_MAX = 32;
+const shortName = (name) => {
+  const chars = [...String(name ?? "")];
+  return chars.length > CHAT_NAME_MAX ? `${chars.slice(0, CHAT_NAME_MAX - 1).join("").trimEnd()}…` : chars.join("");
+};
+
 /**
  * The words of one line, for `ui.TimelineNotice`: strings and named parts.
  * A part's `ref` says what it opens: "agent" / "worker" that agent's profile,
@@ -121,9 +127,9 @@ export function lineParts({ line, task: t, agent, chatName }, now = Date.now()) 
   const worker = t.workerName || "A worker";
   const label = t.label || "a task";
   const inWorkerChat = line === "from" || line === "done";
-  // The task label (and on a "from" line the chat name) alone shortens on a
-  // narrow line (the host's TimelineNotice keeps a line with a `truncate`
-  // part to one line); names, verb and time never.
+  // The task label alone shortens on a narrow line (the host's TimelineNotice
+  // keeps a line with a `truncate` part to one line); names, verb and time
+  // never. A long chat name is cut to CHAT_NAME_MAX characters instead.
   const quote = { text: `“${label}”`, ref: inWorkerChat ? "origin" : "chat", truncate: true };
   const clock = () =>
     t.status === "queued" ? " · waiting for a free worker" : ORCH_LIVE_STATUSES.has(t.status) ? ` · running ${formatRunning(taskElapsed(t, now))}` : "";
@@ -131,7 +137,7 @@ export function lineParts({ line, task: t, agent, chatName }, now = Date.now()) 
     const parts =
       line === "start"
         ? [{ text: agent.name || "An agent", ref: "agent", name: true }, " started ", { text: worker, ref: "worker", name: true }, " on ", quote]
-        : [{ text: agent.name || "An agent", ref: "agent", name: true }, " delegated ", quote, " from ", { text: chatName || "its chat", ref: "origin", truncate: true }];
+        : [{ text: agent.name || "An agent", ref: "agent", name: true }, " delegated ", quote, " from ", { text: shortName(chatName) || "its chat", ref: "origin", name: true }];
     const suffix = clock();
     if (suffix) parts.push(suffix);
     return parts;
