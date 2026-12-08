@@ -574,7 +574,8 @@ test("rendered: Orchestrator tab shows the per-agent switch (off by default), li
   assert.match(r.text(), /Off: Po has no orchestration tools/);
   const card = r.container.querySelector("[data-buzz-orch-task=t1]");
   assert.match(card.textContent, /Fix tests/);
-  assert.match(card.textContent, /Running · \d+s/);
+  assert.equal(card.querySelector("[data-buzz-orch-status]").textContent, "Running");
+  assert.match(card.querySelector(".buzz-orch-time").textContent, /^\d+s$/);
   assert.match(card.textContent, /Starting the worker…/);
   assert.match(card.textContent, /codex/);
   await r.click("Orchestrator for Po");

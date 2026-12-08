@@ -216,10 +216,12 @@ const TONE_COLOR = {
   failed: "var(--text-danger, #e5484d)",
 };
 
-/** The status chip's text: "Running · 4m 12s" while live, else the status. */
-export function chipText(task, now = Date.now()) {
-  if (!ORCH_LIVE_STATUSES.has(task.status)) return statusText(task.status);
-  return `${statusText(task.status)} · ${formatElapsed(taskElapsed(task, now))}`;
+/**
+ * The status chip's text: just the status ("Running", "Done"). The card's
+ * Elapsed / Took column already shows how long the task has run.
+ */
+export function chipText(task) {
+  return statusText(task.status);
 }
 
 /** The line under a task's title: its live step, why it stopped, or nothing (a result has its own row). */
@@ -256,6 +258,11 @@ const TAB_CSS = [
   "button.buzz-orch-worker{cursor:pointer}",
   "button.buzz-orch-worker:hover>span:last-child,button.buzz-orch-title:hover{text-decoration:underline}",
   ".buzz-orch-worker>span:last-child{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}",
+  // Attention's .attention-actions has min-width:0, so in the head row the chip
+  // could shrink below its text and spill past the card. Keep it whole; the
+  // title takes the rest of the row and wraps.
+  ".buzz-orch-chip{flex:none}",
+  ".buzz-orch-head>h4{flex:1 1 0}",
   ".buzz-orch-title{min-width:0;padding:0;border:0;background:none;color:inherit;font:inherit;text-align:start;cursor:pointer;overflow-wrap:anywhere}",
   ".buzz-orch-summary[data-tone=failed]{color:var(--text-danger)}",
   ".buzz-orch-avatar{display:grid;place-items:center;width:64px;height:64px;flex-shrink:0}",
@@ -294,8 +301,8 @@ export function createOrchestrator({ React, client, uiKit, agentUi, openChat, ca
   }
 
   /** The status chip (as Attention's Active / Paused): a menu of the task's actions where the app has menus. */
-  function StatusChip({ ui, task, now, label, actions }) {
-    const text = chipText(task, now);
+  function StatusChip({ ui, task, label, actions }) {
+    const text = chipText(task);
     const Menu = ui?.Menu;
     const chip = (props = {}) =>
       h(
@@ -329,7 +336,7 @@ export function createOrchestrator({ React, client, uiKit, agentUi, openChat, ca
         : h(Menu.Item, { key: a.id, tone: a.danger ? "danger" : undefined, disabled: a.disabled, onClick: a.onClick }, a.text);
     return h(
       "div",
-      { className: "attention-actions" },
+      { className: "attention-actions buzz-orch-chip" },
       h(
         Menu.Root,
         null,
@@ -375,7 +382,7 @@ export function createOrchestrator({ React, client, uiKit, agentUi, openChat, ca
       { className: "attention-interest", "aria-label": `Task ${label}`, "data-buzz-orch-task": t.taskId },
       h(
         "div",
-        { className: "attention-interest-head" },
+        { className: "attention-interest-head buzz-orch-head" },
         h(
           "h4",
           { className: "text-label" },
@@ -383,7 +390,7 @@ export function createOrchestrator({ React, client, uiKit, agentUi, openChat, ca
             ? h("button", { type: "button", className: "buzz-orch-title", "aria-label": `Open the worker chat for ${label}`, onClick: openTitle }, label)
             : label,
         ),
-        h(StatusChip, { ui, task: t, now, label, actions }),
+        h(StatusChip, { ui, task: t, label, actions }),
       ),
       summary
         ? h(
