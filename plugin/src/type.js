@@ -58,6 +58,7 @@ export function createType({
   machineSharing,
   hostedModels,
   hostedSessions,
+  savePick,
 }) {
   const { h, Row, Select, Area, Note, control } = uiKit;
   const runtimeOptions = RUNTIMES.map((r) => ({ value: r.id, label: r.title }));
@@ -1278,7 +1279,7 @@ export function createType({
   // and `sessionControls`; stock Buzz refuses `models` on a hosted type, so
   // the type registers again without them there.
   try {
-    ctx.agents.register({ ...omarchyType, models: hostedModels, sessionControls: hostedSessions });
+    ctx.agents.register({ ...omarchyType, models: hostedModels, sessionControls: hostedSessions, savePick });
   } catch (error) {
     // Stock Buzz: "A hosted agent type has … no run, models or timeoutMs".
     if (!/models/.test(String(error?.message ?? error))) throw error;
