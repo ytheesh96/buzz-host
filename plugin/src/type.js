@@ -41,6 +41,7 @@ import {
   useRecoveryStatus,
 } from "./recovery.js";
 import { OwnRuntimeSchedulerRows, RuntimeSchedulerRows, schedulersOffered } from "./schedulers.js";
+import { createMcpSection } from "./mcp.js";
 
 /** What Settings sends for allowRuntimeSchedulers: nothing for guests; off whenever the agent can't use it. */
 const schedulersPatch = (draft, serverInfo) =>
@@ -66,15 +67,17 @@ export function createType({
   // ----- Buzz's own controls -----
   // Local Buzz patch 0004-agent-ui-for-plugins provides Buzz's setting
   // components as ctx.reflect.get("agentUi"); without it, this plugin's own.
+  // Version 2 adds AgentMcpServers and keeps every version 1 key.
   const agentUi = () => {
     try {
       const value = ctx.reflect?.get?.("agentUi");
-      return value?.version === 1 ? value : undefined;
+      return value?.version >= 1 ? value : undefined;
     } catch {
       return undefined;
     }
   };
   const one = (options) => [{ label: "", options }];
+  const { McpServersSection } = createMcpSection({ React, client });
 
   function runtimeOptionsFor(serverInfo) {
     if (serverInfo?.role !== "guest") return runtimeOptions;
@@ -748,6 +751,14 @@ export function createType({
           ),
           h(ui.AgentSaveButton, { form, saving: busy === "save", dirty, disabled: !dirty || !!busy }),
         ),
+        // Buzz's own MCP servers section (agentUi version 2), kept on the agent's machine.
+        h(McpServersSection, {
+          ui,
+          agent,
+          machineId,
+          where: machineLabel(agent) || host,
+          label: RUNTIMES.find((r) => r.id === loaded.runtime)?.title ?? loaded.runtime,
+        }),
         settingsContent,
       );
     }
