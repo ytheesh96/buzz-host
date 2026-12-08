@@ -71,8 +71,14 @@ export function createControlHandler({ pool, recovery = null, drivers = {}, buil
       return request.detail === true ? { state: state.state ?? "idle", hasSession: state.hasSession === true, lastUsed: Number(state.lastUsed ?? 0) } : { state: state.state ?? "idle" };
     }
     if (op === "cancel") {
-      const result = (await pool?.cancel?.(key, { all: request.all === true })) ?? { cancelled: false };
-      const resumes = recovery ? (await recovery.onOwnerCancel(key, { all: request.all === true }).catch(() => ({ cancelled: 0 }))).cancelled : 0;
+      // `all` means every conversation in `channel` (its own session plus its
+      // `channel_<root>` scopes), matching acp-proxy. It is never agent-wide:
+      // the orchestrator cancels one task's channel while the same worker runs
+      // other tasks in other channels.
+      const inChannel = request.all === true;
+      const target = inChannel ? channel : key;
+      const result = (await pool?.cancel?.(target, { inChannel })) ?? { cancelled: false };
+      const resumes = recovery ? (await recovery.onOwnerCancel(target).catch(() => ({ cancelled: 0 }))).cancelled : 0;
       return resumes ? { ...result, cancelled: true, cancelledResumes: resumes } : result;
     }
     if (op === "new") {
