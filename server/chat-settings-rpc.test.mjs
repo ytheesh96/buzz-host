@@ -16,7 +16,7 @@ import { createTokenStore } from "./auth.mjs";
 import { forComposer } from "./catalog.mjs";
 import { readChatSettings } from "./runner/session/chat-settings.mjs";
 import { runCommand } from "./runner/session/commands.mjs";
-import { setChatPick } from "./runner/session/runtimes.mjs";
+import { dropInheritedPicks, setChatPick } from "./runner/session/runtimes.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const CHANNEL = "11111111-2222-4333-8444-555555555555";
@@ -133,6 +133,60 @@ test("forComposer names the chat's saved picks apart from the runtime default", 
   assert.equal(forComposer({ active, currentRuntime: "claude" }).saved, undefined);
   // A preview of another runtime shows none of this chat's picks.
   assert.equal(forComposer({ active, currentRuntime: "hermes", chat: { ...chat("opus", "high"), target: "hermes" } }).saved, undefined);
+});
+
+test("forComposer never shows a saved model the chat's runtime doesn't offer", () => {
+  const efforts = [{ id: "low", label: "Low" }, { id: "high", label: "High" }];
+  // A Claude Code chat whose saved model is a Hermes one (saved before the
+  // agent moved from Hermes to Claude Code; owner report 2026-12-08).
+  const active = {
+    target: "claude",
+    current: "opus",
+    models: [
+      { id: "opus", label: "Opus 5.5", efforts, effort: "high" },
+      { id: "sonnet", label: "Sonnet 5.5", efforts },
+    ],
+  };
+  const chat = { runtime: "claude", profile: "", target: "claude", model: "opencode-go:deepseek-v4.1-flash", effort: "" };
+  const out = forComposer({ active, currentRuntime: "claude", chat });
+  assert.equal(out.current, "opus", "the runtime's own model stays current");
+  assert.ok(!out.models.some((m) => m.id === chat.model), "not added to the list");
+  assert.equal(out.saved, undefined, "not reported as the chat's pick");
+  assert.deepEqual(out.stale, { model: "opencode-go:deepseek-v4.1-flash" });
+  // An effort the current model doesn't offer is stale too.
+  const effortOut = forComposer({ active, currentRuntime: "claude", chat: { ...chat, model: "", effort: "xhigh" } });
+  assert.deepEqual(effortOut.stale, { effort: "xhigh" });
+  assert.equal(effortOut.models.find((m) => m.id === "opus").effort, "high");
+  // A valid pick: nothing stale.
+  assert.equal(forComposer({ active, currentRuntime: "claude", chat: { ...chat, model: "sonnet" } }).stale, undefined);
+  // A runtime that lists no models is taken at its word.
+  assert.equal(forComposer({ active: { target: "claude", current: "", models: [] }, currentRuntime: "claude", chat }).current, chat.model);
+});
+
+test("dropInheritedPicks: an agent's runtime change clears the old runtime's picks in chats that follow it", async (t) => {
+  const agentDir = await tmpdir("chat-pick-agent-runtime-");
+  t.after(() => fs.rm(agentDir, { recursive: true, force: true }));
+  const OTHER = "22222222-2222-4333-8444-555555555555";
+  const THREAD = `${CHANNEL}_${"a".repeat(64)}`;
+  const OWN_THREAD = `${OTHER}_${"b".repeat(64)}`;
+  await fs.writeFile(path.join(agentDir, "chat-settings.json"), JSON.stringify({
+    [CHANNEL]: { model: "opencode-go:deepseek-v4.1-flash", effort: "high" },
+    [THREAD]: { effort: "low" },
+    [OTHER]: { runtime: "hermes", profile: "work", model: "go:flash" },
+    [OWN_THREAD]: { runtime: "codex", model: "gpt-5" },
+    "33333333-2222-4333-8444-555555555555": { runtime: "claude", model: "opus" },
+    "44444444-2222-4333-8444-555555555555": { handoff: { from: "claude", at: 1 }, model: "x" },
+  }));
+  const changed = await dropInheritedPicks(agentDir, "hermes", "claude");
+  assert.deepEqual(changed.sort(), [CHANNEL, THREAD, "44444444-2222-4333-8444-555555555555"].sort());
+  const after = await readChatSettings(agentDir);
+  assert.equal(after[CHANNEL], undefined, "an entry left empty goes");
+  assert.equal(after[THREAD], undefined);
+  assert.deepEqual(after[OTHER], { runtime: "hermes", profile: "work", model: "go:flash" }, "names its own runtime: kept");
+  assert.deepEqual(after[OWN_THREAD], { runtime: "codex", model: "gpt-5" });
+  assert.deepEqual(after["33333333-2222-4333-8444-555555555555"], { runtime: "claude", model: "opus" });
+  assert.deepEqual(after["44444444-2222-4333-8444-555555555555"], { handoff: { from: "claude", at: 1 } });
+  assert.deepEqual(await dropInheritedPicks(agentDir, "claude", "claude"), [], "no move: nothing");
 });
 
 // ---------- buzz-host end to end ----------
