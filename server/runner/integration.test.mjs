@@ -304,13 +304,13 @@ test("end-to-end: an agent with an MCP server list opens sessions with buzz + it
   t.after(() => fs.rm(dir, { recursive: true, force: true }));
   const secret = "ghp_e2emcpvalue0123456789abcdef";
   const slot = "0123456789abcdef";
-  await fs.writeFile(path.join(dir, "mcp-servers.json"), JSON.stringify({
+  await fs.writeFile(path.join(dir, "meta.json"), JSON.stringify({ mcpServers: {
     servers: [
       { name: "files", enabled: true, slot, transport: "stdio", command: "npx", args: ["-y", "files-mcp"], env: ["TOKEN"] },
       { name: "off", enabled: false, slot: "fedcba9876543210", transport: "http", url: "https://example.com/mcp", headers: [] },
     ],
     enabledInherited: [],
-  }), { mode: 0o600 });
+  } }), { mode: 0o600 });
   await fs.writeFile(path.join(dir, "mcp-values.json"), JSON.stringify({ version: 1, values: { [`BUZZMCP_${slot.toUpperCase()}_544F4B454E`]: secret } }), { mode: 0o600 });
   const fakeRelay = createFakeRelay({ memberships: [CHANNEL] });
   const driver = createMockDriver({ script: [{ text: "ok" }] });

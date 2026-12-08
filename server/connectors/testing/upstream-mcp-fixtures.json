@@ -1,0 +1,50 @@
+{
+  "_about": "Shared McpList fixtures: what upstream Buzz's isServer/listOf (block/buzz-app #4440, src/features/agents/mcp-servers.ts @ 57c25e505) accept and refuse, plus envName vectors. buzz-host's port (mcp-list.mjs) must agree on every case except the `tools` cases, which are our addition (plan D5: upstream ignores the key).",
+  "upstream": { "repo": "block/buzz-app", "commit": "57c25e505", "file": "src/features/agents/mcp-servers.ts" },
+  "servers": {
+    "valid": [
+      { "name": "docs", "enabled": true, "slot": "00000000000000aa", "transport": "stdio", "command": "docs-mcp", "args": ["--quiet"], "env": ["TOKEN"] },
+      { "name": "off", "enabled": false, "slot": "00000000000000bb", "transport": "http", "url": "https://example.com/mcp", "headers": [] },
+      { "name": "local-http", "enabled": true, "slot": "0123456789abcdef", "transport": "http", "url": "http://127.0.0.1:8080/mcp", "headers": ["Authorization", "X-Api-Key"] },
+      { "name": "A_b-9", "enabled": true, "slot": "ffffffffffffffff", "transport": "stdio", "command": "npx", "args": [], "env": [] },
+      { "name": "dots", "enabled": true, "slot": "1111111111111111", "transport": "stdio", "command": "srv", "args": ["a", "b"], "env": ["my.var-1_X"] }
+    ],
+    "invalid": [
+      { "why": "url without host", "server": { "name": "off", "enabled": false, "slot": "00000000000000bb", "transport": "http", "url": "https://", "headers": [] } },
+      { "why": "blank command", "server": { "name": "docs", "enabled": true, "slot": "00000000000000aa", "transport": "stdio", "command": "  ", "args": [], "env": [] } },
+      { "why": "duplicate env name", "server": { "name": "docs", "enabled": true, "slot": "00000000000000aa", "transport": "stdio", "command": "docs-mcp", "args": [], "env": ["A", "A"] } },
+      { "why": "bad slot", "server": { "name": "docs", "enabled": true, "slot": "x", "transport": "stdio", "command": "docs-mcp", "args": [], "env": [] } },
+      { "why": "upper-case slot", "server": { "name": "docs", "enabled": true, "slot": "00000000000000AA", "transport": "stdio", "command": "docs-mcp", "args": [], "env": [] } },
+      { "why": "space in name", "server": { "name": "has space", "enabled": true, "slot": "00000000000000aa", "transport": "stdio", "command": "c", "args": [], "env": [] } },
+      { "why": "name too long", "server": { "name": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx", "enabled": true, "slot": "00000000000000aa", "transport": "stdio", "command": "c", "args": [], "env": [] } },
+      { "why": "enabled not boolean", "server": { "name": "docs", "enabled": "yes", "slot": "00000000000000aa", "transport": "stdio", "command": "c", "args": [], "env": [] } },
+      { "why": "non-string arg", "server": { "name": "docs", "enabled": true, "slot": "00000000000000aa", "transport": "stdio", "command": "c", "args": [1], "env": [] } },
+      { "why": "env name with space", "server": { "name": "docs", "enabled": true, "slot": "00000000000000aa", "transport": "stdio", "command": "c", "args": [], "env": ["BAD NAME"] } },
+      { "why": "env name too long", "server": { "name": "docs", "enabled": true, "slot": "00000000000000aa", "transport": "stdio", "command": "c", "args": [], "env": ["AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"] } },
+      { "why": "ftp url", "server": { "name": "web", "enabled": true, "slot": "00000000000000aa", "transport": "http", "url": "ftp://x", "headers": [] } },
+      { "why": "headers not a list", "server": { "name": "web", "enabled": true, "slot": "00000000000000aa", "transport": "http", "url": "https://x", "headers": "Authorization" } },
+      { "why": "sse transport", "server": { "name": "web", "enabled": true, "slot": "00000000000000aa", "transport": "sse", "url": "https://x", "headers": [] } },
+      { "why": "missing args", "server": { "name": "docs", "enabled": true, "slot": "00000000000000aa", "transport": "stdio", "command": "c", "env": [] } }
+    ]
+  },
+  "lists": {
+    "valid": [
+      { "servers": [], "enabledInherited": [] },
+      { "servers": [{ "name": "docs", "enabled": true, "slot": "00000000000000aa", "transport": "stdio", "command": "docs-mcp", "args": ["--quiet"], "env": ["TOKEN"] }, { "name": "off", "enabled": false, "slot": "00000000000000bb", "transport": "http", "url": "https://example.com/mcp", "headers": [] }], "enabledInherited": ["github"] }
+    ],
+    "invalid": [
+      { "why": "no enabledInherited", "list": { "servers": [] } },
+      { "why": "duplicate names", "list": { "servers": [{ "name": "a", "enabled": true, "slot": "00000000000000aa", "transport": "stdio", "command": "c", "args": [], "env": [] }, { "name": "a", "enabled": true, "slot": "00000000000000bb", "transport": "stdio", "command": "c", "args": [], "env": [] }], "enabledInherited": [] } },
+      { "why": "duplicate slots", "list": { "servers": [{ "name": "a", "enabled": true, "slot": "00000000000000aa", "transport": "stdio", "command": "c", "args": [], "env": [] }, { "name": "b", "enabled": true, "slot": "00000000000000aa", "transport": "stdio", "command": "c", "args": [], "env": [] }], "enabledInherited": [] } },
+      { "why": "enabledInherited not strings", "list": { "servers": [], "enabledInherited": [1] } },
+      { "why": "servers not a list", "list": { "servers": {}, "enabledInherited": [] } },
+      { "why": "null", "list": null }
+    ]
+  },
+  "envName": [
+    { "slot": "00000000000000aa", "name": "TOKEN", "value": "BUZZMCP_00000000000000AA_544F4B454E" },
+    { "slot": "0123456789abcdef", "name": "API_KEY", "value": "BUZZMCP_0123456789ABCDEF_4150495F4B4559" },
+    { "slot": "0123456789abcdef", "name": "Authorization", "value": "BUZZMCP_0123456789ABCDEF_417574686F72697A6174696F6E" },
+    { "slot": "0123456789abcdef", "name": "é", "value": "BUZZMCP_0123456789ABCDEF_C3A9" }
+  ]
+}

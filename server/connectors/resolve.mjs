@@ -17,7 +17,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { envName, RESERVED_NAMES, toolPolicyOf, valueKeys } from "./mcp-list.mjs";
 import { writePrivateJson } from "./files.mjs";
-import { fileMcpSource } from "./source.mjs";
+import { defaultMcpSource } from "./agent-mcp.mjs";
 import { redactSnippet } from "./redact.mjs";
 
 export const RUN_DIR = "mcp";
@@ -25,6 +25,8 @@ export const RESOLVED_FILE = "servers.resolved.json";
 export const FAILURES_DIR = "failures";
 /** The failure record for the list itself (a name `NAME` never matches). */
 export const LIST_FAILURE = "@list";
+/** The failure record for the harness's own config, when switched-on servers can't be read from it. */
+export const INHERITED_FAILURE = "@inherited";
 export const PROXY_PATH = path.join(path.dirname(fileURLToPath(import.meta.url)), "proxy.mjs");
 
 export const runPaths = (agentDir) => ({
@@ -50,19 +52,31 @@ export function materialize(server, values) {
  * {resolved, entries, failures, missing} for a list and its values. Pure.
  * `missing`: value names with no value here (passed as empty, and logged).
  */
-export function resolveList(list, values, { agentDir, nodePath = process.execPath, proxyPath = PROXY_PATH } = {}) {
+export function resolveList(list, values, { agentDir, nodePath = process.execPath, proxyPath = PROXY_PATH, inherited = null } = {}) {
   const paths = runPaths(agentDir);
   const servers = [];
   const failures = {};
   const missing = [];
+  // Inherited servers the list switched on (and this harness's config has):
+  // their definitions come from that config, values included. A server of
+  // the list with the same name gives way to the one switched on.
+  const switchedOn = (list?.enabledInherited ?? []).filter((name) => inherited?.definitions && Object.hasOwn(inherited.definitions, name));
   for (const server of list?.servers ?? []) {
     if (!server.enabled) continue;
+    if (switchedOn.includes(server.name)) {
+      failures[server.name] = `"${server.name}" is also a server from the harness's own config, which is switched on; that one starts instead`;
+      continue;
+    }
     if (RESERVED_NAMES.has(server.name)) {
       failures[server.name] = `"${server.name}" is Buzz's own server's name`;
       continue;
     }
     for (const key of valueKeys(server)) if (values[envName(server.slot, key)] === undefined) missing.push(`${server.name}: ${key}`);
     servers.push({ id: server.name, name: server.name, transport: materialize(server, values), toolPolicy: toolPolicyOf(server), timeouts: {} });
+  }
+  for (const name of switchedOn) {
+    if (RESERVED_NAMES.has(name)) continue;
+    servers.push({ id: name, name, transport: inherited.definitions[name], toolPolicy: { mode: "all", tools: [] }, timeouts: {}, inherited: true });
   }
   const entries = servers.map((server) => ({
     name: server.name,
@@ -105,11 +119,17 @@ export async function readMcpFailures(agentDir) {
  * what it did before lists existed). Never throws: a list that can't be read
  * is reported (log + `@list` failure) and the session gets `buzz` alone.
  *
- * Sandboxed agents get none for now: their policy (servers confined to the
- * sandbox, no host-wide servers) arrives with the per-agent store (Phase 2).
+ * In a sandbox (BUZZ_HOST_SANDBOX=1) the runner, and so every server it
+ * starts, is inside the agent's container, and inherited servers are never
+ * read (plan D4). `runtime`/`profile`/`cwd` pick the harness config whose
+ * switched-on servers join the list (inherited.mjs).
  */
-export async function prepareSessionMcp({ agentDir, pubkey = "" } = {}, { source = fileMcpSource(), env = process.env, log = console, nodePath, proxyPath } = {}) {
-  if (!agentDir || env.BUZZ_HOST_SANDBOX === "1") return null;
+export async function prepareSessionMcp(
+  { agentDir, pubkey = "", runtime = "", profile = "", cwd = "" } = {},
+  { env = process.env, source = defaultMcpSource(env), log = console, nodePath, proxyPath } = {},
+) {
+  if (!agentDir) return null;
+  const sandboxed = env.BUZZ_HOST_SANDBOX === "1";
   const paths = runPaths(agentDir);
   let list;
   try {
@@ -131,7 +151,21 @@ export async function prepareSessionMcp({ agentDir, pubkey = "" } = {}, { source
   } catch (error) {
     log.warn?.(`mcp: the agent's MCP values can't be read (${error.message}); its servers start without them`);
   }
-  const { resolved, entries, failures, missing } = resolveList(list, values, { agentDir, nodePath, proxyPath });
+  // Servers from the harness's own config, for the lists that switch some on.
+  // Never in a sandbox (plan D4): a sandboxed agent gets only its own list.
+  let inherited = null;
+  const inheritedFailures = {};
+  if (!sandboxed && list.enabledInherited?.length && typeof source.inherited === "function") {
+    try {
+      inherited = await source.inherited({ agentDir, pubkey, runtime, profile, cwd });
+    } catch (error) {
+      log.warn?.(`mcp: the harness's own MCP config can't be read (${error.message}); its servers don't start`);
+      inheritedFailures[INHERITED_FAILURE] = error.message;
+    }
+  }
+  const resolvedList = resolveList(list, values, { agentDir, nodePath, proxyPath, inherited });
+  const { resolved, entries, missing } = resolvedList;
+  const failures = { ...resolvedList.failures, ...inheritedFailures };
   if (missing.length) log.warn?.(`mcp: no value on this host for ${missing.join(", ")} (passed empty)`);
   for (const [name, reason] of Object.entries(failures)) log.warn?.(`mcp: ${name} not started: ${reason}`);
   // Start-time failures the proxies recorded stay until that server starts (or leaves the list).
