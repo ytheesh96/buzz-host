@@ -28,7 +28,8 @@ Self-hosted Agents is off, Orchestrator adds nothing.
 - **Orchestrator** tab on self-hosted agents, laid out like Buzz's Attention
   tab: the per-agent switch, then one card per worker task with the worker's
   avatar and name, runtime, when it started and how long it ran, and a status
-  chip (Queued, Running with a ticking elapsed time, Done, Failed, Cancelled).
+  chip (Queued, Running, Done, Failed, Cancelled; the time is in the card's
+  Elapsed / Took column).
   A live card shows the worker's latest step; a finished one its result or
   error. The chip's menu has **Open worker chat**, **Cancel task** (while it
   runs) and **Retry** / **Run again** (once it ended: the same brief, worker

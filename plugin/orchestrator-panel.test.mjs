@@ -60,10 +60,12 @@ test("row text: live step or result, status line, and who runs it", () => {
   assert.equal(taskSubtitle({ workerName: "Octopus", runtime: "claude", model: "opus" }), "Octopus · claude · opus");
 });
 
-test("card text: chip with live elapsed time, summary (step, error or nothing beside a result), started", () => {
+test("card text: chip shows only the status, summary (step, error or nothing beside a result), started", () => {
   const running = { status: "running", startedAt: NOW - 252_000, createdAt: NOW - 260_000, latestStep: { title: "Running vitest" } };
-  assert.equal(chipText(running, NOW), "Running · 4m 12s");
-  assert.equal(chipText({ status: "failed" }, NOW), "Failed");
+  // The Elapsed / Took column already shows the duration, so no status repeats it.
+  for (const [status, text] of [["queued", "Queued"], ["starting", "Starting"], ["running", "Running"], ["completed", "Done"], ["failed", "Failed"], ["cancelled", "Cancelled"], ["timed_out", "Timed out"], ["interrupted", "Interrupted"]]) {
+    assert.equal(chipText({ ...running, status, endedAt: NOW }), text);
+  }
   assert.equal(taskSummary(running), "Running vitest");
   assert.equal(taskSummary({ status: "failed", error: "quota exceeded" }), "quota exceeded");
   assert.equal(taskSummary({ status: "completed", result: { text: "PR #12" } }), "", "the result has its own row");
@@ -313,7 +315,9 @@ test("rendered: live rows show status, elapsed and step; Open goes to the worker
 
   assert.match(r.text(), /1 running · 1 finished/);
   const live = r.container.querySelector("[data-buzz-orch-task=t1]");
-  assert.match(live.textContent, /Running · 1m 0\ds/);
+  const chip = live.querySelector("[data-buzz-orch-status]");
+  assert.equal(chip.textContent, "Running", "the chip shows no duration");
+  assert.match(live.querySelector(".buzz-orch-time").textContent, /^1m 0\ds$/, "the Elapsed column does");
   assert.match(live.textContent, /Running vitest shard 3 of 8/);
   assert.match(live.textContent, /Octopus/);
   assert.match(live.textContent, /claude/);
