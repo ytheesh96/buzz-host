@@ -677,3 +677,23 @@ test("channel directory: after start, a stored kind:39002 never replays from bef
   await resumed.handleEvent({ kind: 39002, created_at: 1_700_000_000, tags: [["d", CHANNEL], ["p", AGENT]] });
   assert.equal(subs.at(-1).since, 1_795_990_000, "an explicit replay floor is the cap");
 });
+
+test("queue: cancel inChannel interrupts the channel and its threads, never another channel", async () => {
+  const queue = new EventQueue({ batchWindowMs: 1, maxConcurrent: 4 });
+  const OTHER_CHANNEL = "5fa25373-7b39-4832-ac20-3db0b965c180";
+  const interrupted = [];
+  const releases = [];
+  const handlerFor = (key) => {
+    const handler = () => new Promise((resolve) => releases.push(resolve));
+    handler.driver = { interrupt: async () => { interrupted.push(key); } };
+    return handler;
+  };
+  const keys = [CHANNEL, `${CHANNEL}_${"b".repeat(64)}`, OTHER_CHANNEL, `${CHANNEL}x`];
+  for (const key of keys) await queue.enqueue(key, { id: key, content: "go" }, { handler: handlerFor(key) });
+  for (let i = 0; i < 200 && keys.some((k) => queue.getState(k).state !== "active"); i++) await new Promise((r) => setTimeout(r, 5));
+
+  assert.deepEqual(queue.cancel(CHANNEL, { inChannel: true }), { cancelled: true });
+  assert.deepEqual(interrupted.sort(), [CHANNEL, `${CHANNEL}_${"b".repeat(64)}`].sort());
+  assert.deepEqual(queue.cancel(`${CHANNEL}_${"c".repeat(64)}`), { cancelled: false });
+  for (const release of releases) release({});
+});

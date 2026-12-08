@@ -13,6 +13,9 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { createOrchestrator, MAX_DEPTH, MAX_LIVE, ORCHESTRATOR_TOOLS, runtimeRefusal } from "./orchestrator.mjs";
+import { serveControl } from "./runner/session/control.mjs";
+import { SessionPool } from "./runner/session/pool.mjs";
+import { createMockDriver } from "./runner/drivers/mock/driver.mjs";
 
 const OWNER = "1".repeat(64);
 const OTHER = "2".repeat(64);
@@ -105,7 +108,7 @@ async function listWakes(dataDir, pubkey) {
   );
 }
 
-async function setupHarness({ orchestrate = true, limits = {} } = {}) {
+async function setupHarness({ orchestrate = true, limits = {}, realCancel = false } = {}) {
   const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "buzz-orch-solo-"));
   const dataDir = path.join(tmp, "agents");
   const stateDir = path.join(tmp, "orchestrator");
@@ -169,10 +172,15 @@ async function setupHarness({ orchestrate = true, limits = {} } = {}) {
     ensureHermes: async (profile) => {
       hermesEnsured.push(profile);
     },
-    cancelWorker: async (workerPk, chId) => {
-      cancelled.push({ workerPk, chId });
-      return { cancelled: true };
-    },
+    // realCancel: keep the default cancelWorker (proxyControl to the worker's control sockets under runDir).
+    ...(realCancel
+      ? { runDir: path.join(tmp, "run") }
+      : {
+          cancelWorker: async (workerPk, chId) => {
+            cancelled.push({ workerPk, chId });
+            return { cancelled: true };
+          },
+        }),
     catalog: async (rt) => ({
       current: `${rt}-default`,
       models: [{ id: `${rt}-fast`, label: `${rt} Fast`, efforts: [{ id: "high", label: "High" }] }],
@@ -493,6 +501,40 @@ test("orch_cancel unlinks unclaimed wake file, routes cancel to worker control s
     assert.deepEqual(h.cancelled[0], { workerPk: CONDUCTOR, chId: t.workerChannelId });
     assert.equal((await listWakes(h.dataDir, CONDUCTOR)).length, 0, "unclaimed wake file removed on cancel");
   } finally {
+    await h.cleanup();
+  }
+});
+
+// 2026-12-08: cancelling one task ended the same worker's other tasks in the
+// same second (the native runner read the cancel's `all` as agent-wide).
+test("orch_cancel of one task leaves the same worker's other task running (real native control socket)", async () => {
+  const h = await setupHarness({ limits: { cancelGraceMs: 80 }, realCancel: true });
+  const pool = new SessionPool({
+    maxConcurrent: 4,
+    driverFactory: async () => createMockDriver({ script: [{ delayMs: 600 }] }),
+    promptBuilder: async (b) => b.prompt,
+  });
+  const control = await serveControl({ pool, controlDir: path.join(h.tmp, "run", `${GIRAFFE.slice(0, 16)}.d`) });
+  try {
+    const t1 = await h.call("orch_delegate", { runtime: "claude", agent: "Giraffe", prompt: "one", chat: CHAT, cwd: h.workDir });
+    const t2 = await h.call("orch_delegate", { runtime: "claude", agent: "Giraffe", prompt: "two", chat: CHAT, cwd: h.workDir });
+    assert.notEqual(t1.workerChannelId, t2.workerChannelId);
+    const turns = {};
+    for (const t of [t1, t2]) {
+      const ch = t.workerChannelId;
+      await h.call("_acp_turn_start", { channel: ch, runtime: "claude" }, GIRAFFE);
+      turns[ch] = pool.runTurn({ kind: "channel", channelId: ch, key: ch }, { prompt: "go" });
+    }
+    for (let i = 0; i < 200 && [t1, t2].some((t) => pool.getState(t.workerChannelId).state !== "active"); i++) await new Promise((r) => setTimeout(r, 5));
+
+    assert.equal((await h.call("orch_cancel", { taskId: t1.taskId, chat: CHAT })).status, "cancelled");
+    assert.equal((await turns[t1.workerChannelId]).stopReason, "cancelled");
+    assert.equal(pool.getState(t2.workerChannelId).state, "active", "the other task's turn keeps running");
+    assert.equal((await h.call("orch_status", { taskId: t2.taskId })).task.status, "running");
+    assert.notEqual((await turns[t2.workerChannelId]).stopReason, "cancelled", "the other task's turn was never interrupted");
+  } finally {
+    await control.close();
+    await pool.close();
     await h.cleanup();
   }
 });

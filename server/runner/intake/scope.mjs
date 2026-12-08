@@ -19,6 +19,11 @@ export function threadRoot(event) {
   return "";
 }
 
+/** Is conversation key `key` in channel `channel` (the channel's own key or one of its `channel_<root>` scopes)? */
+export function inChannelScope(key, channel) {
+  return Boolean(channel) && !channel.includes("_") && (key === channel || String(key ?? "").startsWith(`${channel}_`));
+}
+
 export function scopeKey(scope) {
   return scope?.kind === "thread" ? `${scope.channelId}_${scope.root}` : scope?.channelId ?? "";
 }

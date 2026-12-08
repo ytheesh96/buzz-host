@@ -143,7 +143,9 @@ Over `attention.sock` (internal only; never listed in `ORCHESTRATOR_TOOLS`):
 - **Timeout**: per-prompt wall-clock budget (default 20 min, clamped 10 s … 2 h),
   reset on each steered follow-up. Timeout unlinks any pending wake file, sends
   `cancel` (`all: true`) to the target agent's control socket, and settles as
-  `timed_out`.
+  `timed_out`. `all` covers every conversation in the task's worker channel
+  (the channel and its `channel_<root>` scopes), never the agent's turns or
+  pending resumes in other channels.
 - **Owner-initiated chats**: `orch_delegate`, `orch_steer`, and `orch_cancel`
   require the latest person-turn in `chat` (`turn-authors.json`) to be
   `meta.owner`.

@@ -1,3 +1,5 @@
+import { inChannelScope } from "./scope.mjs";
+
 // Bound on remembered steer-delivered ids per scope (each entry is dropped when
 // its queued copy flushes; the cap only stops pathological growth).
 export const MAX_DELIVERED_IDS = 1_000;
@@ -245,10 +247,11 @@ export class EventQueue {
     return { state: state.active.compacting ? "compacting" : "active", hasSession: Boolean(state.hasSession), lastUsed: state.lastUsed ?? 0 };
   }
 
-  cancel(key, { all = false } = {}) {
+  /** Interrupt the active turn under `key`; with `inChannel`, every conversation in channel `key` (never agent-wide). */
+  cancel(key, { inChannel = false } = {}) {
     let cancelled = false;
     for (const [scopeKey, state] of this.scopes) {
-      if ((!all && scopeKey !== key) || !state.active) continue;
+      if (!(inChannel ? inChannelScope(scopeKey, key) : scopeKey === key) || !state.active) continue;
       cancelled = true;
       void state.active.driver?.interrupt?.(state.active.session);
     }

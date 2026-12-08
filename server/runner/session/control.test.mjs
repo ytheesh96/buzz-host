@@ -47,3 +47,48 @@ test("a thread's own session wins, and a thread-scoped channel never falls back 
   assert.deepEqual(await control({ op: "cancel", channel: CHANNEL, root: MESSAGE }), { cancelled: true });
   await turn;
 });
+
+// The orchestrator cancels one task with { op: "cancel", channel, all: true }.
+// `all` covers that channel (its own session and its `channel_<root>` scopes),
+// never the worker's turns in other channels (2026-12-08: cancelling one task
+// ended the worker's two other tasks in the same second).
+test("cancel with all stops every conversation in the channel and leaves other channels running", async (t) => {
+  const drivers = [];
+  const pool = new SessionPool({
+    maxConcurrent: 3,
+    driverFactory: async () => { const d = createMockDriver({ script: [{ delayMs: 300 }] }); drivers.push(d); return d; },
+    promptBuilder: async (b) => b.prompt,
+  });
+  t.after(() => pool.close());
+  const cancelledResumes = [];
+  const recovery = { onOwnerCancel: async (key, opts) => { cancelledResumes.push({ key, opts }); return { cancelled: 1 }; } };
+  const control = createControlHandler({ pool, recovery });
+  const OTHER_CHANNEL = "5fa25373-7b39-4832-ac20-3db0b965c180";
+  const threadKey = `${CHANNEL}_${MESSAGE}`;
+  const own = pool.runTurn({ kind: "channel", channelId: CHANNEL, key: CHANNEL }, { prompt: "a" });
+  const thread = pool.runTurn({ kind: "thread", channelId: CHANNEL, root: MESSAGE, key: threadKey }, { prompt: "a thread" });
+  const other = pool.runTurn({ kind: "channel", channelId: OTHER_CHANNEL, key: OTHER_CHANNEL }, { prompt: "b" });
+  await untilActive(pool, CHANNEL);
+  await untilActive(pool, threadKey);
+  await untilActive(pool, OTHER_CHANNEL);
+
+  assert.deepEqual(await control({ op: "cancel", channel: CHANNEL, all: true }), { cancelled: true, cancelledResumes: 1 });
+  assert.equal(pool.getState(OTHER_CHANNEL).state, "active", "another channel's turn keeps running");
+  assert.deepEqual(cancelledResumes, [{ key: CHANNEL, opts: undefined }], "resumes are cancelled for this channel only, not agent-wide");
+  assert.equal((await own).stopReason, "cancelled");
+  assert.equal((await thread).stopReason, "cancelled");
+  assert.notEqual((await other).stopReason, "cancelled");
+  assert.equal(drivers.flatMap((d) => d.calls).filter((c) => c.method === "interrupt").length, 2);
+});
+
+test("SessionPool.cancel inChannel matches the channel and its scopes, not a channel sharing its prefix", async (t) => {
+  const pool = new SessionPool({ maxConcurrent: 2, driverFactory: async () => createMockDriver({ script: [{ delayMs: 200 }] }), promptBuilder: async (b) => b.prompt });
+  t.after(() => pool.close());
+  const lookalike = `${CHANNEL}x`;
+  const turn = pool.runTurn({ kind: "channel", channelId: lookalike, key: lookalike }, { prompt: "go" });
+  await untilActive(pool, lookalike);
+  assert.deepEqual(pool.cancel(CHANNEL, { inChannel: true }), { cancelled: false });
+  assert.equal(pool.getState(lookalike).state, "active");
+  assert.deepEqual(pool.cancel(lookalike, { inChannel: true }), { cancelled: true });
+  await turn;
+});
