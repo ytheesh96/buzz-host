@@ -8366,7 +8366,7 @@ function apply(ctx) {
 	const agentUi = () => {
 		try {
 			const value = ctx.reflect?.get?.("agentUi");
-			return value?.version === 1 ? value : void 0;
+			return value?.version >= 1 ? value : void 0;
 		} catch {
 			return;
 		}
