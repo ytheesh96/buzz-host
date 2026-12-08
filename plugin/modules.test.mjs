@@ -876,7 +876,7 @@ test("manifests: stable IDs, display names, categories and tags for every split 
     assert.doesNotMatch(readme, /Remote Agents/, `${file} README uses the new name`);
   }
   const sync = fs.readFileSync(path.join(here, "..", "tools", "sync-public-plugin.sh"), "utf8");
-  for (const folder of ["remote-agents|plugin|", "sharing|plugins/sharing|", "orchestrator|plugins/orchestrator|", "viewport|plugins/viewport|"]) {
+  for (const folder of ["remote-agents|plugin|", "sharing|plugins/sharing|", "orchestrator|plugins/orchestrator|", "connectors|plugins/connectors|", "viewport|plugins/viewport|"]) {
     assert.ok(sync.includes(`"${folder}`), `sync covers ${folder}`);
   }
 });

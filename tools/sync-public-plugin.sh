@@ -7,6 +7,7 @@
 #   plugins/remote-agents/  Self-hosted Agents (local.buzz-host)
 #   plugins/sharing/        Host Sharing       (local.buzz-host.sharing)
 #   plugins/orchestrator/   Orchestrator       (local.buzz-host.orchestrator)
+#   plugins/connectors/     Connectors         (local.buzz-host.connectors)
 #   plugins/viewport/       Viewport           (local.buzz-host.viewport)
 #
 # Each mirror README is the plugin's README in this repo plus a generated
@@ -24,6 +25,7 @@ PLUGINS=(
   "remote-agents|plugin|Self-hosted Agents"
   "sharing|plugins/sharing|Host Sharing"
   "orchestrator|plugins/orchestrator|Orchestrator"
+  "connectors|plugins/connectors|Connectors"
   "viewport|plugins/viewport|Viewport"
 )
 
