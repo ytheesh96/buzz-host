@@ -210,6 +210,7 @@ test("buzz-host mcp.*: owner-only per agent; guests only for their sandboxed age
   const empty = keep(await admin.call("mcp.get", { pubkey: mine.pubkey }));
   assert.deepEqual(empty.list, { servers: [], enabledInherited: [] });
   assert.deepEqual(empty.transports, ["stdio", "http"]);
+  assert.equal(empty.carriesValues, true, "mcp.set takes carry");
   assert.equal(empty.inheritedAllowed, true);
   const inherited = keep(await admin.call("mcp.inherited", { pubkey: mine.pubkey }));
   assert.deepEqual(inherited.servers, [{ name: "github", source: "From your Claude Code config" }]);

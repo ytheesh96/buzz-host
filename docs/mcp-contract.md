@@ -60,6 +60,7 @@ type View = {
   failures: Record<string, string>;    // upstream reportMcpFailures: own + switched-on names only, sanitized
   listError?: string;                  // the list or the harness config couldn't be used
   transports: ["stdio", "http"];       // upstream AgentType.mcpServers.transports
+  carriesValues: true;                 // mcp.set takes `carry` (below)
   inheritedAllowed: boolean;           // false for sandboxed agents and guests
   sandboxed: boolean;
   runtime: string;
@@ -78,10 +79,14 @@ type View = {
   go with it. Upstream's form reads them back and re-stages them; values never
   leave this host, so the form sends `carry: [{from: oldSlot, to: newSlot}]`
   and the host copies them inside the same locked transaction, before the list
-  write. For each env/header name the `to` server lists, the value saved as
-  `envName(from, name)` is staged as `envName(to, name)`, unless `values` sets
-  that name (a typed value wins). Names the server no longer lists aren't
-  copied; new names have no value until entered. Slots must be 16 lowercase
+  write. For each env/header name both the saved `from` server and the `to`
+  server list, the value saved as `envName(from, name)` is staged as
+  `envName(to, name)`, unless `values` sets that name (a typed value wins).
+  Names the server no longer lists aren't copied, nor is a value left under
+  `from` for a name its server had already dropped; new names have no value
+  until entered. The view's `carriesValues: true` says a host takes `carry`
+  (one without it would ignore the param, and `removeUnused` would then drop
+  the old slot's values). Slots must be 16 lowercase
   hex digits (the `<SLOT>` of `BUZZMCP_<SLOT>_<HEX>`); `to` must be a slot of
   a server in `list` that the saved list doesn't have, and `from` a slot of
   the saved list that `list` drops; anything else (an unknown `from`, a slot
@@ -96,8 +101,8 @@ type View = {
   header saved for one URL is sent to the edited URL. That is an upstream-level
   concern, tracked in the PR.
 - **`mcp.values.set`** adds `rows` and deletes `remove`, leaving every other
-  value (upstream `agent_mcp_env_set`). Values are strings up to 16 KiB, at
-  most 256 per agent and 1 MiB in all; a new value must belong to a server in
+  value (upstream `agent_mcp_env_set`), under `mcp.set`'s lock. Values are
+  strings up to 16 KiB, at most 256 per agent and 1 MiB in all; a new value must belong to a server in
   the agent's list (`mcp.set` stages a new server's values).
 - **`mcp.inherited`**: the servers the harness's own config on this machine
   defines, by the agent's runtime (or `runtime`): Claude `~/.claude.json`

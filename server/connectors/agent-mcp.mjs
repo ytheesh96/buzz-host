@@ -128,6 +128,9 @@ export async function setValues(agentDir, rows, remove = []) {
   });
 }
 
+/** The agent's save lock: `mcp.set`, `mcp.values.set` and the sandbox mirror each hold it. */
+export const withMcpSaveLock = (agentDir, fn) => withFileLock(path.join(agentDir, "mcp-save"), fn);
+
 /**
  * Save `list` as the agent's list, as upstream's saveMcp does, in one
  * transaction under the agent's values lock:
@@ -154,7 +157,7 @@ export async function saveAgentMcp({ agentDir, readMeta, writeMeta }, input, { v
   for (const { name } of rows) {
     if (![...slots].some((prefix) => name.startsWith(prefix))) throw new McpInputError(`${name} isn't a value of any server in this list`);
   }
-  return withFileLock(path.join(agentDir, "mcp-save"), async () => {
+  return withMcpSaveLock(agentDir, async () => {
     const meta = await readMeta();
     const owner = by !== WRITTEN_BY_GUEST;
     const takeover = owner && meta?.mcpServersBy === WRITTEN_BY_GUEST;
@@ -220,16 +223,19 @@ async function carryRows(agentDir, meta, list, moves, rows) {
   } catch {
     throw new McpInputError("The saved MCP server list can't be read, so nothing can be carried from it");
   }
-  const savedSlots = new Set(saved.servers.map((s) => s.slot));
   const entered = new Set(rows.map((r) => r.name));
   const wanted = [];
   for (const { from, to } of moves) {
-    if (!savedSlots.has(from)) throw new McpInputError(`No saved MCP server has slot ${from}`);
-    if (savedSlots.has(to)) throw new McpInputError(`Slot ${to} already belongs to a saved MCP server`);
+    const old = saved.servers.find((s) => s.slot === from);
+    if (!old) throw new McpInputError(`No saved MCP server has slot ${from}`);
+    if (saved.servers.some((s) => s.slot === to)) throw new McpInputError(`Slot ${to} already belongs to a saved MCP server`);
+    // Only names both the old and the edited server list: a value left under
+    // the old slot for a name it no longer listed stays behind.
+    const had = new Set(valueKeys(old));
     const server = list.servers.find((s) => s.slot === to);
     for (const key of valueKeys(server)) {
       const name = envName(to, key);
-      if (!entered.has(name)) wanted.push({ name, from: envName(from, key) });
+      if (had.has(key) && !entered.has(name)) wanted.push({ name, from: envName(from, key) });
     }
   }
   const found = await valuesFor(agentDir, wanted.map((w) => w.from));
@@ -294,7 +300,7 @@ export async function mirrorToSandbox({ agentDir, target }) {
   await fs.mkdir(target, { recursive: true, mode: 0o700 });
   // Under saveAgentMcp's lock, so an older copy can't land over a newer one;
   // on any failure the copy is cleared (a stale list or value never stays).
-  return withFileLock(path.join(agentDir, "mcp-save"), async () => {
+  return withMcpSaveLock(agentDir, async () => {
     try {
       return await copyToSandbox(agentDir, target);
     } catch (error) {

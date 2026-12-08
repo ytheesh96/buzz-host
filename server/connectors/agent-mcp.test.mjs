@@ -249,6 +249,19 @@ test("saveAgentMcp carry: an edited server's values move to its new slot (upstre
   });
 });
 
+test("saveAgentMcp carry: a value left under the old slot for a name the old server no longer listed stays behind", async (t) => {
+  const a = await agent(t);
+  const SLOT_C = "cccccccccccccccc";
+  await saveAgentMcp(a, { servers: [docs({ env: ["TOKEN", "OLD"] })], enabledInherited: [] }, {
+    values: [{ name: envName(SLOT_A, "TOKEN"), value: SECRET }, { name: envName(SLOT_A, "OLD"), value: "stale-old-token" }],
+  });
+  // An earlier edit (that kept the slot) dropped OLD, leaving its value.
+  await saveAgentMcp(a, { servers: [docs()], enabledInherited: [] });
+  // Re-adding OLD on a moved server doesn't revive it.
+  await saveAgentMcp(a, { servers: [docs({ slot: SLOT_C, env: ["TOKEN", "OLD"] })], enabledInherited: [] }, { carry: [{ from: SLOT_A, to: SLOT_C }], removeUnused: true });
+  assert.deepEqual(await valueNames(a.dir), [envName(SLOT_C, "TOKEN")]);
+});
+
 test("saveAgentMcp carry: refuses bad, unknown or overlapping slots and changes nothing", async (t) => {
   const a = await agent(t);
   const SLOT_C = "cccccccccccccccc";

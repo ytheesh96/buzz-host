@@ -17,7 +17,7 @@ import { constants as fsc } from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { readJsonObjectSafe } from "../file-lock.mjs";
-import { checkList, checkValueRows, listFromMeta, McpInputError, saveAgentMcp, setValues, usesSlot, valueNames, valuesFor, WRITTEN_BY_GUEST, WRITTEN_BY_OWNER } from "./agent-mcp.mjs";
+import { checkList, checkValueRows, listFromMeta, McpInputError, saveAgentMcp, setValues, usesSlot, valueNames, valuesFor, withMcpSaveLock, WRITTEN_BY_GUEST, WRITTEN_BY_OWNER } from "./agent-mcp.mjs";
 import { inheritedServers, INHERITED_RUNTIMES } from "./inherited.mjs";
 import { EMPTY_LIST, envName, toolPolicyOf, valueKeys } from "./mcp-list.mjs";
 import { probeServer } from "./probe.mjs";
@@ -177,6 +177,8 @@ export function createMcpRpc({
       failures: reportMcpFailures(list, reported, values),
       ...(listError ? { listError } : {}),
       transports: [...MCP_TRANSPORTS],
+      // mcp.set takes `carry`: an edited server's values move to its new slot here.
+      carriesValues: true,
       // Sandboxed agents (and every guest's) never get the harness's own servers (plan D4).
       inheritedAllowed: !sandboxed && session?.role === "admin",
       sandboxed,
@@ -224,16 +226,21 @@ export function createMcpRpc({
     async "mcp.values.set"(_config, { pubkey, rows = [], remove = [] } = {}, session) {
       const m = await access(pubkey, session);
       const checked = checkValueRows(rows, remove);
-      // New values only for servers in the agent's list (mcp.set stages a new server's).
-      const { list } = safeList(m);
-      const stray = checked.rows.find((row) => !usesSlot(list, row.name));
-      if (stray) throw new McpInputError(`${stray.name} isn't a value of any server in this agent's list`);
-      // A guest's values make the list the guest's too: it runs only in a sandbox
-      // (plan D4). Marked before the values are written, so a failure can't skip it.
-      if (session.role !== "admin" && m.mcpServersBy !== WRITTEN_BY_GUEST && checked.rows.length) {
-        await writeMeta(pubkey, { ...(await readMeta(pubkey)), mcpServersBy: WRITTEN_BY_GUEST });
-      }
-      await setValues(agentDir(pubkey), checked.rows, checked.remove);
+      // Under mcp.set's lock, so a save (and what it carries) never sees a
+      // guest's value land between reading the record and writing the list.
+      await withMcpSaveLock(agentDir(pubkey), async () => {
+        const now = await readMeta(pubkey);
+        // New values only for servers in the agent's list (mcp.set stages a new server's).
+        const { list } = safeList(now);
+        const stray = checked.rows.find((row) => !usesSlot(list, row.name));
+        if (stray) throw new McpInputError(`${stray.name} isn't a value of any server in this agent's list`);
+        // A guest's values make the list the guest's too: it runs only in a sandbox
+        // (plan D4). Marked before the values are written, so a failure can't skip it.
+        if (session.role !== "admin" && now.mcpServersBy !== WRITTEN_BY_GUEST && checked.rows.length) {
+          await writeMeta(pubkey, { ...now, mcpServersBy: WRITTEN_BY_GUEST });
+        }
+        await setValues(agentDir(pubkey), checked.rows, checked.remove);
+      });
       if (isSandboxed(m)) await syncSandbox(pubkey).catch(() => {});
       return { names: await valueNames(agentDir(pubkey)) };
     },
