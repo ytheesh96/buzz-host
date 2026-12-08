@@ -204,6 +204,7 @@ const Notice = (React) =>
     return h(
       "p",
       { "data-avatars": avatars.map((a) => a.name).join(",") },
+      ...avatars.filter((a) => a.onClick).map((a, i) => h("button", { key: `a${i}`, type: "button", "data-avatar": "", "aria-label": a.label, onClick: a.onClick })),
       ...parts.map((p, i) =>
         typeof p === "string"
           ? p
@@ -214,7 +215,7 @@ const Notice = (React) =>
     );
   };
 
-test("rendered: names open the agent's profile and the worker's chat; no Open button; app navigation when the link can't open", { skip: !hasReact && "no buzz-app react/jsdom" }, async (t) => {
+test("rendered: names and avatars open each agent's profile, the task the worker's chat; no Open button; app navigation when the link can't open", { skip: !hasReact && "no buzz-app react/jsdom" }, async (t) => {
   const r = await renderer(t);
   const navigated = [];
   const lines = createDelegationLines({
@@ -237,14 +238,21 @@ test("rendered: names open the agent's profile and the worker's chat; no Open bu
 
   await r.render(r.React.createElement(Line, props(start, () => true)));
   assert.equal(r.container.textContent, "Giraffe started Po on “Fix flaky tests”");
-  assert.deepEqual(r.labels(), ["View Giraffe profile", "Open Po's chat", "Open Po's chat"]);
+  // Avatars first, then the parts: both agents' names and avatars open their
+  // profiles; only the task label opens the worker's chat.
+  assert.deepEqual(r.labels(), ["View Giraffe profile", "View Po profile", "View Giraffe profile", "View Po profile", "Open Po's chat"]);
   // The orchestrating agent and its worker.
   assert.equal(r.container.querySelector("p").dataset.avatars, "Giraffe,Po");
   // Only the task label may shorten: names, verb and time stay whole.
   assert.deepEqual([...r.container.querySelectorAll("[data-truncate]")].map((e) => e.textContent), ["“Fix flaky tests”"]);
-  await r.click("View Giraffe profile");
-  r.container.querySelectorAll("button")[1].dispatchEvent(new window.MouseEvent("click", { bubbles: true }));
-  assert.deepEqual(opened, [`buzz:agent-profile:${GIRAFFE.pubkey}`, "buzz://message?channel=w1&id=p1"]);
+  const buttons = () => [...r.container.querySelectorAll("button")];
+  const press = (el) => el.dispatchEvent(new window.MouseEvent("click", { bubbles: true }));
+  const worker = `buzz:agent-profile:${HEX("5")}`;
+  press(buttons()[1]); // the worker's avatar
+  press(buttons()[3]); // the worker's name
+  press(buttons()[2]); // the agent's name
+  press(buttons()[4]); // the task label
+  assert.deepEqual(opened, [worker, worker, `buzz:agent-profile:${GIRAFFE.pubkey}`, "buzz://message?channel=w1&id=p1"]);
 
   // The finish line: the worker's avatar, "failed" in the danger tone, and
   // app navigation when the timeline can't open the buzz:// link itself.

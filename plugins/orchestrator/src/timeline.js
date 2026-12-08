@@ -6,8 +6,8 @@
 //
 // The start line follows the message that asked for the work (the task's
 // originEventId); the finish line sits at the moment the task ended. Names
-// are buttons: the orchestrating agent opens its profile; the worker and the
-// task label open the worker's Solo chat. Nothing is published: the lines are
+// and avatars are buttons that open that agent's profile (the orchestrating
+// agent's or the worker's); the task label opens the worker's Solo chat. Nothing is published: the lines are
 // the app's `conversation.registerTimelineItems` contribution, fed by
 // `orchestrator.tasks` reads while the chat is on screen.
 
@@ -91,7 +91,7 @@ export function lineParts({ line, task: t, agent }, now = Date.now()) {
   const label = t.label || "a task";
   // The task label alone shortens on a narrow line (the host's TimelineNotice
   // keeps a line with a `truncate` part to one line); names, verb and time never.
-  const quote = { text: `“${label}”`, ref: "worker", truncate: true };
+  const quote = { text: `“${label}”`, ref: "chat", truncate: true };
   if (line === "start") {
     const parts = [{ text: agent.name || "An agent", ref: "agent", name: true }, " started ", { text: worker, ref: "worker", name: true }, " on ", quote];
     if (t.status === "queued") parts.push(" · waiting for a free worker");
@@ -268,22 +268,31 @@ export function createDelegationLines({ React, client, openChat, canOpenChat, no
     const worker = task.workerName || "the worker";
     const link = typeof task.link === "string" ? task.link : "";
     const openWorker = link && canOpen(link) ? () => open(link) : canOpenChat(task) ? () => openChat(task) : null;
-    const profile = /^[0-9a-f]{64}$/.test(agent.pubkey) ? `buzz:agent-profile:${agent.pubkey}` : "";
-    const openAgent = profile && canOpen(profile) ? () => open(profile) : null;
+    // A name or avatar opens that agent's profile panel (the app's own
+    // `buzz:agent-profile:` target, as everywhere else); the task label opens
+    // the worker's Solo chat.
+    const profileOpener = (pubkey) => {
+      const target = /^[0-9a-f]{64}$/i.test(String(pubkey ?? "")) ? `buzz:agent-profile:${String(pubkey).toLowerCase()}` : "";
+      return target && canOpen(target) ? () => open(target) : null;
+    };
+    const openAgent = profileOpener(agent.pubkey);
+    const openWorkerProfile = profileOpener(task.workerPubkey);
     const parts = lineParts(data, now).map((part) => {
       if (typeof part === "string") return part;
-      const onClick = part.ref === "agent" ? openAgent : part.ref === "worker" ? openWorker : null;
+      const onClick = part.ref === "agent" ? openAgent : part.ref === "worker" ? openWorkerProfile : part.ref === "chat" ? openWorker : null;
       const truncate = part.truncate ? { truncate: true } : {};
-      if (onClick) return { text: part.text, onClick, label: part.ref === "agent" ? `View ${part.text} profile` : `Open ${worker}'s chat`, ...truncate };
+      if (onClick) return { text: part.text, onClick, label: part.ref === "chat" ? `Open ${worker}'s chat` : `View ${part.text} profile`, ...truncate };
       return { text: part.text, tone: part.tone ?? (part.name ? "strong" : undefined), ...truncate };
     });
     // Avatars: the start line shows the orchestrating agent and its worker,
     // the finish line the worker (each falls back to its initial).
-    const workerAvatar = task.workerPubkey ? [{ pubkey: task.workerPubkey, name: worker, agent: true }] : [];
+    // Each opens its agent's profile, like its name.
+    const avatarOf = (pubkey, name, onClick) => ({ pubkey, name, agent: true, ...(onClick ? { onClick, label: `View ${name} profile` } : {}) });
+    const workerAvatar = task.workerPubkey ? [avatarOf(task.workerPubkey, worker, openWorkerProfile)] : [];
     const avatars =
       data.line === "start"
         ? [
-            ...(agent.pubkey ? [{ pubkey: agent.pubkey, name: agent.name, agent: true }] : []),
+            ...(agent.pubkey ? [avatarOf(agent.pubkey, agent.name, openAgent)] : []),
             ...workerAvatar.filter((w) => w.pubkey.toLowerCase() !== String(agent.pubkey).toLowerCase()),
           ]
         : workerAvatar;
