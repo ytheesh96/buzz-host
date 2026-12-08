@@ -51,7 +51,7 @@ export function createMcpMachineSection({ React, client }) {
         return undefined;
       }
       let live = true;
-      setState((s) => ({ ...s, loading: true }));
+      setState({ loading: true });
       client.call("mcp.machine", {}, machine.id ? { machineId: machine.id } : {}).then(
         (view) => live && setState({ view }),
         (error) => live && setState(mcpUnsupported(error) ? { unsupported: true } : { error: String(error?.message ?? error) }),

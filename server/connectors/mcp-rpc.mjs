@@ -276,8 +276,8 @@ export function createMcpRpc({
         const sandboxed = isSandboxed(m);
         agents.push({
           pubkey: m.pubkey,
-          name: m.name ?? "",
-          runtime: m.runtime ?? "",
+          name: typeof m.name === "string" ? m.name : "",
+          runtime: typeof m.runtime === "string" ? m.runtime : "",
           sandboxed,
           servers: list.servers.map((s) => ({ name: s.name, enabled: s.enabled, transport: s.transport, ...(s.tools ? { tools: { mode: s.tools.mode, count: s.tools.names.length } } : {}) })),
           enabledInherited: [...list.enabledInherited],
