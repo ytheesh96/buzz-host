@@ -208,8 +208,8 @@ const Notice = (React) =>
         typeof p === "string"
           ? p
           : p.onClick
-            ? h("button", { key: i, type: "button", "aria-label": p.label, onClick: p.onClick }, p.text)
-            : h("span", { key: i, "data-tone": p.tone ?? "" }, p.text),
+            ? h("button", { key: i, type: "button", "aria-label": p.label, onClick: p.onClick, "data-truncate": p.truncate ? "" : undefined }, p.text)
+            : h("span", { key: i, "data-tone": p.tone ?? "", "data-truncate": p.truncate ? "" : undefined }, p.text),
       ),
     );
   };
@@ -238,7 +238,10 @@ test("rendered: names open the agent's profile and the worker's chat; no Open bu
   await r.render(r.React.createElement(Line, props(start, () => true)));
   assert.equal(r.container.textContent, "Giraffe started Po on “Fix flaky tests”");
   assert.deepEqual(r.labels(), ["View Giraffe profile", "Open Po's chat", "Open Po's chat"]);
-  assert.equal(r.container.querySelector("p").dataset.avatars, "Giraffe");
+  // The orchestrating agent and its worker.
+  assert.equal(r.container.querySelector("p").dataset.avatars, "Giraffe,Po");
+  // Only the task label may shorten: names, verb and time stay whole.
+  assert.deepEqual([...r.container.querySelectorAll("[data-truncate]")].map((e) => e.textContent), ["“Fix flaky tests”"]);
   await r.click("View Giraffe profile");
   r.container.querySelectorAll("button")[1].dispatchEvent(new window.MouseEvent("click", { bubbles: true }));
   assert.deepEqual(opened, [`buzz:agent-profile:${GIRAFFE.pubkey}`, "buzz://message?channel=w1&id=p1"]);
@@ -249,6 +252,7 @@ test("rendered: names open the agent's profile and the worker's chat; no Open bu
   assert.equal(r.container.textContent, "Po failed on “Fix flaky tests” · 4m 00s");
   assert.equal(r.container.querySelector("[data-tone=danger]").textContent, "failed");
   assert.equal(r.container.querySelector("p").dataset.avatars, "Po");
+  assert.deepEqual([...r.container.querySelectorAll("[data-truncate]")].map((e) => e.textContent), ["“Fix flaky tests”"]);
   assert.equal(r.labels().includes("Open"), false);
   r.container.querySelector("button").dispatchEvent(new window.MouseEvent("click", { bubbles: true }));
   assert.deepEqual(navigated, ["w1"]);

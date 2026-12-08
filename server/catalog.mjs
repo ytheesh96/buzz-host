@@ -305,10 +305,18 @@ export function forComposer({ active, runtimes = [], currentRuntime = "", chat =
   const modelsRuntime = active?.target || active?.runtime || "";
   const activeIsChat = Boolean(!currentRuntime || !modelsRuntime || modelsRuntime === currentRuntime);
 
+  // A saved model this runtime doesn't offer (e.g. a Hermes model saved
+  // before the agent moved to Claude Code) is never shown as current: the
+  // chat's turns don't run on it. It is reported as `stale`, so the composer
+  // can clear it. Only a runtime that lists no models at all is taken at its
+  // word.
+  const stale = {};
   if (activeIsChat && chat && (chat.model || chat.effort)) {
     if (chat.model) {
       if (models.some((m) => m.id === chat.model)) {
         current = chat.model;
+      } else if (models.length) {
+        stale.model = chat.model;
       } else if (PICKABLE.test(chat.model)) {
         const base = models.find((m) => m.id === current);
         models.unshift({
@@ -323,6 +331,8 @@ export function forComposer({ active, runtimes = [], currentRuntime = "", chat =
       const idx = models.findIndex((m) => m.id === current);
       if (idx >= 0 && models[idx].efforts?.some((e) => e.id === chat.effort)) {
         models[idx] = { ...models[idx], effort: chat.effort };
+      } else if (idx >= 0) {
+        stale.effort = chat.effort;
       }
     }
   }
@@ -346,6 +356,7 @@ export function forComposer({ active, runtimes = [], currentRuntime = "", chat =
     ...(modelsRuntime ? { modelsRuntime } : {}),
     ...(runtimes.length ? { runtimes } : {}),
     ...(Object.keys(saved).length ? { saved } : {}),
+    ...(Object.keys(stale).length ? { stale } : {}),
   };
 }
 

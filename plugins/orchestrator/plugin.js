@@ -667,7 +667,8 @@ function lineParts({ line, task: t, agent }, now = Date.now()) {
 	const worker = t.workerName || "A worker";
 	const quote = {
 		text: `“${t.label || "a task"}”`,
-		ref: "worker"
+		ref: "worker",
+		truncate: true
 	};
 	if (line === "start") {
 		const parts = [
@@ -883,23 +884,29 @@ function createDelegationLines({ React, client, openChat, canOpenChat, notice, t
 		const parts = lineParts(data, now).map((part) => {
 			if (typeof part === "string") return part;
 			const onClick = part.ref === "agent" ? openAgent : part.ref === "worker" ? openWorker : null;
+			const truncate = part.truncate ? { truncate: true } : {};
 			if (onClick) return {
 				text: part.text,
 				onClick,
-				label: part.ref === "agent" ? `View ${part.text} profile` : `Open ${worker}'s chat`
+				label: part.ref === "agent" ? `View ${part.text} profile` : `Open ${worker}'s chat`,
+				...truncate
 			};
 			return {
 				text: part.text,
-				tone: part.tone ?? (part.name ? "strong" : void 0)
+				tone: part.tone ?? (part.name ? "strong" : void 0),
+				...truncate
 			};
 		});
-		const who = data.line === "start" ? {
+		const workerAvatar = task.workerPubkey ? [{
+			pubkey: task.workerPubkey,
+			name: worker,
+			agent: true
+		}] : [];
+		const avatars = data.line === "start" ? [...agent.pubkey ? [{
 			pubkey: agent.pubkey,
-			name: agent.name
-		} : {
-			pubkey: task.workerPubkey || "",
-			name: worker
-		};
+			name: agent.name,
+			agent: true
+		}] : [], ...workerAvatar.filter((w) => w.pubkey.toLowerCase() !== String(agent.pubkey).toLowerCase())] : workerAvatar;
 		const when = new Date(item.at).toLocaleString([], {
 			dateStyle: "medium",
 			timeStyle: "short"
@@ -909,11 +916,7 @@ function createDelegationLines({ React, client, openChat, canOpenChat, notice, t
 			"data-orch-task": task.taskId
 		}, h(Notice, {
 			session,
-			avatars: who.pubkey ? [{
-				pubkey: who.pubkey,
-				name: who.name,
-				agent: true
-			}] : [],
+			avatars,
 			parts,
 			title: `${when} · ${task.status}`
 		}));
