@@ -19,6 +19,9 @@
 // skips git-deployed hosts silently, honours `autoUpdate: false` (then it only
 // refreshes the cached check) unless the app asked for an update
 // (update/request.json), and doesn't retry a version that already failed.
+// It also retries the release check and downloads on network errors for about
+// two minutes (NETWORK_RETRY_DELAYS_MS): a missed timer fires the moment a
+// laptop wakes, often before Wi-Fi is back.
 
 import { execFile } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
@@ -42,6 +45,14 @@ import { createHost, UsageError } from "./host.mjs";
 const defaultRun = promisify(execFile);
 const UP_TIMEOUT_MS = 30 * 60 * 1000;
 const DOWNLOAD_TIMEOUT_MS = 10 * 60 * 1000;
+/** Waits between attempts after a network error (scheduled runs): ~2 min in all. */
+export const NETWORK_RETRY_DELAYS_MS = [5_000, 10_000, 20_000, 30_000, 30_000, 30_000];
+const NETWORK_RETRY_BUDGET_MS = 150_000;
+const NETWORK_CODES = new Set([
+  "ENOTFOUND", "EAI_AGAIN", "ECONNREFUSED", "ECONNRESET", "ETIMEDOUT", "ENETUNREACH", "ENETDOWN",
+  "EHOSTUNREACH", "EHOSTDOWN", "EPIPE", "UND_ERR_CONNECT_TIMEOUT", "UND_ERR_SOCKET",
+  "UND_ERR_HEADERS_TIMEOUT", "UND_ERR_BODY_TIMEOUT",
+]);
 
 export const UPDATE_USAGE = `Usage: buzz-host update [options]
 
@@ -103,6 +114,68 @@ export function parseUpdateArgs(argv) {
   return opts;
 }
 
+/** The error chain: err, err.cause, …, plus an AggregateError's errors. */
+function errorChain(error) {
+  const out = [];
+  const queue = [error];
+  while (queue.length && out.length < 10) {
+    const e = queue.shift();
+    if (!e || typeof e !== "object" || out.includes(e)) continue;
+    out.push(e);
+    if (e.cause) queue.push(e.cause);
+    if (Array.isArray(e.errors)) queue.push(...e.errors);
+  }
+  return out;
+}
+
+/**
+ * A transient network failure worth retrying: Node fetch's "fetch failed"
+ * (the reason is in err.cause), a DNS/connect/socket error code, or a timeout.
+ * HTTP errors, checksum mismatches and bad tags are thrown as plain Errors and
+ * never match.
+ */
+export function isNetworkError(error) {
+  return errorChain(error).some(
+    (e) =>
+      NETWORK_CODES.has(e.code) ||
+      e.name === "TimeoutError" ||
+      (e.name === "TypeError" && e.message === "fetch failed"),
+  );
+}
+
+/** err.message plus the causes Node's fetch hides: "fetch failed (ENOTFOUND: getaddrinfo ENOTFOUND api.github.com)". */
+export function describeError(error) {
+  const [first, ...rest] = errorChain(error);
+  if (!first) return String(error);
+  const causes = rest
+    .map((e) => [e.code, e.message].filter(Boolean).join(": "))
+    .filter((c) => c && c !== first.message);
+  return causes.length ? `${first.message} (${causes.join("; ")})` : first.message;
+}
+
+/**
+ * Run `fn`, retrying network errors after each of `delays` while the total
+ * time stays within `budgetMs`. Any other error is thrown at once.
+ */
+export async function withNetworkRetry(what, fn, { delays = NETWORK_RETRY_DELAYS_MS, budgetMs = NETWORK_RETRY_BUDGET_MS, sleep, log, now = Date.now } = {}) {
+  const start = now();
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await fn();
+    } catch (error) {
+      const delay = delays[attempt - 1];
+      if (!isNetworkError(error) || delay === undefined || now() - start + delay > budgetMs) {
+        if (attempt > 1 && isNetworkError(error)) log?.(`${what}: giving up after ${attempt} attempts: ${describeError(error)}`);
+        throw error;
+      }
+      log?.(`${what} failed (attempt ${attempt}): ${describeError(error)}; retrying in ${Math.round(delay / 1000)}s`);
+      await sleep(delay);
+    }
+  }
+}
+
+const defaultSleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
 const sha256File = async (fs, file) => createHash("sha256").update(await fs.readFile(file)).digest("hex");
 
 async function exists(fs, file) {
@@ -163,6 +236,10 @@ export async function update(opts = {}, deps = {}) {
     log = (line) => process.stderr.write(`${line}\n`),
     now = Date.now,
   } = deps;
+  // Scheduled runs wait out a network that isn't up yet; a manual run fails fast.
+  const retry = opts.scheduled
+    ? (what, fn) => withNetworkRetry(what, fn, { sleep: deps.sleep ?? defaultSleep, log, now, ...(deps.networkRetry ?? {}) })
+    : (_what, fn) => fn();
   const paths = deps.paths ?? updatePaths(home, env);
   const config = JSON.parse((await readText(fs, paths.config)) || "{}");
   const channel = opts.channel ?? (config.updateChannel === "prerelease" ? "prerelease" : "stable");
@@ -184,7 +261,9 @@ export async function update(opts = {}, deps = {}) {
 
   const target = installed.target || hostTarget(platform, arch);
   if (!target) return { code: 1, result: { ...base, action: "failed", error: `no buzz-host bundle for ${platform}-${arch}` } };
-  const release = await latestRelease({ channel, tag: opts.tag, target, env, fetchImpl, repo: env.BUZZ_HOST_RELEASE_REPO || undefined });
+  const release = await retry("release check", () =>
+    latestRelease({ channel, tag: opts.tag, target, env, fetchImpl, repo: env.BUZZ_HOST_RELEASE_REPO || undefined }),
+  );
   const latest = release?.version ?? null;
   await writeJson(fs, paths.check, {
     checkedAt: new Date(now()).toISOString(),
@@ -222,8 +301,8 @@ export async function update(opts = {}, deps = {}) {
     await fs.mkdir(work, { recursive: true });
     log(`downloading buzz-host ${latest} (${release.asset.name})`);
     const tarball = path.join(work, release.asset.name);
-    await download(fetchImpl, release.sums, path.join(work, "SHA256SUMS"), fs);
-    await download(fetchImpl, release.asset.url, tarball, fs);
+    await retry("SHA256SUMS download", () => download(fetchImpl, release.sums, path.join(work, "SHA256SUMS"), fs));
+    await retry(`${release.asset.name} download`, () => download(fetchImpl, release.asset.url, tarball, fs));
     const sums = await fs.readFile(path.join(work, "SHA256SUMS"), "utf8");
     const want = sums.split("\n").map((l) => l.trim().split(/\s+/)).find(([, f]) => f === release.asset.name || f === `*${release.asset.name}`)?.[0];
     if (!want) throw new Error(`SHA256SUMS lists no ${release.asset.name}`);
@@ -321,7 +400,7 @@ export async function update(opts = {}, deps = {}) {
     await setStatus({ state: "done", error: undefined, failedVersion: undefined, pendingAgents: undefined, finishedAt: new Date(now()).toISOString() });
     return { code: 0, result: { ...result, action: "updated", version, previous, agents } };
   } catch (error) {
-    await setStatus({ state: "failed", error: error.message, finishedAt: new Date(now()).toISOString() }).catch(() => {});
+    await setStatus({ state: "failed", error: describeError(error), finishedAt: new Date(now()).toISOString() }).catch(() => {});
     throw error;
   } finally {
     await fs.rm(work, { recursive: true, force: true }).catch(() => {});
@@ -367,7 +446,7 @@ export async function runUpdate(argv, deps = {}) {
   try {
     outcome = await update(opts, deps);
   } catch (error) {
-    outcome = { code: 1, result: { action: "failed", error: error.message } };
+    outcome = { code: 1, result: { action: "failed", error: describeError(error) } };
   }
   out(opts.json ? `${JSON.stringify(outcome.result)}\n` : formatUpdate(outcome.result));
   return outcome.code;
