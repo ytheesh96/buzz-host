@@ -747,7 +747,11 @@ the `com.buzz-host.update` LaunchAgent (macOS: daily at 04:xx). Both run
 - does nothing on a git-deployed host (`.git-deploy`, `buzz-host-deploy.timer`, or no
   `runtime/current` matching the installed files);
 - with `autoUpdate: false` (`up --no-auto-update`), only refreshes the cached check;
-- skips a version that already failed its health check here (`buzz-host update` retries it).
+- skips a version that already failed its health check here (`buzz-host update` retries it);
+- retries the release check and downloads on network errors (DNS, connection refused or
+  unreachable, timeouts) for about 2 minutes (waits of 5, 10, 20, 30, 30, 30 s), since a missed
+  timer fires the moment a laptop wakes, before Wi-Fi is back. HTTP errors, checksum mismatches
+  and unknown tags fail at once, and a manual `buzz-host update` never retries.
 
 The schedule is on by default. Turn it off with `buzz-host up --no-auto-update` or
 `"autoUpdate": false` in config.json. Either way, `buzz-host update` and the app's Update button
