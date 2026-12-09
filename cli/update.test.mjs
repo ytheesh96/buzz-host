@@ -15,7 +15,16 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { hostTarget, updatePaths } from "../server/host-update.mjs";
-import { formatUpdate, parseUpdateArgs, update } from "./update.mjs";
+import {
+  describeError,
+  formatUpdate,
+  isNetworkError,
+  NETWORK_RETRY_DELAYS_MS,
+  parseUpdateArgs,
+  runUpdate,
+  update,
+  withNetworkRetry,
+} from "./update.mjs";
 
 const run = promisify(execFile);
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -371,4 +380,147 @@ test("e2e: after a healthy upgrade each running agent restarts once it is idle",
   assert.equal(await fs.readlink(h.paths.current), "1.1.0");
   assert.ok((await h.log()).includes("systemctl --user enable --now buzz-host-update.timer"));
   assert.equal(JSON.parse(await fs.readFile(h.paths.status, "utf8")).state, "done");
+});
+
+// ---------- network retry (scheduled runs after a laptop wakes) ----------
+
+/** What Node's fetch throws when the network is down: the reason hides in err.cause. */
+function fetchFailed(code = "ENOTFOUND") {
+  const cause = Object.assign(new Error(`getaddrinfo ${code} api.github.com`), { code });
+  return new TypeError("fetch failed", { cause });
+}
+
+/** A fake clock whose sleep advances it, so retries take no real time. */
+function fakeClock() {
+  let t = 0;
+  const sleeps = [];
+  return { now: () => t, sleep: async (ms) => { sleeps.push(ms); t += ms; }, sleeps };
+}
+
+/** A managed 1.0.0 release install in a temporary HOME, enough for update() to reach the release check. */
+async function fakeInstall(t) {
+  const home = await tmp(t);
+  const env = { BUZZ_HOST_RELEASE_API: "http://releases.invalid" };
+  const paths = updatePaths(home, env);
+  const dir = path.join(paths.runtime, "1.0.0");
+  await fs.mkdir(dir, { recursive: true });
+  await fs.writeFile(path.join(dir, "VERSION"), "1.0.0\n");
+  await fs.writeFile(path.join(dir, "TARGET"), "linux-x64\n");
+  await fs.writeFile(path.join(dir, "BUNDLE_ID"), "1.0.0 linux-x64 a\n");
+  await fs.symlink("1.0.0", paths.current);
+  await fs.mkdir(paths.lib, { recursive: true });
+  await fs.writeFile(paths.stamp, "1.0.0 linux-x64 a\n");
+  return { home, env, paths };
+}
+
+const releaseList = () => ({ ok: true, status: 200, json: async () => [{ tag_name: "v1.0.0", draft: false, prerelease: false, assets: [{ name: "buzz-host-linux-x64.tar.gz", browser_download_url: "http://releases.invalid/a" }] }] });
+
+test("isNetworkError / describeError: fetch's hidden cause, but not HTTP or checksum errors", () => {
+  assert.equal(isNetworkError(fetchFailed()), true);
+  assert.equal(isNetworkError(Object.assign(new Error("connect"), { code: "ECONNREFUSED" })), true);
+  assert.equal(isNetworkError(new TypeError("fetch failed", { cause: new AggregateError([Object.assign(new Error("x"), { code: "ENETUNREACH" })]) })), true);
+  assert.equal(isNetworkError(new DOMException("timed out", "TimeoutError")), true);
+  assert.equal(isNetworkError(new Error("could not list releases of ytheesh96/buzz-host: HTTP 404")), false);
+  assert.equal(isNetworkError(new Error("checksum mismatch for x: expected a, got b")), false);
+  assert.equal(isNetworkError(new TypeError("Failed to parse URL from nope")), false);
+  assert.equal(describeError(fetchFailed("EAI_AGAIN")), "fetch failed (EAI_AGAIN: getaddrinfo EAI_AGAIN api.github.com)");
+  assert.equal(describeError(new Error("plain")), "plain");
+});
+
+test("withNetworkRetry: retries network errors with backoff, then succeeds", async () => {
+  const clock = fakeClock();
+  const lines = [];
+  let calls = 0;
+  const value = await withNetworkRetry("release check", async () => {
+    if (++calls < 3) throw fetchFailed();
+    return "ok";
+  }, { ...clock, log: (l) => lines.push(l) });
+  assert.equal(value, "ok");
+  assert.equal(calls, 3);
+  assert.deepEqual(clock.sleeps, [5_000, 10_000]);
+  assert.equal(lines.length, 2);
+  assert.match(lines[0], /^release check failed \(attempt 1\): fetch failed \(ENOTFOUND: getaddrinfo ENOTFOUND api\.github\.com\); retrying in 5s$/);
+});
+
+test("withNetworkRetry: gives up after the ~2 minute budget", async () => {
+  const clock = fakeClock();
+  const lines = [];
+  let calls = 0;
+  await assert.rejects(
+    withNetworkRetry("release check", async () => { calls++; throw fetchFailed(); }, { ...clock, log: (l) => lines.push(l) }),
+    /fetch failed/,
+  );
+  assert.deepEqual(clock.sleeps, NETWORK_RETRY_DELAYS_MS);
+  assert.equal(calls, NETWORK_RETRY_DELAYS_MS.length + 1);
+  assert.ok(clock.now() <= 150_000, `waited ${clock.now()} ms`);
+  assert.match(lines.at(-1), /giving up after 7 attempts: fetch failed \(ENOTFOUND/);
+});
+
+test("withNetworkRetry: stops early when slow attempts use up the budget", async () => {
+  const clock = fakeClock();
+  let calls = 0;
+  await assert.rejects(withNetworkRetry("download", async () => {
+    calls++;
+    await clock.sleep(60_000); // each attempt times out after a minute
+    throw new DOMException("timed out", "TimeoutError");
+  }, { ...clock, sleep: clock.sleep }));
+  assert.equal(calls, 3); // 60s, 5s wait, 60s, 10s wait, 60s = 195s: past the 150s budget, so no third wait
+});
+
+test("withNetworkRetry: no retry on a non-network error", async () => {
+  const clock = fakeClock();
+  let calls = 0;
+  await assert.rejects(
+    withNetworkRetry("release check", async () => { calls++; throw new Error("release v9.9.9 of ytheesh96/buzz-host not found"); }, clock),
+    /not found/,
+  );
+  assert.equal(calls, 1);
+  assert.deepEqual(clock.sleeps, []);
+});
+
+test("update --scheduled: the release check waits out a network that isn't up yet", async (t) => {
+  const { home, env } = await fakeInstall(t);
+  const clock = fakeClock();
+  const lines = [];
+  let calls = 0;
+  const fetchImpl = async () => {
+    if (++calls <= 2) throw fetchFailed("EAI_AGAIN");
+    return releaseList();
+  };
+  const { code, result } = await update({ scheduled: true }, { home, env, fetchImpl, ...clock, log: (l) => lines.push(l) });
+  assert.equal(code, 0);
+  assert.equal(result.action, "up-to-date");
+  assert.equal(calls, 3);
+  assert.deepEqual(clock.sleeps, [5_000, 10_000]);
+  assert.match(lines.join("\n"), /release check failed \(attempt 2\): fetch failed \(EAI_AGAIN/);
+});
+
+test("update --scheduled: gives up after the budget and reports the real cause", async (t) => {
+  const { home, env } = await fakeInstall(t);
+  const clock = fakeClock();
+  let calls = 0;
+  let printed = "";
+  const code = await runUpdate(["--scheduled"], {
+    home, env, ...clock, log: () => {},
+    fetchImpl: async () => { calls++; throw fetchFailed(); },
+    out: (text) => { printed += text; },
+  });
+  assert.equal(code, 1);
+  assert.equal(calls, NETWORK_RETRY_DELAYS_MS.length + 1);
+  assert.equal(printed, "update failed: fetch failed (ENOTFOUND: getaddrinfo ENOTFOUND api.github.com)\n");
+});
+
+test("update: a manual run doesn't retry, and a scheduled run doesn't retry an HTTP error", async (t) => {
+  const { home, env } = await fakeInstall(t);
+  const clock = fakeClock();
+  let calls = 0;
+  await assert.rejects(update({}, { home, env, ...clock, log: () => {}, fetchImpl: async () => { calls++; throw fetchFailed(); } }), /fetch failed/);
+  assert.equal(calls, 1);
+  calls = 0;
+  await assert.rejects(
+    update({ scheduled: true, tag: "v9.9.9" }, { home, env, ...clock, log: () => {}, fetchImpl: async () => { calls++; return { ok: false, status: 404 }; } }),
+    /release v9\.9\.9 of ytheesh96\/buzz-host not found/,
+  );
+  assert.equal(calls, 1);
+  assert.deepEqual(clock.sleeps, []);
 });
