@@ -542,6 +542,26 @@ export async function createRunner(options = {}) {
   }
   if (relay && !options.relayClient) relay.onEvent = routeRelayEvent;
 
+  /** A chat wake's model/effort: the chat's settings only. No message started it, so no tag can pick (or move) anything. */
+  async function wakePicks(scope) {
+    try {
+      return await applyTurnPicks({
+        events: [],
+        agentPubkey: identity.agentPubkey,
+        ownerPubkey: identity.ownerPubkey,
+        settings: await settingsProvider(scope),
+        key: scope.key,
+        channelKey: scope.channelId,
+        sessionId: pool.scopes.get(scope.key)?.sessionId,
+        agentDir: config.agentDir,
+        noOrchestrate: config.noOrchestrate,
+      });
+    } catch (error) {
+      log.warn?.(`${scope.key}: couldn't read this chat's model and effort for a wake: ${error.message}`);
+      return null;
+    }
+  }
+
   const wakeScanner = options.wakes === false || !config.wakeDir ? null : new WakeScanner({
     wakeDir: config.wakeDir,
     log: options.log ?? console,
@@ -554,9 +574,11 @@ export async function createRunner(options = {}) {
       const execute = async () => {
         try {
           const batch = { events: [], wake: request, wakePrompt: request.prompt, scope, channelInfo: request.channel ? channelDirectory.channelInfo(request.channel) : {} };
-          const baseOptions = { wake: true, turnId: metadata.id, fresh: !request.channel };
+          // A chat wake runs on the chat's (or thread's) own model and effort, as a message there does.
+          const pickResult = request.channel ? await wakePicks(scope) : null;
+          const baseOptions = { wake: true, turnId: metadata.id, fresh: !request.channel, ...(pickResult ? { picks: pickResult } : {}) };
           // Quota recovery: a chat wake may run on the backup runtime; a heartbeat only feeds the hold ledger.
-          const result = await runRecoverable({ scope, batch, kind: request.channel ? "wake" : "heartbeat", baseOptions });
+          const result = await runRecoverable({ scope, batch, kind: request.channel ? "wake" : "heartbeat", pickResult, baseOptions });
           return { turnId: result.turnId, ...wakeOutcome(result) };
         } finally {
           // Heartbeat wakes get a one-off `wake-<id>` session: drop it once done.
