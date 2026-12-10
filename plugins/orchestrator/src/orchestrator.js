@@ -11,6 +11,8 @@
 // ticking elapsed time; a task's title opens the worker's Solo chat and the
 // worker's name its agent profile.
 
+import { onVisibility, pageVisible, whileVisible } from "../../../plugin/src/visible.js";
+
 export const ORCH_LIVE_STATUSES = new Set(["queued", "starting", "running"]);
 
 const MAX_TASK_ROWS = 10;
@@ -117,8 +119,6 @@ export function chatTarget(channelId, relaySnapshot) {
     return null;
   return { version: 1, kind: "conversation", scope: { viewer, communityOrigin: origin }, channelId };
 }
-
-const pageVisible = () => typeof document === "undefined" || document.visibilityState !== "hidden";
 
 /**
  * Re-reads an agent's tasks: on refresh(), then every `intervalMs` while any
@@ -467,10 +467,9 @@ export function createOrchestrator({ React, client, uiKit, agentUi, openChat, ca
       });
       poller.current = p;
       void p.refresh();
-      const onVisibility = () => p.visibilityChanged();
-      if (typeof document !== "undefined") document.addEventListener("visibilitychange", onVisibility);
+      const stopWatching = onVisibility(() => p.visibilityChanged());
       return () => {
-        if (typeof document !== "undefined") document.removeEventListener("visibilitychange", onVisibility);
+        stopWatching();
         p.stop();
         if (poller.current === p) poller.current = null;
       };
@@ -483,10 +482,7 @@ export function createOrchestrator({ React, client, uiKit, agentUi, openChat, ca
     // Elapsed times count up between reads, while something is live and on screen.
     React.useEffect(() => {
       if (liveCount === 0) return undefined;
-      const id = setInterval(() => {
-        if (pageVisible()) setNow(Date.now());
-      }, 1000);
-      return () => clearInterval(id);
+      return whileVisible(() => setNow(Date.now()), 1000);
     }, [liveCount]);
 
     if (!eligible) return h(Note, null, "Orchestrator is available for self-hosted agents only.");

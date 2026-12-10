@@ -19,6 +19,7 @@
 // the app's `conversation.registerTimelineItems` contribution, fed by
 // `orchestrator.tasks` reads while the chat is on screen.
 
+import { onVisibility, pageVisible, whileVisible } from "../../../plugin/src/visible.js";
 import { ORCH_LIVE_STATUSES, formatElapsed, orchestratorCalls, taskElapsed, workerChannelOf } from "./orchestrator.js";
 
 /** Re-read a chat's tasks this often while one is live, and while none is. */
@@ -149,8 +150,6 @@ export function lineParts({ line, task: t, agent, chatName }, now = Date.now()) 
   return [{ text: worker, ref: "worker", name: true }, " ", { text: verb, tone: BAD.has(t.status) ? "danger" : undefined }, " on ", quote, took];
 }
 
-const pageVisible = () => typeof document === "undefined" || document.visibilityState !== "hidden";
-
 /** A chat's name as the viewer's channel list has it, or "". */
 export function chatName(session, channelId) {
   try {
@@ -186,7 +185,7 @@ export function createDelegationLines({
     let agents = new Map();
     let checkedAt = 0;
     let loading = null;
-    let timer = null;
+    let stopPolling = null;
     const listeners = new Set();
     const load = () => {
       if (loading || Date.now() - checkedAt < AGENTS_MAX_AGE_MS) return;
@@ -217,12 +216,12 @@ export function createDelegationLines({
       subscribe(listener) {
         listeners.add(listener);
         load();
-        if (timer === null) timer = timers.setInterval(load, AGENTS_MAX_AGE_MS);
+        stopPolling ??= whileVisible(load, AGENTS_MAX_AGE_MS, timers);
         return () => {
           listeners.delete(listener);
-          if (listeners.size === 0 && timer !== null) {
-            timers.clearInterval(timer);
-            timer = null;
+          if (listeners.size === 0) {
+            stopPolling?.();
+            stopPolling = null;
           }
         };
       },
@@ -281,13 +280,17 @@ export function createDelegationLines({
       for (const l of [...listeners]) l();
     };
 
-    const schedule = (live) => {
-      if (stopped) return;
+    const clear = () => {
       if (timer !== null) timers.clearTimeout(timer);
+      timer = null;
+    };
+    const schedule = (live) => {
+      clear();
+      if (stopped || !pageVisible()) return;
       timer = timers.setTimeout(poll, live ? LINES_POLL_LIVE_MS : LINES_POLL_IDLE_MS);
     };
     async function poll() {
-      timer = null;
+      clear();
       if (stopped) return;
       startLookup();
       if (!pageVisible() || (!agents.length && !lookingUp() && !originLive())) return schedule(false);
@@ -336,10 +339,10 @@ export function createDelegationLines({
       void poll();
     };
     const offAgents = orchAgents.subscribe(refreshAgents);
-    const onVisible = () => {
-      if (pageVisible() && controller === null) void poll();
-    };
-    if (typeof document !== "undefined") document.addEventListener("visibilitychange", onVisible);
+    const stopWatching = onVisibility(() => {
+      if (!pageVisible()) clear();
+      else if (controller === null) void poll();
+    });
     refreshAgents();
 
     return {
@@ -348,8 +351,8 @@ export function createDelegationLines({
       stop() {
         stopped = true;
         offAgents();
-        if (typeof document !== "undefined") document.removeEventListener("visibilitychange", onVisible);
-        if (timer !== null) timers.clearTimeout(timer);
+        stopWatching();
+        clear();
         controller?.abort();
       },
     };
@@ -364,10 +367,8 @@ export function createDelegationLines({
     React.useEffect(() => {
       if (!live) return undefined;
       setNow(Date.now());
-      const id = timers.setInterval(() => {
-        if (pageVisible()) setNow(Date.now());
-      }, 1000);
-      return () => timers.clearInterval(id);
+      const shown = (at) => formatRunning(taskElapsed(data.task, at));
+      return whileVisible(() => setNow((at) => (shown(at) === shown(Date.now()) ? at : Date.now())), 1000, timers);
     }, [live, data]);
     const Notice = notice();
     if (!data?.task || !Notice) return null;

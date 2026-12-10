@@ -18,6 +18,7 @@ import {
   recoveryActions,
   recoveryChanged,
   summarizeRecoveryStatus,
+  useRecoveryStatus,
 } from "./src/recovery.js";
 import { ui as uiKitOf } from "./src/ui.js";
 import * as coreBuilt from "./plugin.js";
@@ -210,6 +211,34 @@ test("rendered: status card shows the hold and runs Try primary now / Cancel aut
   // Compact (Identity banner): nothing while idle.
   await r.render(r.React.createElement(RecoveryStatusCard, { React: r.React, ui, status: { settings: {}, holds: [], pendingResumes: [], failovers: [] }, compact: true }));
   assert.equal(r.text(), "");
+});
+
+test("rendered: a status read again redraws only when it changed", { skip: !hasReact && "no buzz-app react/jsdom" }, async (t) => {
+  const r = await renderer(t);
+  let status = { live: true, settings: {}, holds: [], pendingResumes: [], failovers: [] };
+  const client = stubClient({ "recovery.status": () => structuredClone(status) });
+  let draws = 0;
+  let recovery;
+  function Host() {
+    draws++;
+    recovery = useRecoveryStatus(r.React, client, "p");
+    return null;
+  }
+  await r.render(r.React.createElement(Host));
+  const refresh = () => r.React.act(async () => {
+    recovery.refresh();
+    await new Promise((done) => setTimeout(done, 5));
+  });
+  await refresh(); // React may draw once more before it skips
+  const before = draws;
+  await refresh();
+  await refresh();
+  assert.equal(client.calls.length, 4);
+  assert.equal(draws, before, "nothing new");
+  status = { ...status, pendingResumes: [{ scopeKey: "c", resumeAtMs: Date.now() + 60_000 }] };
+  await refresh();
+  assert.ok(draws > before);
+  assert.equal(recovery.status.pendingResumes.length, 1);
 });
 
 test("rendered: Identity (agentUi) keeps Harness/Model/Instructions + hold banner; Settings owns access, sessions and quota recovery, each saving only its own fields", { skip: !hasReact && "no buzz-app react/jsdom" }, async (t) => {
