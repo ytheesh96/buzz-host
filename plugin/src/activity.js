@@ -58,94 +58,13 @@ export function buildTurns(records, agent) {
   return [...turns.values()].sort((a, b) => b.at - a.at);
 }
 
-export const OUTCOME = { end_turn: "done", cancelled: "stopped", max_tokens: "hit token limit", refusal: "refused", error: "failed" };
-
-export function createActivity({ React, ctx, uiKit, relay = ctx.reflect?.get?.("relay") }) {
-  const { h, Note } = uiKit;
-
-  function useActivity() {
-    const snap = React.useSyncExternalStore(
-      relay?.subscribe ?? (() => () => {}),
-      relay?.snapshot ?? (() => undefined),
-    );
-    const activity = snap?.session?.agentActivity;
-    const data = React.useSyncExternalStore(
-      activity?.subscribe ?? (() => () => {}),
-      activity?.snapshot ?? (() => undefined),
-    );
-    return { status: snap?.status, data };
-  }
-
+export function createActivity({ React, ctx }) {
   // Buzz's own Activity panel (the one Builderlab's hosted agents get), from
-  // the local Buzz patch 0002-published-activity; this plugin's view otherwise.
+  // the local Buzz patch 0002-published-activity.
   function ActivityTab(props) {
-    let Published;
-    try {
-      Published = ctx.reflect.get("publishedActivity")?.component;
-    } catch {}
-    return typeof Published === "function" ? h(Published, props) : h(OwnActivityTab, props);
+    const Published = ctx.reflect.get("publishedActivity")?.component;
+    return Published ? React.createElement(Published, props) : null;
   }
 
-  function OwnActivityTab({ agent, conversation, openConversation }) {
-    const [all, setAll] = React.useState(false);
-    const [open, setOpen] = React.useState(() => new Set());
-    const { status, data } = useActivity();
-    const turns = React.useMemo(
-      () => (data?.records ? buildTurns(data.records, agent.pubkey) : []),
-      [data?.records, agent.pubkey],
-    );
-    if (!relay) return h(Note, null, "Activity isn't available in this version of Buzz.");
-    if (status !== "ready" || !data) return h(Note, null, "Activity shows once Buzz is connected.");
-    if (data.status === "unavailable" || data.status === "disabled")
-      return h(Note, null, "This community doesn't deliver agent activity here.");
-    const here = !all && conversation ? turns.filter((t) => t.channelId === conversation.channelId) : turns;
-    const fmt = (ms) => new Date(ms).toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
-    return h(
-      "div",
-      { style: { display: "grid", gap: "var(--space-3)" } },
-      h(Note, null,
-        "Turns this agent published to you since Buzz connected (the relay doesn't keep older activity)." +
-          (data.trimmed ? ` ${data.trimmed} older records were dropped.` : "")),
-      conversation &&
-        h("label", { style: { display: "flex", gap: "var(--space-2)", alignItems: "center" } },
-          h("input", { type: "checkbox", checked: all, onChange: (e) => setAll(e.target.checked) }),
-          "All conversations"),
-      here.length === 0 && h(Note, null, conversation && !all ? "No activity in this conversation yet." : "No activity yet."),
-      ...here.slice(0, 50).map((t) => {
-        const expanded = open.has(t.id);
-        const tools = [...t.tools.values()];
-        const state = t.outcome ? OUTCOME[t.outcome] ?? t.outcome : t.ended ? "ended" : "working…";
-        return h(
-          "section",
-          { key: t.id, className: "ui-card", style: { padding: "var(--space-2) var(--space-3)", display: "grid", gap: "var(--space-1)" } },
-          h("div", { style: { display: "flex", gap: "var(--space-2)", alignItems: "baseline", flexWrap: "wrap" } },
-            h("strong", null, fmt(t.at)),
-            h("span", { className: "text-secondary" }, state),
-            tools.length > 0 && h("span", { className: "text-secondary" }, `· ${tools.length} tool call${tools.length === 1 ? "" : "s"}`),
-            openConversation && t.channelId &&
-              h("button", { type: "button", style: { marginLeft: "auto" }, onClick: () => openConversation(t.channelId) }, "Open chat"),
-          ),
-          t.request && h("div", { style: { whiteSpace: "pre-wrap" } }, h("span", { className: "text-secondary" }, "Asked: "), t.request.slice(0, 400)),
-          h("button", {
-            type: "button",
-            style: { justifySelf: "start" },
-            onClick: () => setOpen((prev) => {
-              const next = new Set(prev);
-              next.has(t.id) ? next.delete(t.id) : next.add(t.id);
-              return next;
-            }),
-          }, expanded ? "Hide steps" : "Show steps"),
-          expanded && h("ol", { style: { margin: 0, paddingLeft: "1.25em", display: "grid", gap: 2 } },
-            ...tools.map((tool, i) => h("li", { key: i },
-              tool.title, " ", h("span", { className: "text-secondary" }, `(${tool.status})`))),
-            tools.length === 0 && h("li", { className: "text-secondary" }, "No tool calls"),
-          ),
-          expanded && t.reply && h("div", { style: { whiteSpace: "pre-wrap", borderTop: "1px solid var(--border-standard)", paddingTop: "var(--space-1)" } },
-            h("span", { className: "text-secondary" }, "Agent's text: "), t.reply.slice(0, 2000)),
-        );
-      }),
-    );
-  }
-
-  return { ActivityTab, OwnActivityTab, useActivity };
+  return { ActivityTab };
 }

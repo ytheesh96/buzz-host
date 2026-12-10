@@ -16,7 +16,6 @@ import {
   applyRespondToChange,
   applyRunnerChange,
   asConfig,
-  formatAllowlistText,
   accessOptions,
   accessPatch,
   isSelfHostedAgent,
@@ -114,7 +113,6 @@ test("config helpers normalize drafts, recognize self-hosted agents, and fall ba
   const pk1 = "a".repeat(64);
   const pk2 = "b".repeat(64);
   assert.deepEqual(parseAllowlistText(`${pk1.toUpperCase()}, ${pk2}\n${pk1}`), [pk1, pk2]);
-  assert.equal(formatAllowlistText([pk1, pk2]), `${pk1}\n${pk2}`);
   assert.equal(storedToken(), "");
 
   // 1-paste invite URL parsing

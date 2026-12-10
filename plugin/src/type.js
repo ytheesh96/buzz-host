@@ -5,7 +5,6 @@ import {
   DEFAULT_CONCURRENCY,
   EMPTY,
   HOST_SHARED_NOTE,
-  PROFILE_HINT,
   RESPOND_TO_OPTIONS,
   sharedWithPeople,
   RUNNERS,
@@ -16,15 +15,12 @@ import {
   applyRespondToChange,
   applyRunnerChange,
   asConfig,
-  formatAllowlistText,
   machineById,
   machineForAgent,
   machineWssUrl,
   parseAllowlistText,
 } from "./config.js";
 import {
-  ModelField,
-  ProfileField,
   effortOptions,
   modelChoices,
   profileOptions,
@@ -33,17 +29,15 @@ import {
   useServerInfo,
 } from "./ui.js";
 import {
-  OwnQuotaRecoveryRows,
   QuotaRecoveryRows,
   RecoveryStatusCard,
   harnessFor,
   normalizeRecoveryDraft,
-  plainUi,
   recoveryActions,
   recoveryChanged,
   useRecoveryStatus,
 } from "./recovery.js";
-import { OwnRuntimeSchedulerRows, RuntimeSchedulerRows, formatDenials, schedulersOffered } from "./schedulers.js";
+import { RuntimeSchedulerRows, formatDenials, schedulersOffered } from "./schedulers.js";
 import { createMcpSection } from "./mcp.js";
 
 /** What Settings sends for allowRuntimeSchedulers: nothing for guests; off whenever the agent can't use it. */
@@ -65,21 +59,13 @@ export function createType({
   hostedSessions,
   savePick,
 }) {
-  const { h, Row, Select, Area, Note, control } = uiKit;
+  const { h } = uiKit;
   const runtimeOptions = RUNTIMES.map((r) => ({ value: r.id, label: r.title }));
 
   // ----- Buzz's own controls -----
-  // Local Buzz patch 0004-agent-ui-for-plugins provides Buzz's setting
-  // components as ctx.reflect.get("agentUi"); without it, this plugin's own.
-  // Version 2 adds AgentMcpServers and keeps every version 1 key.
-  const agentUi = () => {
-    try {
-      const value = ctx.reflect?.get?.("agentUi");
-      return value?.version >= 1 ? value : undefined;
-    } catch {
-      return undefined;
-    }
-  };
+  // Our Buzz build provides its setting components as "agentUi"; the Agents
+  // plugin that draws these fields and tabs is what provides it.
+  const agentUi = () => ctx.reflect.get("agentUi");
   const one = (options) => [{ label: "", options }];
   const { McpServersSection } = createMcpSection({ React, client });
 
@@ -268,31 +254,6 @@ export function createType({
     );
   }
 
-  /** People as hex pubkeys, for a Buzz without agentUi: it has no Share access either. */
-  function AllowlistField({ draft, onChange, disabled }) {
-    if ((draft.respondTo || "owner-only") !== "allowlist") return null;
-    const text = draft.allowlistText ?? formatAllowlistText(draft.respondToAllowlist);
-    return h(
-      Row,
-      {
-        label: "Allowed pubkeys",
-        hint: "64-character hex pubkeys (one per line or comma-separated). Owner is always included.",
-      },
-      h(Area, {
-        rows: 4,
-        value: text,
-        disabled,
-        placeholder: "01234567...\n...",
-        onChange: (e) =>
-          onChange({
-            ...draft,
-            allowlistText: e.target.value,
-            respondToAllowlist: parseAllowlistText(e.target.value),
-          }),
-      }),
-    );
-  }
-
   /** What an agent runs with, read from buzz-host. */
   function useRunsWith(pubkey) {
     const [state, setState] = React.useState({ text: "Reading…" });
@@ -350,13 +311,6 @@ export function createType({
       }
     }, [agent, isGuest, serverInfo]);
     if (agent) return h(RunsWith, { ui, agent, harnessControl });
-    if (!ui)
-      return h(
-        "div",
-        { style: { display: "grid", gap: "var(--space-3)" } },
-        harnessControl,
-        h(CreateFields, { config: draft, onChange, disabled, part: "runtime", serverInfo }),
-      );
     return h(
       ui.SettingsGroup,
       null,
@@ -368,8 +322,6 @@ export function createType({
   function RunsWith({ ui, agent, harnessControl }) {
     const text = useRunsWith(agent.pubkey);
     const hint = "Unchanged by this review; change it in the agent's Settings tab.";
-    if (!ui)
-      return h("div", { style: { display: "grid", gap: "var(--space-3)" } }, harnessControl, h(Row, { label: "Runs with", hint }, h(Note, null, text)));
     return h(
       ui.SettingsGroup,
       null,
@@ -388,127 +340,16 @@ export function createType({
     const set = (instructions) => onChange({ ...draft, instructions });
     if (agent && proposal) {
       if (proposal.instructions === undefined)
-        return ui
-          ? h(ui.SettingsGroup, null, h(ui.PreferenceRow, { title: "Instructions", subtitle: "Unchanged by this proposal." }))
-          : h(Row, { label: "Instructions" }, h(Note, null, "Unchanged by this proposal."));
-      return ui
-        ? h(ui.AgentInstructions, {
-            value: draft.instructions,
-            disabled,
-            description: "Proposed; edit before saving if you like.",
-            onChange: set,
-          })
-        : h(
-            Row,
-            { label: "Instructions", hint: "Proposed; edit before saving if you like." },
-            h(Area, { value: draft.instructions, disabled, placeholder: "No instructions", onChange: (e) => set(e.target.value) }),
-          );
+        return h(ui.SettingsGroup, null, h(ui.PreferenceRow, { title: "Instructions", subtitle: "Unchanged by this proposal." }));
+      return h(ui.AgentInstructions, {
+        value: draft.instructions,
+        disabled,
+        description: "Proposed; edit before saving if you like.",
+        onChange: set,
+      });
     }
     if (agent) return null;
-    return ui
-      ? h(ui.AgentInstructions, { creation: true, value: draft.instructions, disabled, onChange: set })
-      : h(CreateFields, { config, onChange, disabled, part: "instructions" });
-  }
-
-  /** This plugin's own fields, for a Buzz without agentUi. */
-  function CreateFields({ config, onChange, disabled, part, serverInfo: passedServerInfo }) {
-    const { info: fetchedInfo } = useServerInfo(React, client);
-    const serverInfo = passedServerInfo ?? fetchedInfo;
-    const isGuest = serverInfo?.role === "guest";
-    const canUseHost = !isGuest || serverInfo?.limits?.allowHostDesktop === true;
-    const draft = isGuest ? applyGuestConstraints(asConfig(config), serverInfo) : asConfig(config);
-    const change = (patch) => onChange(isGuest ? applyGuestConstraints({ ...draft, ...patch }, serverInfo) : { ...draft, ...patch });
-    if (part === "instructions")
-      return h(
-        Row,
-        { label: "Instructions" },
-        h(Area, {
-          value: draft.instructions,
-          disabled,
-          placeholder: "What should this agent do?",
-          onChange: (e) => change({ instructions: e.target.value }),
-        }),
-      );
-    return h(
-      "div",
-      { style: { display: "grid", gap: "var(--space-3)" } },
-      h(
-        Row,
-        { label: "Harness", hint: "Runs on the server; uses that machine's sign-ins." },
-        h(Select, {
-          value: draft.runtime,
-          disabled,
-          options: runtimeOptionsFor(serverInfo),
-          onChange: (runtime) => change({ runtime, model: "", profile: "" }),
-        }),
-      ),
-      !isGuest &&
-        draft.runtime === "hermes" &&
-        (draft.runner || "host") === "host" &&
-        h(
-          Row,
-          { label: "Hermes profile", hint: PROFILE_HINT },
-          h(ProfileField, { React, client, value: draft.profile, disabled, onChange: (profile) => change({ profile }) }),
-        ),
-      h(
-        Row,
-        { label: "Model" },
-        h(ModelField, {
-          React,
-          client,
-          runtime: draft.runtime,
-          profile: !isGuest && (draft.runner || "host") === "host" ? draft.profile : "",
-          value: draft.model,
-          disabled,
-          onChange: (model) => change({ model }),
-        }),
-      ),
-      h(
-        Row,
-        { label: "Parallel conversations", hint: "How many chats or threads this agent can answer at once." },
-        h(Select, {
-          value: String(draft.concurrency ?? DEFAULT_CONCURRENCY),
-          disabled,
-          options: concurrencyOptionsFor(serverInfo),
-          onChange: (v) => change({ concurrency: Number(v) || DEFAULT_CONCURRENCY }),
-        }),
-      ),
-      h(
-        Row,
-        { label: "Who can talk to this agent", hint: "Also under Share access on the agent's profile." },
-        h(Select, {
-          value: draft.respondTo || "owner-only",
-          disabled,
-          options: RESPOND_TO_OPTIONS,
-          onChange: (nextMode) =>
-            onChange({
-              ...applyRespondToChange(draft, nextMode),
-              ...(!canUseHost ? { runner: "docker", profile: "" } : isGuest ? { profile: "" } : {}),
-              allowlistText: nextMode === "allowlist" ? (draft.allowlistText ?? formatAllowlistText(draft.respondToAllowlist)) : "",
-            }),
-        }),
-      ),
-      h(AllowlistField, { draft, onChange, disabled }),
-      h(
-        Row,
-        {
-          label: "Sandbox runner",
-          hint: !canUseHost
-            ? "Guest accounts always run agents in an isolated Docker sandbox."
-            : sharedWithPeople(draft.respondTo) && (draft.runner || "host") === "host"
-              ? HOST_SHARED_NOTE
-              : "Choose Docker sandbox to isolate this agent from host files and keys.",
-        },
-        h(Select, {
-          value: draft.runner || (canUseHost ? "host" : "docker"),
-          disabled: disabled || !canUseHost,
-          options: canUseHost
-            ? RUNNERS.map((r) => ({ value: r.id, label: r.title }))
-            : RUNNERS.filter((r) => r.id !== "host").map((r) => ({ value: r.id, label: r.title })),
-          onChange: (nextRunner) => onChange(applyRunnerChange(draft, nextRunner)),
-        }),
-      ),
-    );
+    return h(ui.AgentInstructions, { creation: true, value: draft.instructions, disabled, onChange: set });
   }
 
   // ----- settings tab for an existing agent -----
@@ -517,7 +358,7 @@ export function createType({
   // server, restart, logs and the agent's details).
   function SettingsTab(props) {
     const ui = agentUi();
-    return ui ? h(NativeSettings, { ...props, ui }) : h(OwnSettings, props);
+    return ui ? h(AgentSettings, { ...props, ui }) : null;
   }
 
   /** The agent's saved settings and instructions on buzz-host. */
@@ -563,7 +404,7 @@ export function createType({
   // servers, Server, Restart, Logs, Access, Sessions, Usage limits,
   // Advanced). Each tab saves only its own fields, so a stale copy on one tab
   // never overwrites the other's.
-  function NativeSettings({ ui, agent, settingsSection, settingsContent, settingsHost }) {
+  function AgentSettings({ ui, agent, settingsSection, settingsContent, settingsHost }) {
     const pubkey = agent.pubkey;
     const form = React.useId();
     const machineId = agentMachineId(agent);
@@ -863,333 +704,6 @@ export function createType({
     );
   }
 
-  /** Quota recovery status on this plugin's own controls (a Buzz without agentUi). */
-  function OwnRecoveryCard({ pubkey }) {
-    const recovery = useRecoveryStatus(React, client, pubkey, true);
-    const [busy, setBusy] = React.useState("");
-    const [error, setError] = React.useState("");
-    return h(RecoveryStatusCard, {
-      React,
-      ui: plainUi(React, uiKit),
-      status: recovery.status,
-      error: error || recovery.error,
-      busy,
-      ...recoveryActions({ client, pubkey, recovery, setBusy, setError }),
-    });
-  }
-
-  /** This plugin's own settings form, for a Buzz without agentUi. */
-  function OwnSettings({ agent, settingsSection, settingsContent }) {
-    if (settingsSection === "runtime") return settingsContent ?? null;
-    const machineId = agentMachineId(agent);
-    const { info: serverInfo } = useServerInfo(React, client, machineId);
-    const isGuest = serverInfo?.role === "guest";
-    const [loaded, setLoaded] = React.useState();
-    const [draft, setDraft] = React.useState();
-    const [busy, setBusy] = React.useState("");
-    const [error, setError] = React.useState("");
-    const [notice, setNotice] = React.useState("");
-    const [logs, setLogs] = React.useState();
-    const [revision, setRevision] = React.useState(0);
-    const pubkey = agent.pubkey;
-    React.useEffect(() => {
-      const controller = new AbortController();
-      const { signal } = controller;
-      setError("");
-      Promise.all([
-        client.call("settings.get", { pubkey }, { signal }),
-        client.call("instructions.get", { pubkey }, { signal }),
-      ]).then(
-        ([s, i]) => {
-          if (signal.aborted) return;
-          const value = {
-            runtime: s.runtime,
-            model: s.model ?? "",
-            profile: s.profile ?? "",
-            concurrency: Number(s.concurrency) || DEFAULT_CONCURRENCY,
-            runner: s.runner || "host",
-            respondTo: s.respondTo || "owner-only",
-            respondToAllowlist: parseAllowlistText(s.respondToAllowlist),
-            allowlistText: formatAllowlistText(s.respondToAllowlist),
-            harness: harnessFor(s),
-            quotaRecovery: normalizeRecoveryDraft(s.quotaRecovery, s.runtime),
-            allowRuntimeSchedulers: s.allowRuntimeSchedulers === true,
-            schedulerDenials: s.schedulerDenials ?? null,
-            instructions: i.instructions,
-            status: s.status,
-          };
-          setLoaded(value);
-          setDraft(value);
-        },
-        (e) => !signal.aborted && setError(String(e.message ?? e)),
-      );
-      return () => controller.abort();
-    }, [pubkey, revision]);
-    const act = async (label, task) => {
-      setBusy(label);
-      setError("");
-      setNotice("");
-      try {
-        await task();
-      } catch (e) {
-        setError(String(e.message ?? e));
-      } finally {
-        setBusy("");
-      }
-    };
-    if (!draft)
-      return h(
-        "div",
-        { style: { display: "grid", gap: "var(--space-3)" } },
-        h(Note, { tone: error ? "error" : undefined }, error || "Loading from buzz-host…"),
-        error && h("button", { type: "button", onClick: () => setRevision((r) => r + 1) }, "Retry"),
-        !settingsSection && settingsContent,
-      );
-    const draftAllowlist = parseAllowlistText(draft.allowlistText ?? draft.respondToAllowlist);
-    const loadedAllowlist = parseAllowlistText(loaded.respondToAllowlist);
-    const runtimeChanged =
-      draft.runtime !== loaded.runtime ||
-      draft.model.trim() !== loaded.model ||
-      draft.profile !== loaded.profile ||
-      (draft.concurrency ?? DEFAULT_CONCURRENCY) !== loaded.concurrency ||
-      (draft.runner || "host") !== (loaded.runner || "host") ||
-      (draft.respondTo || "owner-only") !== (loaded.respondTo || "owner-only") ||
-      draftAllowlist.join(",") !== loadedAllowlist.join(",") ||
-      recoveryChanged(draft.quotaRecovery, loaded.quotaRecovery) ||
-      schedulersChanged(draft, loaded);
-    const instructionsChanged = draft.instructions !== loaded.instructions;
-    const dirty = runtimeChanged || instructionsChanged;
-    const savedRecovery = (() => {
-      const qr = normalizeRecoveryDraft(draft.quotaRecovery, draft.runtime);
-      return { ...qr, backupModel: qr.backupModel.trim(), backupProfile: (draft.runner || "host") === "host" ? qr.backupProfile : "" };
-    })();
-    // A primary runtime change drops a backup that is now the primary.
-    const withRecovery = (next) => ({ ...next, quotaRecovery: normalizeRecoveryDraft(next.quotaRecovery, next.runtime) });
-    const save = () =>
-      act("save", async () => {
-        if (instructionsChanged)
-          await client.call("instructions.set", {
-            pubkey,
-            instructions: draft.instructions,
-            base: loaded.instructions,
-          });
-        let status = loaded.status;
-        if (runtimeChanged) {
-          status = (
-            await client.call("settings.set", {
-              pubkey,
-              runtime: draft.runtime,
-              model: draft.model.trim(),
-              profile: (draft.runner || "host") === "host" ? draft.profile : "",
-              concurrency: draft.concurrency ?? DEFAULT_CONCURRENCY,
-              runner: draft.runner || "host",
-              respondTo: draft.respondTo || "owner-only",
-              respondToAllowlist: draftAllowlist,
-              quotaRecovery: savedRecovery,
-              ...schedulersPatch(draft, serverInfo),
-            })
-          ).status;
-          invalidateCatalog(pubkey);
-        }
-        const value = {
-          ...draft,
-          model: draft.model.trim(),
-          respondToAllowlist: draftAllowlist,
-          allowlistText: formatAllowlistText(draftAllowlist),
-          quotaRecovery: savedRecovery,
-          allowRuntimeSchedulers: schedulersPatch(draft, serverInfo).allowRuntimeSchedulers ?? loaded.allowRuntimeSchedulers,
-          status,
-        };
-        setLoaded(value);
-        setDraft(value);
-        setNotice("Saved. The agent restarted with the new settings.");
-      });
-    return h(
-      "div",
-      { style: { display: "grid", gap: "var(--space-4)" } },
-      h(
-        Note,
-        null,
-        (() => {
-          const machine = client.machineFor?.(pubkey);
-          const hostDisplay = (machine?.url || client.snapshot().url || "").replace(/^wss:\/\//, "");
-          const place = machine?.name && machine.name !== "Remote machine" ? `${machine.name} (${hostDisplay})` : `buzz-host (${hostDisplay})`;
-          return `Runs on ${place}${loaded.runtime === "hermes" ? ` · Hermes profile ${loaded.profile || "default"}` : ""} · service ${loaded.status}. Up to ${loaded.concurrency} parallel conversations.`;
-        })(),
-      ),
-      h(
-        Row,
-        { label: "Harness" },
-        h(Select, {
-          value: draft.runtime,
-          disabled: !!busy,
-          options: runtimeOptionsFor(serverInfo),
-          onChange: (runtime) => setDraft(withRecovery({ ...draft, runtime, model: "", profile: "" })),
-        }),
-      ),
-      !isGuest &&
-        draft.runtime === "hermes" &&
-        (draft.runner || "host") === "host" &&
-        h(
-          Row,
-          { label: "Hermes profile", hint: `${PROFILE_HINT} Changing it restarts the agent with that profile's memory.` },
-          h(ProfileField, {
-            React,
-            client,
-            machineId,
-            value: draft.profile,
-            disabled: !!busy,
-            onChange: (profile) => setDraft({ ...draft, profile }),
-          }),
-        ),
-      h(
-        Row,
-        { label: "Model" },
-        h(ModelField, {
-          React,
-          client,
-          machineId,
-          runtime: draft.runtime,
-          profile: !isGuest && (draft.runner || "host") === "host" ? draft.profile : "",
-          value: draft.model,
-          disabled: !!busy,
-          onChange: (model) => setDraft({ ...draft, model }),
-        }),
-      ),
-      h(
-        Row,
-        { label: "Parallel conversations", hint: "How many chats or threads this agent can answer at once." },
-        h(Select, {
-          value: String(draft.concurrency ?? DEFAULT_CONCURRENCY),
-          disabled: !!busy,
-          options: concurrencyOptionsFor(serverInfo),
-          onChange: (v) => setDraft({ ...draft, concurrency: Number(v) || DEFAULT_CONCURRENCY }),
-        }),
-      ),
-      h(
-        Row,
-        { label: "Who can talk to this agent", hint: "Also under Share access on the agent's profile." },
-        h(Select, {
-          value: draft.respondTo || "owner-only",
-          disabled: !!busy,
-          options: RESPOND_TO_OPTIONS,
-          onChange: (nextMode) =>
-            setDraft({
-              ...applyRespondToChange(draft, nextMode),
-              ...(isGuest ? { runner: "docker", profile: "" } : {}),
-              allowlistText: nextMode === "allowlist" ? (draft.allowlistText ?? formatAllowlistText(draft.respondToAllowlist)) : "",
-            }),
-        }),
-      ),
-      h(AllowlistField, { draft, disabled: !!busy, onChange: setDraft }),
-      h(OwnQuotaRecoveryRows, {
-        React,
-        uiKit,
-        client,
-        draft,
-        disabled: !!busy,
-        serverInfo,
-        machineId,
-        harness: loaded.harness,
-        onChange: (quotaRecovery) => setDraft({ ...draft, quotaRecovery }),
-      }),
-      h(OwnRecoveryCard, { pubkey }),
-      h(OwnRuntimeSchedulerRows, {
-        uiKit,
-        draft,
-        disabled: !!busy,
-        serverInfo,
-        denials: loaded.schedulerDenials,
-        onChange: (allowRuntimeSchedulers) => setDraft({ ...draft, allowRuntimeSchedulers }),
-      }),
-      h(
-        Row,
-        {
-          label: "Sandbox runner",
-          hint: isGuest
-            ? "Guest accounts always run agents in an isolated Docker sandbox."
-            : sharedWithPeople(draft.respondTo) && (draft.runner || "host") === "host"
-              ? HOST_SHARED_NOTE
-              : "Choose Docker sandbox to isolate this agent from host files and keys.",
-        },
-        h(Select, {
-          value: draft.runner || (isGuest ? "docker" : "host"),
-          disabled: !!busy || isGuest,
-          options:
-            !isGuest
-              ? RUNNERS.map((r) => ({ value: r.id, label: r.title }))
-              : RUNNERS.filter((r) => r.id !== "host").map((r) => ({ value: r.id, label: r.title })),
-          onChange: (nextRunner) => setDraft(applyRunnerChange(draft, nextRunner)),
-        }),
-      ),
-      h(
-        Row,
-        { label: "Instructions", hint: "Saving restarts the agent; a turn in progress is cut short." },
-        h(Area, {
-          value: draft.instructions,
-          disabled: !!busy,
-          rows: 12,
-          onChange: (e) => setDraft({ ...draft, instructions: e.target.value }),
-        }),
-      ),
-      error && h(Note, { tone: "error" }, error),
-      notice && h(Note, null, notice),
-      h(
-        "div",
-        { style: { display: "flex", gap: "var(--space-2)", flexWrap: "wrap" } },
-        h("button", { type: "button", disabled: !dirty || !!busy, onClick: save }, busy === "save" ? "Saving…" : "Save"),
-        h(
-          "button",
-          { type: "button", disabled: !dirty || !!busy, onClick: () => setDraft(loaded) },
-          "Discard",
-        ),
-        h(
-          "button",
-          {
-            type: "button",
-            disabled: !!busy,
-            onClick: () =>
-              act("restart", async () => {
-                const r = await client.call("restart", { pubkey });
-                setLoaded({ ...loaded, status: r.status });
-                setNotice("Restarted.");
-              }),
-          },
-          busy === "restart" ? "Restarting…" : "Restart",
-        ),
-        h(
-          "button",
-          {
-            type: "button",
-            disabled: !!busy,
-            onClick: () =>
-              logs !== undefined
-                ? setLogs(undefined)
-                : act("logs", async () => setLogs((await client.call("logs", { pubkey, lines: 120 })).text)),
-          },
-          logs !== undefined ? "Hide logs" : busy === "logs" ? "Loading…" : "Show logs",
-        ),
-      ),
-      logs !== undefined &&
-        h(
-          "pre",
-          {
-            style: {
-              ...control,
-              margin: 0,
-              maxHeight: 360,
-              overflow: "auto",
-              fontSize: "var(--text-caption)",
-              whiteSpace: "pre-wrap",
-              wordBreak: "break-word",
-            },
-          },
-          logs || "(no log lines)",
-        ),
-      !settingsSection && settingsContent,
-    );
-  }
-
   // The machine an existing agent runs on: the one it was created on
   // (config.machineId), else the one whose list returned it. Calls that name
   // no agent (models, Hermes profiles, hello) must go there, not to the
@@ -1333,16 +847,7 @@ export function createType({
     },
   };
 
-  // Local Buzz patch 0006-models-for-hosted lets a hosted type offer `models`
-  // and `sessionControls`; stock Buzz refuses `models` on a hosted type, so
-  // the type registers again without them there.
-  try {
-    ctx.agents.register({ ...omarchyType, models: hostedModels, sessionControls: hostedSessions, savePick });
-  } catch (error) {
-    // Stock Buzz: "A hosted agent type has … no run, models or timeoutMs".
-    if (!/models/.test(String(error?.message ?? error))) throw error;
-    ctx.agents.register(omarchyType);
-  }
+  ctx.agents.register({ ...omarchyType, models: hostedModels, sessionControls: hostedSessions, savePick });
 
   return { omarchyType, SettingsTab, Create, CreateConfiguration };
 }

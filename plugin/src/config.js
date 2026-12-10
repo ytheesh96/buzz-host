@@ -81,7 +81,6 @@ export const EMPTY = {
   // Quota recovery (native harness): auto-resume (on by default) and an optional backup runtime.
   quotaRecovery: EMPTY_RECOVERY,
 };
-export const PROFILE_HINT = "Which Hermes home runs this agent: its config, memory, skills and provider.";
 
 export const AGENT_TYPE_ID = "omarchy";
 export const CORE_PLUGIN_ID = "local.buzz-host";
@@ -107,10 +106,6 @@ export function parseAllowlistText(value) {
     out.push(clean);
   }
   return out;
-}
-
-export function formatAllowlistText(list) {
-  return Array.isArray(list) ? list.join("\n") : String(list ?? "");
 }
 
 /**
