@@ -8,6 +8,8 @@
 // Buzz, or Attention turned off) self-hosted agents show no Attention tab;
 // their watches and timers still run on the server.
 
+import { whileVisible } from "./visible.js";
+
 export const relative = (at) => {
   if (!at) return "";
   const secs = Math.round(Date.now() / 1000 - at);
@@ -49,7 +51,8 @@ export function createAttention({ React, client, ctx, Icon }) {
     let snapshot = Object.freeze({ status: "loading", classifier: "unavailable", running: [], agents: [] });
     let state = Object.freeze({ view, error });
     const listeners = new Set();
-    let timer;
+    let stopPolling;
+    let shownAs = "";
     const emit = () => {
       for (const listener of [...listeners]) listener();
     };
@@ -69,8 +72,16 @@ export function createAttention({ React, client, ctx, Icon }) {
       snapshot = Object.freeze({ status: "ready", classifier: "unavailable", running: [shown], agents: [shown] });
     };
     const changed = () => {
+      shownAs = "";
       build();
       emit();
+    };
+    // After a read: redraw for news, or for "3m ago" to move on.
+    const changedSince = () => {
+      const now = JSON.stringify([view, error, busy, Math.floor(Date.now() / 60_000)]);
+      if (now === shownAs) return;
+      changed();
+      shownAs = now;
     };
     const refresh = async () => {
       try {
@@ -79,17 +90,17 @@ export function createAttention({ React, client, ctx, Icon }) {
       } catch (e) {
         error = String(e.message ?? e);
       }
-      changed();
+      changedSince();
     };
     const subscribe = (listener) => {
       listeners.add(listener);
       if (listeners.size === 1) {
         void refresh();
-        timer = setInterval(refresh, 10000);
+        stopPolling = whileVisible(refresh, 10000);
       }
       return () => {
         listeners.delete(listener);
-        if (!listeners.size) clearInterval(timer);
+        if (!listeners.size) stopPolling();
       };
     };
     // Turning it on or off restarts the agent, so its sessions gain or lose the tools.

@@ -1,3 +1,4 @@
+import { mkdirSync, watch as watchDir } from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
@@ -7,7 +8,16 @@ const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 const ROOT_RE = /^[0-9a-f]{64}$/;
 const ALLOWED_FIELDS = new Set(["id", "channel", "root", "prompt"]);
 const MAX_REQUEST_BYTES = 64 * 1024;
-const SCAN_INTERVAL_MS = 2_000;
+// The directory is watched, so a wake file starts right away. A watch can miss
+// events, so it is also read every SCAN_INTERVAL_MS, and every
+// UNWATCHED_INTERVAL_MS while it can't be watched (each read tries again).
+// Both stay under the 15 s after which orch claims an unpicked file back.
+const SCAN_INTERVAL_MS = 10_000;
+const UNWATCHED_INTERVAL_MS = 2_000;
+const WATCH_SETTLE_MS = 20;
+
+/** Files are written as `.<name>.tmp`, renamed to `<name>.json`, then claimed as `.<name>.claimed`. */
+const isWakeFile = (name) => !name.startsWith(".") && name.endsWith(".json") && name !== "wake-state.json";
 
 function isSafeId(id) {
   return typeof id === "string" && ID_RE.test(id) && id !== "." && id !== ".." && !id.includes("..");
@@ -51,14 +61,21 @@ export function validateWakeRequest(request, filename = "") {
 }
 
 export class WakeScanner {
-  constructor({ wakeDir, runWake, intervalMs = SCAN_INTERVAL_MS, log = console } = {}) {
+  constructor({ wakeDir, runWake, intervalMs = SCAN_INTERVAL_MS, unwatchedMs = UNWATCHED_INTERVAL_MS, watch = watchDir, log = console } = {}) {
     this.wakeDir = wakeDir;
     this.resultsDir = path.join(wakeDir, "results");
     this.runWake = runWake;
     this.intervalMs = intervalMs;
     this.log = log;
+    this.unwatchedMs = unwatchedMs;
+    this.watch = watch;
+    this.started = false;
+    this.watcher = null;
+    this.watchError = "";
     this.timer = null;
-    this.scanning = false;
+    this.scanning = null;
+    this.rescan = false;
+    this.settle = null;
     this.closed = false;
     this.scopes = new Map();
     this.independent = Promise.resolve();
@@ -75,28 +92,40 @@ export class WakeScanner {
     return this.activeScopes.has(scopeKey);
   }
 
-  async scanOnce() {
-    if (this.scanning || this.closed) return;
-    this.scanning = true;
+  /** Claim every wake file there is. One asked for mid-scan reads the directory again after it. */
+  scanOnce() {
+    if (this.closed) return this.scanning ?? Promise.resolve();
+    this.rescan = true;
+    return (this.scanning ??= this.scanAll());
+  }
+
+  async scanAll() {
     try {
-      const files = (await fs.readdir(this.wakeDir, { withFileTypes: true }).catch(() => []))
-        .filter((entry) => entry.isFile() && !entry.name.startsWith(".") && entry.name.endsWith(".json") && entry.name !== "wake-state.json")
-        .map((entry) => entry.name)
-        .sort();
-      for (const name of files) {
-        if (this.closed) break;
-        const source = path.join(this.wakeDir, name);
-        const claim = path.join(this.wakeDir, `.${name}.${process.pid}.${randomUUID()}.claimed`);
-        try { await fs.rename(source, claim); }
-        catch (error) { if (error?.code === "ENOENT") continue; throw error; }
-        const parsed = await this.readClaim(claim, name);
-        if (!parsed) continue;
-        const work = this.enqueueClaim(claim, parsed);
-        this.inFlight.add(work);
-        work.finally(() => this.inFlight.delete(work)).catch((error) => this.log.error?.(`wake scanner: ${error.message}`));
+      while (this.rescan && !this.closed) {
+        this.rescan = false;
+        await this.scanDir();
       }
     } finally {
-      this.scanning = false;
+      this.scanning = null;
+    }
+  }
+
+  async scanDir() {
+    const files = (await fs.readdir(this.wakeDir, { withFileTypes: true }).catch(() => []))
+      .filter((entry) => entry.isFile() && isWakeFile(entry.name))
+      .map((entry) => entry.name)
+      .sort();
+    for (const name of files) {
+      if (this.closed) break;
+      const source = path.join(this.wakeDir, name);
+      const claim = path.join(this.wakeDir, `.${name}.${process.pid}.${randomUUID()}.claimed`);
+      try { await fs.rename(source, claim); }
+      catch (error) { if (error?.code === "ENOENT") continue; throw error; }
+      const parsed = await this.readClaim(claim, name);
+      if (!parsed) continue;
+      const work = this.enqueueClaim(claim, parsed);
+      this.inFlight.add(work);
+      work.finally(() => this.inFlight.delete(work)).catch((error) => this.log.error?.(`wake scanner: ${error.message}`));
     }
   }
 
@@ -156,15 +185,54 @@ export class WakeScanner {
   }
 
   start() {
-    if (this.timer || this.closed) return;
+    if (this.started || this.closed) return;
+    this.started = true;
+    this.poll();
+  }
+
+  scan() {
     void this.scanOnce().catch((error) => this.log.error?.(`wake scan: ${error.message}`));
-    this.timer = setInterval(() => void this.scanOnce().catch((error) => this.log.error?.(`wake scan: ${error.message}`)), this.intervalMs);
+  }
+
+  /** Watch first, then read: a file written in between is seen by one or both. */
+  poll() {
+    this.watchDirectory();
+    this.scan();
+    this.timer = setTimeout(() => this.poll(), this.watcher ? this.intervalMs : this.unwatchedMs);
     this.timer.unref?.();
+  }
+
+  watchDirectory() {
+    if (this.watcher) return;
+    try {
+      mkdirSync(this.wakeDir, { recursive: true, mode: 0o700 });
+      const watcher = this.watch(this.wakeDir, { persistent: false }, (_event, name) => {
+        if (name && !isWakeFile(String(name))) return;
+        this.settle ??= setTimeout(() => {
+          this.settle = null;
+          this.scan();
+        }, WATCH_SETTLE_MS);
+      });
+      watcher.on("error", (error) => {
+        this.log.error?.(`wake watch: ${error.message}`);
+        watcher.close();
+        if (this.watcher === watcher) this.watcher = null;
+      });
+      this.watcher = watcher;
+      this.watchError = "";
+    } catch (error) {
+      // Tried again at every read; say so once.
+      if (error.message !== this.watchError) this.log.error?.(`wake watch: ${error.message}`);
+      this.watchError = error.message;
+    }
   }
 
   async stop() {
     this.closed = true;
-    clearInterval(this.timer);
+    clearTimeout(this.timer);
+    clearTimeout(this.settle);
+    this.watcher?.close();
+    await this.scanning?.catch(() => {});
     await Promise.allSettled([...this.inFlight]);
     await this.independent.catch(() => {});
     await Promise.allSettled([...this.scopes.values()]);

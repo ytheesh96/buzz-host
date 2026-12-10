@@ -1211,6 +1211,43 @@ function profileOptions(profiles, value) {
 }
 
 //#endregion
+//#region plugin/src/visible.js
+const pageVisible = () => typeof document === "undefined" || document.visibilityState !== "hidden";
+/** Calls `listener` each time the window is hidden or shown. Returns a stop function. */
+function onVisibility(listener) {
+	if (typeof document === "undefined") return () => {};
+	document.addEventListener("visibilitychange", listener);
+	return () => document.removeEventListener("visibilitychange", listener);
+}
+/**
+* Calls `task` every `ms` while the window is visible, and at once when it
+* comes back after missing a turn. Returns a stop function.
+*/
+function whileVisible(task, ms, timers = globalThis) {
+	let timer = null;
+	let due = Date.now() + ms;
+	const update = () => {
+		if (!pageVisible()) {
+			if (timer !== null) timers.clearTimeout(timer);
+			timer = null;
+		} else timer ??= timers.setTimeout(run, Math.max(0, due - Date.now()));
+	};
+	const run = () => {
+		timer = null;
+		due = Date.now() + ms;
+		update();
+		task();
+	};
+	const stopWatching = onVisibility(update);
+	update();
+	return () => {
+		stopWatching();
+		if (timer !== null) timers.clearTimeout(timer);
+		timer = null;
+	};
+}
+
+//#endregion
 //#region plugin/src/composer.js
 const CATALOG_TTL = 3e5;
 const CATALOG_RETRY_MS = 15e3;
@@ -1343,6 +1380,7 @@ function createComposer({ client, ctx }) {
 		const listeners = /* @__PURE__ */ new Set();
 		let timer;
 		let polling = false;
+		let stopWatching;
 		const keyOf = (pubkey, place) => `${pubkey}|${place.channelId}|${place.root ?? ""}`;
 		const emit = () => {
 			for (const listener of [...listeners]) listener();
@@ -1377,7 +1415,7 @@ function createComposer({ client, ctx }) {
 		const schedule = (ms) => {
 			clearTimeout(timer);
 			timer = void 0;
-			if (!asked.size || !listeners.size) return;
+			if (!asked.size || !listeners.size || !pageVisible()) return;
 			const busy = [...known.values()].some((s) => s === "active" || s === "compacting");
 			timer = setTimeout(poll, ms ?? (busy ? 2e3 : 5e3));
 		};
@@ -1399,6 +1437,10 @@ function createComposer({ client, ctx }) {
 			emit();
 			schedule();
 		}
+		const visibilityChanged = () => {
+			if (pageVisible()) for (const a of asked.values()) a.at = Date.now();
+			if (!polling) schedule(0);
+		};
 		return {
 			scope: () => "thread",
 			state(agent, place) {
@@ -1438,10 +1480,16 @@ function createComposer({ client, ctx }) {
 			},
 			subscribe(listener) {
 				listeners.add(listener);
-				if (listeners.size === 1) schedule();
+				if (listeners.size === 1) {
+					stopWatching = onVisibility(visibilityChanged);
+					schedule();
+				}
 				return () => {
 					listeners.delete(listener);
-					if (!listeners.size) schedule();
+					if (!listeners.size) {
+						stopWatching();
+						schedule();
+					}
 				};
 			}
 		};
@@ -1527,7 +1575,8 @@ function createAttention({ React, client, ctx, Icon }) {
 			error
 		});
 		const listeners = /* @__PURE__ */ new Set();
-		let timer;
+		let stopPolling;
+		let shownAs = "";
 		const emit = () => {
 			for (const listener of [...listeners]) listener();
 		};
@@ -1555,8 +1604,20 @@ function createAttention({ React, client, ctx, Icon }) {
 			});
 		};
 		const changed = () => {
+			shownAs = "";
 			build();
 			emit();
+		};
+		const changedSince = () => {
+			const now = JSON.stringify([
+				view,
+				error,
+				busy,
+				Math.floor(Date.now() / 6e4)
+			]);
+			if (now === shownAs) return;
+			changed();
+			shownAs = now;
 		};
 		const refresh = async () => {
 			try {
@@ -1565,17 +1626,17 @@ function createAttention({ React, client, ctx, Icon }) {
 			} catch (e) {
 				error = String(e.message ?? e);
 			}
-			changed();
+			changedSince();
 		};
 		const subscribe = (listener) => {
 			listeners.add(listener);
 			if (listeners.size === 1) {
 				refresh();
-				timer = setInterval(refresh, 1e4);
+				stopPolling = whileVisible(refresh, 1e4);
 			}
 			return () => {
 				listeners.delete(listener);
-				if (!listeners.size) clearInterval(timer);
+				if (!listeners.size) stopPolling();
 			};
 		};
 		const toggle = async () => {
@@ -1790,39 +1851,48 @@ function summarizeRecoveryStatus(status, now = Date.now()) {
 		failovers
 	};
 }
+/** Nothing to redraw: the same status, whose times still read as they did when it was drawn. */
+const looksTheSame = (drawn, status) => !drawn.error && JSON.stringify(drawn.status) === JSON.stringify(status) && JSON.stringify(summarizeRecoveryStatus(status, drawn.shownAt)) === JSON.stringify(summarizeRecoveryStatus(status));
 /** `recovery.status` for an agent: loaded once; refreshed every 15s only while something is held, queued or failed over. */
 function useRecoveryStatus(React, client, pubkey, enabled = true) {
 	const [state, setState] = React.useState({
 		status: void 0,
 		error: ""
 	});
-	const [revision, setRevision] = React.useState(0);
+	const read = React.useRef(() => {});
 	React.useEffect(() => {
 		if (!enabled || !pubkey) return void 0;
-		const controller = new AbortController();
-		client.call("recovery.status", { pubkey }, { signal: controller.signal }).then((status) => !controller.signal.aborted && setState({
-			status,
-			error: ""
-		}), (e) => !controller.signal.aborted && setState((prev) => ({
-			status: prev.status,
-			error: String(e.message ?? e)
-		})));
-		return () => controller.abort();
+		let controller;
+		read.current = () => {
+			controller?.abort();
+			const { signal } = controller = new AbortController();
+			client.call("recovery.status", { pubkey }, { signal }).then((status) => !signal.aborted && setState((prev) => looksTheSame(prev, status) ? prev : {
+				status,
+				error: "",
+				shownAt: Date.now()
+			}), (e) => !signal.aborted && setState((prev) => ({
+				...prev,
+				error: String(e.message ?? e)
+			})));
+		};
+		read.current();
+		return () => {
+			controller.abort();
+			read.current = () => {};
+		};
 	}, [
 		client,
 		pubkey,
-		enabled,
-		revision
+		enabled
 	]);
 	const active = summarizeRecoveryStatus(state.status).active;
 	React.useEffect(() => {
 		if (!enabled || !active) return void 0;
-		const timer = setInterval(() => setRevision((r) => r + 1), POLL_MS);
-		return () => clearInterval(timer);
+		return whileVisible(() => read.current(), POLL_MS);
 	}, [enabled, active]);
 	return {
 		...state,
-		refresh: () => setRevision((r) => r + 1),
+		refresh: () => read.current(),
 		setStatus: (status) => setState({
 			status,
 			error: ""
@@ -3693,7 +3763,7 @@ function createAgentRecordSync({ client, relay, intervalMs = RECORD_INTERVAL_MS,
 	let running = null;
 	let again = false;
 	let timer = null;
-	let interval = null;
+	let stopInterval = null;
 	let unsubscribe = () => {};
 	let lastReady = "";
 	async function pass() {
@@ -3780,7 +3850,7 @@ function createAgentRecordSync({ client, relay, intervalMs = RECORD_INTERVAL_MS,
 			};
 		},
 		start() {
-			if (stopped || interval) return;
+			if (stopped || stopInterval) return;
 			const onRelay = () => {
 				const snap = relay?.snapshot?.();
 				const key = snap?.status === "ready" && !snap.cached ? `${snap.origin}|${snap.viewer}|${snap.generation}` : "";
@@ -3789,12 +3859,12 @@ function createAgentRecordSync({ client, relay, intervalMs = RECORD_INTERVAL_MS,
 			};
 			unsubscribe = relay?.subscribe?.(onRelay) ?? (() => {});
 			onRelay();
-			interval = setInterval(() => void run(), intervalMs);
+			stopInterval = whileVisible(() => void run(), intervalMs);
 		},
 		stop() {
 			stopped = true;
 			clearTimeout(timer);
-			clearInterval(interval);
+			stopInterval?.();
 			unsubscribe();
 		}
 	};
