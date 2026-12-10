@@ -31,6 +31,7 @@ import { runLinks } from "./links-cli.mjs";
 import { bytesToHex, hexToBytes, schnorr, sha256 } from "./noble.mjs";
 import { createOrchestrator } from "./orchestrator.mjs";
 import { runTokens } from "./tokens-cli.mjs";
+import { WORKER_RESTARTED } from "./worker-watch.mjs";
 
 const GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 
@@ -203,7 +204,7 @@ async function writeAgent(dataDir, { keypair, owner, ownerSecret, name, runner =
 
 async function setupTwoHosts(
   t,
-  { access = "host", maxConcurrency = 2, leaseMs = 60_000, workspaces = [], wakeFiles = false, wakeNudgeMs } = {},
+  { access = "host", maxConcurrency = 2, leaseMs = 60_000, workspaces = [], wakeFiles = false, wakeNudgeMs, workerWatch = {}, limitsA = {} } = {},
 ) {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "buzz-xdelegate-"));
 
@@ -303,6 +304,7 @@ async function setupTwoHosts(
         return { cancelled: true };
       },
       leaseMs,
+      workerWatch,
       checkShimAccess: false,
       log: { log: () => {}, warn: () => {}, error: () => {} },
     });
@@ -416,7 +418,7 @@ async function setupTwoHosts(
       wakesA.push(req);
       return { id: req.wakeId, path: "" };
     },
-    limits: { cancelGraceMs: 120, defaultTimeoutMs: 5_000, minTimeoutMs: 100, catalogBudgetMs: 2_000 },
+    limits: { cancelGraceMs: 120, defaultTimeoutMs: 5_000, minTimeoutMs: 100, catalogBudgetMs: 2_000, ...limitsA },
     log: { log: () => {}, warn: () => {}, error: () => {} },
   });
   orchA = makeOrchA();
@@ -470,11 +472,12 @@ async function setupTwoHosts(
       linkManagerA = makeLinkManagerA();
       orchA = makeOrchA();
       await afterCreate?.();
-      return orchA.resumeRemoteTasks();
+      return orchA.resumeTasks();
     },
     getExecutorB: () => executorB,
-    restartExecutorB: async () => {
+    restartExecutorB: async ({ beforeStart } = {}) => {
       await executorB.close();
+      await beforeStart?.();
       for (const set of socketsB.values()) {
         for (const s of set) s.destroy();
       }
@@ -482,6 +485,10 @@ async function setupTwoHosts(
       executorB = makeExecutorB();
       await executorB.start();
       return executorB;
+    },
+    stopServerB: () => {
+      httpServerB.close();
+      for (const s of allServerSockets) s.destroy();
     },
     dropAllSocketsB: () => {
       for (const set of socketsB.values()) {
@@ -612,20 +619,52 @@ test("link drop mid-task keeps worker running and delegate.sync replays missed t
   assert.ok(st.task.transcript.some((e) => e.text.includes("link to m1 lost; reconnecting")));
 });
 
-test("B restart mid-task marks task interrupted and A settles interrupted after sync", async (t) => {
+test("B restart mid-task: the worker carries on, and its result still reaches A", async (t) => {
   const h = await setupTwoHosts(t, { access: "host" });
   const task = await h.callA("orch_delegate", {
     host: "m1",
     agent: "M1Host",
     runtime: "claude",
-    prompt: "Will be interrupted",
+    prompt: "Outlives B's buzz-host",
   });
   h.getExecutorB().onProxyTurnEvent(h.workerHost.pubkey, "_acp_turn_start", { channel: task.workerChannelId });
 
   await h.restartExecutorB();
+  assert.deepEqual(h.cancelsB, [], "the worker isn't stopped");
+  await h.relay.postMessage({ pubkey: h.workerHost.pubkey, channelId: task.workerChannelId, content: "Done after B's restart" });
+  h.getExecutorB().onProxyTurnEvent(h.workerHost.pubkey, "_acp_turn_done", { channel: task.workerChannelId, stopReason: "end_turn" });
   const waited = await h.callA("orch_wait", { taskId: task.taskId, timeoutMs: 5_000 });
-  assert.equal(waited.task.status, "interrupted");
+  assert.equal(waited.task.status, "completed");
+  assert.equal(waited.task.result.text, "Done after B's restart");
+});
+
+test("B restart: a task whose token was revoked meanwhile is stopped, not carried on", async (t) => {
+  const h = await setupTwoHosts(t, { access: "host" });
+  const task = await h.callA("orch_delegate", { host: "m1", agent: "M1Host", runtime: "claude", prompt: "Revoked while B was down" });
+  await h.restartExecutorB({ beforeStart: () => h.tokenStoreB.revoke(h.minted.record.id) });
   assert.ok(h.cancelsB.some((c) => c.channelId === task.workerChannelId));
+});
+
+test("a worker killed on B ends its task on A as failed, with why", async (t) => {
+  const h = await setupTwoHosts(t, { access: "host", workerWatch: { intervalMs: 10, goneMs: 40, state: async () => "none" } });
+  const task = await h.callA("orch_delegate", { host: "m1", agent: "M1Host", runtime: "claude", prompt: "Gets killed" });
+  h.getExecutorB().onProxyTurnEvent(h.workerHost.pubkey, "_acp_turn_start", { channel: task.workerChannelId });
+  const waited = await h.callA("orch_wait", { taskId: task.taskId, timeoutMs: 5_000 });
+  assert.equal(waited.task.status, "failed");
+  assert.equal(waited.task.error, WORKER_RESTARTED);
+  assert.equal(h.getExecutorB().liveCount(h.minted.record.id), 0, "its slot on B is free again");
+});
+
+test("a host out of reach for too long ends its tasks; one that comes back in time doesn't", async (t) => {
+  const h = await setupTwoHosts(t, { access: "host", limitsA: { linkLostMs: 400 } });
+  const task = await h.callA("orch_delegate", { host: "m1", agent: "M1Host", runtime: "claude", prompt: "Long" });
+  h.dropAllSocketsB(); // reconnects within 120 ms
+  await new Promise((r) => setTimeout(r, 600));
+  assert.equal((await h.callA("orch_status", { taskId: task.taskId })).task.status, "starting");
+  h.stopServerB();
+  const waited = await h.callA("orch_wait", { taskId: task.taskId, timeoutMs: 3_000 });
+  assert.equal(waited.task.status, "failed");
+  assert.match(waited.task.error, /out of reach/);
 });
 
 test("A restart mid-task: the remote task resyncs instead of being interrupted, and its result still arrives", async (t) => {
@@ -788,8 +827,8 @@ test("A restart: B lost the task (no record) settles it interrupted; a queued re
   const t1 = await h.callA("orch_delegate", { host: "m1", agent: "M1Host", runtime: "claude", prompt: "Lost on B" });
   const t2 = await h.callA("orch_delegate", { host: "m1", agent: "M1Host", runtime: "claude", prompt: "Queued behind it" });
   assert.equal(t2.status, "queued");
-  // Both hosts restart; B's restart ends its live task, so its sync says "interrupted".
-  await h.restartA({ beforeStart: async () => { await h.restartExecutorB(); } });
+  // Both hosts restart, and B has lost its record of the task, so its sync says "interrupted".
+  await h.restartA({ beforeStart: () => h.restartExecutorB({ beforeStart: () => fs.rm(path.join(h.dirB, "delegate"), { recursive: true }) }) });
   const w1 = await h.callA("orch_wait", { taskId: t1.taskId, timeoutMs: 5_000 });
   assert.equal(w1.task.status, "interrupted");
   // The freed slot starts the queued task on B.

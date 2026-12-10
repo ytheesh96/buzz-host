@@ -689,7 +689,7 @@ test("guardrails: opt-in, owner-initiated chat, per-chat MAX_DEPTH=1 even after 
   }
 });
 
-test("persistence across restart marks active tasks interrupted and keeps completed tasks", async () => {
+test("persistence across restart: a running worker's task goes on, others are interrupted, completed ones stay", async () => {
   const h = await setupHarness();
   try {
     const t1 = await h.call("orch_delegate", { runtime: "claude", prompt: "finish me", chat: CHAT, cwd: h.workDir });
@@ -698,6 +698,8 @@ test("persistence across restart marks active tasks interrupted and keeps comple
     await h.call("orch_wait", { taskId: t1.taskId, timeoutMs: 5000 });
 
     const t2 = await h.call("orch_delegate", { runtime: "claude", prompt: "leave running", chat: CHAT, cwd: h.workDir });
+    // Giraffe runs on the old acp harness, which can't be asked what it is running.
+    const t3 = await h.call("orch_delegate", { runtime: "codex", agent: "Giraffe", prompt: "also running", chat: CHAT, cwd: h.workDir, wakeOnDone: true });
     await h.orch.close();
 
     // Re-open orchestrator pointing at same stateDir.
@@ -711,7 +713,12 @@ test("persistence across restart marks active tasks interrupted and keeps comple
       const view = await orch2.tasks({ pubkey: CONDUCTOR });
       const byId = new Map(view.tasks.map((t) => [t.taskId, t]));
       assert.equal(byId.get(t1.taskId).status, "completed");
-      assert.equal(byId.get(t2.taskId).status, "interrupted");
+      assert.equal(byId.get(t2.taskId).status, "starting");
+      assert.equal(byId.get(t3.taskId).status, "interrupted");
+      for (let i = 0; i < 100 && !(await listWakes(h.dataDir, CONDUCTOR)).some((w) => w.data.id === `orch-done-${t3.taskId}`); i++) await new Promise((r) => setTimeout(r, 10));
+      const wake = (await listWakes(h.dataDir, CONDUCTOR)).find((w) => w.data.id === `orch-done-${t3.taskId}`);
+      assert.match(wake.data.prompt, /interrupted[\s\S]*may still be running/);
+      assert.ok((await listWakes(h.dataDir, CONDUCTOR)).some((w) => w.data.id.startsWith(`orch-${t2.taskId}`)), "the wake its worker hasn't picked up yet is still there");
     } finally {
       await orch2.close();
     }
