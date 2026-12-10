@@ -9,7 +9,7 @@
 // user attested the agent; this host only checks that the owner started the
 // agent's turn. docs/sidebar-workspaces.md has the contract.
 
-import { randomBytes, randomUUID } from "node:crypto";
+import { randomBytes } from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { signEvent } from "./attention-relay.mjs";
@@ -192,6 +192,7 @@ export function createSidebarWorkspaces({ dataDir, file, log = console, now = Da
   }
 
   async function hostAgent(pubkey) {
+    if (!HEX64.test(String(pubkey))) throw new Error("Invalid agent pubkey.");
     const meta = await readJson(path.join(dataDir, pubkey, "meta.json"), null);
     const owner = String(meta?.owner ?? "").toLowerCase();
     if (!HEX64.test(owner)) throw new Error("Agent has no verified owner.");
@@ -266,11 +267,19 @@ export function createSidebarWorkspaces({ dataDir, file, log = console, now = Da
   const tools = {
     async workspace_list(pubkey, _args, channel) {
       const request = await ask(pubkey, "list", { channel });
+      // Names only with the list, which the app gives only where the owner and
+      // their agents alone can read.
+      const named = request.status === "listed";
       const recent = [...requests.values()]
         .filter((r) => r.pubkey === pubkey)
         .sort((a, b) => b.createdAt - a.createdAt)
         .slice(0, 10)
-        .map(({ id, op, about, channel, status, error }) => ({ requestId: id, op, about, channel, status, error }));
+        .map(({ id, op, about, status, error, ...r }) => ({
+          requestId: id,
+          op,
+          status,
+          ...(named ? { about, ...(r.channel ? { channel: r.channel } : {}), ...(error ? { error } : {}) } : {}),
+        }));
       if (request.status === "failed") return { status: "unavailable", reason: request.error, recent };
       if (request.status === "waiting")
         return { status: "unavailable", reason: "Your owner's Buzz app isn't open, so their Workspaces can't be read now.", recent };
@@ -285,16 +294,14 @@ export function createSidebarWorkspaces({ dataDir, file, log = console, now = Da
         throw new Error("folders must be up to 20 absolute paths");
       const instructions = typeof args.instructions === "string" ? args.instructions : "";
       if (Buffer.byteLength(instructions) > 48 * 1024) throw new Error("instructions exceed 48 KiB");
-      const id = randomUUID();
       const request = await ask(pubkey, "create", {
-        id,
         name,
         icon: clean(args.icon, 128),
         folders: folders.map((f) => f.trim()),
         instructions,
       });
-      // The ID is this request's, so it can be filed into before the app has made it.
-      return { workspace: { id, name }, ...view(request) };
+      // Until the app has made it, chats are filed into it by name.
+      return { workspace: { name }, ...view(request) };
     },
 
     async channel_move(pubkey, args, current) {
