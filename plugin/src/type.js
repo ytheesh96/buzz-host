@@ -10,6 +10,8 @@ import {
   sharedWithPeople,
   RUNNERS,
   RUNTIMES,
+  accessOptions,
+  accessPatch,
   applyGuestConstraints,
   applyRespondToChange,
   applyRunnerChange,
@@ -41,7 +43,7 @@ import {
   recoveryChanged,
   useRecoveryStatus,
 } from "./recovery.js";
-import { OwnRuntimeSchedulerRows, RuntimeSchedulerRows, schedulersOffered } from "./schedulers.js";
+import { OwnRuntimeSchedulerRows, RuntimeSchedulerRows, formatDenials, schedulersOffered } from "./schedulers.js";
 import { createMcpSection } from "./mcp.js";
 
 /** What Settings sends for allowRuntimeSchedulers: nothing for guests; off whenever the agent can't use it. */
@@ -57,6 +59,7 @@ export function createType({
   invalidateCatalog,
   ActivityTab,
   shareAccess,
+  onShared,
   machineSharing,
   hostedModels,
   hostedSessions,
@@ -111,18 +114,34 @@ export function createType({
       .join(" · ");
   }
 
+  /** One line naming the Advanced settings, for their collapsed row. */
+  function advancedSummary(draft, { serverInfo, denials }) {
+    const offered = schedulersOffered(draft, serverInfo);
+    return [
+      (draft.runner || "host") === "host" ? "Runs on host" : "Runs in a Docker sandbox",
+      offered && `Runtime schedulers ${draft.allowRuntimeSchedulers === true ? "allowed" : "blocked"}`,
+      formatDenials(denials).replace(/\.$/, ""),
+    ]
+      .filter(Boolean)
+      .join(" · ");
+  }
+
   /**
    * Harness, Hermes profile, Model, Concurrency, Access and Runner rows, for a
    * SettingsGroup. With `collapsible` (the Create popup), only Harness and
    * Model show; the rest sit behind a "More options" row whose subtitle names
    * their current values, so the defaults stay visible without crowding.
    * An existing agent splits them: `part: "identity"` is Harness, Hermes
-   * profile and Model (the Identity tab); `part: "operations"` is
-   * Concurrency, Access and Runner (the Settings tab).
+   * profile and Model (the Identity tab); on the Settings tab,
+   * `part: "operations"` is Concurrency and Access, and `part: "advanced"` is
+   * Runner.
+   *
+   * Share access (the agent's profile) picks people, so "Specific people" is
+   * a choice here only for an agent that has some: `people` is its saved list.
    */
-  function RuntimeRows({ ui, draft, onChange, disabled, serverInfo, machineId = "", collapsible = false, part = "all" }) {
+  function RuntimeRows({ ui, draft, onChange, disabled, serverInfo, machineId = "", collapsible = false, part = "all", people = [] }) {
     const [expanded, setExpanded] = React.useState(false);
-    const showIdentity = part !== "operations";
+    const showIdentity = part === "all" || part === "identity";
     const isGuest = serverInfo?.role === "guest";
     const canUseHost = !isGuest || serverInfo?.limits?.allowHostDesktop === true;
     const effective = isGuest ? applyGuestConstraints(draft, serverInfo) : draft;
@@ -139,6 +158,13 @@ export function createType({
     const choice = modelChoices(models);
     const respondTo = effective.respondTo || "owner-only";
     const showMore = part !== "identity" && (!collapsible || expanded);
+    const showOperations = showMore && part !== "advanced";
+    const accessHint = [
+      shareAccess && (part === "all" ? "Once it's created, add people with Share access on its profile." : "Add or remove people with Share access on its profile."),
+      sharedWithPeople(respondTo) && (effective.runner || "host") === "host" && HOST_SHARED_NOTE,
+    ]
+      .filter(Boolean)
+      .join(" ");
     const runnerChoices = canUseHost
       ? RUNNERS.map((r) => ({ value: r.id, label: r.title }))
       : RUNNERS.filter((r) => r.id !== "host").map((r) => ({ value: r.id, label: r.title }));
@@ -202,7 +228,7 @@ export function createType({
           ),
         }),
       collapsible && showMore && profileRow,
-      showMore &&
+      showOperations &&
         h(ui.Select, {
           label: "Parallel conversations",
           variant: "preference",
@@ -211,21 +237,23 @@ export function createType({
           groups: one(concurrencyOptionsFor(serverInfo)),
           onValueChange: (v) => onChange({ ...effective, concurrency: Number(v) || DEFAULT_CONCURRENCY }),
         }),
-      showMore &&
+      showOperations &&
         h(ui.Select, {
           label: "Who can talk to this agent",
           variant: "preference",
           value: respondTo,
           disabled,
-          groups: one(RESPOND_TO_OPTIONS),
+          ...(accessHint ? { description: accessHint } : {}),
+          groups: one(accessOptions(people, respondTo)),
           onValueChange: (nextMode) =>
             onChange({
               ...applyRespondToChange(effective, nextMode),
+              ...(nextMode === "allowlist" ? { respondToAllowlist: people } : {}),
               ...(!canUseHost ? { runner: "docker", profile: "" } : isGuest ? { profile: "" } : {}),
-              allowlistText: nextMode === "allowlist" ? (effective.allowlistText ?? formatAllowlistText(effective.respondToAllowlist)) : "",
             }),
         }),
       showMore &&
+        part !== "operations" &&
         h(ui.Select, {
           label: "Sandbox runner",
           variant: "preference",
@@ -233,15 +261,14 @@ export function createType({
           disabled: disabled || !canUseHost,
           ...(!canUseHost
             ? { description: "Guest accounts always run agents in an isolated Docker sandbox." }
-            : sharedWithPeople(respondTo) && (effective.runner || "host") === "host"
-              ? { description: HOST_SHARED_NOTE }
-              : {}),
+            : {}),
           groups: one(runnerChoices),
           onValueChange: (nextRunner) => onChange(applyRunnerChange(effective, nextRunner)),
         }),
     );
   }
 
+  /** People as hex pubkeys, for a Buzz without agentUi: it has no Share access either. */
   function AllowlistField({ draft, onChange, disabled }) {
     if ((draft.respondTo || "owner-only") !== "allowlist") return null;
     const text = draft.allowlistText ?? formatAllowlistText(draft.respondToAllowlist);
@@ -331,15 +358,10 @@ export function createType({
         h(CreateFields, { config: draft, onChange, disabled, part: "runtime", serverInfo }),
       );
     return h(
-      "div",
-      { className: "grid gap-2" },
-      h(
-        ui.SettingsGroup,
-        null,
-        harnessControl,
-        h(RuntimeRows, { ui, draft, onChange, disabled, serverInfo, machineId, collapsible: true }),
-      ),
-      h(AllowlistField, { draft, onChange, disabled }),
+      ui.SettingsGroup,
+      null,
+      harnessControl,
+      h(RuntimeRows, { ui, draft, onChange, disabled, serverInfo, machineId, collapsible: true }),
     );
   }
 
@@ -412,7 +434,7 @@ export function createType({
       { style: { display: "grid", gap: "var(--space-3)" } },
       h(
         Row,
-        { label: "Harness", hint: "Runs on the server with buzz-acp; uses that machine's sign-ins." },
+        { label: "Harness", hint: "Runs on the server; uses that machine's sign-ins." },
         h(Select, {
           value: draft.runtime,
           disabled,
@@ -522,7 +544,6 @@ export function createType({
             runner: s.runner || "host",
             respondTo: s.respondTo || "owner-only",
             respondToAllowlist: parseAllowlistText(s.respondToAllowlist),
-            allowlistText: formatAllowlistText(s.respondToAllowlist),
             harness: harnessFor(s),
             quotaRecovery: normalizeRecoveryDraft(s.quotaRecovery, s.runtime),
             allowRuntimeSchedulers: s.allowRuntimeSchedulers === true,
@@ -538,9 +559,10 @@ export function createType({
   }
 
   // Identity holds what makes the agent who it is (Harness, Hermes profile,
-  // Model, Instructions); Settings holds how it runs (Server, Access,
-  // Sessions, Usage limits, Restart, Logs). Each tab saves only its own
-  // fields, so a stale copy on one tab never overwrites the other's.
+  // Model, Instructions); Settings holds what it can use and how it runs (MCP
+  // servers, Server, Restart, Logs, Access, Sessions, Usage limits,
+  // Advanced). Each tab saves only its own fields, so a stale copy on one tab
+  // never overwrites the other's.
   function NativeSettings({ ui, agent, settingsSection, settingsContent, settingsHost }) {
     const pubkey = agent.pubkey;
     const form = React.useId();
@@ -555,7 +577,23 @@ export function createType({
     const recovery = useRecoveryStatus(React, client, pubkey, true);
     const [recoveryBusy, setRecoveryBusy] = React.useState("");
     const [recoveryError, setRecoveryError] = React.useState("");
-    React.useEffect(() => setDraft(loaded), [loaded]);
+    const [advanced, setAdvanced] = React.useState(false);
+    const keepDraft = React.useRef(false);
+    React.useEffect(() => {
+      if (keepDraft.current) keepDraft.current = false;
+      else setDraft(loaded);
+    }, [loaded]);
+    // Share access saved over this tab: show the new access, keep other edits.
+    React.useEffect(() => {
+      if (!loaded) return undefined;
+      return onShared?.((shared) => {
+        if (shared.pubkey !== pubkey) return;
+        const access = { respondTo: shared.respondTo, respondToAllowlist: shared.respondToAllowlist };
+        keepDraft.current = true;
+        setLoaded((value) => ({ ...value, ...access }));
+        setDraft((value) => value && { ...value, ...access });
+      });
+    }, [pubkey, loaded]);
     const runtimeSide = settingsSection === "runtime";
     const recoveryCard = (compact) =>
       h(RecoveryStatusCard, {
@@ -606,13 +644,12 @@ export function createType({
     };
     if (runtimeSide) {
       const host = machinePlace(machineById(machineId) ?? client.machineFor?.(pubkey));
-      const draftAllowlist = parseAllowlistText(draft.allowlistText ?? draft.respondToAllowlist);
-      const loadedAllowlist = parseAllowlistText(loaded.respondToAllowlist);
+      // Sent only when changed here: the people are Share access's to change.
+      const access = accessPatch(draft, loaded);
       const dirty =
         (draft.concurrency ?? DEFAULT_CONCURRENCY) !== loaded.concurrency ||
         (draft.runner || "host") !== (loaded.runner || "host") ||
-        (draft.respondTo || "owner-only") !== (loaded.respondTo || "owner-only") ||
-        draftAllowlist.join(",") !== loadedAllowlist.join(",") ||
+        Boolean(access.respondTo) ||
         recoveryChanged(draft.quotaRecovery, loaded.quotaRecovery) ||
         schedulersChanged(draft, loaded);
       const qr = normalizeRecoveryDraft(draft.quotaRecovery, loaded.runtime);
@@ -623,8 +660,7 @@ export function createType({
             pubkey,
             concurrency: draft.concurrency ?? DEFAULT_CONCURRENCY,
             runner: draft.runner || "host",
-            respondTo: draft.respondTo || "owner-only",
-            respondToAllowlist: draftAllowlist,
+            ...access,
             quotaRecovery: savedRecovery,
             ...schedulersPatch(draft, serverInfo),
           });
@@ -634,9 +670,7 @@ export function createType({
             {
               concurrency: draft.concurrency ?? DEFAULT_CONCURRENCY,
               runner: draft.runner || "host",
-              respondTo: draft.respondTo || "owner-only",
-              respondToAllowlist: draftAllowlist,
-              allowlistText: formatAllowlistText(draftAllowlist),
+              ...access,
               quotaRecovery: savedRecovery,
               allowRuntimeSchedulers: schedulersPatch(draft, serverInfo).allowRuntimeSchedulers ?? loaded.allowRuntimeSchedulers,
               ...((draft.runner || "host") !== "host" ? { profile: "" } : {}),
@@ -648,6 +682,14 @@ export function createType({
         "div",
         { className: "grid gap-4" },
         messages,
+        // Buzz's own MCP servers section (agentUi version 2), kept on the agent's machine.
+        h(McpServersSection, {
+          ui,
+          agent,
+          machineId,
+          where: machineLabel(agent) || host,
+          label: RUNTIMES.find((r) => r.id === loaded.runtime)?.title ?? loaded.runtime,
+        }),
         h(
           ui.SettingsGroup,
           null,
@@ -716,9 +758,8 @@ export function createType({
           h(
             ui.SettingsGroup,
             null,
-            h(RuntimeRows, { ui, draft, part: "operations", disabled: !!busy, onChange: setDraft, serverInfo, machineId }),
+            h(RuntimeRows, { ui, draft, part: "operations", disabled: !!busy, onChange: setDraft, serverInfo, machineId, people: loaded.respondToAllowlist }),
           ),
-          h(AllowlistField, { draft, disabled: !!busy, onChange: setDraft }),
           heading("Usage limits"),
           recoveryCard(false),
           h(
@@ -736,30 +777,28 @@ export function createType({
               onChange: (quotaRecovery) => setDraft({ ...draft, quotaRecovery }),
             }),
           ),
-          heading("Runtime schedulers"),
           h(
             ui.SettingsGroup,
             null,
-            h(RuntimeSchedulerRows, {
-              React,
-              ui,
-              draft,
-              disabled: !!busy,
-              serverInfo,
-              denials: loaded.schedulerDenials,
-              onChange: (allowRuntimeSchedulers) => setDraft({ ...draft, allowRuntimeSchedulers }),
+            h(ui.PreferenceRow, {
+              title: "Advanced",
+              ...(advanced ? {} : { subtitle: advancedSummary(draft, { serverInfo, denials: loaded.schedulerDenials }) }),
+              trailing: h(ui.Button, { size: "sm", "aria-expanded": advanced, onClick: () => setAdvanced((v) => !v) }, advanced ? "Hide" : "Show"),
             }),
+            advanced && h(RuntimeRows, { ui, draft, part: "advanced", disabled: !!busy, onChange: setDraft, serverInfo, machineId }),
+            advanced &&
+              h(RuntimeSchedulerRows, {
+                React,
+                ui,
+                draft,
+                disabled: !!busy,
+                serverInfo,
+                denials: loaded.schedulerDenials,
+                onChange: (allowRuntimeSchedulers) => setDraft({ ...draft, allowRuntimeSchedulers }),
+              }),
           ),
           h(ui.AgentSaveButton, { form, saving: busy === "save", dirty, disabled: !dirty || !!busy }),
         ),
-        // Buzz's own MCP servers section (agentUi version 2), kept on the agent's machine.
-        h(McpServersSection, {
-          ui,
-          agent,
-          machineId,
-          where: machineLabel(agent) || host,
-          label: RUNTIMES.find((r) => r.id === loaded.runtime)?.title ?? loaded.runtime,
-        }),
         settingsContent,
       );
     }

@@ -272,7 +272,11 @@ test("rendered: Identity (agentUi) keeps Harness/Model/Instructions + hold banne
   assert.match(r.text(), /Try primary now/);
   assert.match(r.text(), /Parallel conversations/);
   assert.match(r.text(), /Who can talk to this agent/);
+  assert.doesNotMatch(r.text(), /Sandbox runner|Allow runtime schedulers/, "Advanced starts collapsed");
+  assert.match(r.text(), /Runs on host · Runtime schedulers blocked/, "and names what it holds");
+  await r.click("Show");
   assert.match(r.text(), /Sandbox runner/);
+  assert.match(r.text(), /Allow runtime schedulers/);
   assert.doesNotMatch(r.text(), /Isolation & access/, "no read-only duplicate of the editable rows");
   assert.equal(r.container.querySelector('select[aria-label="Harness"]'), null, "Harness stays on Identity");
   await r.click("Auto-resume after quota reset");
@@ -281,7 +285,7 @@ test("rendered: Identity (agentUi) keeps Harness/Model/Instructions + hold banne
   await submit();
   assert.deepEqual(saved?.quotaRecovery, { autoResume: true, backupRuntime: "hermes", backupModel: "", backupProfile: "" });
   assert.equal(saved.concurrency, 2);
-  assert.equal(saved.respondTo, "owner-only");
+  assert.equal("respondTo" in saved || "respondToAllowlist" in saved, false, "unchanged access is not sent");
   for (const key of ["runtime", "model", "effort", "profile"]) assert.equal(key in saved, false, `Settings never sends ${key}`);
 });
 
