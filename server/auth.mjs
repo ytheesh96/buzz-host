@@ -94,6 +94,8 @@ export const ADMIN_ONLY_METHODS = new Set([
   "pairing.set",
   "host.update.status",
   "host.update.start",
+  "workspaces.next",
+  "workspaces.answer",
 ]);
 
 export function hashToken(token) {

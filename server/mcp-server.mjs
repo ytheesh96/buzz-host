@@ -25,6 +25,7 @@ import path from "node:path";
 import { ATTENTION_TOOLS } from "./attention-core.mjs";
 import { MEMORY_TOOLS } from "./memory.mjs";
 import { ORCHESTRATOR_TOOLS } from "./orchestrator.mjs";
+import { isWorkspaceTool, WORKSPACE_TOOLS } from "./sidebar-workspaces.mjs";
 
 const HEX64 = /^[0-9a-f]{64}$/;
 const CALL_TIMEOUT_MS = 60_000;
@@ -85,6 +86,7 @@ export function createMcpServer({ runDir, callTool, computerModule = null, log =
 
   const toolsFor = (session) => [
     ...MEMORY_TOOLS,
+    ...WORKSPACE_TOOLS,
     ...(session.attention ? ATTENTION_TOOLS : []),
     ...(session.orchestrate ? ORCHESTRATOR_TOOLS : []),
   ];
@@ -102,6 +104,7 @@ export function createMcpServer({ runDir, callTool, computerModule = null, log =
       const { path: _, ...rest } = args;
       return { ...rest, text: await fs.readFile(full, "utf8") };
     }
+    if (isWorkspaceTool(name)) return { ...args, chat: session.chat || "" };
     if (name.startsWith("orch_")) {
       const out = { ...args, cwd: session.cwd };
       if (name !== "orch_list") out.chat = session.chat || "";
