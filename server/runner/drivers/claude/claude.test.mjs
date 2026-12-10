@@ -689,6 +689,112 @@ test("background: an autonomous continuation's idle does not settle a foreground
   assert.equal(result.usage.costUsd, 0.25, "cost delta from the background result's baseline");
 });
 
+/** A started ClaudeSession on a stub child, with the messages Claude sends around a background agent. */
+async function backgroundSession(t) {
+  const child = stubChild();
+  const session = new ClaudeSession({ spawnImpl: () => child, log: quiet, idleTimeoutMs: 0, hardTimeoutMs: 0 });
+  await session.start();
+  t.after(() => { session.alive = false; });
+  const uuids = () => child.lines.filter((line) => line.type === "user").map((line) => line.uuid);
+  const claude = {
+    sent: async (count) => { await waitFor(() => uuids().length >= count); return uuids()[count - 1]; },
+    state: (state) => session.handle({ type: "system", subtype: "session_state_changed", state }),
+    lifecycle: (uuid, state) => session.handle({ type: "command_lifecycle", command_uuid: uuid, state }),
+    tasks: (...ids) => session.handle({ type: "system", subtype: "background_tasks_changed", tasks: ids.map((id) => ({ task_id: id })) }),
+    says: (text, parent = null) => session.handle({ type: "assistant", message: { model: "m", content: [{ type: "text", text }] }, parent_tool_use_id: parent }),
+    result: (text, cost, extra = {}) => session.handle({ type: "result", subtype: "success", is_error: false, result: text, total_cost_usd: cost, usage: { input_tokens: 1, output_tokens: 1 }, ...extra }),
+  };
+  return { session, claude };
+}
+
+test("background: a turn only a background agent holds open ends when something waits for it, and not before", async (t) => {
+  const { session, claude } = await backgroundSession(t);
+  let waiting = false;
+  let settled = null;
+  const turn = session.send("start an agent", { shouldYield: () => waiting }).then((result) => { settled = result; return result; });
+  const first = await claude.sent(1);
+  claude.state("running");
+  claude.lifecycle(first, "started");
+  claude.tasks("agent-1");
+  assert.equal(session.yieldTurn(), false, "Claude has not answered yet");
+  claude.says("Started.");
+  claude.result("Started.", 0.1);
+  assert.equal(session.yieldTurn(), false, "the message is not completed yet");
+  claude.lifecycle(first, "completed");
+  claude.says("sub-agent chatter", "toolu_agent");
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(settled, null, "nothing waits: the turn stays open, so Stop and activity keep working");
+  assert.equal(session.busy, true);
+
+  waiting = true;
+  assert.equal(session.yieldTurn(), true);
+  const result = await turn;
+  assert.deepEqual([result.ok, result.stopReason, result.text], [true, "end_turn", "Started."]);
+  assert.equal(session.busy, false, "a new turn may start");
+  assert.equal(session.active, true, "the agent still keeps the process alive");
+
+  // The next turn: what the background agent leads to before it starts isn't its own.
+  const next = session.send("status?");
+  const second = await claude.sent(2);
+  claude.says("Agent finished.");
+  claude.result("Agent finished.", 0.3, { origin: { kind: "task-notification" } });
+  claude.tasks();
+  claude.lifecycle(second, "started");
+  claude.says("All good.");
+  claude.result("All good.", 0.35);
+  claude.lifecycle(second, "completed");
+  claude.state("idle");
+  const answer = await next;
+  assert.equal(answer.text, "All good.");
+  assert.equal(answer.usage.costUsd, 0.05);
+});
+
+test("background: a turn ends by itself as soon as only background work is left, if something already waits", async (t) => {
+  const { session, claude } = await backgroundSession(t);
+  let settled = null;
+  const turn = session.send("start an agent", { shouldYield: () => true }).then((result) => { settled = result; return result; });
+  const uuid = await claude.sent(1);
+  claude.state("running");
+  claude.lifecycle(uuid, "started");
+  claude.tasks("agent-1");
+  claude.says("Started.");
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(settled, null, "never cut off mid-answer");
+  claude.result("Started.", 0.1);
+  claude.lifecycle(uuid, "completed");
+  assert.equal((await turn).stopReason, "end_turn");
+});
+
+test("background: no early end without background work, after a Stop, for a message still unanswered, or while Claude follows up", async (t) => {
+  const { session, claude } = await backgroundSession(t);
+  void session.send("start an agent", { shouldYield: () => true });
+  const uuid = await claude.sent(1);
+  claude.state("running");
+  claude.lifecycle(uuid, "started");
+  claude.result("Started.", 0.1);
+  claude.lifecycle(uuid, "completed");
+  assert.equal(session.busy, true, "no background work: only `idle` ends the turn");
+
+  session.work.shouldYield = () => false;
+  claude.tasks("agent-1", "agent-2");
+  void session.steer("one more thing");
+  await claude.sent(2);
+  assert.equal(session.yieldTurn(), false, "a steered message is still unanswered");
+  const steered = await claude.sent(2);
+  claude.lifecycle(steered, "started");
+  claude.result("Sure.", 0.2);
+  claude.lifecycle(steered, "completed");
+  assert.equal(session.onlyBackground, true);
+
+  claude.says("Agent 1 is back; looking at its report.");
+  assert.equal(session.yieldTurn(), false, "Claude is following up on a finished agent");
+  claude.result("Done with agent 1.", 0.3);
+  assert.equal(session.onlyBackground, true, "agent 2 still runs");
+
+  session.work.stopping = true;
+  assert.equal(session.yieldTurn(), false, "a stopped turn ends as stopped");
+});
+
 test("kill: SIGTERM goes to the whole process group (grandchildren too)", async (t) => {
   const child = stubChild();
   const session = new ClaudeSession({ spawnImpl: () => child, log: quiet, killGraceMs: 20 });
