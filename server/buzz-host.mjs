@@ -29,6 +29,7 @@ import { createUpdateService } from "./host-update.mjs";
 import { createMcpServer } from "./mcp-server.mjs";
 import { createMemory } from "./memory.mjs";
 import { createOrchestrator, ORCHESTRATOR_TOOLS } from "./orchestrator.mjs";
+import { createSidebarWorkspaces } from "./sidebar-workspaces.mjs";
 import { createRelayWatcher } from "./attention-relay.mjs";
 import { createDelegateExecutor } from "./delegate-executor.mjs";
 import {
@@ -840,6 +841,9 @@ const UNSERIALIZED = new Set([
   "desktop.snapshot",
   "orchestrator.tasks",
   "orchestrator.cancel",
+  // A long poll; answers are matched by lease.
+  "workspaces.next",
+  "workspaces.answer",
   "links.list",
   "links.test",
   "pair.challenge",
@@ -1774,6 +1778,11 @@ const methods = {
     return orchestrator.retry({ pubkey, taskId });
   },
 
+  // The owner's sidebar Workspaces (sidebar-workspaces.mjs): their app takes
+  // its agents' requests and answers them. Admin only: never a guest's app.
+  "workspaces.next": (config, params) => sidebarWorkspaces.next(params),
+  "workspaces.answer": (config, params) => sidebarWorkspaces.answer(params),
+
   // Admin-only guest token management (multi-tenant hosting). Sandboxed
   // guests only: a host-access guest or an admin token comes from the
   // `buzz-host tokens` CLI on the machine, never from an app connection.
@@ -2226,6 +2235,10 @@ const pairRenewStart = setTimeout(() => void renewAutoPairedLinks(), 120_000);
 pairRenewStart.unref?.();
 const pairRenewTimer = setInterval(() => void renewAutoPairedLinks(), PAIR_RENEW_MS);
 pairRenewTimer.unref?.();
+const sidebarWorkspaces = createSidebarWorkspaces({
+  dataDir: DATA,
+  file: path.join(HOME, ".local/share/buzz-host/sidebar-workspaces.json"),
+});
 orchestrator = createOrchestrator({
   dataDir: DATA,
   stateDir: path.join(HOME, ".local/share/buzz-host/orchestrator"),
@@ -2233,6 +2246,7 @@ orchestrator = createOrchestrator({
   runDir: RUN_DIR,
   machineId: MACHINE_ID,
   links: linkManager,
+  sidebarWorkspaces,
   catalog: (runtime) => runtimeCatalog(runtime),
   ensureHermes: (profile) => ensureSessionEnv(profile || ""),
   // A guest's sandboxed agent runs only the runtimes its guest token allows,
@@ -2280,7 +2294,7 @@ const attention = createAttention({
     const m = await meta(pubkey).catch(() => ({}));
     return storedAllowRuntimeSchedulers(m.allowRuntimeSchedulers) && !isSandboxed(m);
   },
-  extra: [memory, turnAndOrchExtra, hermesHostExtra],
+  extra: [memory, sidebarWorkspaces, turnAndOrchExtra, hermesHostExtra],
 });
 const runnerManager = createRunnerManager({
   dataDir: DATA,
@@ -2323,7 +2337,7 @@ await attention.start();
 const mcpServer = createMcpServer({
   runDir: RUN_DIR,
   callTool: async (pubkey, name, args) => {
-    const handler = [memory, orchestrator, hermesHostExtra].find((h) => h?.handles?.(name));
+    const handler = [memory, sidebarWorkspaces, orchestrator, hermesHostExtra].find((h) => h?.handles?.(name));
     return handler ? handler.call(pubkey, name, args ?? {}) : attention.callTool(pubkey, name, args);
   },
   computerModule: () => import("./desktop/computer.mjs"),
