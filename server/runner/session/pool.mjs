@@ -5,6 +5,9 @@ import { applyModelEffortToSession } from "./picks.mjs";
 import { UsageTracker, usageOfTurn } from "../activity/usage.mjs";
 import { consumeFreshMarker, inChannelScope, threadRoot } from "../intake/scope.mjs";
 
+/** A turn the runner's own stop cut short (systemd ends the runtime's process along with the runner). */
+export const RESTARTED = "The agent was restarted partway through this turn. Its files are as it left them.";
+
 function normalizeStopReason(result) {
   if (result?.error || result?.stopReason === "error") return "error";
   if (["cancelled", "canceled", "interrupted"].includes(result?.stopReason)) return "cancelled";
@@ -13,8 +16,6 @@ function normalizeStopReason(result) {
 }
 
 const SHUTTING_DOWN = "The runner is shutting down";
-/** A turn the runner's own stop cut short (systemd ends the runtime's process along with the runner). */
-export const RESTARTED = "The agent was restarted partway through this turn. Its files are as it left them.";
 
 export class SessionPool {
   constructor({ maxConcurrent = 4, idlePoolSleepMs = 0, agentDir = "", agentPubkey = "", ownerPubkey = "", driverFactory, promptBuilder, activity, usagePublisher, relay, freshDir = "", notifyHost = async () => {}, replyFallback = async () => false, settingsProvider = async () => ({}), sessionOptions = async () => ({}), workspace = async () => ({}), targetOf = null, onOpenFailed = null, onPicksApplied = null, classifyLimit = null, onToolEvent = null, clock = Date.now, log = console } = {}) {
