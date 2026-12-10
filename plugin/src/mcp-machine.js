@@ -7,12 +7,17 @@ import { mcpUnsupported } from "./mcp.js";
 
 export const MACHINE_SECTION_ID = "buzz-host.mcp-servers";
 
-/** "Ada, Bo" for `pubkeys`, by the agents' names, or `fallback`. */
-export function agentNames(pubkeys, agents, fallback = "") {
-  const byKey = new Map((agents ?? []).map((a) => [a.pubkey, a.name || `${a.pubkey.slice(0, 8)}…`]));
-  const names = (pubkeys ?? []).map((pk) => byKey.get(pk) ?? `${pk.slice(0, 8)}…`);
-  return names.length ? names.join(", ") : fallback;
-}
+/** An agent's name, or the start of its key. */
+export const agentName = (pubkey, agents) => (agents ?? []).find((a) => a.pubkey === pubkey)?.name || `${pubkey.slice(0, 8)}…`;
+
+/** Buzz's Agents page with `pubkey` open on its Settings tab (an agent route's `revision` picks that tab). */
+export const agentSettingsTarget = (pubkey) => ({
+  version: 1,
+  kind: "page",
+  pluginId: "buzz.agents",
+  pageId: "agents",
+  route: { version: 1, params: { agent: pubkey, revision: "" } },
+});
 
 /** One agent's own servers as a line: "docs, files (only 2 tools), old (off)". */
 export function serversLine(servers) {
@@ -28,16 +33,28 @@ export function serversLine(servers) {
 
 const RUNTIME_LABEL = { claude: "Claude Code", hermes: "Hermes", antigravity: "Antigravity" };
 
-export function createMcpMachineSection({ React, client }) {
+export function createMcpMachineSection({ React, client, ctx }) {
   const h = React.createElement;
   const row = "flex items-start justify-between gap-3 py-1.5";
   const caption = "m-0 text-caption text-subtle";
+
+  /** An agent's name, opening its settings. */
+  function AgentLink({ pubkey, agents }) {
+    const name = agentName(pubkey, agents);
+    let Button;
+    try {
+      Button = ctx?.reflect?.get?.("agentUi")?.Button;
+    } catch {}
+    if (!Button || typeof ctx.navigation?.open !== "function") return name;
+    const open = () => void Promise.resolve(ctx.navigation.open(agentSettingsTarget(pubkey))).catch(() => {});
+    return h(Button, { variant: "link", size: "text", style: { font: "inherit", textDecoration: "underline" }, "aria-label": `Open ${name}'s settings`, onClick: open }, name);
+  }
 
   function Row({ title, subtitle, trailing, mono = true }) {
     return h(
       "div",
       { className: row, role: "listitem" },
-      h("span", { className: "flex min-w-0 flex-col" }, h("span", { className: `truncate text-body-sm${mono ? " font-mono" : ""}`, title }, title), subtitle ? h("span", { className: "text-caption text-subtle" }, subtitle) : null),
+      h("span", { className: "flex min-w-0 flex-col" }, h("span", { className: `truncate text-body-sm${mono ? " font-mono" : ""}`, title: typeof title === "string" ? title : undefined }, title), subtitle ? h("span", { className: "text-caption text-subtle" }, subtitle) : null),
       trailing ? h("span", { className: "shrink-0 text-right text-caption text-subtle" }, trailing) : null,
     );
   }
@@ -90,7 +107,9 @@ export function createMcpMachineSection({ React, client }) {
                   key: `${i.runtime}:${i.name}:${i.source}`,
                   title: i.name,
                   subtitle: `${RUNTIME_LABEL[i.runtime] ?? i.runtime} · ${i.source}`,
-                  trailing: i.usedBy.length ? `On for ${agentNames(i.usedBy, agents)}` : "Off for every agent",
+                  trailing: i.usedBy.length
+                    ? ["On for ", ...i.usedBy.flatMap((pubkey, at) => [at ? ", " : "", h(AgentLink, { key: pubkey, pubkey, agents })])]
+                    : "Off for every agent",
                 }),
               ),
             )
@@ -108,7 +127,7 @@ export function createMcpMachineSection({ React, client }) {
                 h(Row, {
                   key: a.pubkey,
                   mono: false,
-                  title: a.name || `${a.pubkey.slice(0, 8)}…`,
+                  title: h(AgentLink, { pubkey: a.pubkey, agents }),
                   subtitle: a.listError ? a.listError : serversLine(a.servers),
                   trailing: [RUNTIME_LABEL[a.runtime] ?? a.runtime, a.sandboxed ? "sandboxed" : ""].filter(Boolean).join(" · "),
                 }),
@@ -116,7 +135,7 @@ export function createMcpMachineSection({ React, client }) {
             )
           : h("p", { className: caption }, "No agent here has MCP servers of its own."),
       ),
-      h("p", { className: caption }, "Add or change an agent's servers in its Settings."),
+      h("p", { className: caption }, "Choose an agent to add or change its servers."),
     );
   }
 

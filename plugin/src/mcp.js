@@ -122,7 +122,8 @@ export function createMcpSection({ React, client }) {
         h(ui.Button, { size: "sm", onClick: () => setRevision((r) => r + 1) }, "Retry"),
       );
     if (!view) return h("p", { role: "status", className: "m-0 text-body-sm text-secondary" }, "Loading MCP servers…");
-    return h(ui.AgentMcpServers, { agent, capability, backend, restartAgent });
+    // Buzz spaces this section from one above it; here it comes first.
+    return h("div", { style: { marginTop: "calc(-1 * var(--space-section-gap))" } }, h(ui.AgentMcpServers, { agent, capability, backend, restartAgent }));
   }
 
   return { McpServersSection };

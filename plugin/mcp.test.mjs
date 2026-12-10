@@ -89,10 +89,10 @@ test("the Tools picker's names come from the host's probe of the saved server; a
 });
 
 test("Machines section: names agents and summarizes each one's own servers", async () => {
-  const { agentNames, serversLine, registerMcpMachineSection, MACHINE_SECTION_ID } = await import("./src/mcp-machine.js");
+  const { agentName, agentSettingsTarget, serversLine, registerMcpMachineSection, MACHINE_SECTION_ID } = await import("./src/mcp-machine.js");
   const agents = [{ pubkey: "a".repeat(64), name: "Ada" }, { pubkey: "b".repeat(64), name: "" }];
-  assert.equal(agentNames(["a".repeat(64), "b".repeat(64), "c".repeat(64)], agents), "Ada, bbbbbbbb…, cccccccc…");
-  assert.equal(agentNames([], agents, "nobody"), "nobody");
+  assert.deepEqual(["a", "b", "c"].map((k) => agentName(k.repeat(64), agents)), ["Ada", "bbbbbbbb…", "cccccccc…"]);
+  assert.deepEqual(agentSettingsTarget("a".repeat(64)).route.params, { agent: "a".repeat(64), revision: "" });
   assert.equal(
     serversLine([
       { name: "docs", enabled: true },

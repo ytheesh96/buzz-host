@@ -45,8 +45,17 @@ export function accessFromSettings(s) {
   };
 }
 
-/** The type's `shareAccess`: read and write through buzz-host settings. */
+/**
+ * The type's `shareAccess`: read and write through buzz-host settings.
+ * `onShared(listener)` reports each save's settings.set params, so an open
+ * Settings tab can follow; it returns the unsubscribe.
+ */
 export function createShareAccess({ client }) {
+  const listeners = new Set();
+  const onShared = (listener) => {
+    listeners.add(listener);
+    return () => listeners.delete(listener);
+  };
   const shareAccess = {
     saveNote: SAVE_NOTE,
     async read(agent, signal) {
@@ -57,8 +66,10 @@ export function createShareAccess({ client }) {
       const previous = respondTo === "allowlist" && !(next.people ?? []).length
         ? (await client.call("settings.get", { pubkey: agent.pubkey }).catch(() => null))?.respondTo ?? ""
         : "";
-      await client.call("settings.set", shareParams(agent.pubkey, respondTo, next.people ?? [], { owner: agent.owner, agent: agent.pubkey, previous }));
+      const params = shareParams(agent.pubkey, respondTo, next.people ?? [], { owner: agent.owner, agent: agent.pubkey, previous });
+      await client.call("settings.set", params);
+      for (const listener of listeners) listener(params);
     },
   };
-  return { shareAccess };
+  return { shareAccess, onShared };
 }

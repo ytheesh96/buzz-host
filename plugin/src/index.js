@@ -61,7 +61,7 @@ export function apply(ctx) {
     Btn,
   });
 
-  const { shareAccess } = createShareAccess({ client });
+  const { shareAccess, onShared } = createShareAccess({ client });
   // Buzz's Machines page draws machine sharing; this reads and writes it.
   const machineSharing = createMachineSharing({ client, relay });
 
@@ -73,6 +73,7 @@ export function apply(ctx) {
     invalidateCatalog,
     ActivityTab,
     shareAccess,
+    onShared,
     machineSharing,
     hostedModels,
     hostedSessions,
@@ -96,7 +97,7 @@ export function apply(ctx) {
   // page, so this plugin adds no Settings card of its own.
 
   // ----- Machines page: each machine's MCP servers, read only (plan D6) -----
-  const { McpMachineSection } = createMcpMachineSection({ React, client });
+  const { McpMachineSection } = createMcpMachineSection({ React, client, ctx });
   ctx.effect(() => registerMcpMachineSection(ctx, McpMachineSection));
 
   // ----- Passive 1:1 DM invites: inline card + automatic Accept overlay -----
