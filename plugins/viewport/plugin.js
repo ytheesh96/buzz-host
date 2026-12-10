@@ -33,45 +33,6 @@ function withBuzzHostClient(ctx, callback) {
 //#region plugin/src/ui.js
 function ui(React) {
 	const h = React.createElement;
-	const control = {
-		font: "inherit",
-		color: "var(--text-standard)",
-		background: "var(--surface-inset)",
-		border: "1px solid var(--border-standard)",
-		borderRadius: "var(--radius-control)",
-		padding: "var(--space-1) var(--space-2)",
-		minWidth: 0
-	};
-	const Row = ({ label, hint, children }) => h("label", { style: {
-		display: "grid",
-		gap: "var(--space-1)"
-	} }, h("span", { style: { fontWeight: 600 } }, label), children, hint && h("span", { className: "text-body-sm text-secondary" }, hint));
-	const Select = ({ value, onChange, options, disabled }) => h("select", {
-		value,
-		disabled,
-		style: control,
-		onChange: (e) => onChange(e.target.value)
-	}, options.map((o) => h("option", {
-		key: o.value,
-		value: o.value
-	}, o.label)));
-	const Text = (props) => h("input", {
-		...props,
-		style: {
-			...control,
-			...props.style
-		}
-	});
-	const Area = (props) => h("textarea", {
-		rows: 8,
-		...props,
-		style: {
-			...control,
-			resize: "vertical",
-			fontFamily: "inherit",
-			...props.style
-		}
-	});
 	const Note = ({ tone, children }) => h("p", {
 		role: tone === "error" ? "alert" : void 0,
 		className: "m-0 text-body-sm " + (tone === "error" ? "text-danger" : "text-secondary"),
@@ -82,12 +43,7 @@ function ui(React) {
 	}, children);
 	return {
 		h,
-		Row,
-		Select,
-		Text,
-		Area,
-		Note,
-		control
+		Note
 	};
 }
 const ICONS = {
@@ -97,31 +53,7 @@ const ICONS = {
 		"M12 12l3 2",
 		"M12 7v5"
 	],
-	hash: [
-		"M5 9l14 0",
-		"M5 15l14 0",
-		"M11 4l-4 16",
-		"M17 4l-4 16"
-	],
-	lock: [
-		"M5 13a2 2 0 0 1 2 -2h10a2 2 0 0 1 2 2v6a2 2 0 0 1 -2 2h-10a2 2 0 0 1 -2 -2v-6",
-		"M11 16a1 1 0 1 0 2 0a1 1 0 0 0 -2 0",
-		"M8 11v-4a4 4 0 1 1 8 0v4"
-	],
-	bolt: ["M13 3l0 7l6 0l-8 11l0 -7l-6 0l8 -11"],
-	caret: ["M9 6l6 6l-6 6"],
-	gear: ["M10.325 4.317c.426 -1.756 2.924 -1.756 3.35 0a1.724 1.724 0 0 0 2.573 1.066c1.543 -.94 3.31 .826 2.37 2.37a1.724 1.724 0 0 0 1.065 2.572c1.756 .426 1.756 2.924 0 3.35a1.724 1.724 0 0 0 -1.066 2.573c.94 1.543 -.826 3.31 -2.37 2.37a1.724 1.724 0 0 0 -2.572 1.065c-.426 1.756 -2.924 1.756 -3.35 0a1.724 1.724 0 0 0 -2.573 -1.066c-1.543 .94 -3.31 -.826 -2.37 -2.37a1.724 1.724 0 0 0 -1.065 -2.572c-1.756 -.426 -1.756 -2.924 0 -3.35a1.724 1.724 0 0 0 1.066 -2.573c-.94 -1.543 .826 -3.31 2.37 -2.37c1 .608 2.296 .07 2.572 -1.065", "M9 12a3 3 0 1 0 6 0a3 3 0 0 0 -6 0"],
-	circle: ["M3 12a9 9 0 1 0 18 0a9 9 0 1 0 -18 0"],
-	x: ["M18 6l-12 12", "M6 6l12 12"],
-	monitor: [
-		"M3 5a1 1 0 0 1 1 -1h16a1 1 0 0 1 1 1v10a1 1 0 0 1 -1 1h-16a1 1 0 0 1 -1 -1v-10",
-		"M7 20h10",
-		"M9 16v4",
-		"M15 16v4"
-	],
-	sidebar: ["M4 6a2 2 0 0 1 2 -2h12a2 2 0 0 1 2 2v12a2 2 0 0 1 -2 2h-12a2 2 0 0 1 -2 -2z", "M9 4l0 16"],
-	sidebarRight: ["M4 6a2 2 0 0 1 2 -2h12a2 2 0 0 1 2 2v12a2 2 0 0 1 -2 2h-12a2 2 0 0 1 -2 -2z", "M15 4l0 16"],
-	refresh: ["M20 11a8.1 8.1 0 0 0 -15.5 -2m-.5 -4v4h4", "M4 13a8.1 8.1 0 0 0 15.5 2m.5 4v-4h-4"]
+	caret: ["M9 6l6 6l-6 6"]
 };
 function createBuzzPrimitives(React) {
 	const h = React.createElement;
@@ -7261,6 +7193,13 @@ function previewKeys(snap, channelId, messageId, agents) {
 	}
 	return [...latest.values()].map((t) => `${t.agent} ${t.turnId} ${t.state === "working" ? "live" : "done"} ${t.threadRootId ?? ""}`).join("\n");
 }
+const PREVIEW_ROW_CSS = [
+	"[data-buzz-host-preview-row]{display:flex;gap:var(--space-2);width:min(100%,var(--timeline-measure,52rem));margin-inline:auto;padding-block:var(--space-half)}",
+	"[data-buzz-host-preview-row]::before{content:'';flex:0 0 var(--size-message-avatar)}",
+	"[data-buzz-host-preview-row]>div{flex:1;min-width:0}",
+	"[data-buzz-host-preview-row=timeline]{gap:var(--space-3);padding-bottom:var(--space-2)}",
+	"html[data-message-density=compact] [data-buzz-host-preview-row]{gap:var(--space-5);padding-block:var(--space-1) calc(var(--space-1) + var(--space-half))}"
+].join("");
 function createDesktop({ React, client, ctx, uiKit, Btn, Icon }) {
 	const { h, Note } = uiKit;
 	const viewers = /* @__PURE__ */ new Map();
@@ -7551,7 +7490,7 @@ function createDesktop({ React, client, ctx, uiKit, Btn, Icon }) {
 		});
 	}
 	function DesktopPopup({ pubkey, take, turn, close }) {
-		const ui = ctx.conversation?.ui;
+		const { ui } = ctx.conversation;
 		const name = React.useSyncExternalStore(desktopAgents.subscribe, desktopAgents.snapshot).get(pubkey)?.name || pubkey.slice(0, 8);
 		const viewer = desktopViewer(pubkey);
 		const view = React.useSyncExternalStore(viewer.subscribe, viewer.snapshot);
@@ -7686,153 +7625,32 @@ function createDesktop({ React, client, ctx, uiKit, Btn, Icon }) {
 			bottom: 16,
 			zIndex: 2
 		} }, h(Note, { tone: "error" }, stopError)));
-		let pane = chat && session && scope ? ui?.Chat ? h(ui.Chat, {
+		let pane = chat && session && scope ? h(ui.Chat, {
 			session,
 			scope,
 			channelId: chat.channelId,
 			channelName: chat.channelName,
 			threadRootId: chat.threadRootId,
 			label: `Message ${name}`
-		}) : chat.threadRootId && ui?.Thread ? h(ui.Thread, {
-			session,
-			scope,
-			channelId: chat.channelId,
-			channelName: chat.channelName ?? "",
-			messageId: chat.threadRootId
-		}) : ui?.Conversation && ui?.Composer ? h(ui.Conversation, {
-			session,
-			scope,
-			channelId: chat.channelId,
-			channelName: chat.channelName
-		}, () => h(ui.Composer, {
-			session,
-			scope,
-			channelId: chat.channelId,
-			channelName: chat.channelName ?? "",
-			...chat.threadRootId ? { threadRootId: chat.threadRootId } : {},
-			label: `Message ${name}`
-		})) : null : null;
+		}) : null;
 		const title = `${name}’s desktop`;
 		if (pane && InPopupPane) pane = h(InPopupPane.Provider, { value: true }, pane);
-		if (ui?.ReviewViewer) return h(ui.ReviewViewer, {
+		return h(ui.ReviewViewer, {
 			title,
 			actions,
 			stage,
 			aside: pane ? {
 				title: turn ? "Conversation" : "Messages",
-				icon: Icon ? h(Icon, {
+				icon: h(Icon, {
 					name: "chat",
 					size: 20
-				}) : void 0,
+				}),
 				open: paneOpen,
 				onOpenChange: setPaneOpen,
 				content: pane
 			} : void 0,
 			onClose: close
 		});
-		return h(FallbackPopup, {
-			title,
-			actions,
-			stage,
-			pane,
-			paneOpen,
-			setPaneOpen,
-			close
-		});
-	}
-	function FallbackPopup({ title, actions, stage, pane, paneOpen, setPaneOpen, close }) {
-		const dialogRef = React.useRef(null);
-		React.useEffect(() => {
-			dialogRef.current?.focus({ preventScroll: true });
-		}, []);
-		return h("div", {
-			role: "presentation",
-			style: {
-				position: "fixed",
-				inset: 0,
-				zIndex: 1e3,
-				display: "grid",
-				placeItems: "center",
-				padding: "2rem",
-				background: "rgba(0,0,0,.6)"
-			},
-			onMouseDown: (e) => {
-				if (e.button === 0 && e.target === e.currentTarget) close();
-			}
-		}, h("section", {
-			ref: dialogRef,
-			role: "dialog",
-			"aria-modal": "true",
-			"aria-label": title,
-			tabIndex: -1,
-			onKeyDown: (e) => {
-				if (e.key === "Escape" && !e.defaultPrevented) {
-					e.stopPropagation();
-					close();
-				}
-			},
-			style: {
-				display: "grid",
-				gridTemplateRows: "auto minmax(0,1fr)",
-				gridTemplateColumns: pane && paneOpen ? "minmax(0,1fr) 24rem" : "minmax(0,1fr)",
-				width: "min(96rem,100%)",
-				height: "100%",
-				overflow: "hidden",
-				borderRadius: "var(--radius-card, 12px)",
-				background: "var(--surface-panel, #1b1b1b)",
-				boxShadow: "var(--elevation-popover)",
-				outline: "none"
-			}
-		}, h("header", {
-			"data-buzz-ui": "",
-			className: "panel-header",
-			style: {
-				gridColumn: "1 / -1",
-				display: "flex",
-				alignItems: "center",
-				gap: "var(--space-2)"
-			}
-		}, h("h2", {
-			className: "text-label text-primary",
-			style: {
-				margin: 0,
-				flex: 1,
-				minWidth: 0,
-				overflow: "hidden",
-				textOverflow: "ellipsis",
-				whiteSpace: "nowrap"
-			}
-		}, title), actions, pane && h(Btn, {
-			size: "sm",
-			variant: "ghost",
-			"aria-pressed": paneOpen,
-			"aria-label": paneOpen ? "Hide conversation" : "Show conversation",
-			onClick: () => setPaneOpen(!paneOpen)
-		}, Icon ? h(Icon, {
-			name: "sidebarRight",
-			size: 16
-		}) : "Conversation"), h(Btn, {
-			size: "sm",
-			variant: "ghost",
-			"aria-label": "Close",
-			onClick: close
-		}, Icon ? h(Icon, {
-			name: "x",
-			size: 16
-		}) : "Close")), h("div", { style: {
-			minWidth: 0,
-			minHeight: 0,
-			background: "#000",
-			padding: "var(--space-4)"
-		} }, stage), pane && paneOpen && h("aside", {
-			"aria-label": "Conversation",
-			style: {
-				display: "flex",
-				flexDirection: "column",
-				minHeight: 0,
-				borderInlineStart: "1px solid var(--border-standard)"
-			}
-		}, pane)));
 	}
 	function DesktopSettings({ ui, agent }) {
 		const pubkey = agent.pubkey;
@@ -7865,11 +7683,10 @@ function createDesktop({ React, client, ctx, uiKit, Btn, Icon }) {
 		}, [refresh, desktopUnsupported]);
 		if (desktopUnsupported) {
 			const subtitle = `${name} runs on ${machine?.name || "this machine"} (macOS). Virtual Linux desktops in Viewport are only available on Linux hosts.`;
-			if (ui) return h(ui.SettingsGroup, null, h(ui.PreferenceRow, {
+			return h(ui.SettingsGroup, null, h(ui.PreferenceRow, {
 				title: "Desktop unavailable on macOS",
 				subtitle
 			}));
-			return h(Note, null, subtitle);
 		}
 		const act = async (label, task) => {
 			setBusy(label);
@@ -7918,7 +7735,7 @@ function createDesktop({ React, client, ctx, uiKit, Btn, Icon }) {
 				}, h("span", {
 					className: "buzz-switch-thumb",
 					"data-checked": on ? "" : void 0
-				})) : error ? h(ui?.Button ?? "button", {
+				})) : error ? h(ui.Button, {
 					size: "sm",
 					type: "button",
 					onClick: () => refresh()
@@ -7944,7 +7761,7 @@ function createDesktop({ React, client, ctx, uiKit, Btn, Icon }) {
 			}
 		].filter(Boolean);
 		const popupHost = !overlayHost && h(DesktopPopupHost, { owner: popupOwner });
-		if (ui) return h(ui.SettingsGroup, null, popupHost, ...rows.map((row) => h(ui.PreferenceRow, {
+		return h(ui.SettingsGroup, null, popupHost, ...rows.map((row) => h(ui.PreferenceRow, {
 			key: row.key,
 			title: row.title,
 			subtitle: row.subtitle,
@@ -7954,26 +7771,6 @@ function createDesktop({ React, client, ctx, uiKit, Btn, Icon }) {
 				onClick: row.action.onClick
 			}, row.action.label))
 		})));
-		return h("div", { style: {
-			display: "grid",
-			gap: "var(--space-2)"
-		} }, popupHost, ...rows.map((row) => h("div", {
-			key: row.key,
-			style: {
-				display: "flex",
-				gap: "var(--space-3)",
-				alignItems: "center",
-				justifyContent: "space-between"
-			}
-		}, h("div", { style: {
-			display: "grid",
-			gap: 2,
-			minWidth: 0
-		} }, h("strong", null, row.title), h(Note, { tone: row.key === "desktop" && error ? "error" : void 0 }, row.subtitle)), row.trailing ?? (row.action && h("button", {
-			type: "button",
-			disabled: working,
-			onClick: row.action.onClick
-		}, row.action.label)))));
 	}
 	const desktopAgents = (() => {
 		let agents = /* @__PURE__ */ new Map();
@@ -8025,50 +7822,8 @@ function createDesktop({ React, client, ctx, uiKit, Btn, Icon }) {
 	const stills = /* @__PURE__ */ new Map();
 	const turnStarts = /* @__PURE__ */ new Map();
 	const noSubscribe = () => () => {};
-	let rowClasses;
-	let rowLookedAt = 0;
-	function messageRowClasses() {
-		if (rowClasses || Date.now() - rowLookedAt < 5e3) return rowClasses;
-		rowLookedAt = Date.now();
-		const modules = /* @__PURE__ */ new Map();
-		const scan = (rules) => {
-			for (const rule of rules) {
-				for (const [name, local, hash] of rule.selectorText?.matchAll(/\._(message|messageGutter|messageBody|messageContent|messageAvatar|messageBubble)_([a-z0-9]+)_\d+/g) ?? []) {
-					const found = modules.get(hash) ?? {};
-					found[local] ??= name.slice(1);
-					modules.set(hash, found);
-				}
-				if (rule.cssRules) scan(rule.cssRules);
-			}
-		};
-		for (const sheet of document.styleSheets) try {
-			scan(sheet.cssRules);
-		} catch {}
-		rowClasses = [...modules.values()].find((c) => c.message && c.messageGutter && c.messageBody && c.messageContent && c.messageAvatar && c.messageBubble);
-		return rowClasses;
-	}
 	function PreviewRow({ layout, children }) {
-		const c = messageRowClasses();
-		if (!c) return h("div", { style: {
-			paddingInlineStart: "3.25rem",
-			paddingBlock: "var(--space-1)"
-		} }, children);
-		return h("div", {
-			className: c.message,
-			"data-layout": layout ?? "timeline",
-			"data-stack-previous": "true"
-		}, h("span", { className: c.messageGutter }), h("div", { className: c.messageBody }, h("div", { className: c.messageContent }, h("div", {
-			className: c.messageAvatar,
-			"aria-hidden": "true"
-		}), h("div", {
-			className: c.messageBubble,
-			style: {
-				background: "none",
-				padding: 0,
-				border: "none",
-				boxShadow: "none"
-			}
-		}, children))));
+		return h("div", { "data-buzz-host-preview-row": layout ?? "timeline" }, h("style", null, PREVIEW_ROW_CSS), h("div", null, children));
 	}
 	function DesktopPreview(props) {
 		if (useInPopupPane()) return null;
@@ -8364,14 +8119,7 @@ function apply(ctx) {
 	const React = ctx.react;
 	const uiKit = ui(React);
 	const { Btn, Icon } = createBuzzPrimitives(React);
-	const agentUi = () => {
-		try {
-			const value = ctx.reflect?.get?.("agentUi");
-			return value?.version >= 1 ? value : void 0;
-		} catch {
-			return;
-		}
-	};
+	const agentUi = () => ctx.reflect.get("agentUi");
 	withBuzzHostClient(ctx, (scope, client) => {
 		const { DesktopSettings, DesktopPreview, DesktopPopupHost, DesktopStatusDot, ForwardPage, hasDesktop, openDesktop, subscribeDesktopAgents, setOverlayHost } = createDesktop({
 			React,
@@ -8415,6 +8163,7 @@ function apply(ctx) {
 		});
 		function DesktopTab({ agent }) {
 			const ui = agentUi();
+			if (!ui) return null;
 			return React.createElement("div", { className: "grid gap-4 [container-type:inline-size]" }, React.createElement(DesktopSettings, {
 				ui,
 				agent

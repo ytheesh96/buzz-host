@@ -1,5 +1,5 @@
 // Runtime schedulers (issues #1, #2): the owner-only "allow this agent's own
-// runtime scheduler" switch and today's blocked attempts, for both Settings UIs.
+// runtime scheduler" switch and today's blocked attempts, for the Settings tab.
 import { Switch } from "./recovery.js";
 
 export const SCHEDULERS_TITLE = "Allow runtime schedulers";
@@ -29,15 +29,4 @@ export function RuntimeSchedulerRows({ React, ui, draft, onChange, disabled, ser
     subtitle: subtitleOf(draft, denials),
     trailing: h(Switch, { h, on: draft.allowRuntimeSchedulers === true, label: SCHEDULERS_TITLE, disabled, onToggle: (on) => onChange(on) }),
   });
-}
-
-/** The same row with this plugin's own controls (a Buzz without agentUi). */
-export function OwnRuntimeSchedulerRows({ uiKit, draft, onChange, disabled, serverInfo, denials }) {
-  const { h, Row } = uiKit;
-  if (!schedulersOffered(draft, serverInfo)) return formatDenials(denials) ? h(Row, { label: "Runtime schedulers", hint: formatDenials(denials) }) : null;
-  return h(
-    Row,
-    { label: SCHEDULERS_TITLE, hint: subtitleOf(draft, denials) },
-    h("input", { type: "checkbox", checked: draft.allowRuntimeSchedulers === true, disabled, "aria-label": SCHEDULERS_TITLE, onChange: (e) => onChange(e.target.checked) }),
-  );
 }
