@@ -23,7 +23,6 @@ import { promisify } from "node:util";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { quotaRecoveryEnv, storedQuotaRecovery } from "../quota-recovery.mjs";
-import { defaultHarness } from "../runner/drivers/registry.mjs";
 
 const run = promisify(execFile);
 
@@ -36,8 +35,6 @@ export const DEFAULT_DOCKER_PIDS_LIMIT = 256;
 export const SANDBOX_NETWORK = "buzz-sandbox";
 export const SANDBOX_BRIDGE = "buzzsbx0";
 export const SANDBOX_FIREWALL_UNIT = "buzz-sandbox-firewall.service";
-/** Env var holding the per-agent proxy token for Codex's custom model provider. */
-export const CODEX_PROXY_KEY_ENV = "BUZZ_SANDBOX_OPENAI_KEY";
 /** Google endpoints Antigravity calls directly (not through --cloud_code_endpoint). The
  *  container only holds a placeholder token, so they answer 401, and agy then tries a
  *  Google token refresh that can't succeed and fails every later request. Pointing them at
@@ -50,21 +47,8 @@ export const AGY_BLOCKED_HOSTS = Object.freeze([
   "aicode.googleapis.com",
 ]);
 
-const CONTAINER_SHIMS = {
-  claude: "/opt/buzz-host/sandbox/container-shims/claude-agent-acp",
-  hermes: "/opt/buzz-host/sandbox/container-shims/hermes-acp",
-  antigravity: "/opt/buzz-host/sandbox/container-shims/antigravity-acp",
-  codex: "/opt/buzz-host/sandbox/container-shims/codex-acp",
-};
-
 export function containerName(pubkey) {
   return `buzz-agent-${pubkey.slice(0, 16)}`;
-}
-
-export function containerShimFor(runtime) {
-  const shim = CONTAINER_SHIMS[runtime];
-  if (!shim) throw new Error(`Unsupported sandbox runtime: ${runtime}`);
-  return shim;
 }
 
 async function writePrivate(file, text) {
@@ -74,7 +58,7 @@ async function writePrivate(file, text) {
   await fs.rename(tmp, file);
 }
 
-/** Write isolated container-side config files for Hermes, Claude Code, Antigravity and Codex.
+/** Write isolated container-side config files for Hermes, Claude Code and Antigravity.
  *  Contains ONLY the synthetic proxy token and 127.0.0.1 proxy URLs — never host secrets. */
 export async function prepareSandboxHome({
   agentDir,
@@ -91,7 +75,6 @@ export async function prepareSandboxHome({
   const agyDir = path.join(sandboxHome, ".gemini", "antigravity-acp");
   const agyCliDir = path.join(sandboxHome, ".gemini", "antigravity-cli");
   const agyGuardPluginDir = path.join(sandboxHome, ".gemini", "config", "plugins", "buzz-host-guards");
-  const codexDir = path.join(sandboxHome, ".codex");
 
   await Promise.all([
     fs.mkdir(hermesDir, { recursive: true, mode: 0o700 }),
@@ -99,7 +82,6 @@ export async function prepareSandboxHome({
     fs.mkdir(agyDir, { recursive: true, mode: 0o700 }),
     fs.mkdir(agyCliDir, { recursive: true, mode: 0o700 }),
     fs.mkdir(agyGuardPluginDir, { recursive: true, mode: 0o700 }),
-    fs.mkdir(codexDir, { recursive: true, mode: 0o700 }),
   ]);
 
   const proxyBase = `http://127.0.0.1:${proxyPort}`;
@@ -194,24 +176,6 @@ export async function prepareSandboxHome({
     await fs.rm(path.join(agyCliDir, "antigravity-oauth-token"), { force: true });
   }
 
-  // Codex: a custom model provider pointing at the proxy (/openai), keyed by the proxy
-  // token in $BUZZ_SANDBOX_OPENAI_KEY. A custom provider needs no OpenAI login, so the
-  // container never holds an auth.json. The container is the sandbox, so Codex's own
-  // command sandbox (which needs privileges the container drops) is off.
-  const codexConfig = [
-    'model_provider = "buzz-host"',
-    'approval_policy = "never"',
-    'sandbox_mode = "danger-full-access"',
-    "",
-    "[model_providers.buzz-host]",
-    'name = "OpenAI via buzz-host"',
-    `base_url = "${proxyBase}/openai"`,
-    `env_key = "${CODEX_PROXY_KEY_ENV}"`,
-    'wire_api = "responses"',
-    "",
-  ].join("\n");
-  await writePrivate(path.join(codexDir, "config.toml"), codexConfig);
-
   // Antigravity PreToolUse guard plugin: denies built-in `schedule` so
   // background timers/crons go through Buzz Attention instead.
   await writePrivate(
@@ -263,7 +227,6 @@ export async function writeSandboxEnv({
   const authTag = (await fs.readFile(path.join(agentDir, "auth.json"), "utf8")).trim();
 
   const adaptersJson = JSON.stringify({
-    claude: ["claude-agent-acp"],
     hermes: ["/usr/local/bin/hermes-acp"],
     antigravity: [
       "/opt/antigravity/agy",
@@ -275,18 +238,19 @@ export async function writeSandboxEnv({
     ],
   });
 
-  // meta.json's harness, else the runtime's default (native for claude/hermes/antigravity).
-  const native = (meta.harness === "native" || meta.harness === "acp" ? meta.harness : defaultHarness(meta.runtime)) === "native";
   const envEntries = {
     HOME: "/home/agent",
     USER: "agent",
     PATH: "/opt/buzz-host/sandbox/container-bin:/opt/buzz-host/bin:/usr/local/bin:/usr/bin:/bin",
     BUZZ_HOST_SANDBOX: "1",
-    // Native runner: it drives the runtime itself (Claude CLI, or hermes-acp / agy acp resolved
+    // The runner drives the runtime itself (Claude CLI, or hermes-acp / agy acp resolved
     // from BUZZ_HOST_ADAPTERS_JSON below); its agent workspace is the /workspace mount.
-    ...(native ? { BUZZ_HOST_HARNESS: "native", BUZZ_HOST_RUNTIME: meta.runtime || "", BUZZ_HOST_WORKSPACE: "/workspace" } : {}),
-    // Quota recovery for the native runner in the container (no host Hermes profile in a sandbox).
-    ...(native ? quotaRecoveryEnv({ ...storedQuotaRecovery(meta.quotaRecovery), backupProfile: "" }) : {}),
+    // BUZZ_HOST_HARNESS is for a rollback: releases up to v0.1.5 pick the runner by it.
+    BUZZ_HOST_HARNESS: "native",
+    BUZZ_HOST_RUNTIME: meta.runtime || "",
+    BUZZ_HOST_WORKSPACE: "/workspace",
+    // Quota recovery (no host Hermes profile in a sandbox).
+    ...quotaRecoveryEnv({ ...storedQuotaRecovery(meta.quotaRecovery), backupProfile: "" }),
     BUZZ_HOST_AGENT: pubkey,
     BUZZHOST_AGENT: pubkey,
     BUZZ_MANAGED_AGENT: pubkey,
@@ -307,11 +271,9 @@ export async function writeSandboxEnv({
     BUZZ_PRIVATE_KEY: key,
     BUZZ_AUTH_TAG: authTag,
     BUZZ_ACP_AGENT_OWNER: meta.owner,
-    BUZZ_ACP_AGENT_COMMAND: containerShimFor(meta.runtime),
     BUZZ_ACP_AGENTS: String(meta.concurrency ?? 4),
     BUZZ_ACP_MODEL: meta.model || "",
-    // buzz-acp has no owner-agents mode; its owner-only already admits the owner's agents.
-    BUZZ_ACP_RESPOND_TO: !native && meta.respondTo === "owner-agents" ? "owner-only" : meta.respondTo || "owner-only",
+    BUZZ_ACP_RESPOND_TO: meta.respondTo || "owner-only",
     BUZZ_ACP_RESPOND_TO_ALLOWLIST:
       meta.respondTo === "allowlist" && Array.isArray(meta.respondToAllowlist)
         ? meta.respondToAllowlist.join(",")
@@ -329,8 +291,6 @@ export async function writeSandboxEnv({
     OPENCODE_GO_BASE_URL: `${proxyBase}/opencode-go/v1`,
     HERMES_HOME: "/home/agent/.hermes",
     HERMES_ACP_SKIP_CONFIGURED_MCP: "1",
-    CODEX_HOME: "/home/agent/.codex",
-    [CODEX_PROXY_KEY_ENV]: proxyToken,
     ANTHROPIC_BASE_URL: `${proxyBase}/anthropic`,
     CLAUDE_CODE_OAUTH_TOKEN: proxyToken,
     CLAUDE_CODE_DISABLE_CRON: "1",

@@ -29,6 +29,7 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { withFileLock } from "./file-lock.mjs";
 import { enforceGuestQuotaRecovery } from "./quota-recovery.mjs";
+import { CODEX_UNSUPPORTED } from "./runner/drivers/registry.mjs";
 
 const HEX64 = /^[0-9a-f]{64}$/;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
@@ -39,12 +40,12 @@ const TOKEN_ID_RE = /^tok_[0-9a-f]{12}$/;
 export const DEFAULT_GUEST_MAX_AGENTS = 2;
 export const DEFAULT_GUEST_MAX_CONCURRENCY = 2;
 export const DEFAULT_GUEST_RUNTIMES = ["hermes", "claude", "antigravity"];
-export const DEFAULT_DELEGATE_RUNTIMES = ["claude", "codex", "hermes", "antigravity"];
+export const DEFAULT_DELEGATE_RUNTIMES = ["claude", "hermes", "antigravity"];
 export const DEFAULT_DELEGATE_MAX_CONCURRENCY = 2;
 export const DEFAULT_DELEGATE_MAX_TASK_MS = 7_200_000;
 export const DEFAULT_DELEGATE_EXPIRES_DAYS = 90;
 export const MAX_DELEGATE_EXPIRES_DAYS = 365;
-const VALID_RUNTIMES = new Set(["claude", "codex", "hermes", "antigravity"]);
+const VALID_RUNTIMES = new Set(["claude", "hermes", "antigravity"]);
 const VALID_DELEGATE_ACCESS = new Set(["sandboxed", "host"]);
 
 export const DELEGATE_ALLOWED_METHODS = new Set([
@@ -76,7 +77,6 @@ export const DESKTOP_METHODS = new Set([
 // owns (buzz-host.mjs checks ownership; orchestrator.mjs keeps a sandboxed
 // orchestrator to its owner's other sandboxed agents).
 export const ADMIN_ONLY_METHODS = new Set([
-  "harness.set",
   "hermes.profiles",
   "tokens.create",
   "tokens.createDelegate",
@@ -140,9 +140,11 @@ function checkAllowedRuntimes(value, fallback = DEFAULT_GUEST_RUNTIMES) {
   const out = [];
   for (const item of value) {
     const clean = String(item ?? "").trim().toLowerCase();
+    if (clean === "codex") continue; // released apps still list it; hosts don't run it any more
     if (!VALID_RUNTIMES.has(clean)) throw new Error(`Unknown runtime in allowedRuntimes: "${clean}"`);
     if (!out.includes(clean)) out.push(clean);
   }
+  if (!out.length) throw new Error(CODEX_UNSUPPORTED);
   return out;
 }
 

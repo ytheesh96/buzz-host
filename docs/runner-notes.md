@@ -11,20 +11,12 @@ behaviour or a live check settles an open question.
 | `claude` | `drivers/claude/` | stream-json | chat's first folder | `--add-dir` | `/compact` | folded mid-turn (UUID-acknowledged) |
 | `hermes`, `hermes:<profile>` | `drivers/acp/` | ACP v1 | agent workspace, always | not passed (note only) | `/compress` unless advertised | **queued** for the next turn |
 | `antigravity` | `drivers/acp/` | ACP v1 | chat's first folder | ACP `additionalDirectories` | `/compact` unless advertised | **queued** for the next turn |
-| `codex`, `pi`, `goose` | — | — | — | — | — | deferred: "deferred — the native runner does not drive this runtime yet" |
+| `codex`, `pi`, `goose` | — | — | — | — | — | not supported on hosts |
 
-Harness per agent: `native` is the default for `claude`, `hermes` and
-`antigravity` (agent-run, buzz-host and the sandbox all derive it from the
-runtime when `meta.json` names none); `codex` stays on the legacy `acp`
-harness (patched buzz-acp + acp-proxy). buzz-host moves existing agents of the
-three native runtimes from `acp` to `native` once at start
-(`server/harness-migration.mjs`, logged, recorded as `harnessMigration` in
-`meta.json`); `buzz-host harness set <agent> acp` / `buzz-host harness
-rollback` move them back until the next release. See README "Harness".
-
-A chat-settings entry that names a deferred runtime (`runtime: "codex"`) does
-not crash the runner: its turns run on the agent's own runtime, and `/status`
-and `/runtime` say the chat's runtime is deferred.
+An agent whose own runtime is one of those gets a stand-in driver
+(`drivers/unsupported.mjs`) that answers each turn with why. A chat-settings
+entry that names one (`runtime: "codex"`) does not crash the runner: its turns
+run on the agent's own runtime, and `/status` and `/runtime` say so.
 
 ## Hermes (`hermes-acp`)
 
@@ -93,8 +85,7 @@ told, and the turn runs on the previous runtime. Worker chats
 ## Quota recovery
 
 Two per-agent settings in Self-hosted Agents → Settings (meta.json
-`quotaRecovery`, passed to the runner as `BUZZ_HOST_QUOTA_*`). Both apply
-only under the native harness. Auto-resume is on by default: an unset
+`quotaRecovery`, passed to the runner as `BUZZ_HOST_QUOTA_*`). Auto-resume is on by default: an unset
 `autoResume` means on, and only an explicit `false` (the toggle switched
 off) turns it off (`BUZZ_HOST_QUOTA_AUTO_RESUME=0`; a runtime.env with no
 such line also means on). The backup runtime is off unless one is chosen.
@@ -111,9 +102,8 @@ such line also means on). The backup runtime is off unless one is chosen.
   runtime (its own model and Hermes profile) with a short
   `<conversation-history>` note. After the reset the next turn switches back
   and posts one notice. If the backup is limited too, the runner arms one
-  auto-resume for the earlier of the two resets. Only runtimes with a native
-  driver (Claude, Hermes, Antigravity) can be the backup; a deferred one such
-  as Codex is ignored by the runner.
+  auto-resume for the earlier of the two resets. Only Claude, Hermes and
+  Antigravity can be the backup; the runner ignores any other.
 
 With auto-resume off, a message that arrives while every usable target is
 held until a named reset is not sent to the runtime: the chat gets a reply

@@ -20,7 +20,8 @@ import { CLAUDE_DRIVER_ID, createClaudeDriver } from "./drivers/claude/driver.mj
 import { createAcpDriver } from "./drivers/acp/driver.mjs";
 import { ACP_RUNTIMES, formatTarget, hermesProfiles, parseTarget, resolveTarget, runtimeTitle } from "./drivers/acp/targets.mjs";
 import { appendReplyFallbackNote, appendSessionModel, framedSystemPrompt, loadBasePrompt, loadInstructions } from "./prompt/system.mjs";
-import { nativeDriverMode } from "./drivers/registry.mjs";
+import { nativeDriverMode, runtimeProblem } from "./drivers/registry.mjs";
+import { createUnsupportedDriver } from "./drivers/unsupported.mjs";
 import { createTurnNotes } from "./prompt/notes.mjs";
 import { SessionPool } from "./session/pool.mjs";
 import { memoryCheckFrom } from "./session/memory.mjs";
@@ -63,7 +64,7 @@ export function wakeOutcome(result = {}) {
 
 function attentionSocketPath(env = process.env) {
   // In a Docker sandbox this is the agent's own bridge socket (sandbox/mcp-bridge.mjs),
-  // the same one acp-proxy and targets.mjs use.
+  // the same one targets.mjs uses.
   if (env.BUZZ_HOST_MCP_SOCK) return env.BUZZ_HOST_MCP_SOCK;
   const base = env.XDG_RUNTIME_DIR || `/run/user/${process.getuid?.() ?? 0}`;
   return path.join(base, "buzz-host", "attention.sock");
@@ -156,9 +157,9 @@ export function defaultTargetOf(config) {
 
 /**
  * One driver per runtime target, created on first use: Claude (stream-json),
- * Hermes + its profiles and Antigravity (ACP). `get(target)` throws for a
- * target with no native driver (deferred runtimes never get here: chat
- * targets resolve through `effectiveTarget`).
+ * Hermes + its profiles and Antigravity (ACP). Only an agent whose own runtime
+ * hosts don't run (Codex) gets the stand-in that says so: chat targets
+ * resolve through `effectiveTarget`.
  */
 export function createDriverSet(config, env, { identity, log = console, overrides = {} } = {}) {
   const drivers = new Map();
@@ -175,7 +176,7 @@ export function createDriverSet(config, env, { identity, log = console, override
     if (parsed && ACP_RUNTIMES.has(parsed.runtime)) {
       return createAcpDriver({ target: parsed.target, env, extraEnv, idleTimeoutMs: config.turnIdleTimeoutMs, hardTimeoutMs: config.turnHardTimeoutMs, log });
     }
-    throw new Error(`The native runner has no ${target || "unknown"} driver; keep this agent on the "acp" harness (buzz-host harness set <agent> acp).`);
+    return createUnsupportedDriver(target, runtimeProblem(target));
   }
   return {
     get(target) {

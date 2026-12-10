@@ -1,6 +1,6 @@
 # Hardened sandbox image for buzz-host guest and shared agents.
 # Uses Debian Trixie (glibc 2.41) so host-mounted Arch binaries (`buzz` requires GLIBC_2.38,
-# `buzz-acp`, and `antigravity`) run directly with zero compatibility issues.
+# and `antigravity`) run directly with zero compatibility issues.
 FROM node:22-trixie-slim
 
 ENV DEBIAN_FRONTEND=noninteractive \
@@ -19,12 +19,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     ripgrep \
   && rm -rf /var/lib/apt/lists/*
 
-# Install Claude Code CLI (the native runner drives it over stream-json) and the
-# claude-agent-acp ACP adapter, kept only so a sandboxed Claude agent can roll back
-# to the legacy acp harness until the next release.
+# Install Claude Code CLI (the runner drives it over stream-json).
 RUN npm install -g --no-audit --no-fund \
     @anthropic-ai/claude-code \
-    @agentclientprotocol/claude-agent-acp \
   && npm cache clean --force
 
 # Install uv + Python 3.14 + Hermes Agent (editable install with [acp] extra).

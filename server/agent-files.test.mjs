@@ -24,12 +24,10 @@ test("agent-files: the real tree's agent set covers the runner and its top-level
   for (const p of [
     "server/runner/main.mjs",
     "server/agent-run",
-    "server/acp-proxy",
     "server/buzz-agent@.service",
     "server/buzz-mcp-bridge.c",
     "server/sandbox/docker-run",
     "server/sandbox/container-entry.mjs",
-    "server/sandbox/container-shims/claude-agent-acp",
     "server/sandbox/docker.mjs",
     "server/noble.mjs",
     "server/nip44.mjs",
@@ -67,17 +65,16 @@ test("agent-files: agentAffecting filters a diff, matching deleted files by loca
     "server/runner/session/pool.mjs",
     "server/runner/session/pool.test.mjs",
     "server/runner/removed-in-this-diff.mjs",
-    "server/shims/claude-agent-acp",
+    "server/sandbox/container-bin/buzz-mcp",
     "agy-plugin/buzz-host-guards/deny-schedule.sh",
     "hermes-plugin/buzz-host-session-env/__init__.py",
     "server/agent-bin/buzz",
     "README.md",
-    "server/test_acp_proxy.py",
   ];
   assert.deepEqual(agentAffecting(REPO_ROOT, changed), [
     "server/runner/session/pool.mjs",
     "server/runner/removed-in-this-diff.mjs",
-    "server/shims/claude-agent-acp",
+    "server/sandbox/container-bin/buzz-mcp",
     "agy-plugin/buzz-host-guards/deny-schedule.sh",
   ]);
 });

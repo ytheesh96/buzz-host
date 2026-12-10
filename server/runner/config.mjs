@@ -19,13 +19,11 @@ function integer(value, fallback, min, max) {
 }
 
 export function loadConfig(env = process.env) {
-  const harness = env.BUZZ_HOST_HARNESS === "native" ? "native" : "acp";
   const concurrency = integer(env.BUZZ_RUNNER_CONCURRENCY ?? env.BUZZ_ACP_AGENTS, 4, 1, 16);
   const agentDir = env.BUZZ_HOST_AGENT_DIR || "";
   const wakeDir = env.BUZZ_ACP_WAKE_DIR || (agentDir ? `${agentDir}/wake` : "");
   const freshDir = env.BUZZ_ACP_FRESH_SESSION_DIR || (agentDir ? `${agentDir}/fresh` : "");
   return Object.freeze({
-    harness,
     agentPubkey: env.BUZZ_HOST_AGENT || env.BUZZHOST_AGENT || env.BUZZ_MANAGED_AGENT || "",
     ownerPubkey: env.BUZZ_ACP_AGENT_OWNER || "",
     relayUrl: env.BUZZ_RELAY_URL || "",
@@ -73,7 +71,7 @@ export function loadConfig(env = process.env) {
 
 /**
  * BUZZ_HOST_QUOTA_*: { autoResume, backupRuntime, backupModel, backupProfile, graceSecs }.
- * A backup equal to the primary, or one with no native driver (codex, pi, goose), is dropped.
+ * A backup equal to the primary, or one hosts don't run, is dropped.
  */
 export function quotaRecoveryFrom(env = process.env, runtime = "") {
   const raw = String(env.BUZZ_HOST_QUOTA_BACKUP_RUNTIME ?? "").trim().toLowerCase();

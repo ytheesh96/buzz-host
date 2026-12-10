@@ -318,7 +318,7 @@ export function createMemory({ dataDir, fetch, log = console }) {
     async call(pubkey, name, args = {}) {
       const client = await clientOf(pubkey);
       if (name === "memory_core") {
-        // The note acp-proxy adds to a session's first turn: Buzz's memory
+        // The note the runner adds to a session's first turn: Buzz's memory
         // guide and core section. A failed read leaves core out, as Buzz does.
         let core;
         try {

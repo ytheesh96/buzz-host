@@ -1,6 +1,6 @@
 # Portable buzz-host bundles: one tarball per target with the server files,
-# the patched buzz-acp + buzz CLI (upstream block/buzz at bundle/UPSTREAM_REF
-# plus patches/*.patch), buzz-host-iroh, the MCP bridge and a pinned Node.
+# the buzz CLI (upstream block/buzz at bundle/UPSTREAM_REF), buzz-host-iroh,
+# the MCP bridge and a pinned Node.
 #
 # - Push a tag `v<semver>`: build, smoke-test and publish a GitHub Release
 #   with buzz-host-<target>.tar.gz, SHA256SUMS and install.sh.
@@ -26,7 +26,6 @@ on:
       - "agy-plugin/**"
       - "install.sh"
       - "deploy.sh"
-      - "patches/**"
       - "iroh-bridge/**"
   pull_request:
     paths:
@@ -39,7 +38,6 @@ on:
       - "agy-plugin/**"
       - "install.sh"
       - "deploy.sh"
-      - "patches/**"
       - "iroh-bridge/**"
   workflow_dispatch:
     inputs:
@@ -64,7 +62,6 @@ jobs:
         with:
           node-version: "26.12.0"
       - run: node --test server/ attention/ memory/ cli/
-      - run: python3 -m unittest discover -s server -p 'test_*.py'
 
   build:
     needs: test
@@ -134,10 +131,10 @@ jobs:
             /usr/local/cargo/git
             .upstream/target
             iroh-bridge/target
-          key: cargo-${{ matrix.target }}-${{ hashFiles('bundle/UPSTREAM_REF', 'patches/*.patch', 'iroh-bridge/Cargo.lock') }}
+          key: cargo-${{ matrix.target }}-${{ hashFiles('bundle/UPSTREAM_REF', 'iroh-bridge/Cargo.lock') }}
           restore-keys: cargo-${{ matrix.target }}-
 
-      - name: Build buzz-acp + buzz (upstream + patches)
+      - name: Build buzz (upstream)
         shell: bash
         run: bundle/build-upstream.sh "$WORK/bins"
 
@@ -174,7 +171,7 @@ jobs:
           sh install.sh --bundle "$WORK/dist/buzz-host-${{ matrix.target }}.tar.gz"
           bh="$HOME/.local/bin/buzz-host"
           "$bh" version
-          "$bh" up --no-service --no-adapters --guest-port 18467 --port 18457 --json > up1.json
+          "$bh" up --no-service --guest-port 18467 --port 18457 --json > up1.json
           "$bh" up --no-service --no-adapters --json > up2.json
           cat up1.json; cmp up1.json up2.json
           # The `up --json` contract the Buzz app reads: one object with
@@ -193,7 +190,6 @@ jobs:
             console.log("contract ok:", Object.keys(j).join(","));
           ' "$HOME/.local/share/buzz-host/runtime/current/VERSION"
           lib="$HOME/.local/lib/buzz-host"
-          "$lib/bin/buzz-acp" --help >/dev/null
           "$lib/bin/buzz" --help >/dev/null
           "$lib/bin/node" --version
           PATH="$lib/bin:$PATH" "$lib/bin/node" "$lib/buzz-host.mjs" > server.log 2>&1 &

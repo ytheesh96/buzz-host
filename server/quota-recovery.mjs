@@ -5,12 +5,9 @@
 // recovery-state.json while it is stopped.
 import path from "node:path";
 import { readRecoveryState, updateRecoveryState } from "./runner/recovery/state.mjs";
-import { hasNativeDriver } from "./runner/drivers/registry.mjs";
 import { BACKUP_RUNTIMES } from "./runner/recovery/coordinator.mjs";
 
-/** Primary runtimes quota recovery knows (a hold can name any of them). */
-export const QUOTA_RECOVERY_RUNTIMES = Object.freeze(["claude", "codex", "hermes", "antigravity"]);
-/** Runtimes a backup may name: the native runner's failover targets (no Codex). */
+/** The runtimes a hold or a backup may name. */
 export const QUOTA_BACKUP_RUNTIMES = BACKUP_RUNTIMES;
 const MODEL = /^[A-Za-z0-9._:/@+-]{0,200}$/;
 const PROFILE = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/;
@@ -43,9 +40,9 @@ export function storedQuotaRecovery(value) {
  * Validated settings. `input` undefined keeps `previous` (a backup that
  * became the primary runtime is cleared then); an explicit input naming the
  * primary as backup is refused. A backup profile only for a host Hermes
- * backup. Under the native harness the backup needs a native driver.
+ * backup.
  */
-export function normalizeQuotaRecovery(input, previous, { runtime, runner = "host", harness = "acp", env = process.env } = {}) {
+export function normalizeQuotaRecovery(input, previous, { runtime, runner = "host" } = {}) {
   const explicit = input !== undefined && input !== null;
   if (explicit && (typeof input !== "object" || Array.isArray(input))) throw new Error("quotaRecovery must be an object");
   const prior = storedQuotaRecovery(previous);
@@ -54,14 +51,11 @@ export function normalizeQuotaRecovery(input, previous, { runtime, runner = "hos
   const autoResume = raw.autoResume !== false;
   let backupRuntime = String(raw.backupRuntime ?? "").trim();
   if (backupRuntime && !QUOTA_BACKUP_RUNTIMES.includes(backupRuntime)) {
-    throw new Error(QUOTA_RECOVERY_RUNTIMES.includes(backupRuntime) ? `${backupRuntime} can't be a backup runtime (choose Claude, Hermes or Antigravity)` : "Unknown backup runtime");
+    throw new Error("Unknown backup runtime (choose Claude, Hermes or Antigravity)");
   }
   if (backupRuntime && backupRuntime === runtime) {
     if (explicit && Object.hasOwn(input, "backupRuntime")) throw new Error("Backup runtime must be different from the primary runtime");
     backupRuntime = "";
-  }
-  if (backupRuntime && harness === "native" && !hasNativeDriver(backupRuntime, env)) {
-    throw new Error(`No native driver is available for backup runtime "${backupRuntime}" yet`);
   }
   const backupModel = backupRuntime ? String(raw.backupModel ?? "").trim() : "";
   if (!MODEL.test(backupModel)) throw new Error("Invalid backup model id");
@@ -113,7 +107,7 @@ function summarize(state, now) {
  */
 export function createRecoveryRpc({ proxy, agentDir = "", now = Date.now }) {
   const NOT_RUNNING = { notRunning: true };
-  // An acp-proxy (legacy harness) runner doesn't know these ops: answer from the file.
+  // A runner from before these ops doesn't know them: answer from the file.
   const unknownOp = (reply) => typeof reply?.error === "string" && /unknown op/i.test(reply.error);
   const live = (reply) => reply && !reply.notRunning && !reply.error;
   const ask = async (request) => {
@@ -123,13 +117,13 @@ export function createRecoveryRpc({ proxy, agentDir = "", now = Date.now }) {
     return reply;
   };
   return {
-    async status({ harness = "acp", settings = {} } = {}) {
+    async status({ settings = {} } = {}) {
       const reply = await ask({ op: "recovery_status" });
       if (live(reply) && Array.isArray(reply.holds)) {
-        return { harness, settings: storedQuotaRecovery(settings), live: true, holds: reply.holds, pendingResumes: reply.pendingResumes ?? [], failovers: reply.failovers ?? [], checkedAtMs: reply.checkedAtMs ?? now() };
+        return { settings: storedQuotaRecovery(settings), live: true, holds: reply.holds, pendingResumes: reply.pendingResumes ?? [], failovers: reply.failovers ?? [], checkedAtMs: reply.checkedAtMs ?? now() };
       }
       const state = agentDir ? await readRecoveryState(agentDir, { now: now(), log: { warn() {} } }) : { holds: {}, pendingResumes: {}, failovers: {} };
-      return { harness, settings: storedQuotaRecovery(settings), live: false, ...summarize(state, now()), checkedAtMs: now() };
+      return { settings: storedQuotaRecovery(settings), live: false, ...summarize(state, now()), checkedAtMs: now() };
     },
     async cancel({ channelId, threadRootId, all = false } = {}) {
       if (all !== true) checkPlace(channelId, threadRootId);
@@ -149,7 +143,7 @@ export function createRecoveryRpc({ proxy, agentDir = "", now = Date.now }) {
     },
     async releaseHold({ holdKey, runtime, all = false } = {}) {
       if (holdKey != null && (typeof holdKey !== "string" || !HOLD_KEY.test(holdKey))) throw new Error("Invalid hold key");
-      if (runtime != null && !QUOTA_RECOVERY_RUNTIMES.includes(runtime)) throw new Error("Unknown runtime");
+      if (runtime != null && !QUOTA_BACKUP_RUNTIMES.includes(runtime)) throw new Error("Unknown runtime");
       if (all !== true && !holdKey && !runtime) throw new Error("Name a hold, a runtime, or all");
       const request = { op: "recovery_release_hold", ...(all === true ? { all: true } : {}), ...(holdKey ? { holdKey } : {}), ...(runtime ? { runtime } : {}) };
       const reply = await ask(request);

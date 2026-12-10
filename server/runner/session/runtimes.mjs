@@ -50,9 +50,9 @@ export function chatTarget(settings, key, defaultTarget) {
 }
 
 /**
- * The target a scope's turns run on. A legacy entry naming a deferred
+ * The target a scope's turns run on. An old entry naming an unsupported
  * runtime (e.g. `runtime: "codex"`) keeps the agent's own runtime: it never
- * crashes the runner, and `/runtime` reports it as deferred.
+ * crashes the runner, and `/runtime` says so.
  */
 export function effectiveTarget(settings, key, defaultTarget) {
   const configured = chatTarget(settings, key, defaultTarget);

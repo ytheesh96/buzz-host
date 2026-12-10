@@ -524,7 +524,7 @@ test("logs (launchd) reads the log files", async (t) => {
 
 // ---------- doctor ----------
 
-async function installFake(host, { bins = ["buzz-acp", "buzz", "acp-proxy"], runtimes = [] } = {}) {
+async function installFake(host, { bins = ["buzz"], runtimes = [] } = {}) {
   const { paths, home } = host;
   await fs.mkdir(paths.bin, { recursive: true });
   await fs.mkdir(path.dirname(paths.serviceFile), { recursive: true });
@@ -536,8 +536,6 @@ async function installFake(host, { bins = ["buzz-acp", "buzz", "acp-proxy"], run
     await fs.mkdir(path.dirname(file), { recursive: true });
     await fs.writeFile(file, "", { mode: 0o755 });
   }
-  await fs.mkdir(path.join(home, "bin"), { recursive: true });
-  await fs.writeFile(path.join(home, "bin/python3"), "", { mode: 0o755 });
 }
 
 const byId = (j) => Object.fromEntries(j.checks.map((c) => [c.id, c]));
@@ -558,22 +556,18 @@ test("doctor on a healthy machine: all ok, exit 0", async (t) => {
   assert.equal(c["port-token"].status, "ok");
   assert.equal(c["runtime-claude"].status, "ok");
   assert.match(c["runtime-claude"].message, /signed in/);
-  assert.equal(c["runtime-codex"].status, "info");
-  assert.equal(c.python.status, "ok");
-  assert.equal(c["legacy-harness"].status, "ok");
+  assert.equal(c["agent-runtime"], undefined);
   assert.equal(c["public-url"].status, "info");
   assert.ok(!("hint" in c.linger));
 });
 
-test("doctor: a Codex agent (acp harness) needs buzz-acp, acp-proxy and python3", async (t) => {
+test("doctor: warns about an agent still on Codex", async (t) => {
   const { host, io } = await setup(t, { agents: ["Cody:codex", "Alice:claude"], units: { "buzz-host.service": "active" } });
-  await installFake(host, { bins: ["buzz"], runtimes: [".local/bin/claude", ".claude/.credentials.json"] });
-  assert.equal(await runDoctor(["--json"], host, io), 1);
-  const c = byId(io.json());
-  assert.equal(c.binaries.status, "ok");
-  assert.equal(c["legacy-harness"].status, "fail");
-  assert.match(c["legacy-harness"].message, /buzz-acp, acp-proxy; needed by Cody \(acp harness\)/);
-  assert.doesNotMatch(c["legacy-harness"].message, /Alice/, "a Claude agent runs on the native harness");
+  await installFake(host, { runtimes: [".local/bin/claude", ".claude/.credentials.json"] });
+  assert.equal(await runDoctor(["--json"], host, io), 0);
+  const warned = io.json().checks.filter((c) => c.id === "agent-runtime");
+  assert.deepEqual(warned.map((c) => c.status), ["warn"]);
+  assert.match(warned[0].message, /^Cody: Codex isn't supported/);
 });
 
 test("doctor: a stopped, half-installed machine fails with hints", async (t) => {
@@ -587,8 +581,6 @@ test("doctor: a stopped, half-installed machine fails with hints", async (t) => 
   assert.equal(c.linger.status, "warn");
   assert.match(c.linger.hint, /enable-linger tester/);
   for (const id of ["install", "config", "server", "binaries"]) assert.equal(c[id].status, "fail", id);
-  // No agent on the legacy acp harness: buzz-acp, acp-proxy and python3 are optional.
-  for (const id of ["legacy-harness", "python"]) assert.equal(c[id].status, "info", id);
   assert.match(c.install.hint, /buzz-host up/);
   assert.equal(c.runtimes.status, "warn");
   assert.equal(c["port-token"], undefined, "no port check while buzz-host is down");
@@ -605,24 +597,24 @@ test("doctor: sign-in, port and config problems", async (t) => {
     config: { port: 8457, guestPort: 8467, allowLogins: ["me@example.com"], publicGuestUrl: "wss://box.example/x" },
     units: { "buzz-host.service": "active" },
   });
-  await installFake(host, { runtimes: [".local/lib/buzz-host/npm/node_modules/.bin/codex-acp"] });
+  await installFake(host, { runtimes: [".local/bin/claude"] });
   state.health = new Set([8457]); // the token listener is dead
   assert.equal(await runDoctor(["--json"], host, io), 1);
   let c = byId(io.json());
   assert.equal(c["port-token"].status, "fail");
   assert.equal(c["port-tailnet"].status, "ok");
-  assert.equal(c["runtime-codex"].status, "warn");
-  assert.match(c["runtime-codex"].hint, /codex login/);
+  assert.equal(c["runtime-claude"].status, "warn");
+  assert.match(c["runtime-claude"].hint, /run `claude` once and sign in/);
   assert.match(c["public-url"].message, /wss:\/\/box\.example\/x/);
 
-  // OPENAI_API_KEY counts as a sign-in; a bad config is a failure.
-  host.env.OPENAI_API_KEY = "sk-test";
+  // ANTHROPIC_API_KEY counts as a sign-in; a bad config is a failure.
+  host.env.ANTHROPIC_API_KEY = "sk-test";
   await fs.writeFile(host.paths.config, JSON.stringify({ allowLogins: "me" }));
   io.lines.length = 0;
   assert.equal(await runDoctor(["--json"], host, io), 1);
   c = byId(io.json());
-  assert.equal(c["runtime-codex"].status, "ok");
-  assert.match(c["runtime-codex"].message, /OPENAI_API_KEY/);
+  assert.equal(c["runtime-claude"].status, "ok");
+  assert.match(c["runtime-claude"].message, /ANTHROPIC_API_KEY/);
   assert.equal(c.config.status, "fail");
   assert.match(c.config.message, /allowLogins must list Tailscale logins/);
 });

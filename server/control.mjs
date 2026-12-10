@@ -1,10 +1,8 @@
-// Multi-worker control-socket routing between buzz-host and acp-proxy.
+// Multi-worker control-socket routing between buzz-host and its agents' runners.
 //
-// With BUZZ_ACP_AGENTS > 1, buzz-acp spawns one acp-proxy subprocess per pool
-// slot. Each binds its own Unix socket in `<runDir>/<pubkey>.d/<pid>.sock`
-// (falling back to the legacy single `<runDir>/<pubkey>.sock`). This module
-// discovers live worker sockets and aggregates state / cancel / new / compact
-// cleanly across the whole pool.
+// A runner binds a Unix socket in `<runDir>/<pubkey16>.d/<pid>.sock` (older
+// ones a single `<runDir>/<pubkey>.sock`). This module discovers the live
+// sockets and aggregates state / cancel / new / compact across them.
 
 import fs from "node:fs/promises";
 import { createConnection } from "node:net";
@@ -98,7 +96,7 @@ async function queryAll(sockets, request, timeoutMs) {
   return live;
 }
 
-/** Route one control request across all live acp-proxy workers for `pubkey`. */
+/** Route one control request across all live runner sockets for `pubkey`. */
 export async function proxyControl(
   runDir,
   pubkey,
@@ -185,7 +183,7 @@ export async function proxyControl(
 
 /**
  * Is `pubkey`'s agent in the middle of a turn? Asks every live worker
- * (`{op: "busy"}`, native runner and acp-proxy). Returns
+ * (`{op: "busy"}`, answered by the runner). Returns
  * {state: "busy" | "idle" | "stopped" | "unsupported" | "unknown", turns, error?}:
  * "stopped" when no worker socket answers, "unsupported" when a worker predates
  * the busy op, "unknown" when one did not answer in time.

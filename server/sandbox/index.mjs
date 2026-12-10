@@ -77,12 +77,6 @@ export function normalizeAllowlist(value, fallback = []) {
   return out;
 }
 
-/** BUZZ_ACP_RESPOND_TO for the legacy buzz-acp harness, which has no owner-agents mode:
- *  its owner-only already admits the owner's sibling agents (without the native guards). */
-export function acpRespondTo(respondTo) {
-  return respondTo === "owner-agents" ? "owner-only" : respondTo;
-}
-
 /** Validate and normalize a runner. respondTo is accepted (and validated) for
  *  callers that pass both, but no longer constrains the runner. */
 export function normalizeRunner(value, respondTo = "owner-only", fallback = "host") {

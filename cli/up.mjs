@@ -26,7 +26,7 @@ export const SERVER_LABEL = "com.buzz-host.server";
 export const UP_TOKEN_LABEL = "buzz-host up";
 export const DEFAULT_TAILSCALE_PATH = "/_buzz-host";
 /** Prebuilt binaries a bundle ships in bin/, installed into <lib>/bin. */
-export const BUNDLE_BINARIES = ["buzz-acp", "buzz", "buzz-host-iroh"];
+export const BUNDLE_BINARIES = ["buzz", "buzz-host-iroh"];
 const HEALTH_TIMEOUT_MS = 30_000;
 const IROH_WAIT_MS = 5_000;
 
@@ -58,14 +58,13 @@ Options:
   --force            Reinstall the files even if this bundle is already installed
   --no-service       Install files and config only; don't touch systemd/launchd
   --no-linger        Linux: don't enable lingering (buzz-host stops at logout)
-  --no-adapters      Don't npm-install the Claude/Codex ACP adapters
   --no-auto-update   Don't install updates daily (saved as autoUpdate: false);
                      \`buzz-host update\` and the app's Update button still work
   --auto-update      Turn the daily update back on (the default)
   -h, --help         Show this help`;
 
 export function parseUpArgs(argv) {
-  const opts = { json: false, force: false, service: true, linger: true, adapters: true };
+  const opts = { json: false, force: false, service: true, linger: true };
   const int = (name, value) => {
     const n = Number(value);
     if (!Number.isInteger(n) || n < 1 || n > 65535) throw new Error(`${name} must be a port number`);
@@ -83,7 +82,7 @@ export function parseUpArgs(argv) {
       case "--force": opts.force = true; break;
       case "--no-service": opts.service = false; break;
       case "--no-linger": opts.linger = false; break;
-      case "--no-adapters": opts.adapters = false; break;
+      case "--no-adapters": break; // no-op: an older `buzz-host update` still passes it
       case "--no-auto-update": opts.autoUpdate = false; break;
       case "--auto-update": opts.autoUpdate = true; break;
       case "--tailscale-serve": opts.tailscaleServe = true; break;
@@ -328,9 +327,7 @@ async function atomicInstall(fs, src, dst, mode = 0o755) {
 
 /**
  * Copy the bundle's prebuilt binaries into <lib>/bin when their bytes differ.
- * The replaced buzz-acp is kept as buzz-acp.prev (as build-acp.sh does).
- * Running agents keep their old buzz-acp until they restart. Returns the names
- * that changed.
+ * Returns the names that changed.
  */
 export async function installBinaries(bundle, paths, { fs = nodeFs } = {}) {
   const changed = [];
@@ -340,14 +337,8 @@ export async function installBinaries(bundle, paths, { fs = nodeFs } = {}) {
     if (!(await exists(fs, src))) continue;
     const dst = path.join(paths.bin, name);
     if (await sameBytes(fs, src, dst)) continue;
-    if (name === "buzz-acp" && (await exists(fs, dst))) await fs.copyFile(dst, `${dst}.prev`);
     await atomicInstall(fs, src, dst);
     changed.push(name);
-  }
-  const version = path.join(srcBin, "buzz-acp.version");
-  if ((await exists(fs, version)) && !(await sameBytes(fs, version, path.join(paths.bin, "buzz-acp.version")))) {
-    await atomicInstall(fs, version, path.join(paths.bin, "buzz-acp.version"), 0o644);
-    changed.push("buzz-acp.version");
   }
   // Prebuilt MCP bridge: only when deploy.sh found no C compiler to build one.
   const bridge = path.join(srcBin, "buzz-mcp-bridge");
@@ -355,7 +346,7 @@ export async function installBinaries(bundle, paths, { fs = nodeFs } = {}) {
     await atomicInstall(fs, bridge, path.join(paths.bin, "buzz-mcp-bridge"));
     changed.push("buzz-mcp-bridge");
   }
-  // `#!/usr/bin/env node` tools (buzz-host-tokens, the npm adapters) find the
+  // `#!/usr/bin/env node` tools (buzz-host-tokens) find the
   // bundle's Node through <lib>/bin, which is on the units' and agents' PATH.
   // Never replace a node the owner put there themselves.
   if (bundle.node) {
@@ -390,37 +381,6 @@ async function installFiles(bundle, paths, { run, env, log }) {
     maxBuffer: 16 << 20,
   });
   for (const line of `${stdout}${stderr}`.split("\n")) if (line.trim()) log(line);
-}
-
-/** npm-install the ACP adapters into <lib>/npm when they're missing. Failures only warn. */
-export async function ensureAdapters(bundle, paths, { fs = nodeFs, run, env, log }) {
-  const npmDir = path.join(paths.lib, "npm");
-  const spec = path.join(bundle.root, "cli/adapters.json");
-  const deps = JSON.parse(await fs.readFile(spec, "utf8")).dependencies;
-  const missing = [];
-  for (const name of Object.keys(deps)) {
-    if (!(await exists(fs, path.join(npmDir, "node_modules", name, "package.json")))) missing.push(name);
-  }
-  if (!missing.length) return false;
-  const pkgFile = path.join(npmDir, "package.json");
-  if (!(await exists(fs, pkgFile))) {
-    await fs.mkdir(npmDir, { recursive: true });
-    await fs.writeFile(pkgFile, `${JSON.stringify({ dependencies: deps }, null, 2)}\n`);
-  }
-  const nodeDir = bundle.node ? path.dirname(bundle.node) : null;
-  const npm = nodeDir ? path.join(nodeDir, "npm") : "npm";
-  log(`installing ACP adapters: ${missing.join(", ")}`);
-  try {
-    await run(npm, ["install", "--prefix", npmDir, "--no-audit", "--no-fund", "--omit=dev", ...missing.map((n) => `${n}@${deps[n]}`)], {
-      env: nodeDir ? { ...env, PATH: `${nodeDir}:${env.PATH ?? ""}` } : env,
-      timeout: 600_000,
-      maxBuffer: 16 << 20,
-    });
-    return true;
-  } catch (error) {
-    log(`warning: could not install the ACP adapters (${(error.stderr || error.message || "").trim().split("\n").pop()}); rerun \`buzz-host up\` once the network is up`);
-    return false;
-  }
 }
 
 /** Linux: let the user's systemd outlive their login session. Failures only warn. */
@@ -671,7 +631,6 @@ export async function up(opts = {}, deps = {}) {
   }
   installed.push(...(await installBinaries(bundle, paths, { fs })));
   if (install && bundle.bundleId) await writePrivate(fs, paths.stamp, `${bundle.bundleId}\n`);
-  if (opts.adapters !== false) await ensureAdapters(bundle, paths, { fs, run, env, log });
 
   // Mint the token before (re)starting so the server's first read sees it.
   const { token } = await ensureUpToken(paths, { fs, createTokenStore, log });
