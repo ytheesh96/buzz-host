@@ -79,6 +79,19 @@ export class EventQueue {
     }
   }
 
+  /**
+   * `onHold(held)` for a turn that waits for memory (SessionPool): meanwhile it gives up its
+   * place, so messages to conversations with an open session don't wait behind it.
+   */
+  holdFor(active) {
+    return (held) => {
+      if (Boolean(active.held) === held) return;
+      active.held = held;
+      this.running += held ? -1 : 1;
+      if (held) this.pumpWaitingScopes();
+    };
+  }
+
   async flush(key, handler = this.handlers.get(key)) {
     const state = this.state(key);
     if (state.active || !state.pending.length || typeof handler !== "function") return null;
@@ -112,6 +125,7 @@ export class EventQueue {
       turnId: `turn-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
       startedAt: Date.now(),
     };
+    active.onHold = this.holdFor(active);
     state.active = active;
     this.running++;
     try {
@@ -188,6 +202,7 @@ export class EventQueue {
       turnId: `turn-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
       startedAt: Date.now(),
     };
+    active.onHold = this.holdFor(active);
     state.active = active;
     this.running++;
     try {

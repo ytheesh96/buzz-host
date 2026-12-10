@@ -142,7 +142,9 @@ function assertDesktopSupported() {
 }
 const services = createServiceManager();
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+// What an agent saved without a setting of its own runs at; new ones start at 2.
 const DEFAULT_CONCURRENCY = 4;
+const NEW_AGENT_CONCURRENCY = 2;
 const MIN_CONCURRENCY = 1;
 const MAX_CONCURRENCY = 16;
 
@@ -1132,7 +1134,7 @@ const methods = {
           runner: settings?.runner || defaultGuestRunner,
           concurrency: settings?.concurrency ?? session.limits?.maxConcurrency ?? 2,
         }
-      : settings;
+      : { ...settings, concurrency: settings?.concurrency ?? NEW_AGENT_CONCURRENCY };
     const s = enforceGuestSettings(session, settingsFrom(rawSettings));
     if (isLegacyRollback(s.runtime, s.harness))
       throw new Error(`New ${s.runtime} agents run on the native harness; the legacy acp harness is only a rollback for existing agents`);

@@ -9,9 +9,9 @@ contract consumed by `server/orchestrator.mjs`, `server/buzz-mcp.mjs`,
 
 ## Model
 
-1. **Parallel conversations** — every Omarchy agent defaults to
-   `concurrency: 4` (`BUZZ_ACP_AGENTS=4`, configurable `1..16` in agent
-   Settings). `buzz-acp` spawns one `acp-proxy` worker process per slot so
+1. **Parallel conversations** — a new agent starts at `concurrency: 2`
+   (`BUZZ_ACP_AGENTS=2`, configurable `1..16` in agent Settings; agents made
+   before that default keep their 4). `buzz-acp` spawns one `acp-proxy` worker process per slot so
    independent chats/threads run concurrently instead of queuing.
    - Each `acp-proxy` binds its own Unix control socket under
      `$XDG_RUNTIME_DIR/buzz-host/<pubkey[:16]>.d/<pid>.sock` (16-hex prefix
