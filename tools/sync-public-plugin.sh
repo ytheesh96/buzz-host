@@ -5,7 +5,6 @@
 # personal host details:
 #
 #   plugins/remote-agents/  Self-hosted Agents (local.buzz-host)
-#   plugins/sharing/        Host Sharing       (local.buzz-host.sharing)
 #   plugins/orchestrator/   Orchestrator       (local.buzz-host.orchestrator)
 #   plugins/viewport/       Viewport           (local.buzz-host.viewport)
 #
@@ -22,7 +21,6 @@ APP_DIR="${1:-${BUZZ_APP:-$HOME/Work/buzz-app}}"
 # public folder | source folder (relative to ROOT) | display name
 PLUGINS=(
   "remote-agents|plugin|Self-hosted Agents"
-  "sharing|plugins/sharing|Host Sharing"
   "orchestrator|plugins/orchestrator|Orchestrator"
   "viewport|plugins/viewport|Viewport"
 )
