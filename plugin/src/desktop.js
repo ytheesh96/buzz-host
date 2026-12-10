@@ -1,8 +1,11 @@
 // Agent desktop: the desktop popup, the Desktop tab, and the in-chat preview.
 import { storedUrl } from "./config.js";
 import { buildTurns } from "./activity.js";
+import { onVisibility, pageVisible, whileVisible } from "./visible.js";
 import { novncClient } from "./generated/novnc-client.js";
 
+/** How many turns' last screens are kept for their chat rows. */
+const TURNS_KEPT = 40;
 const HEX_PUBKEY = /^[0-9a-f]{64}$/i;
 
 /** The removed Viewport page's id. A hidden page under it forwards old links to the popup. */
@@ -637,7 +640,7 @@ export function createDesktop({ React, client, ctx, uiKit, Btn, Icon }) {
     const listeners = new Set();
     // Card status dots want fresher running state than previews' names.
     let watchers = 0;
-    let timer;
+    let stopPolling;
     const same = (a, b) => a && b && a.name === b.name && a.running === b.running && a.human === b.human;
     const load = (maxAge = 60000) => {
       if (loading || Date.now() - checkedAt < maxAge) return;
@@ -667,14 +670,14 @@ export function createDesktop({ React, client, ctx, uiKit, Btn, Icon }) {
         load();
         return () => listeners.delete(listener);
       },
-      /** Like `subscribe`, and polls every 15 s while anyone watches. */
+      /** Like `subscribe`, and polls every 15 s while anyone watches and the window is visible. */
       watch(listener) {
         listeners.add(listener);
         load(15000);
-        if (watchers++ === 0) timer = setInterval(() => load(15000), 15000);
+        if (watchers++ === 0) stopPolling = whileVisible(() => load(15000), 15000);
         return () => {
           listeners.delete(listener);
-          if (--watchers === 0) clearInterval(timer);
+          if (--watchers === 0) stopPolling();
         };
       },
       snapshot: () => agents,
@@ -685,6 +688,12 @@ export function createDesktop({ React, client, ctx, uiKit, Btn, Icon }) {
   const useInPopupPane = () => (InPopupPane && React.useContext ? React.useContext(InPopupPane) : false);
   const stills = new Map(); // turnId -> the last still seen (survives a row remount)
   const turnStarts = new Map(); // turnId -> ms
+  // Keeps the latest TURNS_KEPT turns: a still is a picture of tens of KB.
+  const keep = (map, turnId, value) => {
+    map.delete(turnId);
+    map.set(turnId, value);
+    if (map.size > TURNS_KEPT) map.delete(map.keys().next().value);
+  };
   const noSubscribe = () => () => {};
 
   function PreviewRow({ layout, children }) {
@@ -716,6 +725,11 @@ export function createDesktop({ React, client, ctx, uiKit, Btn, Icon }) {
     );
   }
 
+  // What a card draws of a still: its picture, who has control, and its minute.
+  const minuteOf = (still) => Math.floor(still.at / 60000);
+  const sameStill = (a, b) =>
+    Boolean(a) && a.image === b.image && a.lease?.holder === b.lease?.holder && minuteOf(a) === minuteOf(b);
+
   function PreviewCard({ entry, session, channelId, layout }) {
     const [pubkey, turnId, phase, threadRootId] = entry.split(" ");
     const live = phase === "live";
@@ -726,7 +740,7 @@ export function createDesktop({ React, client, ctx, uiKit, Btn, Icon }) {
         try {
           at = buildTurns(session.agentActivity.snapshot().records, pubkey).find((t) => t.id === turnId)?.at;
         } catch {}
-        turnStarts.set(turnId, Number.isFinite(at) ? at - 2000 : Date.now() - 5000);
+        keep(turnStarts, turnId, Number.isFinite(at) ? at - 2000 : Date.now() - 5000);
       }
       return turnStarts.get(turnId);
     }, [turnId, pubkey, session]);
@@ -740,39 +754,44 @@ export function createDesktop({ React, client, ctx, uiKit, Btn, Icon }) {
     React.useEffect(() => {
       if (!live) return undefined;
       let stopped = false;
+      let reading = false;
       let timer;
       const tick = async () => {
-        if (stopped) return;
+        clearTimeout(timer);
+        if (stopped || reading || !pageVisible()) return;
+        reading = true;
         let wait = 2500;
-        if (document.visibilityState !== "hidden") {
-          try {
-            const prev = stills.get(turnId);
-            const r = await client.call(
-              "desktop.snapshot",
-              { pubkey, width: 480, since, etag: prev?.etag, channelId, threadRootId: threadRootId || undefined },
-              { timeoutMs: 15000 },
-            );
-            if (stopped) return;
-            if (r.running && r.lastUse?.at >= since && (r.image || (r.same && prev))) {
-              const next = {
-                ...prev,
-                ...(r.image ? { image: r.image, etag: r.etag, width: r.width, height: r.height } : {}),
-                at: r.at,
-                lease: r.lease,
-              };
-              stills.set(turnId, next);
-              setStill(next);
-              wait = 1500;
-            }
-          } catch {
-            wait = 5000;
+        try {
+          const prev = stills.get(turnId);
+          const r = await client.call(
+            "desktop.snapshot",
+            { pubkey, width: 480, since, etag: prev?.etag, channelId, threadRootId: threadRootId || undefined },
+            { timeoutMs: 15000 },
+          );
+          if (stopped) return;
+          if (r.running && r.lastUse?.at >= since && (r.image || (r.same && prev))) {
+            const next = {
+              ...prev,
+              ...(r.image ? { image: r.image, etag: r.etag, width: r.width, height: r.height } : {}),
+              at: r.at,
+              lease: r.lease,
+            };
+            keep(stills, turnId, next);
+            setStill((shown) => (sameStill(shown, next) ? shown : next));
+            wait = 1500;
           }
+        } catch {
+          wait = 5000;
+        } finally {
+          reading = false;
         }
         if (!stopped) timer = setTimeout(tick, wait);
       };
+      const stopWatching = onVisibility(tick);
       tick();
       return () => {
         stopped = true;
+        stopWatching();
         clearTimeout(timer);
       };
     }, [live, pubkey, turnId, since, channelId, threadRootId]);

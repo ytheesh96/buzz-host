@@ -195,6 +195,43 @@ function buildTurns(records, agent) {
 }
 
 //#endregion
+//#region plugin/src/visible.js
+const pageVisible = () => typeof document === "undefined" || document.visibilityState !== "hidden";
+/** Calls `listener` each time the window is hidden or shown. Returns a stop function. */
+function onVisibility(listener) {
+	if (typeof document === "undefined") return () => {};
+	document.addEventListener("visibilitychange", listener);
+	return () => document.removeEventListener("visibilitychange", listener);
+}
+/**
+* Calls `task` every `ms` while the window is visible, and at once when it
+* comes back after missing a turn. Returns a stop function.
+*/
+function whileVisible(task, ms, timers = globalThis) {
+	let timer = null;
+	let due = Date.now() + ms;
+	const update = () => {
+		if (!pageVisible()) {
+			if (timer !== null) timers.clearTimeout(timer);
+			timer = null;
+		} else timer ??= timers.setTimeout(run, Math.max(0, due - Date.now()));
+	};
+	const run = () => {
+		timer = null;
+		due = Date.now() + ms;
+		update();
+		task();
+	};
+	const stopWatching = onVisibility(update);
+	update();
+	return () => {
+		stopWatching();
+		if (timer !== null) timers.clearTimeout(timer);
+		timer = null;
+	};
+}
+
+//#endregion
 //#region plugin/src/generated/novnc-client.js
 function novncClient() {
 	return novncClient.loaded ??= (() => {
@@ -7162,6 +7199,8 @@ while (r === o[++i] && r === o[++i] && r === o[++i] && r === o[++i] && r === o[+
 
 //#endregion
 //#region plugin/src/desktop.js
+/** How many turns' last screens are kept for their chat rows. */
+const TURNS_KEPT = 40;
 const HEX_PUBKEY = /^[0-9a-f]{64}$/i;
 /** The removed Viewport page's id. A hidden page under it forwards old links to the popup. */
 const VIEWPORT_PAGE_ID = "desktops";
@@ -7778,7 +7817,7 @@ function createDesktop({ React, client, ctx, uiKit, Btn, Icon }) {
 		let loading = null;
 		const listeners = /* @__PURE__ */ new Set();
 		let watchers = 0;
-		let timer;
+		let stopPolling;
 		const same = (a, b) => a && b && a.name === b.name && a.running === b.running && a.human === b.human;
 		const load = (maxAge = 6e4) => {
 			if (loading || Date.now() - checkedAt < maxAge) return;
@@ -7804,14 +7843,14 @@ function createDesktop({ React, client, ctx, uiKit, Btn, Icon }) {
 				load();
 				return () => listeners.delete(listener);
 			},
-			/** Like `subscribe`, and polls every 15 s while anyone watches. */
+			/** Like `subscribe`, and polls every 15 s while anyone watches and the window is visible. */
 			watch(listener) {
 				listeners.add(listener);
 				load(15e3);
-				if (watchers++ === 0) timer = setInterval(() => load(15e3), 15e3);
+				if (watchers++ === 0) stopPolling = whileVisible(() => load(15e3), 15e3);
 				return () => {
 					listeners.delete(listener);
-					if (--watchers === 0) clearInterval(timer);
+					if (--watchers === 0) stopPolling();
 				};
 			},
 			snapshot: () => agents
@@ -7821,6 +7860,11 @@ function createDesktop({ React, client, ctx, uiKit, Btn, Icon }) {
 	const useInPopupPane = () => InPopupPane && React.useContext ? React.useContext(InPopupPane) : false;
 	const stills = /* @__PURE__ */ new Map();
 	const turnStarts = /* @__PURE__ */ new Map();
+	const keep = (map, turnId, value) => {
+		map.delete(turnId);
+		map.set(turnId, value);
+		if (map.size > TURNS_KEPT) map.delete(map.keys().next().value);
+	};
 	const noSubscribe = () => () => {};
 	function PreviewRow({ layout, children }) {
 		return h("div", { "data-buzz-host-preview-row": layout ?? "timeline" }, h("style", null, PREVIEW_ROW_CSS), h("div", null, children));
@@ -7843,6 +7887,8 @@ function createDesktop({ React, client, ctx, uiKit, Btn, Icon }) {
 			layout: props.messageLayout
 		})));
 	}
+	const minuteOf = (still) => Math.floor(still.at / 6e4);
+	const sameStill = (a, b) => Boolean(a) && a.image === b.image && a.lease?.holder === b.lease?.holder && minuteOf(a) === minuteOf(b);
 	function PreviewCard({ entry, session, channelId, layout }) {
 		const [pubkey, turnId, phase, threadRootId] = entry.split(" ");
 		const live = phase === "live";
@@ -7852,7 +7898,7 @@ function createDesktop({ React, client, ctx, uiKit, Btn, Icon }) {
 				try {
 					at = buildTurns(session.agentActivity.snapshot().records, pubkey).find((t) => t.id === turnId)?.at;
 				} catch {}
-				turnStarts.set(turnId, Number.isFinite(at) ? at - 2e3 : Date.now() - 5e3);
+				keep(turnStarts, turnId, Number.isFinite(at) ? at - 2e3 : Date.now() - 5e3);
 			}
 			return turnStarts.get(turnId);
 		}, [
@@ -7876,11 +7922,14 @@ function createDesktop({ React, client, ctx, uiKit, Btn, Icon }) {
 		React.useEffect(() => {
 			if (!live) return void 0;
 			let stopped = false;
+			let reading = false;
 			let timer;
 			const tick = async () => {
-				if (stopped) return;
+				clearTimeout(timer);
+				if (stopped || reading || !pageVisible()) return;
+				reading = true;
 				let wait = 2500;
-				if (document.visibilityState !== "hidden") try {
+				try {
 					const prev = stills.get(turnId);
 					const r = await client.call("desktop.snapshot", {
 						pubkey,
@@ -7903,18 +7952,22 @@ function createDesktop({ React, client, ctx, uiKit, Btn, Icon }) {
 							at: r.at,
 							lease: r.lease
 						};
-						stills.set(turnId, next);
-						setStill(next);
+						keep(stills, turnId, next);
+						setStill((shown) => sameStill(shown, next) ? shown : next);
 						wait = 1500;
 					}
 				} catch {
 					wait = 5e3;
+				} finally {
+					reading = false;
 				}
 				if (!stopped) timer = setTimeout(tick, wait);
 			};
+			const stopWatching = onVisibility(tick);
 			tick();
 			return () => {
 				stopped = true;
+				stopWatching();
 				clearTimeout(timer);
 			};
 		}, [

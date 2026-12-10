@@ -1,5 +1,7 @@
 // Composer integration: model catalog caching, runtime/effort sync, and session controls.
 
+import { onVisibility, pageVisible } from "./visible.js";
+
 // How long the composer keeps buzz-host's model list; while buzz-host is
 // still probing other runtimes, briefly, so their models show up soon.
 // Per-conversation entries are revalidated in the background after a short
@@ -141,6 +143,7 @@ export function createComposer({ client, ctx }) {
     const listeners = new Set();
     let timer;
     let polling = false;
+    let stopWatching;
     const keyOf = (pubkey, place) => `${pubkey}|${place.channelId}|${place.root ?? ""}`;
     const emit = () => {
       for (const listener of [...listeners]) listener();
@@ -174,7 +177,7 @@ export function createComposer({ client, ctx }) {
     const schedule = (ms) => {
       clearTimeout(timer);
       timer = undefined;
-      if (!asked.size || !listeners.size) return;
+      if (!asked.size || !listeners.size || !pageVisible()) return;
       const busy = [...known.values()].some((s) => s === "active" || s === "compacting");
       timer = setTimeout(poll, ms ?? (busy ? 2000 : 5000));
     };
@@ -198,6 +201,12 @@ export function createComposer({ client, ctx }) {
       emit();
       schedule();
     }
+    // Nothing was read while hidden, so nothing has gone unread: keep every
+    // conversation, and ask about them all at once when the window is back.
+    const visibilityChanged = () => {
+      if (pageVisible()) for (const a of asked.values()) a.at = Date.now();
+      if (!polling) schedule(0);
+    };
     return {
       scope: () => "thread",
       state(agent, place) {
@@ -227,10 +236,16 @@ export function createComposer({ client, ctx }) {
       },
       subscribe(listener) {
         listeners.add(listener);
-        if (listeners.size === 1) schedule();
+        if (listeners.size === 1) {
+          stopWatching = onVisibility(visibilityChanged);
+          schedule();
+        }
         return () => {
           listeners.delete(listener);
-          if (!listeners.size) schedule();
+          if (!listeners.size) {
+            stopWatching();
+            schedule();
+          }
         };
       },
     };
