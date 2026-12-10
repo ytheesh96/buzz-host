@@ -18,6 +18,7 @@ import readline from "node:readline";
 import { ATTENTION_TOOLS } from "./attention-core.mjs";
 import { MEMORY_TOOLS } from "./memory.mjs";
 import { ORCHESTRATOR_TOOLS } from "./orchestrator.mjs";
+import { isWorkspaceTool, WORKSPACE_TOOLS } from "./sidebar-workspaces.mjs";
 
 const pubkey = process.argv[2] ?? process.env.BUZZHOST_AGENT ?? "";
 const withAttention = process.argv.includes("--attention");
@@ -32,6 +33,7 @@ if (!/^[0-9a-f]{64}$/.test(pubkey)) {
 }
 const TOOLS = [
   ...MEMORY_TOOLS,
+  ...WORKSPACE_TOOLS,
   ...(withAttention ? ATTENTION_TOOLS : []),
   ...(withOrchestrate ? ORCHESTRATOR_TOOLS : []),
 ];
@@ -60,6 +62,7 @@ async function prepareArgs(name, args) {
     const { path: _, ...rest } = args;
     return { ...rest, text: await fs.readFile(full, "utf8") };
   }
+  if (isWorkspaceTool(name)) return { ...args, chat: process.env.BUZZHOST_CHAT || "" };
   if (name.startsWith("orch_")) {
     const out = { ...args, cwd: process.cwd() };
     if (name !== "orch_list") out.chat = process.env.BUZZHOST_CHAT || "";

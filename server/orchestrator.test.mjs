@@ -108,7 +108,7 @@ async function listWakes(dataDir, pubkey) {
   );
 }
 
-async function setupHarness({ orchestrate = true, limits = {}, realCancel = false } = {}) {
+async function setupHarness({ orchestrate = true, limits = {}, realCancel = false, sidebarWorkspaces = null } = {}) {
   const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "buzz-orch-solo-"));
   const dataDir = path.join(tmp, "agents");
   const stateDir = path.join(tmp, "orchestrator");
@@ -169,6 +169,7 @@ async function setupHarness({ orchestrate = true, limits = {}, realCancel = fals
     dataDir,
     stateDir,
     relay,
+    sidebarWorkspaces,
     ensureHermes: async (profile) => {
       hermesEnsured.push(profile);
     },
@@ -945,5 +946,61 @@ test("sandboxed orchestrator: only its owner's sandboxed agents, sandbox runtime
   } finally {
     await orch.close();
     await fs.rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test("sidebarWorkspace: the worker's chat is filed in the owner's Workspace, and the worker starts whatever comes of it", async () => {
+  const filed = [];
+  let answer = async () => ({ requestId: "r1", status: "waiting" });
+  let later;
+  const h = await setupHarness({
+    sidebarWorkspaces: {
+      check: async () => {},
+      file: async (pubkey, req) => (filed.push({ pubkey, ...req }), answer()),
+      status: () => later,
+    },
+  });
+  const delegate = (args = {}) => h.call("orch_delegate", { runtime: "claude", prompt: "Build it", chat: CHAT, cwd: h.workDir, ...args });
+  try {
+    const task = await delegate({ sidebarWorkspace: " Work " });
+    assert.equal(task.status, "starting");
+    assert.deepEqual(task.sidebarWorkspace, { workspace: "Work", requestId: "r1", status: "waiting" });
+    assert.deepEqual(filed, [{ pubkey: CONDUCTOR, channel: task.workerChannelId, workspace: "Work" }]);
+
+    // The owner's app opens after orch_delegate returned.
+    later = { status: "filed", name: "Work" };
+    const { task: seen } = await h.call("orch_status", { taskId: task.taskId, chat: CHAT });
+    assert.equal(seen.sidebarWorkspace.status, "filed");
+
+    answer = async () => {
+      throw new Error("no key");
+    };
+    const failed = await delegate({ sidebarWorkspace: "Work" });
+    assert.equal(failed.status, "starting");
+    assert.deepEqual(failed.sidebarWorkspace, { workspace: "Work", status: "failed", error: "no key" });
+
+    assert.equal("sidebarWorkspace" in (await delegate()), false);
+    assert.equal(filed.length, 2);
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test("sidebarWorkspace: refused before anything starts for an agent that can't file chats", async () => {
+  const h = await setupHarness({
+    sidebarWorkspaces: {
+      check: async () => {
+        throw new Error("Your owner's Workspaces aren't available to sandboxed agents.");
+      },
+    },
+  });
+  try {
+    await assert.rejects(
+      h.call("orch_delegate", { runtime: "claude", prompt: "Build it", chat: CHAT, cwd: h.workDir, sidebarWorkspace: "Work" }),
+      /aren't available to sandboxed/,
+    );
+    assert.equal(h.relay.created.length, 0);
+  } finally {
+    await h.cleanup();
   }
 });
