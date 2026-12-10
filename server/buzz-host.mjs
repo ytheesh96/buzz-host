@@ -115,6 +115,8 @@ import {
   MAX_MESSAGE_BYTES,
   MAX_UNAUTHENTICATED_GUEST_SOCKETS,
   isLoopbackAddress,
+  closeWebSocket,
+  watchWebSocket,
 } from "./ws-security.mjs";
 
 const run = promisify(execFile);
@@ -2003,8 +2005,12 @@ function serveSocket(socket, onText) {
   let buffer = Buffer.alloc(0);
   // A fragmented message may not exceed one MAX_FRAME-sized message in total.
   const message = createFragmentBuffer({ maxBytes: MAX_MESSAGE_BYTES });
-  const send = (text) => socket.write(frame(1, Buffer.from(text)));
+  // A reply can finish after its client left: there is no one to send it to.
+  const send = (text) => socket.writable && socket.write(frame(1, Buffer.from(text)));
+  let closing = false;
+  watchWebSocket(socket, { pingFrame: frame(9, Buffer.alloc(0)) });
   socket.on("data", (chunk) => {
+    if (closing) return;
     buffer = Buffer.concat([buffer, chunk]);
     while (buffer.length >= 2) {
       const fin = buffer[0] & 0x80;
@@ -2028,7 +2034,8 @@ function serveSocket(socket, onText) {
       for (let i = 0; i < payload.length; i++) payload[i] ^= mask[i & 3];
       buffer = buffer.subarray(offset + 4 + len);
       if (opcode === 8) {
-        socket.end(frame(8, Buffer.alloc(0)));
+        closing = true;
+        closeWebSocket(socket, frame(8, Buffer.alloc(0)));
         return;
       }
       if (opcode === 9) {
@@ -2083,14 +2090,7 @@ const revokedTokenIds = new Set();
 function closeTokenSockets(tokenId) {
   const sockets = guestSockets.get(tokenId);
   if (!sockets) return;
-  for (const sock of sockets) {
-    try {
-      sock.end(frame(8, Buffer.alloc(0)));
-    } catch {}
-    // end() only half-closes: a client that ignores the close frame could
-    // keep sending. Cut the socket once the close frame has had a moment.
-    setTimeout(() => sock.destroy(), 1_000).unref();
-  }
+  for (const sock of sockets) closeWebSocket(sock, frame(8, Buffer.alloc(0)));
   guestSockets.delete(tokenId);
 }
 
@@ -2495,11 +2495,13 @@ const server =
     : null;
 
 server?.on("upgrade", (req, socket) => {
+  socket.on("error", () => {}); // Node's own handler comes off at the upgrade
   const login = req.headers["tailscale-user-login"];
   const origin = req.headers.origin;
   const refuse = (code, why) => {
     console.warn(`refused ${code}: ${why} (login=${login ?? "-"} origin=${origin ?? "-"})`);
     socket.end(`HTTP/1.1 ${code}\r\nConnection: close\r\n\r\n`);
+    socket.destroySoon();
   };
   if (!login || !config.allowLogins.has(login)) return refuse("403 Forbidden", "login");
   if (origin && !config.allowOrigins.has(origin)) return refuse("403 Forbidden", "origin");
@@ -2567,6 +2569,7 @@ if (Number.isInteger(config.guestPort) && config.guestPort > 0) {
     res.end(req.url === "/health" ? "ok\n" : "not found\n");
   });
   guestServer.on("upgrade", async (req, socket) => {
+    socket.on("error", () => {}); // Node's own handler comes off at the upgrade
     const origin = req.headers.origin;
     // Tailscale Funnel appends the peer address it saw to X-Forwarded-For, so
     // only the RIGHTMOST entry is trustworthy: everything to its left is
@@ -2580,6 +2583,7 @@ if (Number.isInteger(config.guestPort) && config.guestPort > 0) {
     const refuse = (code, why) => {
       console.warn(`guest refused ${code}: ${why} (remote=${remoteAddress} origin=${origin ?? "-"})`);
       socket.end(`HTTP/1.1 ${code}\r\nConnection: close\r\n\r\n`);
+      socket.destroySoon();
     };
     // Charged before the upgrade is accepted: unauthenticated sockets are cheap
     // to open and each one pins memory until it authenticates or times out.
@@ -2648,7 +2652,7 @@ if (Number.isInteger(config.guestPort) && config.guestPort > 0) {
       idle.arm();
       let registeredTokenId = null;
       let registeredDelegateSend = null;
-      const sendFrame = (text) => socket.write(frame(1, Buffer.from(text)));
+      const sendFrame = (text) => socket.writable && socket.write(frame(1, Buffer.from(text)));
       const session = {
         authenticated: false,
         role: "guest",
