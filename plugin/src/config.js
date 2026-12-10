@@ -358,6 +358,47 @@ export function storedMachines() {
   ];
 }
 
+/** A machine's name from its URL, as Buzz names one: "my-box.example.net" is "My Box". */
+export function machineNameFromUrl(url) {
+  try {
+    const { hostname } = new URL(url);
+    if (/^\d+(\.\d+){3}$/.test(hostname) || hostname.includes(":")) return hostname.replace(/^\[|\]$/g, "");
+    const words = hostname.split(".")[0].split(/[-_]+/).filter(Boolean);
+    return words.map((word) => word[0].toUpperCase() + word.slice(1)).join(" ") || hostname;
+  } catch {
+    return "Remote machine";
+  }
+}
+
+/**
+ * Add a machine to Buzz's registry, or change the one with its `id`. Buzz
+ * offers plugins no call for this, so it is written as Buzz's own
+ * remote-machines.ts writes it: entries kept whole, the legacy single-URL keys
+ * mirroring the machine in use, and the event its store listens for. The
+ * machine in use stays the same.
+ */
+export function saveStoredMachine(machine) {
+  let list = [];
+  const raw = localStorage.getItem(MACHINES_KEY);
+  if (raw !== null) {
+    try {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) list = parsed;
+    } catch {}
+  } else {
+    // Not migrated yet: the legacy machine goes in first, as Buzz would put it.
+    list = storedMachines().map((m) => ({ ...m, name: machineNameFromUrl(m.url), source: "manual" }));
+  }
+  const at = list.findIndex((m) => m?.id === machine.id);
+  list = at < 0 ? [...list, machine] : list.map((m, i) => (i === at ? { ...m, ...machine } : m));
+  localStorage.setItem(MACHINES_KEY, JSON.stringify(list));
+  if (activeMachine()?.id === machine.id) {
+    setStoredUrl(machineWssUrl(machine));
+    setStoredToken(machine.token);
+  }
+  if (typeof window !== "undefined") window.dispatchEvent(new CustomEvent(MACHINES_CHANGED_EVENT));
+}
+
 export function machineById(id) {
   const clean = typeof id === "string" ? id.trim() : "";
   if (!clean) return undefined;

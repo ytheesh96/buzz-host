@@ -345,6 +345,47 @@ function storedMachines() {
 		}]
 	}];
 }
+/** A machine's name from its URL, as Buzz names one: "my-box.example.net" is "My Box". */
+function machineNameFromUrl(url) {
+	try {
+		const { hostname } = new URL(url);
+		if (/^\d+(\.\d+){3}$/.test(hostname) || hostname.includes(":")) return hostname.replace(/^\[|\]$/g, "");
+		return hostname.split(".")[0].split(/[-_]+/).filter(Boolean).map((word) => word[0].toUpperCase() + word.slice(1)).join(" ") || hostname;
+	} catch {
+		return "Remote machine";
+	}
+}
+/**
+* Add a machine to Buzz's registry, or change the one with its `id`. Buzz
+* offers plugins no call for this, so it is written as Buzz's own
+* remote-machines.ts writes it: entries kept whole, the legacy single-URL keys
+* mirroring the machine in use, and the event its store listens for. The
+* machine in use stays the same.
+*/
+function saveStoredMachine(machine) {
+	let list = [];
+	const raw = localStorage.getItem(MACHINES_KEY);
+	if (raw !== null) try {
+		const parsed = JSON.parse(raw);
+		if (Array.isArray(parsed)) list = parsed;
+	} catch {}
+	else list = storedMachines().map((m) => ({
+		...m,
+		name: machineNameFromUrl(m.url),
+		source: "manual"
+	}));
+	const at = list.findIndex((m) => m?.id === machine.id);
+	list = at < 0 ? [...list, machine] : list.map((m, i) => i === at ? {
+		...m,
+		...machine
+	} : m);
+	localStorage.setItem(MACHINES_KEY, JSON.stringify(list));
+	if (activeMachine()?.id === machine.id) {
+		setStoredUrl(machineWssUrl(machine));
+		setStoredToken(machine.token);
+	}
+	if (typeof window !== "undefined") window.dispatchEvent(new CustomEvent(MACHINES_CHANGED_EVENT));
+}
 function machineById(id) {
 	const clean = typeof id === "string" ? id.trim() : "";
 	if (!clean) return void 0;
@@ -864,6 +905,15 @@ function createClient() {
 		subscribe(listener) {
 			listeners.add(listener);
 			return () => listeners.delete(listener);
+		},
+		/** Sign in to a machine that isn't saved yet, and return its `hello`. Leaves nothing behind. */
+		async tryMachine(machine) {
+			const conn = createMachineSocket({ machine });
+			try {
+				return await conn.call("hello");
+			} finally {
+				conn.close();
+			}
 		},
 		reconnect(machineId) {
 			if (machineId) {
@@ -3095,7 +3145,7 @@ function createType({ React, client, ctx, uiKit, invalidateCatalog, ActivityTab,
 			setNotice("Saved. The agent restarted with the new settings.");
 		};
 		if (runtimeSide) {
-			const host = client.snapshot().url.replace(/^wss:\/\//, "").replace(/:\d+$/, "");
+			const host = machinePlace(machineById(machineId) ?? client.machineFor?.(pubkey));
 			const draftAllowlist = parseAllowlistText(draft.allowlistText ?? draft.respondToAllowlist);
 			const loadedAllowlist = parseAllowlistText(loaded.respondToAllowlist);
 			const dirty = (draft.concurrency ?? 4) !== loaded.concurrency || (draft.runner || "host") !== (loaded.runner || "host") || (draft.respondTo || "owner-only") !== (loaded.respondTo || "owner-only") || draftAllowlist.join(",") !== loadedAllowlist.join(",") || recoveryChanged(draft.quotaRecovery, loaded.quotaRecovery) || schedulersChanged(draft, loaded);
@@ -3576,6 +3626,10 @@ function createType({ React, client, ctx, uiKit, invalidateCatalog, ActivityTab,
 	function agentMachineId(agent) {
 		return (machineById(agent?.config?.machineId) ?? machineForAgent(agent?.pubkey))?.id ?? "";
 	}
+	function machinePlace(machine) {
+		const url = machine ? machineWssUrl(machine) : "";
+		return /^wss:/.test(url) ? url.replace(/^wss:\/\//, "").replace(/[:/].*$/, "") : machine?.name || "your server";
+	}
 	function machineLabel(agent) {
 		const machine = machineById(agent?.config?.machineId) ?? machineForAgent(agent?.pubkey);
 		const name = typeof machine?.name === "string" ? machine.name.trim() : "";
@@ -3852,27 +3906,64 @@ function isInviteForViewer(invite, viewer, authorId) {
 	if (invite.ownerPubkey && invite.ownerPubkey.toLowerCase() !== me) return false;
 	return true;
 }
-function isAlreadyConfigured(invite, currentUrl = storedUrl(), currentToken = storedToken()) {
-	if (!invite) return false;
-	return normalizeWsUrl(currentUrl) === normalizeWsUrl(invite.url) && String(currentToken ?? "").trim() === invite.token;
+const machineHasUrl = (machine, url) => [machine.url, ...machine.routes.filter((r) => r?.type === "wss").map((r) => r.url)].some((u) => normalizeWsUrl(u) === url);
+/** The saved machine this invite already connects to, or undefined. */
+function configuredMachine(invite, machines = storedMachines()) {
+	if (!invite) return void 0;
+	const url = normalizeWsUrl(invite.url);
+	return machines.find((m) => m.token === invite.token && machineHasUrl(m, url));
 }
+const isAlreadyConfigured = (invite, machines) => Boolean(configuredMachine(invite, machines));
+/**
+* Connect to the invited machine and, once it answers, add it to the saved
+* machines as a guest. A machine already saved as a guest at the same address
+* gets the new invite's access; every other machine, and the one in use, stays
+* as it is. A failure saves nothing.
+*/
 async function acceptInvite(client, invite, messageId) {
 	if (!invite) throw new Error("Invalid invite.");
-	const prevUrl = storedUrl();
-	const prevToken = storedToken();
-	setStoredUrl(invite.url);
-	setStoredToken(invite.token);
-	try {
-		await client.reconnect();
-		const hello = await client.call("hello");
-		if (messageId) setInviteDecision(messageId, "accepted");
-		return { hello };
-	} catch (error) {
-		setStoredUrl(prevUrl);
-		setStoredToken(prevToken);
-		client.reconnect().catch(() => {});
-		throw error;
+	const url = normalizeWsUrl(invite.url);
+	const machines = storedMachines();
+	const current = configuredMachine(invite, machines);
+	const hello = await client.tryMachine(current ?? {
+		id: "invite",
+		url,
+		token: invite.token,
+		routes: [{
+			type: "wss",
+			url
+		}]
+	});
+	if (current) await client.reconnect(current.id);
+	else {
+		const renewed = machines.find((m) => TOKEN_RE.test(m.token) && machineHasUrl(m, url));
+		const ids = new Set(machines.map((m) => m.id));
+		let id = renewed?.id;
+		while (!id || !renewed && ids.has(id)) id = `m_${crypto.randomUUID().slice(0, 8)}`;
+		saveStoredMachine(renewed ? {
+			id,
+			url: renewed.url,
+			routes: renewed.routes,
+			token: invite.token
+		} : {
+			id,
+			name: machineNameFromUrl(url),
+			url,
+			token: invite.token,
+			routes: [{
+				type: "wss",
+				url
+			}],
+			source: "manual",
+			role: hello?.role === "admin" ? "admin" : "guest",
+			...hello?.machineId ? { machineId: hello.machineId } : {},
+			...hello?.host ? { host: hello.host } : {},
+			...hello?.platform ? { platform: hello.platform } : {},
+			...hello?.capabilities ? { capabilities: hello.capabilities } : {}
+		});
 	}
+	if (messageId) setInviteDecision(messageId, "accepted");
+	return { hello };
 }
 function findChannel(session, channelId) {
 	if (!session?.channels || !channelId) return void 0;
@@ -4026,7 +4117,7 @@ function createInviteFeature({ React, client, relay, uiKit, Btn }) {
 				const list = session.channels.list();
 				if (list?.status !== "ready" || !Array.isArray(list.channels)) return;
 				const nowSecs = Math.floor(Date.now() / 1e3);
-				const hasConfiguredServer = Boolean(storedUrl().trim());
+				const hasConfiguredServer = storedMachines().length > 0;
 				const dms = list.channels.filter((ch) => isOneToOneDm(ch)).filter((ch) => {
 					if ((session.unread?.snapshot?.({
 						kind: "channel",
@@ -4106,8 +4197,6 @@ function createInviteFeature({ React, client, relay, uiKit, Btn }) {
 			setError("");
 			setQueue((prev) => prev.filter((item) => item.messageId !== active.messageId));
 		};
-		const existingUrl = storedUrl().trim();
-		const replacingExisting = Boolean(active && existingUrl && normalizeWsUrl(existingUrl) !== normalizeWsUrl(active.invite.url));
 		return h("div", {
 			role: "dialog",
 			"aria-modal": "true",
@@ -4165,7 +4254,7 @@ function createInviteFeature({ React, client, relay, uiKit, Btn }) {
 		}, "Done"))) : h(React.Fragment, null, h("p", { style: {
 			margin: 0,
 			lineHeight: 1.5
-		} }, h("strong", null, senderName), " invited you to host agents on ", h("code", null, active.invite.host), "."), h(Note, null, "Clicking Accept & Connect configures Self-hosted Agents automatically so you can create agents in Agents → New agent."), replacingExisting && h(Note, null, `Note: this will replace your current Self-hosted Agents server (${extractHost(existingUrl) || existingUrl}).`), error && h(Note, { tone: "error" }, error), h("div", { style: {
+		} }, h("strong", null, senderName), " invited you to host agents on ", h("code", null, active.invite.host), "."), h(Note, null, "Accept & Connect adds it to your machines, so you can create agents on it in Agents → New agent."), error && h(Note, { tone: "error" }, error), h("div", { style: {
 			display: "flex",
 			justifyContent: "flex-end",
 			gap: "var(--space-2)",
@@ -4184,7 +4273,7 @@ function createInviteFeature({ React, client, relay, uiKit, Btn }) {
 		const relaySnap = useRelaySnapshot();
 		const session = relaySnap?.status === "ready" ? relaySnap.session : void 0;
 		const viewer = relaySnap?.status === "ready" ? relaySnap.viewer : void 0;
-		const clientSnap = React.useSyncExternalStore(client.subscribe, client.snapshot);
+		React.useSyncExternalStore(client.subscribe, client.snapshot);
 		const decision = useDecision(message?.id);
 		const [, setListTick] = React.useState(0);
 		const [busy, setBusy] = React.useState(false);
@@ -4202,7 +4291,7 @@ function createInviteFeature({ React, client, relay, uiKit, Btn }) {
 		const isDm = isOneToOneDm(channel);
 		const isOwn = Boolean(viewer && message?.authorId && message.authorId.toLowerCase() === viewer.toLowerCase());
 		const wrongRecipient = Boolean(!isOwn && invite.ownerPubkey && viewer && invite.ownerPubkey.toLowerCase() !== viewer.toLowerCase());
-		const configuredNow = isAlreadyConfigured(invite, clientSnap?.url || storedUrl(), storedToken());
+		const configuredNow = isAlreadyConfigured(invite);
 		const handleAccept = async () => {
 			if (busy) return;
 			setBusy(true);
@@ -4223,7 +4312,7 @@ function createInviteFeature({ React, client, relay, uiKit, Btn }) {
 			setError("");
 			setOkNote("");
 		};
-		const statusBadge = isOwn ? "Sent" : configuredNow || decision === "accepted" ? "Connected ✓" : decision === "declined" ? "Declined" : "";
+		const statusBadge = isOwn ? "Sent" : configuredNow ? "Connected ✓" : decision === "accepted" ? "Accepted" : decision === "declined" ? "Declined" : "";
 		return h("div", { style: {
 			maxWidth: "420px",
 			display: "grid",
@@ -4281,6 +4370,7 @@ const CLIENT_FACADE_METHODS = Object.freeze([
 	"resolveUrlsForAgent",
 	"listMachines",
 	"subscribe",
+	"tryMachine",
 	"reconnect"
 ]);
 function disabledError() {
@@ -4309,6 +4399,10 @@ function createClientService(client) {
 			},
 			listMachines: () => client.listMachines(),
 			subscribe: (listener) => client.subscribe(listener),
+			tryMachine(machine) {
+				if (closed) return Promise.reject(disabledError());
+				return client.tryMachine(machine);
+			},
 			reconnect(machineId) {
 				if (closed) return Promise.reject(disabledError());
 				return client.reconnect(machineId);

@@ -2,7 +2,8 @@
 //
 // Extracted from buzz-host.mjs so they can be unit-tested without starting the
 // server: message-size accumulation, client-IP extraction from Funnel headers,
-// guest connection accounting, and the unauthenticated idle guard.
+// guest connection accounting, the unauthenticated idle guard, and closing the
+// sockets of peers that are gone.
 
 /** Max bytes for one complete (possibly fragmented) WebSocket message. */
 export const MAX_MESSAGE_BYTES = 1 << 20;
@@ -152,4 +153,58 @@ export function createIdleWatch({
       return handle !== null;
     },
   };
+}
+
+/** Ping an open WebSocket this often, */
+export const WS_PING_INTERVAL_MS = 30_000;
+/** and drop it after this many pings in a row brought nothing back. */
+export const WS_MAX_UNANSWERED_PINGS = 4;
+/** How long a peer gets to finish the close handshake. */
+export const WS_CLOSE_GRACE_MS = 1_000;
+
+/**
+ * Send `closeFrame` and close the socket. end() only half-closes it, so a peer
+ * that ignores the close frame, or is gone, would hold it open: cut it after
+ * `graceMs`.
+ */
+export function closeWebSocket(socket, closeFrame, { graceMs = WS_CLOSE_GRACE_MS } = {}) {
+  if (socket.destroyed) return;
+  if (socket.writable) socket.end(closeFrame);
+  const timer = setTimeout(() => socket.destroy(), graceMs);
+  timer.unref?.();
+  socket.once("close", () => clearTimeout(timer));
+}
+
+/**
+ * Close an upgraded socket when its peer goes away.
+ *
+ * An HTTP server's sockets allow half-open connections, so a peer's FIN alone
+ * never closes our side: without this the socket stays in CLOSE-WAIT, "close"
+ * never fires, and whatever is cleaned up there (connection caps, token
+ * sockets, desktop viewers) leaks.
+ *
+ * A peer that vanishes without a FIN (a laptop that went to sleep) is found by
+ * pinging it: any bytes it sends count as life. Unanswered pings are counted
+ * rather than timed by the clock, so a host that itself slept, or was busy,
+ * doesn't drop every client when it resumes.
+ */
+export function watchWebSocket(
+  socket,
+  { pingFrame, intervalMs = WS_PING_INTERVAL_MS, maxUnanswered = WS_MAX_UNANSWERED_PINGS, onDead = () => socket.destroy() } = {},
+) {
+  let seen = socket.bytesRead;
+  let unanswered = 0;
+  const timer = setInterval(() => {
+    if (socket.bytesRead !== seen) {
+      seen = socket.bytesRead;
+      unanswered = 0;
+    }
+    if (unanswered >= maxUnanswered) return onDead();
+    unanswered += 1;
+    if (socket.writable) socket.write(pingFrame);
+  }, intervalMs);
+  timer.unref?.();
+  socket.once("close", () => clearInterval(timer));
+  // destroySoon: flush what is still queued for the peer, then close.
+  socket.once("end", () => socket.destroySoon());
 }
