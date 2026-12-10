@@ -6,11 +6,10 @@
 // waiting in the task's channel. Only "no", or no runner at all, for `goneMs`
 // on end counts: that outlasts a restart that picks the turn up again, and a
 // turn-done still being handled. Anything unclear (a runner that predates the
-// question or doesn't answer in time, the old acp harness) counts as running.
+// question or doesn't answer in time) counts as running.
 import path from "node:path";
 import { listControlSockets, querySocket } from "./control.mjs";
 import { readJsonObjectSafe } from "./file-lock.mjs";
-import { defaultHarness } from "./runner/drivers/registry.mjs";
 
 export const WATCH_INTERVAL_MS = 15_000;
 export const WORKER_GONE_MS = 60_000;
@@ -19,9 +18,6 @@ export const WORKER_RESTARTED =
   "The worker was restarted partway through, most likely because its computer ran out of memory. It won't finish this, and its files are as it left them: check what it got done, then delegate the rest again.";
 export const WORKER_NOT_RUNNING =
   "The worker's agent stopped before it started on this. Nothing was done: delegate it again, or to another agent if this one stays down.";
-
-/** Only the native runner can say what it is running. */
-export const canWatch = (meta) => (meta?.harness || defaultHarness(meta?.runtime)) === "native";
 
 /** "running", "none" or "unknown": what a worker's runner says about a channel. */
 export async function workerState(runDir, workerPubkey, channelId, { timeoutMs = 5_000 } = {}) {
@@ -50,8 +46,7 @@ export function createWorkerWatch({ dataDir, runDir, state = workerState, interv
   let checking = null;
 
   async function checkOne(key, w) {
-    const meta = await readJsonObjectSafe(path.join(dataDir, w.workerPubkey, "meta.json"), {});
-    const now = canWatch(meta) ? await state(runDir, w.workerPubkey, w.channelId) : "unknown";
+    const now = await state(runDir, w.workerPubkey, w.channelId);
     if (watches.get(key) !== w) return;
     if (now !== "none") {
       w.since = null;

@@ -4,8 +4,7 @@
 #   bundle/make-bundle.sh --version <v> --target <linux-x64|linux-arm64|darwin-arm64> \
 #       --bins <dir> --out <dir> [--node-tarball <node-vX-os-cpu.tar.xz>]
 #
-# <bins> holds buzz-acp, buzz, buzz-acp.version (bundle/build-upstream.sh) and
-# optionally buzz-host-iroh and buzz-mcp-bridge. The Node tarball is the
+# <bins> holds buzz (bundle/build-upstream.sh) and optionally buzz-host-iroh and buzz-mcp-bridge. The Node tarball is the
 # official one for bundle/node.env's NODE_VERSION and is checked against the
 # checksum pinned there; without --node-tarball it is downloaded.
 #
@@ -31,9 +30,7 @@ case "$TARGET" in
   linux-x64|linux-arm64|darwin-arm64) ;;
   *) echo "unknown target $TARGET" >&2; exit 2 ;;
 esac
-for f in buzz-acp buzz buzz-acp.version; do
-  [ -f "$BINS/$f" ] || { echo "missing $BINS/$f" >&2; exit 1; }
-done
+[ -f "$BINS/buzz" ] || { echo "missing $BINS/buzz" >&2; exit 1; }
 
 sha256_of() {
   if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | awk '{print $1}'; else shasum -a 256 "$1" | awk '{print $1}'; fi
@@ -67,10 +64,9 @@ mkdir -p "$stage/bin" "$stage/node"
   --exclude='node_modules' --exclude='.DS_Store' \
   deploy.sh server hermes-plugin agy-plugin cli bin/buzz-host) | tar -xf - -C "$stage"
 
-for f in buzz-acp buzz buzz-host-iroh buzz-mcp-bridge; do
+for f in buzz buzz-host-iroh buzz-mcp-bridge; do
   [ -f "$BINS/$f" ] && install -m 0755 "$BINS/$f" "$stage/bin/$f"
 done
-install -m 0644 "$BINS/buzz-acp.version" "$stage/bin/buzz-acp.version"
 
 tar -xJf "$NODE_TARBALL" -C "$stage/node" --strip-components=1
 rm -rf "$stage/node/include" "$stage/node/share" "$stage/node/CHANGELOG.md" "$stage/node/README.md"
@@ -81,8 +77,8 @@ git -C "$REPO_ROOT" diff --quiet HEAD 2>/dev/null || dirty="-dirty"
 printf '%s\n' "$VERSION" > "$stage/VERSION"
 printf '%s\n' "$TARGET" > "$stage/TARGET"
 # BUNDLE_ID changes whenever any input does: `buzz-host up` reinstalls on a new one.
-printf '%s %s %s%s acp=%s node=%s\n' "$VERSION" "$TARGET" "$commit" "$dirty" \
-  "$(sha256_of "$BINS/buzz-acp" | cut -c1-12)" "$NODE_VERSION" > "$stage/BUNDLE_ID"
+printf '%s %s %s%s buzz=%s node=%s\n' "$VERSION" "$TARGET" "$commit" "$dirty" \
+  "$(sha256_of "$BINS/buzz" | cut -c1-12)" "$NODE_VERSION" > "$stage/BUNDLE_ID"
 
 asset="buzz-host-$TARGET.tar.gz"
 tar -czf "$OUT/$asset" -C "$work" "$top"

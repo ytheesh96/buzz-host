@@ -212,7 +212,7 @@ const ACTIVITY_TTL_MS = 24 * 3600_000;
 /** The agent's last computer-tool call, for the owner's in-chat preview:
  *  <desktopDir>/activity.json = {at (ms), tool, chat?, byChat?, unscoped?}.
  *  Written by computer.mjs (the agent's MCP process, labelled with
- *  BUZZHOST_CHAT by acp-proxy), read by buzz-host. Never throws. */
+ *  BUZZHOST_CHAT by the runner), read by buzz-host. Never throws. */
 export function recordUse(pubkey, tool, chat = "") {
   try {
     const dir = desktopDir(pubkey);
@@ -256,7 +256,7 @@ export function lastUse(pubkey, place) {
     const byChat = d?.byChat && typeof d.byChat === "object" ? d.byChat : null;
     if (byChat) {
       // Exact thread match first, else bare channel (Solo chats / DMs where
-      // buzz-acp keys the session by channelId while Buzz turns may carry a
+      // the runner keys the session by channelId while Buzz turns may carry a
       // top-level threadRootId). Never leaks across different chats/threads.
       const threadKey = threadRootId ? `${channelId}_${threadRootId}` : "";
       if (threadKey && byChat[threadKey]) return norm(byChat[threadKey], threadKey);

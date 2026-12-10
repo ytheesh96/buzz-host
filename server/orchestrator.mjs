@@ -17,25 +17,21 @@ import { randomBytes, randomUUID } from "node:crypto";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
 import { signEvent } from "./attention-relay.mjs";
 import { proxyControl } from "./control.mjs";
 import { buildDelegateAuthEvent } from "./delegate-executor.mjs";
 import { isSandboxed } from "./sandbox/index.mjs";
 import { assertNoSymlinkBelow, readJsonObjectSafe } from "./file-lock.mjs";
-import { canWatch, createWorkerWatch } from "./worker-watch.mjs";
+import { createWorkerWatch } from "./worker-watch.mjs";
+import { CODEX_UNSUPPORTED, runtimeProblem } from "./runner/drivers/registry.mjs";
 import { pruneExpiredChatSettingsInPlace, updateChatSettings } from "./runner/session/chat-settings.mjs";
 
-const HERE = path.dirname(fileURLToPath(import.meta.url));
-
 export const RUNTIMES = {
-  claude: { title: "Claude Code", shim: "claude-agent-acp" },
-  codex: { title: "Codex", shim: "codex-acp" },
-  hermes: { title: "Hermes", shim: "hermes-acp" },
-  antigravity: { title: "Antigravity", shim: "antigravity-acp" },
+  claude: { title: "Claude Code" },
+  hermes: { title: "Hermes" },
+  antigravity: { title: "Antigravity" },
 };
-// Runtimes a Docker-sandboxed agent can run (sandbox/docker.mjs adapters);
-// Codex has no credential proxy in the container.
+// Runtimes a Docker-sandboxed agent can run (sandbox/docker.mjs adapters).
 export const SANDBOX_RUNTIMES = ["claude", "hermes", "antigravity"];
 // A sandboxed worker's workspace is its own /workspace mount, whatever path the
 // orchestrator names (host paths don't exist in the container).
@@ -115,7 +111,7 @@ export const ORCHESTRATOR_TOOLS = [
   ),
   tool(
     "orch_delegate",
-    "Delegate work to a real Solo-chat worker on another runtime (claude, codex, hermes, antigravity). Runs on yourself by default, on any other local Omarchy agent named by `agent`, or on a paired remote machine named by `host` (name, machineId, or linkId from orch_capabilities.hosts). The worker sees no parent chat history: `prompt` must be a self-contained brief, and `context` (optional) carries background such as decisions, constraints, or findings so far. The worker chat links back to the owner's message here. Returns workerChannelId and a buzz://message link to the worker chat (the owner's app already links it from a delegation line in this chat, so don't paste the link into your messages); then call orch_wait for the answer (or pass wakeOnDone: true to be woken in this chat when the task ends, instead of waiting). The worker is already started: don't post in or @mention it in its Solo chat yourself (that runs a duplicate turn); use orch_steer for follow-ups.",
+    "Delegate work to a real Solo-chat worker on another runtime (claude, hermes, antigravity). Runs on yourself by default, on any other local Omarchy agent named by `agent`, or on a paired remote machine named by `host` (name, machineId, or linkId from orch_capabilities.hosts). The worker sees no parent chat history: `prompt` must be a self-contained brief, and `context` (optional) carries background such as decisions, constraints, or findings so far. The worker chat links back to the owner's message here. Returns workerChannelId and a buzz://message link to the worker chat (the owner's app already links it from a delegation line in this chat, so don't paste the link into your messages); then call orch_wait for the answer (or pass wakeOnDone: true to be woken in this chat when the task ends, instead of waiting). The worker is already started: don't post in or @mention it in its Solo chat yourself (that runs a duplicate turn); use orch_steer for follow-ups.",
     {
       runtime: str,
       prompt: str,
@@ -698,7 +694,6 @@ function createRelayTransport({ dataDir, log = console }) {
  * @param {object} options
  * @param {string} options.dataDir   agents dir (~/.local/share/buzz-host/agents)
  * @param {string} [options.stateDir] orchestrator state (~/.local/share/buzz-host/orchestrator)
- * @param {string} [options.shimsDir] runtime shims (default sibling ./shims)
  * @param {string} [options.runDir]  control-socket dir ($XDG_RUNTIME_DIR/buzz-host)
  * @param {(runtime: string) => Promise<object>} [options.catalog] cached models per runtime
  * @param {(profile: string) => Promise<void>} [options.ensureHermes] prepares Hermes plugin
@@ -715,7 +710,6 @@ function createRelayTransport({ dataDir, log = console }) {
 export function createOrchestrator({
   dataDir,
   stateDir = path.join(os.homedir(), ".local/share/buzz-host/orchestrator"),
-  shimsDir = path.join(HERE, "shims"),
   runDir = path.join(process.env.XDG_RUNTIME_DIR || `/run/user/${process.getuid()}`, "buzz-host"),
   machineId = "",
   links = null,
@@ -744,7 +738,6 @@ export function createOrchestrator({
   const catalogBudgetMs = limits.catalogBudgetMs ?? DEFAULT_CATALOG_BUDGET_MS;
   const linkLostMs = limits.linkLostMs ?? LINK_LOST_MS;
   const soloTtlSecs = limits.soloTtlSecs ?? DEFAULT_SOLO_TTL_SECS;
-  const checkShimAccess = limits.checkShimAccess ?? !customRelay;
 
   const relay = customRelay ?? createRelayTransport({ dataDir, log });
   const wakeWorker =
@@ -961,8 +954,8 @@ export function createOrchestrator({
         // its whole event history, earlier turns' turn_done included.
         const remote = Boolean(rec.host?.linkId && rec.remoteRef && links && typeof rec.remoteSeq === "number");
         // So does a local task once its worker was woken (wakeId): that runs on in the worker's
-        // own process. Only a native runner can be asked whether it still does.
-        const local = !rec.host?.linkId && LIVE_STATUSES.has(rec.status) && Boolean(rec.workerChannelId && rec.wakeId) && canWatch(await readJson(agentMetaFile(rec.workerPubkey), null));
+        // own process.
+        const local = !rec.host?.linkId && LIVE_STATUSES.has(rec.status) && Boolean(rec.workerChannelId && rec.wakeId);
         if (local) {
           appendTranscript(rec, "status", "buzz-host restarted; the worker carries on.");
           rec.updatedAt = now;
@@ -1330,7 +1323,7 @@ export function createOrchestrator({
 
     if (!resume) {
       // 1. Pre-configure the worker agent's per-chat settings BEFORE creating the
-      //    channel or posting the prompt so acp-proxy routes session/new cleanly.
+      //    channel or posting the prompt so the runner routes session/new cleanly.
       //    Tag orchestrated entries with expiresAt and prune expired ones so
       //    chat-settings.json does not grow unbounded over time.
       const nowMs = Date.now();
@@ -1456,7 +1449,7 @@ export function createOrchestrator({
     };
 
     // Fallback for a worker whose pool is asleep (see DEFAULT_WAKE_NUDGE_MS).
-    // Unlinking is the claim: buzz-acp claims a wake by deleting the file, so
+    // Unlinking is the claim: the runner claims a wake by deleting the file, so
     // whichever side deletes it first owns the turn and the worker runs once.
     const scheduleWakeNudge = (wakePath, isFollowUp) => {
       if (nudgeTimer) clearTimeout(nudgeTimer);
@@ -1853,7 +1846,7 @@ export function createOrchestrator({
     }
 
     try {
-      // 3. Post the visible task prompt in the Solo chat (no p-tag, so buzz-acp
+      // 3. Post the visible task prompt in the Solo chat (no p-tag, so the runner
       //    does not double-trigger) and record its eventId in seenMessageIds
       //    before watching — critical when worker === self.
       const brief = composeWorkerBrief({
@@ -2570,7 +2563,7 @@ export function createOrchestrator({
     void pumpQueue(pubkey);
   }
 
-  // ---------- internal acp-proxy lifecycle hooks ----------
+  // ---------- internal runner lifecycle hooks ----------
 
   function handleProxyTurnEvent(rawWorkerPubkey, name, args = {}) {
     const workerPubkey = checkPubkey(rawWorkerPubkey);
@@ -2602,13 +2595,6 @@ export function createOrchestrator({
     const state = await loadAgent(pubkey);
     const runtimes = await Promise.all(
       Object.entries(RUNTIMES).map(async ([id, info]) => {
-        const shimPath = path.join(shimsDir, info.shim);
-        if (checkShimAccess) {
-          const ok = await fs.access(shimPath, fs.constants.X_OK).then(() => true, () => false);
-          if (!ok) {
-            return { id, title: info.title, available: false, reason: "shim not installed", models: null, current: "" };
-          }
-        }
         const fail = await activeAuthFailure(id);
         if (fail) {
           return { id, title: info.title, available: false, reason: fail.reason, models: null, current: "" };
@@ -2804,7 +2790,7 @@ export function createOrchestrator({
 
     const runtime = String(args.runtime ?? "").trim();
     if (!Object.hasOwn(RUNTIMES, runtime)) {
-      throw new Error(`Unknown runtime "${runtime}". Expected one of: ${Object.keys(RUNTIMES).join(", ")}.`);
+      throw new Error(runtimeProblem(runtime) === CODEX_UNSUPPORTED ? CODEX_UNSUPPORTED : `Unknown runtime "${runtime}". Expected one of: ${Object.keys(RUNTIMES).join(", ")}.`);
     }
     const prompt = typeof args.prompt === "string" ? args.prompt : "";
     if (!prompt.trim()) throw new Error("prompt is required");
@@ -2961,12 +2947,6 @@ export function createOrchestrator({
         `Runtime ${runtime} is unavailable (${fail.reason}). Run orch_capabilities with retry:true to retry.`,
       );
     }
-    if (checkShimAccess) {
-      const shimPath = path.join(shimsDir, RUNTIMES[runtime].shim);
-      const ok = await fs.access(shimPath, fs.constants.X_OK).then(() => true, () => false);
-      if (!ok) throw new Error(`Runtime shim not installed: ${RUNTIMES[runtime].shim}`);
-    }
-
     let ws = SANDBOX_WORKSPACE;
     if (!worker.sandboxed) {
       // A sandboxed orchestrator only reaches sandboxed workers (listEligibleAgents),

@@ -27,9 +27,8 @@ function event(overrides = {}) {
   };
 }
 
-test("runner config defaults to ACP harness and normalized thread policy", () => {
+test("runner config defaults to the thread policy", () => {
   const config = loadConfig({ HOME: "/home/test" });
-  assert.equal(config.harness, "acp");
   assert.equal(config.sessionPolicy, "thread");
   assert.equal(config.concurrency, 4);
 });

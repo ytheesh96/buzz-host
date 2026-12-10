@@ -7,11 +7,10 @@
 //   - the native runner (runner/main.mjs) and what it imports, including
 //     top-level server modules (noble.mjs, nip44.mjs, attention-relay.mjs, ...);
 //   - a sandbox: sandbox/docker-run starts a container that mounts the lib dir
-//     and runs container-entry.mjs (+ container-mcp.mjs, container-bin/,
-//     container-shims/), with the sandbox.env that sandbox/docker.mjs writes;
+//     and runs container-entry.mjs (+ container-mcp.mjs, container-bin/),
+//     with the sandbox.env that sandbox/docker.mjs writes;
 //     the rest of sandbox/ (proxy, openshell, desktop sidecar, image build,
-//     firewall) runs in buzz-host or at install time, not in the agent unit;
-//   - the patched buzz-acp, whose workers are acp-proxy + shims/*.
+//     firewall) runs in buzz-host or at install time, not in the agent unit.
 // Its runtimes start the per-session MCP stdio bridge (buzz-mcp-bridge.c; the
 // Node fallback buzz-mcp.mjs only on hosts without the compiled bridge) and,
 // for Antigravity, read agy-plugin/ at start. agent-bin/buzz is exec'd fresh
@@ -30,15 +29,12 @@ export const AGENT_DIRS = [
   "server/runner/",
   // connectors/proxy.mjs: each runtime session starts one per listed MCP server.
   "server/connectors/",
-  "server/shims/",
   "server/sandbox/container-bin/",
-  "server/sandbox/container-shims/",
   "agy-plugin/",
 ];
 /** Single files an agent loads. */
 export const AGENT_FILES = [
   "server/agent-run",
-  "server/acp-proxy",
   "server/buzz-agent@.service",
   "server/buzz-mcp-bridge.c",
   "server/sandbox/docker-run",

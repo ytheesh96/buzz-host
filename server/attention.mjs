@@ -20,10 +20,10 @@
 //   - queue: watch work waits in the agent's queue (32 jobs, 8 per Interest),
 //     one wake at a time per Interest, at most 8 Interests at once, at most 60
 //     admitted per minute; live work past that is dropped and recorded;
-//   - wakes: a JSON file in <agent dir>/wake for the patched buzz-acp, whose
+//   - wakes: a JSON file in <agent dir>/wake for the runner, whose
 //     outcome comes back in wake/results/<id>.json. A spent timer is removed
 //     once its last wake succeeds, unless it changed meanwhile;
-//   - attention-note.txt: Buzz's end-of-turn review note, which acp-proxy adds
+//   - attention-note.txt: Buzz's end-of-turn review note, which the runner adds
 //     to each of the agent's turns.
 //
 // As in Buzz: a batch's checkpoint is saved before the batch is delivered (a
@@ -186,7 +186,7 @@ export function createAttention({ dataDir, runDir, log = console, extra, allowsR
     await writeNote(pubkey, state.record);
   }
 
-  /** Buzz's end-of-turn note for acp-proxy (both when Attention is on and when it is off). */
+  /** Buzz's end-of-turn note for the runner (both when Attention is on and when it is off). */
   async function writeNote(pubkey, record) {
     const file = path.join(agentDir(pubkey), "attention-note.txt");
     const base = !record.attentionEnabled
@@ -350,7 +350,7 @@ export function createAttention({ dataDir, runDir, log = console, extra, allowsR
     return true;
   }
 
-  /** Writes the wake request for buzz-acp and records it as in flight. */
+  /** Writes the wake request for the runner and records it as in flight. */
   async function startWake(pubkey, state, wake, prompt) {
     const id = `att-${Date.now().toString(36)}-${randomBytes(3).toString("hex")}`;
     const wakeDir = path.join(agentDir(pubkey), "wake");

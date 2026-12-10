@@ -14,7 +14,7 @@
 // restart(), logs(lines). The `buzz-host` CLI uses these.
 //
 // The run dir (control and MCP sockets) is `$XDG_RUNTIME_DIR/buzz-host`
-// everywhere: agent-run, acp-proxy, the C MCP bridge and docker-run all derive
+// everywhere: agent-run, the runner, the C MCP bridge and docker-run all derive
 // it that way. macOS has no XDG_RUNTIME_DIR and its $TMPDIR
 // (/var/folders/…/T/) is long enough to push sockets past the 104-byte
 // sun_path limit, so on darwin the base is /tmp/bh-<uid> (mode 0700,

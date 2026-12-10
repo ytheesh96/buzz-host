@@ -7,7 +7,7 @@ import path from "node:path";
 import { createAgentGuard, DEFAULT_HOP_CAP, HOP_TAG, MAX_HOP_CAP, normalizeHopCap, taggedHop } from "./intake/agent-guard.mjs";
 import { formatPrompt, formatSteerMessage } from "./prompt/format.mjs";
 import { recordTurnAuthor } from "./session/chat-settings.mjs";
-import { acpRespondTo, agentRecordFields, agentWorkspaceDir, normalizeRespondTo } from "../sandbox/index.mjs";
+import { agentRecordFields, agentWorkspaceDir, normalizeRespondTo } from "../sandbox/index.mjs";
 import { loadConfig } from "./config.mjs";
 
 const OWNER = "b".repeat(64);
@@ -174,8 +174,6 @@ test("server: owner-agents is a valid mode, owner-only to people (NIP-AP, guest 
   assert.equal(normalizeRespondTo("owner-agents"), "owner-agents");
   assert.throws(() => normalizeRespondTo("agents"), /owner-agents/);
   assert.deepEqual(agentRecordFields({ respondTo: "owner-agents" }), { respond_to: "owner-only" });
-  assert.equal(acpRespondTo("owner-agents"), "owner-only");
-  assert.equal(acpRespondTo("anyone"), "anyone");
   const meta = { runner: "docker", createdByTokenId: "tok_" + "a".repeat(12), respondTo: "owner-agents" };
   assert.equal(agentWorkspaceDir(ME, meta, { homeDir: "/h", workDir: "/w" }), agentWorkspaceDir(ME, { ...meta, respondTo: "owner-only" }, { homeDir: "/h", workDir: "/w" }));
   assert.equal(loadConfig({ BUZZ_HOST_AGENT_HOP_CAP: "5" }).agentHopCap, 2);

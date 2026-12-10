@@ -239,7 +239,6 @@ test("end-to-end: buzz-mcp.mjs --orchestrate -> attention.sock -> Solo-chat work
     runDir,
     relay: fakeRelay,
     cancelWorker: async () => ({ cancelled: true }),
-    limits: { checkShimAccess: false },
   });
   const attention = createAttention({ dataDir, runDir, extra: [orchestrator] });
   await attention.start();
