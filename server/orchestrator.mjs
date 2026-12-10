@@ -122,6 +122,11 @@ export const ORCHESTRATOR_TOOLS = [
       model: str,
       effort: str,
       workspace: str,
+      sidebarWorkspace: {
+        ...str,
+        description:
+          "The owner's sidebar Workspace to put the worker's chat in: an ID from workspace_list or workspace_create, or the exact name. Unrelated to `workspace`, the folder. The result's sidebarWorkspace.status says whether it is there yet: `filed`, `waiting` (until the owner's app opens) or `failed`.",
+      },
       label: str,
       timeoutMs: { type: "number" },
       wakeOnDone: { type: "boolean" },
@@ -263,7 +268,7 @@ function elapsedOf(task) {
   return Math.max(0, end - task.startedAt);
 }
 
-function toFullView(task, { includeTranscript = false } = {}) {
+function fullView(task, { includeTranscript = false } = {}) {
   const { transcript, ...rest } = task;
   return {
     ...rest,
@@ -274,7 +279,7 @@ function toFullView(task, { includeTranscript = false } = {}) {
   };
 }
 
-function toSummaryView(task) {
+function summaryView(task) {
   const { prompt: _prompt, context: _context, transcript: _transcript, ...rest } = task;
   let result = null;
   let resultTruncated;
@@ -694,6 +699,7 @@ function createRelayTransport({ dataDir, log = console }) {
  * @param {string} [options.runDir]  control-socket dir ($XDG_RUNTIME_DIR/buzz-host)
  * @param {(runtime: string) => Promise<object>} [options.catalog] cached models per runtime
  * @param {(profile: string) => Promise<void>} [options.ensureHermes] prepares Hermes plugin
+ * @param {object} [options.sidebarWorkspaces] files worker chats in the owner's sidebar
  * @param {object} [options.relay]   relay transport override (tests)
  * @param {(req: { workerPubkey: string, wakeId: string, channelId: string, prompt: string }) => Promise<{ id?: string, path?: string }>} [options.wakeWorker] override (tests)
  * @param {(workerPubkey: string, channelId: string) => Promise<object>} [options.cancelWorker] override (tests)
@@ -710,6 +716,7 @@ export function createOrchestrator({
   runDir = path.join(process.env.XDG_RUNTIME_DIR || `/run/user/${process.getuid()}`, "buzz-host"),
   machineId = "",
   links = null,
+  sidebarWorkspaces = null,
   signDelegateAuth = null,
   catalog,
   ensureHermes,
@@ -798,6 +805,36 @@ export function createOrchestrator({
   };
   const turnAuthorsFile = (pubkey, meta) => stateFile(pubkey, meta, "turn-authors.json");
   const chatSettingsFile = (pubkey, meta) => stateFile(pubkey, meta, "chat-settings.json");
+
+  // ---------- the owner's sidebar Workspaces (sidebar-workspaces.mjs) ----------
+
+  // taskId -> the worker chat's filing, while orch_delegate may wait for it.
+  const filings = new Map();
+
+  /** Asks the owner's app to put a task's new chat in its Workspace. The worker starts either way. */
+  function fileChat(pubkey, state, task) {
+    const { workspace } = task.sidebarWorkspace ?? {};
+    if (!workspace || !sidebarWorkspaces) return;
+    const filing = sidebarWorkspaces
+      .file(pubkey, { channel: task.workerChannelId, workspace })
+      .catch((error) => ({ status: "failed", error: String(error?.message ?? error) }))
+      .then((filed) => {
+        task.sidebarWorkspace = { workspace, ...filed };
+        persistSoon(pubkey, state);
+        filings.delete(task.taskId);
+      });
+    filings.set(task.taskId, filing);
+  }
+
+  /** The app may file a chat long after orch_delegate returned. */
+  function latestFiling(task) {
+    const { status, requestId } = task.sidebarWorkspace ?? {};
+    const now = status === "waiting" && sidebarWorkspaces?.status(requestId);
+    if (now) Object.assign(task.sidebarWorkspace, now);
+    return task;
+  }
+  const toFullView = (task, options) => fullView(latestFiling(task), options);
+  const toSummaryView = (task) => summaryView(latestFiling(task));
 
   /** Runtimes a sandboxed agent may run: SANDBOX_RUNTIMES within its guest token's limits. */
   async function allowedSandboxRuntimes(meta) {
@@ -1316,6 +1353,7 @@ export function createOrchestrator({
     task.status = "starting";
     task.updatedAt = Date.now();
     appendTranscript(task, "status", `Opened Solo chat "${chatTitle}" with ${worker.name}.`);
+    fileChat(pubkey, state, task);
 
     const promptQueue = [];
     const seenMessageIds = new Set();
@@ -1822,6 +1860,7 @@ export function createOrchestrator({
       task.status = "starting";
       task.updatedAt = Date.now();
       appendTranscript(task, "status", `Opened Solo chat "${chatTitle}" with ${worker.name} on ${link.name}.`);
+      fileChat(pubkey, state, task);
     }
 
     // Follow-ups, finished turns' text and the current turn's start are kept on the task
@@ -2671,6 +2710,12 @@ export function createOrchestrator({
       throw new Error("prompt + context exceed 60 KiB limit");
     }
 
+    const sidebarWorkspace = typeof args.sidebarWorkspace === "string" ? args.sidebarWorkspace.trim().slice(0, 256) : "";
+    if (sidebarWorkspace) {
+      if (!sidebarWorkspaces) throw new Error("This host can't file chats in the owner's Workspaces.");
+      await sidebarWorkspaces.check(pubkey);
+    }
+
     const hostSpec = typeof args.host === "string" ? args.host.trim() : "";
     const isRemote = Boolean(hostSpec) && hostSpec.toLowerCase() !== "local";
     const orchSandboxed = isSandboxed(orchMeta);
@@ -2764,6 +2809,7 @@ export function createOrchestrator({
         transcript: [],
         timeoutMs,
         wakeOnDone: args.wakeOnDone === true,
+        ...(sidebarWorkspace ? { sidebarWorkspace: { workspace: sidebarWorkspace, status: "pending" } } : {}),
         remoteSeq: 0,
       };
 
@@ -2798,6 +2844,7 @@ export function createOrchestrator({
         );
         await persistNow(pubkey, state);
       }
+      await filings.get(taskId);
       return toFullView(task, { includeTranscript: false });
     }
 
@@ -2879,6 +2926,7 @@ export function createOrchestrator({
       transcript: [],
       timeoutMs,
       wakeOnDone: args.wakeOnDone === true,
+      ...(sidebarWorkspace ? { sidebarWorkspace: { workspace: sidebarWorkspace, status: "pending" } } : {}),
     };
 
     taskTimeouts.set(taskId, timeoutMs);
@@ -2903,6 +2951,7 @@ export function createOrchestrator({
       appendTranscript(task, "status", "Queued waiting for an available worker slot.");
       await persistNow(pubkey, state);
     }
+    await filings.get(taskId);
     return toFullView(task, { includeTranscript: false });
   }
 
@@ -3085,6 +3134,7 @@ export function createOrchestrator({
       model: old.model ?? "",
       effort: old.effort ?? "",
       ...(old.workspace ? { workspace: old.workspace } : {}),
+      ...(old.sidebarWorkspace ? { sidebarWorkspace: old.sidebarWorkspace.workspace } : {}),
       ...(Number.isFinite(Number(old.timeoutMs)) ? { timeoutMs: Number(old.timeoutMs) } : {}),
       wakeOnDone: old.wakeOnDone === true,
     });

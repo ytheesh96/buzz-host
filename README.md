@@ -33,6 +33,7 @@ Each agent runs on one **harness** (see "Harness" below): the native runner
 | `server/acp-proxy` | `~/.local/lib/buzz-host/bin/` | **Legacy harness (Codex, and rollback):** between buzz-acp and the adapter: negotiates ACP v1, and answers the owner's chat commands (`/model`, `/effort`, `/new`, `/stop`, `/status`, `/help`, sent with a tag such as `@agent /model opus`) per chat or thread, without waking the model. Settings live in the agent's `chat-settings.json` and are applied before each turn. Also serves Buzz's Stop (the plugin's `interrupt` → buzz-host `interrupt` → control socket `$XDG_RUNTIME_DIR/buzz-host/<pubkey>.sock` → `session/cancel` for that conversation). |
 | `server/pairing.mjs` | `~/.local/lib/buzz-host/` | Automatic pairing between the owner's own attested machines: mints and renews scoped delegate tokens with no copy-paste (see "Linking your own machines automatically") |
 | `server/workspace.mjs` | `~/.local/lib/buzz-host/` | Reads a chat's Canvas as the agent and returns its Buzz workspace folders, only when the owner or one of their attested agents wrote it (see Workspaces) |
+| `server/sidebar-workspaces.mjs` | `~/.local/lib/buzz-host/` | Lets the owner's agents list, create and file chats into the Workspaces in the owner's Buzz sidebar, through the owner's app. Contract: `docs/sidebar-workspaces.md` |
 | `server/shims/*` | `~/.local/lib/buzz-host/shims/` | Legacy harness: adapter wrappers named like the adapters, so buzz-acp applies its per-runtime defaults. `codex-acp` is the one in use; the Claude, Hermes and Antigravity shims are kept only for the rollback until the next release |
 | `server/agent-bin/buzz` | `~/.local/lib/buzz-host/agent-bin/` | `buzz` CLI wrapper first on agents' PATH: loads the agent's own key from `BUZZ_HOST_AGENT` (Hermes strips secret env vars from its terminal) |
 | `server/*.service` | `~/.config/systemd/user/` | `buzz-host.service`, `buzz-agent@.service` |
@@ -539,6 +540,9 @@ With Buzz patch `0006-models-for-hosted.patch`, a hosted type may offer `models`
 - On stock Buzz the type refuses `models`; the plugin then registers without them.
 
 ## Workspaces
+
+(For the Workspaces in the owner's sidebar, which agents can create and file chats into, see
+`docs/sidebar-workspaces.md`.)
 
 A chat's workspace is the folders it works in, as Buzz's Solo **Workspaces** give them to local
 agents. Where they come from, first match wins:
