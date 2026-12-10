@@ -102,7 +102,7 @@ import { probeClaudeCatalog } from "./runner/drivers/claude/probe.mjs";
 import { createRecoveryRpc, hostRecoveryDir, normalizeQuotaRecovery, quotaRecoveryEnv, storedQuotaRecovery } from "./quota-recovery.mjs";
 import { allowRuntimeSchedulersEnv, normalizeAllowRuntimeSchedulers, storedAllowRuntimeSchedulers } from "./runtime-schedulers.mjs";
 import { readDenialSummary } from "./runner/scheduler-denials.mjs";
-import { nativeRuntimeStatus, resolveTarget, targetEnv } from "./runner/drivers/acp/targets.mjs";
+import { nativeRuntimeStatus, resolveTarget, runtimeTitle, targetEnv } from "./runner/drivers/acp/targets.mjs";
 import { dropInheritedPicks, setChatPick } from "./runner/session/runtimes.mjs";
 import {
   clientIpFromForwardedFor,
@@ -753,9 +753,12 @@ async function chatCatalog(
     if (models?.models?.length) runtimes.push({ id, label: title });
   }
 
+  // An agent left on a runtime hosts no longer run (Codex): named, so the picker shows what it is moving from.
+  const gone = !RUNTIME_IDS.has(display.runtime);
+  if (gone) runtimes.unshift({ id: display.runtime, label: runtimeTitle(display.runtime) });
+
   const activeConfigured = display.target === ownTarget ? configured : "";
-  // An agent left on a runtime hosts no longer run (Codex) has no models, only others to move to.
-  const activeModels = RUNTIME_IDS.has(display.runtime) ? await runtimeCatalog(display.runtime, display.profile, activeConfigured, { wait: true }) : {};
+  const activeModels = gone ? {} : await runtimeCatalog(display.runtime, display.profile, activeConfigured, { wait: true });
   const result = {
     ...forComposer({
       active: { ...display, ...activeModels },
