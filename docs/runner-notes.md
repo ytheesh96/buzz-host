@@ -18,6 +18,14 @@ An agent whose own runtime is one of those gets a stand-in driver
 entry that names one (`runtime: "codex"`) does not crash the runner: its turns
 run on the agent's own runtime, and `/status` and `/runtime` say so.
 
+## Claude (`claude --print`, stream-json)
+
+Verified live against 2.1.341, 2026-12-09:
+
+- **Background agents hold `idle` back.** A message's own `result` and `command_lifecycle: completed` come as soon as it is answered, but `session_state_changed: idle` only once every background agent has ended and Claude has followed up on it. The turn stays open until then, so Stop, the activity bubble and "don't restart a busy agent" keep working.
+- **It takes new messages meanwhile,** and answers them at once. So a turn that only background work holds open (`ClaudeSession.onlyBackground`) ends early when a message or a wake is waiting for it (`yieldTurn`); the background work goes on, and its follow-up belongs to whatever turn is running then.
+- **Not covered:** an answer the agent only writes, instead of posting it, reaches the chat when its turn ends, so it can still wait for the background work.
+
 ## Hermes (`hermes-acp`)
 
 Verified against the installed adapter source (`~/.hermes/hermes-agent/acp_adapter/server.py`) on omarchy, 2026-11-30:

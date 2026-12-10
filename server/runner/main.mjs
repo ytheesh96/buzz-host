@@ -289,6 +289,7 @@ export async function createRunner(options = {}) {
     batchWindowMs: options.batchWindowMs ?? config.batchWindowMs,
     maxConcurrent: config.concurrency,
     onError: (error) => (options.log ?? console).warn?.(`queue: ${error.message}`),
+    onWaiting: (key) => { pool.yieldTurn(key); },
   });
   // Same-owner agents: admitted (with agentGuard's limits) only under owner-agents/allowlist/anyone.
   const agentGuard = options.agentGuard ?? createAgentGuard({ hopCap: config.agentHopCap });
@@ -580,12 +581,12 @@ export async function createRunner(options = {}) {
         : { kind: "heartbeat", key: `wake-${metadata.id}` };
       // A thread wake's fallback reply belongs in its thread.
       if (request.channel && request.root) scope.replyTo = request.root;
-      const execute = async (active) => {
+      const execute = async (active = {}) => {
         try {
           const batch = { events: [], wake: request, wakePrompt: request.prompt, scope, channelInfo: request.channel ? channelDirectory.channelInfo(request.channel) : {} };
           // A chat wake runs on the chat's (or thread's) own model and effort, as a message there does.
           const pickResult = request.channel ? await wakePicks(scope) : null;
-          const baseOptions = { wake: true, turnId: metadata.id, fresh: !request.channel, onHold: active?.onHold, ...(pickResult ? { picks: pickResult } : {}) };
+          const baseOptions = { wake: true, turnId: metadata.id, fresh: !request.channel, onHold: active.onHold, shouldYield: active.shouldYield, ...(pickResult ? { picks: pickResult } : {}) };
           // Quota recovery: a chat wake may run on the backup runtime; a heartbeat only feeds the hold ledger.
           const result = await runRecoverable({ scope, batch, kind: request.channel ? "wake" : "heartbeat", pickResult, baseOptions });
           return { turnId: result.turnId, ...wakeOutcome(result) };
@@ -607,7 +608,8 @@ export async function createRunner(options = {}) {
     const channelInfo = eventContext.channelInfo ?? channelDirectory.channelInfo(channelId) ?? {};
     const scope = await scopeFor(event, { sessionPolicy: config.sessionPolicy, channelInfo, channelId });
     const qState = handlers.scopes.get(scope.key);
-    const wakeInFlight = Boolean(qState?.active?.wake || wakeScanner?.isWakeScope(scope.key));
+    // A wake still waiting behind another turn must not keep messages out of that turn.
+    const wakeInFlight = qState?.active ? Boolean(qState.active.wake) : Boolean(wakeScanner?.isWakeScope(scope.key));
     const sender = String(event.pubkey ?? "").toLowerCase();
     // Agent-to-agent guards (hop cap, ping-pong, cooldown): in arrival order per channel (the
     // NIP-OA lookup is async), each event is checked before it is counted, and every chat event

@@ -5,6 +5,7 @@
 //   [tool] [slow] [thinking] [limit] [weekly] [rate] [error] [auth] [auth-expired] [crash]
 //   [crash-early] [host-request] [big] [junk] [hang] [max] [limit-chat]
 //   [silent] (with [tool]: no text after the tool) ; "/compact" compacts.
+//   [bg-agent]: a background agent that runs FAKE_CLAUDE_BG_MS; `idle` is withheld until it ends.
 // Env: FAKE_CLAUDE_LOG (JSON-lines log of argv + stdin), FAKE_CLAUDE_SESSIONS
 // (dir of known session ids), FAKE_CLAUDE_TOOL_MS, FAKE_CLAUDE_IGNORE_TERM=1,
 // FAKE_CLAUDE_COMPACT_FAIL=1, FAKE_CLAUDE_NO_STATE=1 (old CLI: no state events),
@@ -40,6 +41,7 @@ let cost = 0;
 let state = "idle";
 const queue = [];
 let running = null;
+let bgAgent = false;
 let interruptRequested = false;
 let settingsFailures = Number(env.FAKE_CLAUDE_SETTINGS_FAILURES || 0);
 const pendingHost = new Map();
@@ -94,6 +96,21 @@ async function runTurn(item) {
     return;
   }
   if (text.includes("[junk]")) { process.stdout.write("this is not json\n"); process.stdout.write('{"type":"assistant","message":{"model":"x","content":[{"type":"text","te'); await sleep(30); process.stdout.write('xt":"split line ok"}]},"parent_tool_use_id":null}\n'); }
+  if (text.includes("[bg-agent]")) {
+    // As 2.1.341 does: the turn's own `result` comes at once, `idle` only when the agent has ended.
+    bgAgent = true;
+    out({ type: "system", subtype: "background_tasks_changed", tasks: [{ task_id: "agent-1", task_type: "local_agent" }], ...base() });
+    assistant([{ type: "text", text: "agent started" }]);
+    result({ result: "agent started" });
+    setTimeout(() => {
+      bgAgent = false;
+      out({ type: "system", subtype: "task_notification", task_id: "agent-1", status: "completed", ...base() });
+      out({ type: "system", subtype: "background_tasks_changed", tasks: [], ...base() });
+      queue.push({ notification: true });
+      void pump();
+    }, Number(env.FAKE_CLAUDE_BG_MS || 2_000));
+    return;
+  }
   if (text.includes("[background]")) {
     out({ type: "system", subtype: "background_tasks_changed", tasks: [{ task_id: "bg-1" }, { task_id: "ambient-1", ambient: true }], ...base() });
     out({ type: "system", subtype: "task_notification", task_id: "bg-1", ...base() });
@@ -160,7 +177,9 @@ async function runTurn(item) {
     // Messages that arrived during the tool fold into this turn at the tool boundary.
     const folded = queue.splice(0);
     for (const steer of folded) {
-      if (env.FAKE_CLAUDE_NO_STEER_ACK !== "1") out({ type: "user", message: { role: "user", content: steer.message.message.content }, parent_tool_use_id: null, isReplay: true, ...base(), uuid: steer.message.uuid });
+      if (env.FAKE_CLAUDE_NO_STEER_ACK === "1") continue;
+      out({ type: "user", message: { role: "user", content: steer.message.message.content }, parent_tool_use_id: null, isReplay: true, ...base(), uuid: steer.message.uuid });
+      out({ type: "command_lifecycle", command_uuid: steer.message.uuid, state: "completed", ...base() });
     }
     // The agent posted its reply with a tool and ends with no text: `result` repeats the pre-tool narration.
     if (text.includes("[silent]")) { result({ result: "Let me check." }); return; }
@@ -178,12 +197,18 @@ async function pump() {
     const item = queue.shift();
     setState("running");
     interruptRequested = false;
+    if (item.notification) {
+      assistant([{ type: "text", text: "agent finished" }]);
+      result({ result: "agent finished", origin: { kind: "task-notification" } });
+      continue;
+    }
     running = runTurn(item);
     await running;
     running = null;
+    out({ type: "command_lifecycle", command_uuid: item.message.uuid, state: "completed", ...base() });
   }
   interruptRequested = false;
-  setState("idle");
+  if (!bgAgent) setState("idle");
 }
 
 let buffer = "";

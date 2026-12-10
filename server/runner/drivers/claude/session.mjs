@@ -92,6 +92,8 @@ export class ClaudeSession {
     this.tasks = 0;
     this.taskIds = new Set();
     this.continuation = undefined;
+    /** Claude itself (not a sub-agent) is answering something; a `result` ends it. */
+    this.replying = false;
     this.work = null;
     this.waiters = [];
     this.receipts = new Map();
@@ -105,6 +107,16 @@ export class ClaudeSession {
   get busy() { return this.pending > 0; }
   /** Background tasks and their completion continuations keep the child out of idle release. */
   get active() { return this.busy || this.working || this.tasks > 0 || this.continuation !== undefined; }
+
+  /**
+   * Everything asked in this turn is answered and only background tasks hold it open: Claude
+   * withholds `idle` until its background agents end (which can be an hour), but takes a new
+   * message at once meanwhile.
+   */
+  get onlyBackground() {
+    const work = this.work;
+    return Boolean(this.alive && work && !work.compacting && !work.stopping && !this.replying && this.tasks > 0 && work.uuids.size > 0 && work.completed.size === work.uuids.size);
+  }
 
   /** Spawn and `initialize` (system prompt + model catalog). Rejects with ClaudeExitError if the CLI exits first. */
   async start() {
@@ -167,9 +179,11 @@ export class ClaudeSession {
     });
   }
 
-  newWork({ onEvent, compacting = false, timeoutMs } = {}) {
+  newWork({ onEvent, shouldYield, compacting = false, timeoutMs } = {}) {
     const work = {
       onEvent: typeof onEvent === "function" ? onEvent : () => {},
+      // Is something else waiting for this turn to end?
+      shouldYield: typeof shouldYield === "function" ? shouldYield : () => false,
       compacting,
       stopping: false,
       stopped: false,
@@ -191,6 +205,8 @@ export class ClaudeSession {
       // Messages that belong to this turn (prompt + steers), and whether Claude has started one yet.
       uuids: new Set(),
       started: false,
+      // Those of them Claude has finished with.
+      completed: new Set(),
       // Sent while autonomous background work was running: that work's own idle/result is not this turn's.
       behindBackground: this.working || this.continuation !== undefined,
       timers: [],
@@ -231,12 +247,14 @@ export class ClaudeSession {
   /**
    * Run one new turn. Resolves when it (and anything steered into it) has
    * settled: Claude reports `idle`, or `result` on a CLI without state events.
-   * Never rejects on a model error.
+   * A turn held open only by background tasks also ends once `shouldYield()`
+   * says something is waiting for it. Never rejects on a model error.
    */
-  send(text, { onEvent, compacting = false, timeoutMs } = {}) {
+  send(text, { onEvent, shouldYield, compacting = false, timeoutMs } = {}) {
     if (!this.alive) return Promise.resolve({ ok: false, error: lastLine(this.stderr) || "Claude is not running", exited: true });
     if (this.busy) return Promise.resolve({ ok: false, error: "Claude is already running a turn" });
-    this.work = this.newWork({ onEvent, compacting, timeoutMs });
+    this.work = this.newWork({ onEvent, shouldYield, compacting, timeoutMs });
+    this.replying = true;
     this.stopRequest = null;
     return this.enqueueMessage(text);
   }
@@ -293,6 +311,20 @@ export class ClaudeSession {
       };
       void this.enqueueMessage(text, receipt);
     });
+  }
+
+  /**
+   * End the running turn now if only background tasks hold it open; false otherwise. The tasks
+   * go on, and what Claude says when they finish belongs to whatever turn is running then.
+   */
+  yieldTurn() {
+    if (!this.onlyBackground) return false;
+    this.done();
+    return true;
+  }
+
+  yieldIfWanted() {
+    if (this.onlyBackground && this.work.shouldYield()) this.yieldTurn();
   }
 
   /** Stop the running turn (control `interrupt`; never SIGINT). Concurrent Stops share one request. */
@@ -402,11 +434,14 @@ export class ClaudeSession {
         return;
       case "command_lifecycle": {
         const commandUuid = String(message.command_uuid ?? "");
+        if (message.state === "started") this.replying = true;
         if (message.state === "started" && work?.uuids.has(commandUuid)) work.started = true;
+        if (message.state === "completed" && work?.uuids.has(commandUuid)) work.completed.add(commandUuid);
         const receipt = this.receipts.get(commandUuid);
         if (message.state === "queued" || message.state === "started") receipt?.acked?.();
         // Stop means stop: a message queued behind the stopped turn is stopped as it starts.
         if (message.state === "started" && work?.stopping && this.alive) void this.call({ subtype: "interrupt" });
+        this.yieldIfWanted();
         return;
       }
       case "user":
@@ -419,6 +454,7 @@ export class ClaudeSession {
         this.emitEvents(message, work);
         return;
       case "assistant":
+        if (!message.parent_tool_use_id) this.replying = true;
         // Background work's output before this turn started is not this turn's model either.
         if (work && this.ownsTurnEdge(work) && typeof message.message?.model === "string") work.model = message.message.model;
         if (typeof message.message?.model === "string" && !message.parent_tool_use_id) this.reportedModel = message.message.model;
@@ -427,7 +463,9 @@ export class ClaudeSession {
         this.emitEvents(message, work);
         return;
       case "result":
+        this.replying = false;
         this.handleResult(message, work);
+        this.yieldIfWanted();
         return;
       default:
     }
@@ -458,6 +496,7 @@ export class ClaudeSession {
       const tasks = message.tasks.filter((task) => !task?.ambient);
       this.tasks = tasks.length;
       this.taskIds = new Set(tasks.map((task) => task?.task_id ?? task?.id).filter((id) => typeof id === "string"));
+      this.yieldIfWanted();
       return;
     }
     // `/compact` can end in a successful result even when compacting failed.
