@@ -136,7 +136,7 @@ async function setupHarness({ orchestrate = true, limits = {}, realCancel = fals
       pubkey: GIRAFFE,
       name: "Giraffe",
       owner: OWNER,
-      runtime: "codex",
+      runtime: "hermes",
       concurrency: 4,
       activated: true,
       orchestrate: false,
@@ -186,7 +186,7 @@ async function setupHarness({ orchestrate = true, limits = {}, realCancel = fals
       current: `${rt}-default`,
       models: [{ id: `${rt}-fast`, label: `${rt} Fast`, efforts: [{ id: "high", label: "High" }] }],
     }),
-    limits: { checkShimAccess: false, ...limits },
+    limits,
   });
 
   const call = async (name, args = {}, pubkey = CONDUCTOR) => JSON.parse(await orch.call(pubkey, name, args));
@@ -217,7 +217,7 @@ test("self-worker default lifecycle: capabilities, delegate, chat-settings + noO
         ["Giraffe", false],
       ],
     );
-    assert.equal(caps.runtimes.length, 4);
+    assert.equal(caps.runtimes.length, 3);
 
     const task = await h.call("orch_delegate", {
       runtime: "hermes",
@@ -301,7 +301,7 @@ test("cross-agent delegation by name, @name, or pubkey routes settings and wake 
   const h = await setupHarness();
   try {
     const t1 = await h.call("orch_delegate", {
-      runtime: "codex",
+      runtime: "hermes",
       agent: "@giraffe",
       prompt: "Check repo",
       chat: CHAT,
@@ -311,7 +311,7 @@ test("cross-agent delegation by name, @name, or pubkey routes settings and wake 
     assert.equal(t1.workerName, "Giraffe");
 
     const cs = JSON.parse(await fs.readFile(path.join(h.dataDir, GIRAFFE, "chat-settings.json"), "utf8"));
-    assert.equal(cs[t1.workerChannelId].runtime, "codex");
+    assert.equal(cs[t1.workerChannelId].runtime, "hermes");
     assert.equal(cs[t1.workerChannelId].noOrchestrate, true);
     const wakes = await listWakes(h.dataDir, GIRAFFE);
     assert.equal(wakes.length, 1);
@@ -428,7 +428,7 @@ test("concurrency cap queues overflow FIFO, preserves target agent on promotion,
   const h = await setupHarness({ limits: { maxLive: 2, maxQueue: 2 } });
   try {
     const t1 = await h.call("orch_delegate", { runtime: "claude", prompt: "one", chat: CHAT, cwd: h.workDir });
-    const t2 = await h.call("orch_delegate", { runtime: "codex", prompt: "two", chat: CHAT, cwd: h.workDir });
+    const t2 = await h.call("orch_delegate", { runtime: "hermes", prompt: "two", chat: CHAT, cwd: h.workDir });
     const t3 = await h.call("orch_delegate", { runtime: "hermes", agent: "Giraffe", prompt: "three", chat: CHAT, cwd: h.workDir });
     const t4 = await h.call("orch_delegate", { runtime: "antigravity", prompt: "four", chat: CHAT, cwd: h.workDir });
     assert.equal(t1.status, "starting");
@@ -597,8 +597,8 @@ test("quota-banner reply and auth errors mark task failed (and auth error blackl
     assert.equal(r1.task.status, "failed");
     assert.match(r1.task.error, /Individual quota reached/);
 
-    // Auth error from acp-proxy -> failed + codex marked unavailable in capabilities.
-    const t2 = await h.call("orch_delegate", { runtime: "codex", prompt: "hi", chat: CHAT, cwd: h.workDir });
+    // Auth error from the runner -> failed + the runtime marked unavailable in capabilities.
+    const t2 = await h.call("orch_delegate", { runtime: "hermes", prompt: "hi", chat: CHAT, cwd: h.workDir });
     const w2 = h.call("orch_wait", { taskId: t2.taskId, timeoutMs: 5000 });
     await h.call(
       "_acp_turn_done",
@@ -608,9 +608,9 @@ test("quota-banner reply and auth errors mark task failed (and auth error blackl
     const r2 = await w2;
     assert.equal(r2.task.status, "failed");
     const caps = await h.call("orch_capabilities");
-    const codex = caps.runtimes.find((r) => r.id === "codex");
-    assert.equal(codex.available, false);
-    assert.match(codex.reason, /Authentication required/);
+    const hermes = caps.runtimes.find((r) => r.id === "hermes");
+    assert.equal(hermes.available, false);
+    assert.match(hermes.reason, /Authentication required/);
   } finally {
     await h.cleanup();
   }
@@ -698,16 +698,19 @@ test("persistence across restart: a running worker's task goes on, others are in
     await h.call("orch_wait", { taskId: t1.taskId, timeoutMs: 5000 });
 
     const t2 = await h.call("orch_delegate", { runtime: "claude", prompt: "leave running", chat: CHAT, cwd: h.workDir });
-    // Giraffe runs on the old acp harness, which can't be asked what it is running.
-    const t3 = await h.call("orch_delegate", { runtime: "codex", agent: "Giraffe", prompt: "also running", chat: CHAT, cwd: h.workDir, wakeOnDone: true });
+    const t3 = await h.call("orch_delegate", { runtime: "hermes", agent: "Giraffe", prompt: "also running", chat: CHAT, cwd: h.workDir, wakeOnDone: true });
     await h.orch.close();
+    // t3 never got as far as waking its worker, so nothing says it is running.
+    const file = path.join(h.stateDir, `${CONDUCTOR}.json`);
+    const saved = JSON.parse(await fs.readFile(file, "utf8"));
+    delete saved.tasks.find((t) => t.taskId === t3.taskId).wakeId;
+    await fs.writeFile(file, JSON.stringify(saved));
 
     // Re-open orchestrator pointing at same stateDir.
     const orch2 = createOrchestrator({
       dataDir: h.dataDir,
       stateDir: h.stateDir,
       relay: makeFakeRelay(),
-      limits: { checkShimAccess: false },
     });
     try {
       const view = await orch2.tasks({ pubkey: CONDUCTOR });
@@ -862,7 +865,6 @@ test("sandboxed orchestrator: only its owner's sandboxed agents, sandbox runtime
     links,
     cancelWorker: async () => ({ cancelled: true }),
     sandboxRuntimes: async (m) => (m.createdByTokenId ? tokenRuntimes : null),
-    limits: { checkShimAccess: false },
   });
   const call = async (name, args = {}, pubkey = COWBOY) => JSON.parse(await orch.call(pubkey, name, args));
   try {
@@ -920,8 +922,7 @@ test("sandboxed orchestrator: only its owner's sandboxed agents, sandbox runtime
       () => call("orch_delegate", { runtime: "claude", host: "m1", prompt: "hi", chat: CHAT }),
       /only delegate to its owner's sandboxed agents on this machine/,
     );
-    // Codex has no sandbox adapter; hermes is outside this token's runtimes.
-    await assert.rejects(() => call("orch_delegate", { runtime: "codex", agent: "Horse", prompt: "hi", chat: CHAT }), /not available to Horse/);
+    // Hermes is outside this token's runtimes.
     await assert.rejects(() => call("orch_delegate", { runtime: "hermes", agent: "Horse", prompt: "hi", chat: CHAT }), /not available to Horse/);
     tokenRuntimes = [];
     await assert.rejects(() => call("orch_delegate", { runtime: "claude", agent: "Horse", prompt: "hi", chat: CHAT }), /Use one of: none/);

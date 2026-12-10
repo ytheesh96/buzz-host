@@ -485,7 +485,7 @@ test("guest tokens can never escalate to admin", async (t) => {
   assert.doesNotThrow(() => assertMethodAllowed(admin, "tokens.create"));
   assert.doesNotThrow(() => assertMethodAllowed(admin, "desktop.view"));
   assert.equal(canAccessAgent(admin, { owner: OWNER_B, activated: true }), true);
-  const settings = { runtime: "codex", runner: "host", concurrency: 16, profile: "work" };
+  const settings = { runtime: "claude", runner: "host", concurrency: 16, profile: "work" };
   assert.deepEqual(enforceGuestSettings(admin, settings), settings);
 });
 
@@ -871,4 +871,13 @@ test("guestRuntimeLimit: a guest's agent keeps its token's runtime limit even wi
   assert.deepEqual(guestRuntimeLimit(await store.list(), sandboxed({ owner: OWNER_B, createdByTokenId: guest.id })), []);
   await store.revoke(second.id);
   assert.deepEqual(guestRuntimeLimit(await store.list(), sandboxed({ owner: OWNER_B })), []);
+});
+
+test("allowedRuntimes: codex from an older app is dropped, and nothing else left is an error", async (t) => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "bh-auth-codex-"));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const store = createTokenStore({ filePath: path.join(dir, "tokens.json") });
+  const { record } = await store.create({ label: "f", ownerPubkey: OWNER_A, allowedRuntimes: ["claude", "codex"] });
+  assert.deepEqual(record.allowedRuntimes, ["claude"]);
+  await assert.rejects(store.create({ label: "g", ownerPubkey: OWNER_A, allowedRuntimes: ["codex"] }), /Codex isn't supported/);
 });

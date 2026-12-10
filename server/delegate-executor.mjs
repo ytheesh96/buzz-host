@@ -8,18 +8,16 @@ import { randomBytes } from "node:crypto";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
 import { signEvent } from "./attention-relay.mjs";
 import { isTokenExpired, tokenRole } from "./auth.mjs";
 import { proxyControl } from "./control.mjs";
-import { canWatch, createWorkerWatch } from "./worker-watch.mjs";
+import { createWorkerWatch } from "./worker-watch.mjs";
 import { assertNoSymlinkBelow } from "./file-lock.mjs";
 import { machineName as resolveMachineName, readRoutes, validAuthTag } from "./discovery.mjs";
+import { CODEX_UNSUPPORTED, runtimeProblem } from "./runner/drivers/registry.mjs";
 import { pruneExpiredChatSettingsInPlace, updateChatSettings } from "./runner/session/chat-settings.mjs";
 import { bytesToHex, hexToBytes, schnorr, sha256 } from "./noble.mjs";
 import { isSandboxed } from "./sandbox/index.mjs";
-
-const HERE = path.dirname(fileURLToPath(import.meta.url));
 
 export const DELEGATE_AUTH_KIND = 27235;
 const AUTH_SKEW_SECS = 120;
@@ -41,10 +39,9 @@ const SIG128 = /^[0-9a-f]{128}$/;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 export const RUNTIMES = {
-  claude: { title: "Claude Code", shim: "claude-agent-acp" },
-  codex: { title: "Codex", shim: "codex-acp" },
-  hermes: { title: "Hermes", shim: "hermes-acp" },
-  antigravity: { title: "Antigravity", shim: "antigravity-acp" },
+  claude: { title: "Claude Code" },
+  hermes: { title: "Hermes" },
+  antigravity: { title: "Antigravity" },
 };
 
 // ---------- Nostr event verification + start-auth event ----------
@@ -384,7 +381,6 @@ export function createDelegateExecutor({
   runDir = path.join(process.env.XDG_RUNTIME_DIR || `/run/user/${process.getuid()}`, "buzz-host"),
   configDir = path.join(os.homedir(), ".config/buzz-host"),
   homeDir = os.homedir(),
-  shimsDir = path.join(HERE, "shims"),
   machineId,
   config = () => ({}),
   hostname = os.hostname(),
@@ -400,7 +396,6 @@ export function createDelegateExecutor({
   soloTtlSecs = DEFAULT_SOLO_TTL_SECS,
   wakeNudgeMs = DEFAULT_WAKE_NUDGE_MS,
   workerWatch: workerWatchOptions = {},
-  checkShimAccess = !verifySoloChat,
   now = () => Date.now(),
   log = console,
 } = {}) {
@@ -624,7 +619,7 @@ export function createDelegateExecutor({
     }
   }
 
-  // Unlinking is the claim: buzz-acp claims a wake by deleting the file, so
+  // Unlinking is the claim: the runner claims a wake by deleting the file, so
   // whichever side deletes it first owns it and the worker runs once.
   function scheduleWakeCheck(tokenId, rec) {
     clearWakeTimer(tokenId, rec.ref);
@@ -767,13 +762,6 @@ export function createDelegateExecutor({
         .filter((id) => Object.hasOwn(RUNTIMES, id))
         .map(async (id) => {
           const info = RUNTIMES[id];
-          if (checkShimAccess) {
-            const shimPath = path.join(shimsDir, info.shim);
-            const ok = await fs.access(shimPath, fs.constants.X_OK).then(() => true, () => false);
-            if (!ok) {
-              return { id, title: info.title, available: false, reason: "shim not installed", models: null, current: "" };
-            }
-          }
           let models = null;
           let current = "";
           if (typeof catalog === "function") {
@@ -857,16 +845,11 @@ export function createDelegateExecutor({
       throw new Error("Target worker agent is not eligible for this delegate token");
     }
 
-    // 4. Runtime is allowed and installed.
+    // 4. Runtime is allowed.
+    if (runtimeProblem(runtime) === CODEX_UNSUPPORTED) throw new Error(CODEX_UNSUPPORTED);
     if (!Object.hasOwn(RUNTIMES, runtime) || !token.allowedRuntimes.includes(runtime)) {
       throw new Error(`Runtime "${runtime}" is not permitted for this delegate token`);
     }
-    if (checkShimAccess) {
-      const shimPath = path.join(shimsDir, RUNTIMES[runtime].shim);
-      const ok = await fs.access(shimPath, fs.constants.X_OK).then(() => true, () => false);
-      if (!ok) throw new Error(`Runtime shim not installed on remote host: ${RUNTIMES[runtime].shim}`);
-    }
-
     // 5. Live tasks < maxConcurrency (and ref not already live).
     const tokenMap = getTokenMap(token.id);
     if (tokenMap.has(ref) && isLivePhase(tokenMap.get(ref).phase)) {
@@ -1071,7 +1054,7 @@ export function createDelegateExecutor({
     return { tasks };
   }
 
-  // ---------- turn signal routing from acp-proxy ----------
+  // ---------- turn signal routing from the runner ----------
 
   function onProxyTurnEvent(rawWorkerPubkey, name, args = {}) {
     if (name !== "_acp_turn_start" && name !== "_acp_turn_done") return null;
@@ -1189,7 +1172,7 @@ export function createDelegateExecutor({
 
   /** Can a task that was live when this host stopped go on? Its worker must be one worker-watch can ask. */
   async function canAdopt(tokenId, rec) {
-    if (!rec.wakeId || rec.phase === "cancelling" || !canWatch(await readJson(agentMetaFile(rec.workerPubkey), null))) return false;
+    if (!rec.wakeId || rec.phase === "cancelling") return false;
     const token = await tokenStore.getById(tokenId).catch(() => null);
     return Boolean(token && !token.revokedAt && !isTokenExpired(token, now()));
   }

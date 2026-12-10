@@ -1,6 +1,0 @@
-#!/bin/sh
-# Legacy acp harness: rollback only (`buzz-host harness set <agent> acp`). Claude,
-# Hermes and Antigravity agents run on the native runner; this goes away in the next release.
-# Sandboxed Hermes ACP shim (talks to OpenCode Go through the host-side credential proxy).
-export HERMES_ACP_SKIP_CONFIGURED_MCP="${HERMES_ACP_SKIP_CONFIGURED_MCP:-1}"
-exec /opt/buzz-host/bin/acp-proxy /usr/local/bin/hermes-acp

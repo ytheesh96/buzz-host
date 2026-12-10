@@ -14,7 +14,6 @@ import { bytesToHex, hexToBytes, schnorr } from "../noble.mjs";
 import { signEvent } from "../attention-relay.mjs";
 import { createRunner, wakeOutcome, EXIT_CONFIG, EXIT_TRANSIENT } from "./main.mjs";
 import { createMockDriver } from "./drivers/mock/driver.mjs";
-import { assertHarnessRunnable, hasNativeDriver } from "./drivers/registry.mjs";
 import { RelayClient, CHAT_KINDS, rateLimitRetryHintMs } from "./relay/client.mjs";
 import { ChannelDirectory, METADATA_RETRY_MS } from "./relay/channels.mjs";
 import { EventQueue, MAX_DELIVERED_IDS } from "./intake/queue.mjs";
@@ -521,33 +520,7 @@ test("relay CLOSED rate-limited: the subscription is re-sent after the relay's r
   assert.equal(reqsFor(channel), 3);
 });
 
-// --- Should-fix 7: native harness guard ------------------------------------
-
-test("native harness guard: refused without a registered driver unless the mock driver is opted into", () => {
-  for (const runtime of ["codex", "pi", "goose"]) {
-    assert.equal(hasNativeDriver(runtime, {}), false, `${runtime} is deferred`);
-    assert.equal(hasNativeDriver(runtime, { BUZZ_RUNNER_DRIVER: "mock" }), true);
-    assert.throws(() => assertHarnessRunnable({ harness: "native", runtime }, { harness: "acp", runtime }, {}), new RegExp(`No native driver is available for runtime "${runtime}"`));
-  }
-  assert.doesNotThrow(() => assertHarnessRunnable({ harness: "native", runtime: "codex" }, { harness: "acp" }, { BUZZ_RUNNER_DRIVER: "mock" }));
-  assert.doesNotThrow(() => assertHarnessRunnable({ harness: "acp", runtime: "codex" }, { harness: "native", runtime: "codex" }, {}), "switching back to acp is always allowed");
-  assert.doesNotThrow(() => assertHarnessRunnable({ harness: "native", runtime: "claude", model: "x" }, { harness: "native", runtime: "claude" }, {}), "unrelated settings on an already-native agent");
-  assert.throws(() => assertHarnessRunnable({ harness: "native", runtime: "codex" }, { harness: "native", runtime: "claude" }, {}), /runtime "codex"/, "moving a native agent onto a deferred runtime is refused");
-});
-
-test("native harness guard: PR 3c registers Hermes and Antigravity (no mock opt-in needed)", () => {
-  for (const runtime of ["hermes", "antigravity"]) {
-    assert.equal(hasNativeDriver(runtime, {}), true);
-    assert.doesNotThrow(() => assertHarnessRunnable({ harness: "native", runtime }, { harness: "acp", runtime }, {}));
-    assert.doesNotThrow(() => assertHarnessRunnable({ harness: "native", runtime }, { harness: "native", runtime: "claude" }, {}), `moving a native agent onto ${runtime}`);
-  }
-});
-
-test("native harness guard: PR 3b registers the Claude driver (no mock opt-in needed)", () => {
-  assert.equal(hasNativeDriver("claude", {}), true);
-  assert.doesNotThrow(() => assertHarnessRunnable({ harness: "native", runtime: "claude" }, { harness: "acp", runtime: "claude" }, {}));
-  assert.doesNotThrow(() => assertHarnessRunnable({ harness: "native", runtime: "claude" }, { harness: "native", runtime: "hermes" }, {}), "moving a native agent onto claude");
-});
+// --- Should-fix 7: the mock driver -----------------------------------------
 
 test("native runner: BUZZ_RUNNER_DRIVER=mock selects the mock driver when no factory is injected", async (t) => {
   const { runner } = await makeRunner(t, { env: { BUZZ_RUNNER_DRIVER: "mock" }, options: { driverFactory: undefined } });

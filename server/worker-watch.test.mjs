@@ -9,7 +9,7 @@ import { createOrchestrator } from "./orchestrator.mjs";
 import { createMockDriver } from "./runner/drivers/mock/driver.mjs";
 import { RESTARTED, SessionPool } from "./runner/session/pool.mjs";
 import { serveControl } from "./runner/session/control.mjs";
-import { canWatch, createWorkerWatch, WORKER_NOT_RUNNING, WORKER_RESTARTED, workerState } from "./worker-watch.mjs";
+import { createWorkerWatch, WORKER_NOT_RUNNING, WORKER_RESTARTED, workerState } from "./worker-watch.mjs";
 
 const OWNER = "1".repeat(64);
 const BOSS = "a".repeat(64);
@@ -89,19 +89,6 @@ test("watch: a worker that never started says so, and one whose wake did end pas
     await h.at(160, "none");
     assert.deepEqual(h.ended.pop(), expected);
   }
-});
-
-test("watch: only native agents, the ones that can answer", async (t) => {
-  assert.equal(canWatch({ runtime: "claude" }), true);
-  assert.equal(canWatch({ runtime: "claude", harness: "acp" }), false);
-  assert.equal(canWatch({ runtime: "codex" }), false);
-  assert.equal(canWatch(null), false);
-  const h = await watchHarness(t);
-  await fs.writeFile(path.join(h.dataDir, WORKER, "meta.json"), JSON.stringify({ runtime: "codex" }));
-  h.start();
-  await h.at(0, "none");
-  await h.at(600, "none");
-  assert.deepEqual(h.ended, []);
 });
 
 test("workerState: asks a real runner's control socket", async (t) => {
@@ -184,7 +171,7 @@ async function orchHarness(t, { goneMs = 60 } = {}) {
     runDir: path.join(dir, "run"),
     relay: h.relay,
     cancelWorker: async (_worker, channelId) => { h.cancelled.push(channelId); return { cancelled: true }; },
-    limits: { checkShimAccess: false, cancelGraceMs: 30, wakeNudgeMs: 0, workerWatch: { intervalMs: 10, goneMs, state: async () => h.state } },
+    limits: { cancelGraceMs: 30, wakeNudgeMs: 0, workerWatch: { intervalMs: 10, goneMs, state: async () => h.state } },
     log: quiet,
   });
   h.orch = open();

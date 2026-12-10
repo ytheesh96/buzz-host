@@ -18,44 +18,8 @@ fi
 # runtime.env as the owner set it; host agents may be shared too. Drop a stale
 # cap a runtime.env written by an older buzz-host may still carry.
 unset BUZZ_ACP_ALLOWED_RESPOND_TO
-# Parallel conversations: buzz-acp spawns this many acp-proxy worker processes
-# so multiple chats/threads run concurrently instead of queuing behind one turn.
+# Parallel conversations: how many run at once instead of queuing behind one turn.
 export BUZZ_ACP_AGENTS="${BUZZ_ACP_AGENTS:-4}"
-# Slots are lazily filled: buzz-acp connects and subscribes first, starts a
-# worker subprocess only when a turn claims a slot, and releases idle workers
-# again after BUZZ_ACP_IDLE_POOL_SLEEP quiet seconds. Without this every slot
-# holds a full `agy acp` / `claude-agent-acp` process from boot (~0.4 GiB each),
-# which is most of a small host's RAM before anyone says anything. Mirrors the
-# sandbox defaults in server/sandbox/docker.mjs.
-# buzz-acp parses BUZZ_ACP_LAZY_POOL as a clap bool that accepts ONLY
-# "true"/"false": any other non-empty value (including "0") is a fatal parse
-# error and an empty value is "a value is required". So normalize here instead
-# of passing the raw opt-out through: a recognized off value unsets both vars
-# (the eager pool), and an unrecognized one is reported and treated the same
-# way rather than crashing the unit.
-_lazy_pool="${BUZZ_ACP_LAZY_POOL:-true}"
-# tr, not ${x,,}: macOS ships bash 3.2, which lacks case modification.
-case "$(printf '%s' "$_lazy_pool" | tr '[:upper:]' '[:lower:]')" in
-  true|1|yes|on)
-    export BUZZ_ACP_LAZY_POOL=true
-    _idle_pool_sleep="${BUZZ_ACP_IDLE_POOL_SLEEP:-300}"
-    if [[ "$_idle_pool_sleep" =~ ^[0-9]+$ ]]; then
-      export BUZZ_ACP_IDLE_POOL_SLEEP="$_idle_pool_sleep"
-    else
-      echo "agent-run: BUZZ_ACP_IDLE_POOL_SLEEP='$_idle_pool_sleep' is not a number; using 300" >&2
-      export BUZZ_ACP_IDLE_POOL_SLEEP=300
-    fi
-    unset _idle_pool_sleep
-    ;;
-  false|0|no|off|"")
-    unset BUZZ_ACP_LAZY_POOL BUZZ_ACP_IDLE_POOL_SLEEP
-    ;;
-  *)
-    echo "agent-run: unrecognized BUZZ_ACP_LAZY_POOL='$_lazy_pool'; running an eager pool" >&2
-    unset BUZZ_ACP_LAZY_POOL BUZZ_ACP_IDLE_POOL_SLEEP
-    ;;
-esac
-unset _lazy_pool
 # Publish turn activity (tool calls, steps) to the owner, encrypted, as kind
 # 24200 observer frames: Buzz shows them like a local agent's activity.
 export BUZZ_ACP_RELAY_OBSERVER="${BUZZ_ACP_RELAY_OBSERVER:-true}"
@@ -70,11 +34,8 @@ export BUZZHOST_AGENT="$pubkey"
 export BUZZ_MANAGED_AGENT="$pubkey"
 export BUZZ_HOST_LIB="$HOME/.local/lib/buzz-host"
 export PATH="$HOME/.local/lib/buzz-host/agent-bin:$HOME/.local/lib/buzz-host/bin:$HOME/.local/share/mise/command-wrappers/bin:$HOME/.local/share/mise/shims:$HOME/.local/bin:/usr/local/bin:/usr/bin:/opt/homebrew/bin:/bin"
-# Chat commands (acp-proxy) and, with the patched buzz-acp from build-acp.sh,
-# fresh-session requests and thread-scoped sessions.
 export BUZZ_HOST_AGENT_DIR="$d"
-# Stop/session controls from Buzz reach each acp-proxy worker in this dir
-# (one <pid>.sock per worker, avoiding clobbering when BUZZ_ACP_AGENTS > 1).
+# Stop/session controls from Buzz reach the runner through a socket in this dir.
 run_dir="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/buzz-host"
 if [[ "$(uname -s)" == Darwin ]]; then
   # macOS: the run base is /tmp/bh-<uid> (shared space). Never put sockets in
@@ -94,50 +55,22 @@ export BUZZ_HOST_CONTROL_DIR="$run_dir/${pubkey:0:16}.d"
 rm -rf "$BUZZ_HOST_CONTROL_DIR"
 mkdir -p -m 700 "$BUZZ_HOST_CONTROL_DIR"
 export BUZZ_HOST_CONTROL_SOCK="$run_dir/$pubkey.sock"
-# Resolve agent harness: BUZZ_HOST_HARNESS env override > meta.json harness >
-# the runtime's default: "native" for claude/hermes/antigravity (native runner),
-# "acp" (patched buzz-acp + acp-proxy) for runtimes without a native driver (codex).
 _node_bin="$BUZZ_HOST_LIB/bin/node"
 if [[ ! -x "$_node_bin" ]]; then
   _node_bin="$(command -v node || true)"
 fi
-_harness="${BUZZ_HOST_HARNESS:-}"
-if [[ -z "$_harness" && -f "$d/meta.json" && -n "$_node_bin" ]]; then
-  _harness="$("$_node_bin" -e 'try{const m=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"))||{};const h=m.harness==="native"||m.harness==="acp"?m.harness:(["claude","hermes","antigravity"].includes(m.runtime)?"native":"acp");process.stdout.write(h);}catch{process.stdout.write("acp");}' "$d/meta.json" 2>/dev/null || printf 'acp')"
-fi
-_harness="${_harness:-acp}"
-if [[ "$_harness" == "native" || -f "$BUZZ_HOST_LIB/bin/buzz-acp.version" ]]; then
-  export BUZZ_ACP_FRESH_SESSION_DIR="$d/fresh"
-  export BUZZ_ACP_SESSION_POLICY="${BUZZ_ACP_SESSION_POLICY:-thread}"
-  # Attention wakes (patch 4): buzz-host drops a JSON request here to start a
-  # turn; buzz-acp / native runner writes the outcome to wake/results/<id>.json.
-  export BUZZ_ACP_WAKE_DIR="$d/wake"
-  mkdir -p "$d/fresh" "$d/wake/results"
-fi
+[[ -n "$_node_bin" ]] || { echo "agent-run: node not found" >&2; exit 78; }
+export BUZZ_ACP_FRESH_SESSION_DIR="$d/fresh"
+export BUZZ_ACP_SESSION_POLICY="${BUZZ_ACP_SESSION_POLICY:-thread}"
+# Attention wakes: buzz-host drops a JSON request here to start a turn; the
+# runner writes the outcome to wake/results/<id>.json.
+export BUZZ_ACP_WAKE_DIR="$d/wake"
+mkdir -p "$d/fresh" "$d/wake/results"
 cd "$HOME/buzz-agents/$pubkey"
-if [[ "$_harness" == "native" ]]; then
-  export BUZZ_HOST_HARNESS="native"
-  # A runtime.env written before the agent moved to native has no runtime: take meta.json's.
-  if [[ -z "${BUZZ_HOST_RUNTIME:-}" && -f "$d/meta.json" && -n "$_node_bin" ]]; then
-    BUZZ_HOST_RUNTIME="$("$_node_bin" -e 'try{const m=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"))||{};process.stdout.write(typeof m.runtime==="string"?m.runtime:"");}catch{}' "$d/meta.json" 2>/dev/null || true)"
-    export BUZZ_HOST_RUNTIME
-  fi
-  export BUZZ_HOST_WORKSPACE="$HOME/buzz-agents/$pubkey"
-  [[ -n "$_node_bin" ]] || { echo "agent-run: node not found for native harness" >&2; exit 78; }
-  exec "$_node_bin" "$BUZZ_HOST_LIB/runner/main.mjs" "$pubkey"
+# A runtime.env written by an older buzz-host may not name the runtime: take meta.json's.
+if [[ -z "${BUZZ_HOST_RUNTIME:-}" && -f "$d/meta.json" ]]; then
+  BUZZ_HOST_RUNTIME="$("$_node_bin" -e 'try{const m=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"))||{};process.stdout.write(typeof m.runtime==="string"?m.runtime:"");}catch{}' "$d/meta.json" 2>/dev/null || true)"
+  export BUZZ_HOST_RUNTIME
 fi
-# Claude on the acp rollback harness (claude-agent-acp): hand it the long-lived
-# `claude setup-token` token stored with `buzz-host claude-token set`. The native
-# runner reads that file itself at each `claude` spawn. Only Claude agents get
-# it, and an explicit CLAUDE_CODE_OAUTH_TOKEN (runtime.env) wins.
-_claude_token_file="${BUZZ_HOST_CLAUDE_TOKEN_FILE:-$HOME/.config/buzz-host/claude-oauth-token}"
-if [[ -z "${CLAUDE_CODE_OAUTH_TOKEN:-}" && -s "$_claude_token_file" && -f "$d/meta.json" && -n "$_node_bin" ]]; then
-  _runtime="$("$_node_bin" -e 'try{const m=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"))||{};process.stdout.write(typeof m.runtime==="string"?m.runtime:"");}catch{}' "$d/meta.json" 2>/dev/null || true)"
-  if [[ "$_runtime" == "claude" ]]; then
-    _claude_token="$(tr -d '[:space:]' < "$_claude_token_file" || true)"
-    [[ -n "$_claude_token" ]] && export CLAUDE_CODE_OAUTH_TOKEN="$_claude_token"
-  fi
-  unset _runtime _claude_token
-fi
-unset _harness _node_bin _claude_token_file
-exec "$BUZZ_HOST_LIB/bin/buzz-acp"
+export BUZZ_HOST_WORKSPACE="$HOME/buzz-agents/$pubkey"
+exec "$_node_bin" "$BUZZ_HOST_LIB/runner/main.mjs" "$pubkey"

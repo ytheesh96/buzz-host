@@ -15,7 +15,6 @@ import { createRunner, scrubMcpEnv } from "./main.mjs";
 import { createMockDriver } from "./drivers/mock/driver.mjs";
 import { writeSandboxEnv } from "../sandbox/docker.mjs";
 import { createHost } from "../../cli/host.mjs";
-import { runHarness } from "../../cli/harness.mjs";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
 const AGENT_RUN = path.join(REPO_ROOT, "server", "agent-run");
@@ -514,7 +513,7 @@ test("archive/unarchive: a relay CLOSED (channel access revoked) drops the chann
   assert.deepEqual(fallbacks, ["Back after the unarchive."]);
 });
 
-test("host plumbing: agent-run dispatches native harness from meta.json, env override or the runtime default", async (t) => {
+test("host plumbing: agent-run starts the runner for every agent, whatever harness its record names", async (t) => {
   const home = await fs.mkdtemp(path.join(os.tmpdir(), "runner-agentrun-"));
   t.after(() => fs.rm(home, { recursive: true, force: true }));
 
@@ -538,7 +537,6 @@ test("host plumbing: agent-run dispatches native harness from meta.json, env ove
     `import fs from "node:fs";
 fs.writeFileSync(${JSON.stringify(capture)}, JSON.stringify({
   argv: process.argv.slice(2),
-  harness: process.env.BUZZ_HOST_HARNESS,
   runtime: process.env.BUZZ_HOST_RUNTIME,
   policy: process.env.BUZZ_ACP_SESSION_POLICY,
   wakeDir: process.env.BUZZ_ACP_WAKE_DIR,
@@ -546,7 +544,7 @@ fs.writeFileSync(${JSON.stringify(capture)}, JSON.stringify({
 }));
 `,
   );
-  // Fake buzz-acp fails loudly if called in native mode
+  // A buzz-acp left over from an older install fails loudly if called
   await fs.writeFile(path.join(libDir, "bin", "buzz-acp"), "#!/bin/bash\nexit 99\n", { mode: 0o755 });
 
   const nodeDir = path.dirname(process.execPath);
@@ -554,41 +552,28 @@ fs.writeFileSync(${JSON.stringify(capture)}, JSON.stringify({
     env: { HOME: home, PATH: `${nodeDir}:/usr/bin:/bin`, XDG_RUNTIME_DIR: path.join(home, "run") },
     encoding: "utf8",
   });
-  assert.equal(res.status, 0, `agent-run native failed: ${res.stderr}`);
+  assert.equal(res.status, 0, `agent-run failed: ${res.stderr}`);
   const seen = JSON.parse(await fs.readFile(capture, "utf8"));
   assert.deepEqual(seen.argv, [AGENT_PK]);
-  assert.equal(seen.harness, "native");
   assert.equal(seen.policy, "thread");
   assert.equal(seen.wakeDir, path.join(agentDir, "wake"));
   assert.equal(seen.freshDir, path.join(agentDir, "fresh"));
 
-  // No harness in meta.json: a Claude/Hermes/Antigravity agent defaults to native...
-  for (const runtime of ["claude", "hermes", "antigravity"]) {
-    await fs.rm(capture, { force: true });
-    await fs.writeFile(path.join(agentDir, "meta.json"), JSON.stringify({ pubkey: AGENT_PK, runtime }));
-    const def = spawnSync("bash", [AGENT_RUN, AGENT_PK], {
-      env: { HOME: home, PATH: `${nodeDir}:/usr/bin:/bin`, XDG_RUNTIME_DIR: path.join(home, "run") },
-      encoding: "utf8",
-    });
-    assert.equal(def.status, 0, `agent-run ${runtime} default failed: ${def.stderr}`);
-    const got = JSON.parse(await fs.readFile(capture, "utf8"));
-    assert.equal(got.harness, "native", runtime);
-    assert.equal(got.runtime, runtime, "a pre-migration runtime.env has no BUZZ_HOST_RUNTIME: agent-run takes meta.json's");
-  }
-  // ...while Codex (no native driver) and an explicit acp (rollback) exec buzz-acp.
-  for (const meta of [{ runtime: "codex" }, { runtime: "claude", harness: "acp" }]) {
+  // An agent last saved on the old acp harness, and one still on Codex (the runner answers for it).
+  for (const meta of [...["claude", "hermes", "antigravity"].flatMap((runtime) => [{ runtime }, { runtime, harness: "acp" }]), { runtime: "codex" }]) {
     await fs.rm(capture, { force: true });
     await fs.writeFile(path.join(agentDir, "meta.json"), JSON.stringify({ pubkey: AGENT_PK, ...meta }));
-    const legacy = spawnSync("bash", [AGENT_RUN, AGENT_PK], {
+    const run = spawnSync("bash", [AGENT_RUN, AGENT_PK], {
       env: { HOME: home, PATH: `${nodeDir}:/usr/bin:/bin`, XDG_RUNTIME_DIR: path.join(home, "run") },
       encoding: "utf8",
     });
-    assert.equal(legacy.status, 99, `${JSON.stringify(meta)} should exec the (fake) buzz-acp`);
-    assert.equal(await fs.stat(capture).then(() => true, () => false), false);
+    assert.equal(run.status, 0, `agent-run ${JSON.stringify(meta)} failed: ${run.stderr}`);
+    const got = JSON.parse(await fs.readFile(capture, "utf8"));
+    assert.equal(got.runtime, meta.runtime, "a runtime.env without BUZZ_HOST_RUNTIME: agent-run takes meta.json's");
   }
 });
 
-test("host plumbing: writeSandboxEnv propagates BUZZ_HOST_HARNESS=native for native runtimes unless meta.harness is acp", async (t) => {
+test("host plumbing: writeSandboxEnv says native (what an older release rolled back to reads) whatever harness the record names", async (t) => {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), "runner-sbx-"));
   const runDir = path.join(dir, "run");
   t.after(() => fs.rm(dir, { recursive: true, force: true }));
@@ -599,11 +584,7 @@ test("host plumbing: writeSandboxEnv propagates BUZZ_HOST_HARNESS=native for nat
   const metaBase = { runtime: "claude", community: "wss://relay.local", owner: OWNER_PK, concurrency: 2 };
   const envFor = async (meta) =>
     fs.readFile(await writeSandboxEnv({ agentDir: dir, sandboxRunDir: runDir, pubkey: AGENT_PK, meta, proxyToken: "tok" }), "utf8");
-  // No harness in meta.json: Claude defaults to native...
-  assert.match(await envFor(metaBase), /^BUZZ_HOST_HARNESS=native$/m);
-  // ...an explicit acp (rollback) and Codex (no native driver) stay on buzz-acp.
-  assert.ok(!(await envFor({ ...metaBase, harness: "acp" })).includes("BUZZ_HOST_HARNESS="));
-  assert.ok(!(await envFor({ ...metaBase, runtime: "codex" })).includes("BUZZ_HOST_HARNESS="));
+  for (const harness of [undefined, "acp", "native"]) assert.match(await envFor({ ...metaBase, harness }), /^BUZZ_HOST_HARNESS=native$/m);
 
   const nativeEnv = await fs.readFile(
     await writeSandboxEnv({ agentDir: dir, sandboxRunDir: runDir, pubkey: AGENT_PK, meta: { ...metaBase, harness: "native" }, proxyToken: "tok" }),
@@ -611,143 +592,6 @@ test("host plumbing: writeSandboxEnv propagates BUZZ_HOST_HARNESS=native for nat
   );
   assert.match(nativeEnv, /^BUZZ_HOST_HARNESS=native$/m);
   assert.match(nativeEnv, /^BUZZ_HOST_RUNTIME=claude$/m);
-});
-
-test("host plumbing: buzz-host harness CLI lists, gets, sets, updates runtime.env, and restarts when activated", async (t) => {
-  const home = await fs.mkdtemp(path.join(os.tmpdir(), "runner-cli-"));
-  t.after(() => fs.rm(home, { recursive: true, force: true }));
-  const agentDir = path.join(home, ".local", "share", "buzz-host", "agents", AGENT_PK);
-  await fs.mkdir(agentDir, { recursive: true });
-  await fs.writeFile(path.join(agentDir, "meta.json"), JSON.stringify({ pubkey: AGENT_PK, name: "Canary", runtime: "codex", activated: true }));
-  await fs.writeFile(path.join(agentDir, "runtime.env"), "export BUZZ_HOST_RUNNER='host'\n");
-
-  const calls = [];
-  const host = createHost({
-    home,
-    platform: "linux",
-    env: { HOME: home, PATH: "/usr/bin:/bin", XDG_RUNTIME_DIR: path.join(home, "run") },
-    run: async (cmd, args) => { calls.push([cmd, ...args]); return { stdout: "" }; },
-  });
-  const io = { lines: [], errs: [], out: (s = "") => io.lines.push(s), err: (s = "") => io.errs.push(s) };
-
-  assert.equal(await runHarness(["get", "Canary", "--json"], host, io), 0);
-  assert.equal(JSON.parse(io.lines.join("\n")).harness, "acp");
-
-  // Codex is deferred (no native driver): switching a live Codex agent is refused...
-  await assert.rejects(runHarness(["set", "Canary", "native", "--json"], host, io), /No native driver is available for runtime "codex"/);
-  assert.equal(JSON.parse(await fs.readFile(path.join(agentDir, "meta.json"), "utf8")).harness, undefined);
-  assert.equal(calls.length, 0);
-
-  // ...unless the mock driver is explicitly opted into.
-  host.env = { ...host.env, BUZZ_RUNNER_DRIVER: "mock" };
-  io.lines.length = 0;
-  assert.equal(await runHarness(["set", "Canary", "native", "--json"], host, io), 0);
-  const setOut = JSON.parse(io.lines.join("\n"));
-  assert.equal(setOut.harness, "native");
-  assert.equal(setOut.restarted, true);
-  assert.ok(calls.some((c) => c[0] === "systemctl" && c.includes("restart")));
-  assert.equal(JSON.parse(await fs.readFile(path.join(agentDir, "meta.json"), "utf8")).harness, "native");
-  assert.match(await fs.readFile(path.join(agentDir, "runtime.env"), "utf8"), /BUZZ_HOST_HARNESS='native'/);
-  assert.match(await fs.readFile(path.join(agentDir, "runtime.env"), "utf8"), /BUZZ_RUNNER_DRIVER='mock'/);
-
-  io.lines.length = 0;
-  assert.equal(await runHarness(["set", "Canary", "acp", "--no-restart", "--json"], host, io), 0);
-  assert.equal(JSON.parse(io.lines.join("\n")).restarted, false);
-  assert.equal(JSON.parse(await fs.readFile(path.join(agentDir, "meta.json"), "utf8")).harness, "acp");
-  assert.ok(!(await fs.readFile(path.join(agentDir, "runtime.env"), "utf8")).includes("BUZZ_HOST_HARNESS="));
-  assert.ok(!(await fs.readFile(path.join(agentDir, "runtime.env"), "utf8")).includes("BUZZ_RUNNER_DRIVER="));
-
-  // PR 3b: a Claude agent switches to the native harness with no mock opt-in.
-  const claudeDir = path.join(home, ".local", "share", "buzz-host", "agents", OWNER_PK);
-  await fs.mkdir(claudeDir, { recursive: true });
-  await fs.writeFile(path.join(claudeDir, "meta.json"), JSON.stringify({ pubkey: OWNER_PK, name: "Claudia", runtime: "claude", activated: true }));
-  await fs.writeFile(path.join(claudeDir, "runtime.env"), "export BUZZ_HOST_RUNNER='host'\n");
-  host.env = { HOME: home, PATH: "/usr/bin:/bin", XDG_RUNTIME_DIR: path.join(home, "run") };
-  io.lines.length = 0;
-  assert.equal(await runHarness(["set", "Claudia", "native", "--json"], host, io), 0);
-  assert.equal(JSON.parse(io.lines.join("\n")).harness, "native");
-  const claudeEnv = await fs.readFile(path.join(claudeDir, "runtime.env"), "utf8");
-  assert.match(claudeEnv, /BUZZ_HOST_HARNESS='native'/);
-  assert.match(claudeEnv, /BUZZ_HOST_RUNTIME='claude'/);
-  assert.ok(!claudeEnv.includes("BUZZ_RUNNER_DRIVER="), "the real Claude driver, not the mock");
-});
-
-test("host plumbing: buzz-host harness migrate / rollback move agents, rewrite runtime.env and restart running ones", async (t) => {
-  const home = await fs.mkdtemp(path.join(os.tmpdir(), "runner-cli-migrate-"));
-  t.after(() => fs.rm(home, { recursive: true, force: true }));
-  const agents = path.join(home, ".local", "share", "buzz-host", "agents");
-  const lib = path.join(home, ".local", "lib", "buzz-host");
-  const add = async (pubkey, meta) => {
-    await fs.mkdir(path.join(agents, pubkey), { recursive: true });
-    await fs.writeFile(path.join(agents, pubkey, "meta.json"), JSON.stringify({ pubkey, ...meta }));
-    await fs.writeFile(path.join(agents, pubkey, "runtime.env"), "export BUZZ_HOST_RUNNER='host'\n");
-  };
-  await add(AGENT_PK, { name: "Claudia", runtime: "claude", activated: true });
-  await add(OWNER_PK, { name: "Cody", runtime: "codex", activated: true });
-  const calls = [];
-  const host = createHost({
-    home,
-    platform: "linux",
-    env: { HOME: home, PATH: "/usr/bin:/bin", XDG_RUNTIME_DIR: path.join(home, "run") },
-    run: async (cmd, args) => { calls.push([cmd, ...args]); return { stdout: "" }; },
-  });
-  const io = { lines: [], errs: [], out: (s = "") => io.lines.push(s), err: (s = "") => io.errs.push(s) };
-  const meta = async (pubkey) => JSON.parse(await fs.readFile(path.join(agents, pubkey, "meta.json"), "utf8"));
-  const env = (pubkey) => fs.readFile(path.join(agents, pubkey, "runtime.env"), "utf8");
-
-  // list shows the runtime default before any migration: native for Claude, acp for Codex.
-  assert.equal(await runHarness(["list", "--json"], host, io), 0);
-  assert.deepEqual(JSON.parse(io.lines.join("\n")).agents.map((a) => [a.name, a.harness]), [["Claudia", "native"], ["Cody", "acp"]]);
-
-  io.lines.length = 0;
-  assert.equal(await runHarness(["migrate", "--dry-run", "--json"], host, io), 0);
-  assert.deepEqual(JSON.parse(io.lines.join("\n")).migrated.map((r) => r.name), ["Claudia"]);
-  assert.equal((await meta(AGENT_PK)).harness, undefined, "dry run writes nothing");
-  assert.equal(calls.length, 0);
-
-  io.lines.length = 0;
-  assert.equal(await runHarness(["migrate", "--json"], host, io), 0);
-  assert.deepEqual(JSON.parse(io.lines.join("\n")).migrated.map((r) => [r.name, r.from, r.restarted]), [["Claudia", "unset", true]]);
-  assert.equal((await meta(AGENT_PK)).harness, "native");
-  assert.match(await env(AGENT_PK), /BUZZ_HOST_HARNESS='native'/);
-  assert.equal((await meta(OWNER_PK)).harness, undefined, "Codex is left on acp");
-  assert.equal(calls.filter((c) => c.includes("restart")).length, 1);
-
-  // Rollback refuses while the legacy pieces for Claude are missing (a fresh install has no claude-agent-acp)...
-  await assert.rejects(runHarness(["rollback", "--json"], host, io), /legacy acp harness for claude isn't installed here .*claude-agent-acp.*nothing was rolled back/);
-  assert.equal((await meta(AGENT_PK)).harness, "native");
-  // ...and works once they are there (an upgraded host).
-  for (const rel of ["bin/buzz-acp", "bin/acp-proxy", "shims/claude-agent-acp", "npm/node_modules/.bin/claude-agent-acp"]) {
-    await fs.mkdir(path.dirname(path.join(lib, rel)), { recursive: true });
-    await fs.writeFile(path.join(lib, rel), "", { mode: 0o755 });
-  }
-  io.lines.length = 0;
-  assert.equal(await runHarness(["rollback", "Claudia", "--no-restart", "--json"], host, io), 0);
-  assert.deepEqual(JSON.parse(io.lines.join("\n")).rolledBack.map((r) => [r.name, r.harness, r.restarted]), [["Claudia", "acp", false]]);
-  assert.equal((await meta(AGENT_PK)).harness, "acp");
-  assert.ok((await meta(AGENT_PK)).harnessMigration.rolledBackAt);
-  assert.ok(!(await env(AGENT_PK)).includes("BUZZ_HOST_HARNESS="));
-  // The text list tells a rollback from an agent only pinned to acp by the migration opt-out.
-  const pinnedPk = "c".repeat(64);
-  await add(pinnedPk, { name: "Pinny", runtime: "hermes", harness: "acp", activated: false });
-  io.lines.length = 0;
-  assert.equal(await runHarness(["list"], host, io), 0);
-  assert.match(io.lines.find((l) => l.startsWith("Claudia")), /\(rolled back; /);
-  assert.match(io.lines.find((l) => l.startsWith("Pinny")), /\(pinned to acp, not migrated; /);
-  assert.doesNotMatch(io.lines.find((l) => l.startsWith("Cody")), /\(/, "Codex on acp is just its default");
-  await fs.rm(path.join(agents, pinnedPk), { recursive: true, force: true });
-  io.lines.length = 0;
-  assert.equal(await runHarness(["migrate", "--json"], host, io), 0);
-  assert.deepEqual(JSON.parse(io.lines.join("\n")).migrated, [], "a rolled-back agent stays on acp");
-
-  // `set <agent> native` undoes the rollback; `set <agent> acp` is a rollback again.
-  io.lines.length = 0;
-  assert.equal(await runHarness(["set", "Claudia", "native", "--no-restart", "--json"], host, io), 0);
-  assert.equal((await meta(AGENT_PK)).harnessMigration.rolledBackAt, undefined);
-  io.lines.length = 0;
-  assert.equal(await runHarness(["set", "Claudia", "acp", "--no-restart", "--json"], host, io), 0);
-  assert.equal(JSON.parse(io.lines.join("\n")).rollback, true);
-  assert.ok((await meta(AGENT_PK)).harnessMigration.rolledBackAt);
 });
 
 test("host plumbing: deploy.sh --local copies runner/ and connectors/ (excluding tests) and installs working bin/git-sign-nostr", async (t) => {

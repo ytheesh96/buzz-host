@@ -23,7 +23,7 @@ import { isWorkspaceTool, WORKSPACE_TOOLS } from "./sidebar-workspaces.mjs";
 const pubkey = process.argv[2] ?? process.env.BUZZHOST_AGENT ?? "";
 const withAttention = process.argv.includes("--attention");
 const withComputer = process.argv.includes("--computer");
-// Worker Solo chats set BUZZHOST_NO_ORCHESTRATE=1 via acp-proxy so even an
+// Worker Solo chats set BUZZHOST_NO_ORCHESTRATE=1 via the runner so even an
 // orchestrator delegating to itself has zero orch_* tools (MAX_DEPTH = 1).
 const withOrchestrate =
   process.argv.includes("--orchestrate") && process.env.BUZZHOST_NO_ORCHESTRATE !== "1";
@@ -50,7 +50,7 @@ async function computerTools() {
 }
 
 /** mem_set's `path`: a file inside this session's folder, sent as its text.
- *  orch_* tools: attach the session's chat key (from acp-proxy's BUZZHOST_CHAT)
+ *  orch_* tools: attach the session's chat key (from the runner's BUZZHOST_CHAT)
  *  and working directory so buzz-host can enforce owner-initiated chat checks,
  *  scope tasks to the conversation, and default the worker workspace. */
 async function prepareArgs(name, args) {
@@ -147,7 +147,7 @@ async function handle(request) {
           ...(computerModule ? [computerModule.instructions(pubkey)] : []),
           ...(withOrchestrate
             ? [
-                "Orchestration: you can delegate tasks to real Solo-chat workers on other runtimes (claude, codex, hermes, antigravity) with orch_capabilities, orch_delegate, orch_wait, orch_status, orch_list, orch_steer, and orch_cancel. Workers see no history from this chat, so write each orch_delegate prompt as a self-contained brief and put background (decisions, constraints, findings so far) in its optional context field. Each delegated task opens a real Solo chat that links back to the owner's message here. The owner's app already shows delegation lines in this chat that open each worker's Solo chat, so don't paste the worker chat's buzz://message link into your messages. Don't post in or @mention a worker in its Solo chat yourself: it is already started, and the orchestrator returns its reply to you. Use orch_steer for follow-ups.",
+                "Orchestration: you can delegate tasks to real Solo-chat workers on other runtimes (claude, hermes, antigravity) with orch_capabilities, orch_delegate, orch_wait, orch_status, orch_list, orch_steer, and orch_cancel. Workers see no history from this chat, so write each orch_delegate prompt as a self-contained brief and put background (decisions, constraints, findings so far) in its optional context field. Each delegated task opens a real Solo chat that links back to the owner's message here. The owner's app already shows delegation lines in this chat that open each worker's Solo chat, so don't paste the worker chat's buzz://message link into your messages. Don't post in or @mention a worker in its Solo chat yourself: it is already started, and the orchestrator returns its reply to you. Use orch_steer for follow-ups.",
               ]
             : []),
         ].join("\n"),

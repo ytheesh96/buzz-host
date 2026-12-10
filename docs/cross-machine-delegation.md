@@ -67,7 +67,7 @@ From the owner's Buzz app, which already has admin sessions to both hosts
 2. App → A (admin): `links.add { machineId: B, name, routes, irohNodeId, token }`.
    A saves it to `~/.config/buzz-host/links.json` (0600).
 3. App → A: `links.test { linkId }` connects and calls `delegate.hello`, so
-   the owner sees "m1: 3 agents, claude/codex" or the error.
+   the owner sees "m1: 3 agents, claude/hermes" or the error.
 
 The CLI does the same without the app, for headless setups and for #6 (v1 ships
 CLI pairing + host RPCs; 1-click app UI is a follow-up `buzz-app` PR):
@@ -75,7 +75,7 @@ CLI pairing + host RPCs; 1-click app UI is a follow-up `buzz-app` PR):
 ```sh
 # on B (m1)
 buzz-host-tokens create-delegate --label "from omarchy" --owner <hex> \
-  --agents all|<pk,…> --runtimes claude,codex --access sandboxed|host \
+  --agents all|<pk,…> --runtimes claude,hermes --access sandboxed|host \
   [--workspaces ~/Work,…] --max-concurrency 2 --expires 90d
 # prints the bhd_… secret once and a pairing blob:
 #   buzz-host-link:v1:<base64url {machineId,name,routes,irohNodeId,token}>
@@ -155,7 +155,7 @@ with the prefix checked against the role, exactly like today.
   ownerPubkey: "<64hex>",        // required; never TOFU-bound
   peerMachineId: "<uuid>",       // A's machineId; informational + shown in lists
   agents: ["<pk>", …] | "all",   // "all" = every eligible agent of ownerPubkey, evaluated per call
-  allowedRuntimes: ["claude", "codex"],
+  allowedRuntimes: ["claude", "hermes"],
   access: "sandboxed" | "host",  // which runners the token may drive (default "sandboxed")
   workspaces: ["<abs path>", …], // optional allowed workspace prefixes (default []: worker's own dir only)
   maxConcurrency: 2,             // 1..8 live delegated tasks for this token
@@ -316,7 +316,7 @@ path in `orchestrator.mjs`.
 | Link drops mid-task | The worker keeps running on B. Its replies still land in the Solo chat, and A's relay watch records them. A reconnects with backoff and calls `delegate.sync` to replay missed turn signals. The task stays `running` meanwhile, with a transcript line "link to m1 lost; reconnecting". |
 | Link stays down past A's timeout | A settles `timed_out` with the error `"m1 unreachable; m1 stops the worker within 10 min"`. B's lease cancels it. If the link comes back first, A also sends `delegate.cancel`. |
 | Link down when the owner cancels | A marks the task `cancelling`, settles `cancelled` after the grace period, and queues `delegate.cancel` for the reconnect. B's lease is the backstop. |
-| B's buzz-host restarts mid-task | The worker runs on in its own process, so B picks the task up again and `sync` replays the rest on reconnect. If its token was revoked meanwhile, or its agent runs on the old acp harness, B cancels it and A settles `interrupted`. |
+| B's buzz-host restarts mid-task | The worker runs on in its own process, so B picks the task up again and `sync` replays the rest on reconnect. If its token was revoked meanwhile, B cancels it and A settles `interrupted`. |
 | The worker itself is killed or restarted mid-task | B notices within about a minute (`server/worker-watch.mjs`) and sends a failed `turn_done`; A settles `failed`. |
 | B is out of reach for 15 min | Its lease has stopped the worker by then; A settles `failed`. |
 | A restarts mid-task | A picks its tasks up again and replays what it missed (`delegate.sync`). If A never comes back, B's lease ends them. |

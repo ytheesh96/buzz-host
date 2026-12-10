@@ -36,8 +36,7 @@ export const CONTINUE_PROMPT = "Your previous turn in this conversation stopped 
 
 /**
  * Runtimes the native runner can fail over to: those with a native driver
- * (createDriverSet). Codex, Pi and Goose are deferred, so a backup naming one
- * is ignored here even though buzz-host may store it for an ACP agent.
+ * (createDriverSet). A stored backup naming another (Codex) is ignored.
  */
 export const BACKUP_RUNTIMES = Object.freeze(["claude", "hermes", "antigravity"]);
 

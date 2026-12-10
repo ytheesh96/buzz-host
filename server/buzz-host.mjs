@@ -3,9 +3,9 @@
 //
 // Buzz's remote agent type (the same contract Builderlab uses) calls
 // provision → activate → profile / instructions / remove. This server keeps
-// each agent's key on this machine and runs it with `buzz-acp` as a systemd
-// user unit (buzz-agent@<pubkey>.service), so agents answer while the owner's
-// laptop is closed. On macOS the same agent runs as a launchd LaunchAgent
+// each agent's key on this machine and runs it with the native runner
+// (runner/main.mjs) as a systemd user unit (buzz-agent@<pubkey>.service), so
+// agents answer while the owner's laptop is closed. On macOS the same agent runs as a launchd LaunchAgent
 // (service-manager.mjs).
 //
 // Transport: JSON over WebSocket on 127.0.0.1, published to the tailnet with
@@ -67,7 +67,6 @@ import { acquire as leaseAcquire, release as leaseRelease, publicView } from "./
 import { acceptUpgrade, bridge as rfbBridge } from "./desktop/rfb-bridge.mjs";
 import { snapshot as desktopSnapshot } from "./desktop/snapshot.mjs";
 import {
-  acpRespondTo,
   agentWorkspaceDir,
   assertSandboxRestrictions,
   createRunnerManager,
@@ -98,13 +97,12 @@ import {
 } from "./auth.mjs";
 import { createServiceManager, ensurePrivateDir, runDir, runtimeBase } from "./service-manager.mjs";
 import { createIrohSupervisor } from "./iroh-supervisor.mjs";
-import { assertHarnessRunnable as checkHarnessRunnable, defaultHarness, isLegacyRollback, nativeDriverMode } from "./runner/drivers/registry.mjs";
-import { legacyHarnessMissing, migrateAgents, migrationDisabled, pinLegacyAgents, withHarnessChoice } from "./harness-migration.mjs";
+import { isSupportedRuntime, nativeDriverMode, RUNTIME_TITLES, runtimeProblem } from "./runner/drivers/registry.mjs";
 import { probeClaudeCatalog } from "./runner/drivers/claude/probe.mjs";
 import { createRecoveryRpc, hostRecoveryDir, normalizeQuotaRecovery, quotaRecoveryEnv, storedQuotaRecovery } from "./quota-recovery.mjs";
 import { allowRuntimeSchedulersEnv, normalizeAllowRuntimeSchedulers, storedAllowRuntimeSchedulers } from "./runtime-schedulers.mjs";
 import { readDenialSummary } from "./runner/scheduler-denials.mjs";
-import { nativeRuntimeStatus, resolveTarget, targetEnv } from "./runner/drivers/acp/targets.mjs";
+import { nativeRuntimeStatus, resolveTarget, runtimeTitle, targetEnv } from "./runner/drivers/acp/targets.mjs";
 import { dropInheritedPicks, setChatPick } from "./runner/session/runtimes.mjs";
 import {
   clientIpFromForwardedFor,
@@ -148,7 +146,7 @@ const NEW_AGENT_CONCURRENCY = 2;
 const MIN_CONCURRENCY = 1;
 const MAX_CONCURRENCY = 16;
 
-// Route one control request across all live acp-proxy workers for `pubkey`.
+// Route one control request to `pubkey`'s runner.
 function proxyControl(pubkey, request, timeoutMs = 10_000, notRunning = { cancelled: false }) {
   return routeControl(RUN_DIR, pubkey, request, timeoutMs, notRunning);
 }
@@ -166,19 +164,6 @@ function recoveryRpc(pubkey, m) {
     agentDir: hostRecoveryDir(dir(pubkey), m),
   });
 }
-
-// Legacy-harness shims: buzz-acp starts BUZZ_ACP_AGENT_COMMAND, which runs the
-// runtime's ACP adapter under acp-proxy. Only Codex needs one for good (no
-// native driver yet); Claude, Hermes and Antigravity run on the native
-// runner, and their shims are kept only as the rollback path
-// (`buzz-host harness set <agent> acp`) until the next release.
-const SHIMS = path.join(LIB, "shims");
-const RUNTIMES = {
-  claude: { title: "Claude Code", command: path.join(SHIMS, "claude-agent-acp") },
-  codex: { title: "Codex", command: path.join(SHIMS, "codex-acp") },
-  hermes: { title: "Hermes", command: path.join(SHIMS, "hermes-acp") },
-  antigravity: { title: "Antigravity", command: path.join(SHIMS, "antigravity-acp") },
-};
 
 const HEX64 = /^[0-9a-f]{64}$/;
 const MODEL = /^[A-Za-z0-9._:/@+-]{0,200}$/;
@@ -401,31 +386,18 @@ function checkConcurrency(value, fallback = DEFAULT_CONCURRENCY) {
   return n;
 }
 
-const VALID_HARNESSES = new Set(["acp", "native"]);
-function normalizeHarness(value, fallback) {
-  if (value === undefined || value === null || value === "") return fallback;
-  const clean = String(value).trim().toLowerCase();
-  if (!VALID_HARNESSES.has(clean)) throw new Error('Unknown harness (expected "acp" or "native")');
-  return clean;
+/** Refuse a runtime this host can't run, saying so plainly for Codex. */
+function checkRuntime(runtime) {
+  const problem = runtimeProblem(runtime);
+  if (problem) throw new Error(problem);
 }
 
-/** An agent's harness: meta.json's, else its runtime's default (native when it has a driver). */
-const harnessOf = (m) => normalizeHarness(m?.harness, defaultHarness(m?.runtime));
-
-/** Refuse turning on (or changing the runtime under) the native harness without a driver for it. */
-const assertHarnessRunnable = (next, previous = {}) =>
-  checkHarnessRunnable({ ...next, harness: harnessOf(next) }, { ...previous, harness: harnessOf(previous) }, process.env);
-
-/** Refuse the legacy rollback harness on a host-run agent when its pieces aren't installed here. */
-async function assertLegacyRunnable(m) {
-  if (!isLegacyRollback(m.runtime, harnessOf(m)) || isSandboxed(m)) return;
-  const missing = await legacyHarnessMissing({ fs, lib: LIB, runtime: m.runtime });
-  if (missing.length) throw new Error(`The legacy acp harness for ${m.runtime} isn't installed on this host (missing ${missing.join(", ")})`);
-}
+/** An agent's saved runtime and Hermes profile, as they are (it may be one hosts no longer run). */
+const runtimeOf = (m) => ({ runtime: m.runtime, profile: m.runtime === "hermes" && !isSandboxed(m) ? m.profile || "" : "" });
 
 function settingsFrom(input, previous = {}) {
   const runtime = input?.runtime ?? previous.runtime ?? "claude";
-  if (!Object.hasOwn(RUNTIMES, runtime)) throw new Error("Unknown runtime");
+  checkRuntime(runtime);
   const model = String(input?.model ?? previous.model ?? "").trim();
   if (!MODEL.test(model)) throw new Error("Invalid model id");
   // Effort levels belong to a runtime: a runtime change drops a stored level it didn't ask for.
@@ -438,13 +410,6 @@ function settingsFrom(input, previous = {}) {
       ? normalizeAllowlist(input?.respondToAllowlist, previous.respondToAllowlist ?? [])
       : [];
   const runner = normalizeRunner(input?.runner, respondTo, previous.runner ?? "host");
-  // An explicit pick wins; a runtime change takes the new runtime's default harness.
-  const harness =
-    input?.harness !== undefined && input?.harness !== null && input?.harness !== ""
-      ? normalizeHarness(input.harness)
-      : runtime === previous.runtime
-        ? normalizeHarness(previous.harness, defaultHarness(runtime))
-        : defaultHarness(runtime);
   // Only host-native Hermes agents use host Hermes profiles; sandboxed Hermes uses its own container home.
   const kept = runtime === previous.runtime ? previous.profile : "";
   let profile =
@@ -453,7 +418,7 @@ function settingsFrom(input, previous = {}) {
   if (profile && !PROFILE.test(profile)) throw new Error("Invalid Hermes profile name");
   const concurrency = checkConcurrency(input?.concurrency, previous.concurrency ?? DEFAULT_CONCURRENCY);
   // Quota recovery: auto-resume on unless explicitly false; backup off unless set; never the primary as backup.
-  const quotaRecovery = normalizeQuotaRecovery(input?.quotaRecovery, previous.quotaRecovery, { runtime, runner, harness });
+  const quotaRecovery = normalizeQuotaRecovery(input?.quotaRecovery, previous.quotaRecovery, { runtime, runner });
   // Runtime schedulers: denied unless the owner allows them for this host agent (#1). A sandboxed
   // agent's guards are written into its container and always deny.
   // A move to a sandbox drops a stored opt-in; asking for it there is refused.
@@ -462,7 +427,7 @@ function settingsFrom(input, previous = {}) {
     if (input?.allowRuntimeSchedulers === true) throw new Error("Runtime schedulers can only be allowed for agents that run on the host");
     allowRuntimeSchedulers = false;
   }
-  return { runtime, model, effort, profile, concurrency, runner, harness, respondTo, respondToAllowlist, quotaRecovery, allowRuntimeSchedulers };
+  return { runtime, model, effort, profile, concurrency, runner, respondTo, respondToAllowlist, quotaRecovery, allowRuntimeSchedulers };
 }
 function checkInstructions(text) {
   if (typeof text !== "string") throw new Error("Instructions must be text");
@@ -482,7 +447,6 @@ const sandboxDesktopOpts = (pubkey, m) =>
   isSandboxed(m) ? { sandboxed: true, workspaceDir: workspaceDirOf(pubkey, m) } : { sandboxed: false };
 
 async function writeRuntimeEnv(pubkey, m) {
-  const runtime = RUNTIMES[m.runtime];
   const sandboxed = isSandboxed(m);
   const runner = m.runner || "host";
   const respondTo = normalizeRespondTo(m.respondTo, "owner-only");
@@ -496,29 +460,28 @@ async function writeRuntimeEnv(pubkey, m) {
   const profile = m.runtime === "hermes" && !sandboxed ? m.profile || "" : "";
   if (m.runtime === "hermes" && !sandboxed) await ensureSessionEnv(profile);
   const concurrency = checkConcurrency(m.concurrency, DEFAULT_CONCURRENCY);
-  const harness = harnessOf(m);
   const lines = {
     BUZZ_HOST_RUNNER: runner,
-    BUZZ_HOST_HARNESS: harness === "native" ? "native" : undefined,
-    BUZZ_HOST_RUNTIME: harness === "native" ? m.runtime : undefined,
-    BUZZ_RUNNER_DRIVER: harness === "native" && nativeDriverMode(process.env) === "mock" ? "mock" : undefined,
+    // For a rollback: releases up to v0.1.5 pick the runner by this.
+    BUZZ_HOST_HARNESS: "native",
+    BUZZ_HOST_RUNTIME: m.runtime,
+    BUZZ_RUNNER_DRIVER: nativeDriverMode(process.env) === "mock" ? "mock" : undefined,
     // docker-run mounts this at /workspace (and re-validates it).
     BUZZ_SANDBOX_WORKSPACE_DIR: sandboxed ? workspaceDirOf(pubkey, { ...m, runner, respondTo }) : undefined,
     BUZZ_RELAY_URL: m.community,
     BUZZ_ACP_AGENT_OWNER: m.owner,
-    BUZZ_ACP_AGENT_COMMAND: runtime.command,
     BUZZ_ACP_AGENTS: String(concurrency),
     BUZZ_ACP_MODEL: m.model || undefined,
     // The agent's default effort (native runner); a chat's /effort or a composer pick wins.
     BUZZ_ACP_EFFORT: m.effort || undefined,
-    BUZZ_ACP_RESPOND_TO: harness === "native" ? respondTo : acpRespondTo(respondTo),
+    BUZZ_ACP_RESPOND_TO: respondTo,
     BUZZ_ACP_RESPOND_TO_ALLOWLIST: allowlist.length ? allowlist.join(",") : undefined,
     // The Hermes profile: hermes-acp and its gateway session use this home.
     HERMES_HOME: profile ? hermesHome(profile) : undefined,
     BUZZ_HOST_HERMES_PROFILE: profile || undefined,
-    // Quota recovery (read by the native runner only): auto-resume always explicit (1/0), backup lines only when set.
+    // Quota recovery: auto-resume always explicit (1/0), backup lines only when set.
     ...quotaRecoveryEnv(sandboxed ? { ...storedQuotaRecovery(m.quotaRecovery), backupProfile: "" } : m.quotaRecovery),
-    // Read by every scheduler guard (runner, acp-proxy, the Antigravity hook); absent = deny.
+    // Read by every scheduler guard (runner, the Antigravity hook); absent = deny.
     ...(sandboxed ? {} : allowRuntimeSchedulersEnv(m.allowRuntimeSchedulers)),
     BUZZ_ACP_SYSTEM_PROMPT_FILE: m.hasInstructions
       ? path.join(dir(pubkey), "instructions.md")
@@ -534,7 +497,7 @@ async function writeRuntimeEnv(pubkey, m) {
   await attention.syncNotes([pubkey]);
 }
 
-// The agent's Buzz MCP server: a per-agent wrapper, because buzz-acp starts
+// The agent's Buzz MCP server: a per-agent wrapper, because the runner starts
 // BUZZ_ACP_MCP_COMMAND without arguments and names the server after the file
 // ("buzz", as Buzz's own). Memory tools always; Attention tools while the
 // owner has Attention on; computer tools while the agent has a desktop;
@@ -650,11 +613,10 @@ function claudeCommand(env = process.env) {
   return "";
 }
 
-/** Whether a runtime can run here: the native runner's binary, or Codex's legacy shim. */
+/** Whether a runtime can run here: the native runner's binary. */
 async function runtimeInstalled(id) {
   if (id === "claude") return Boolean(claudeCommand());
-  if (id === "hermes" || id === "antigravity") return resolveTarget(id).available === true;
-  return installed(RUNTIMES[id].command);
+  return resolveTarget(id).available === true;
 }
 
 /**
@@ -663,19 +625,15 @@ async function runtimeInstalled(id) {
  * effort levels); Hermes (each profile) and Antigravity run their ACP adapter
  * through the runner's target resolution (HERMES_HOME,
  * HERMES_ACP_SKIP_CONFIGURED_MCP=1, `agy acp --dangerously-skip-permissions`).
- * Codex, which has no native driver, goes through its legacy shim.
  */
 function probeSpecFor(runtime, profile = "", env = process.env) {
   if (runtime === "claude") {
     const command = claudeCommand(env);
     return command ? { kind: "claude", command, env: { ...env, PATH: agentPath(env) } } : { kind: "unavailable", reason: "Claude Code isn't installed on this host" };
   }
-  if (runtime === "hermes" || runtime === "antigravity") {
-    const spec = resolveTarget(formatTarget(runtime, profile), { env });
-    if (!spec.available || !spec.command) return { kind: "unavailable", reason: spec.reason || `${RUNTIMES[runtime].title} isn't installed on this host` };
-    return { command: spec.command, args: spec.args ?? [], env: targetEnv(env, spec.env) };
-  }
-  return { command: RUNTIMES[runtime].command, args: [], env };
+  const spec = resolveTarget(formatTarget(runtime, profile), { env });
+  if (!spec.available || !spec.command) return { kind: "unavailable", reason: spec.reason || `${RUNTIME_TITLES[runtime]} isn't installed on this host` };
+  return { command: spec.command, args: spec.args ?? [], env: targetEnv(env, spec.env) };
 }
 
 /** The catalog probe for one spec (probeSpecFor): stream-json for Claude, ACP for the rest. */
@@ -686,7 +644,7 @@ function probeCatalog(options) {
 }
 
 async function probeRuntime(runtime, profile = "", { wait = true } = {}) {
-  if (!Object.hasOwn(RUNTIMES, runtime)) throw new Error("Unknown runtime");
+  checkRuntime(runtime);
   await fs.mkdir(PROBE_DIR, { recursive: true });
   const spec = probeSpecFor(runtime, profile);
   return catalog(
@@ -707,8 +665,7 @@ async function runtimeCatalog(runtime, profile = "", configured = "", { wait = t
   return probed && toModels(probed, configured);
 }
 
-const installed = (command) => fs.access(command, fs.constants.X_OK).then(() => true, () => false);
-const RUNTIME_IDS = new Set(Object.keys(RUNTIMES));
+const RUNTIME_IDS = new Set(Object.keys(RUNTIME_TITLES));
 
 /** The directory holding an agent's chat-settings.json (a sandboxed agent's is in its container's). */
 const chatSettingsDir = (pubkey, sandboxed = false) =>
@@ -722,7 +679,7 @@ async function chatSettingsFor(pubkey, channelId, threadRootId, defaultRuntime, 
 /** Build the composer catalog for one agent (Option A: separate runtime/profile
  * selector + clean model list for the displayed runtime/profile).
  * Only the displayed runtime/profile is waited for; other non-Hermes runtimes
- * probe in the background (so unsigned-in ones like Codex stay hidden), and
+ * probe in the background (so unsigned-in ones stay hidden), and
  * other Hermes profiles are listed immediately and probed lazily on demand when
  * selected. */
 async function chatCatalog(
@@ -756,7 +713,7 @@ async function chatCatalog(
 
   let pending = false;
   const runtimes = [];
-  for (const [id, r] of Object.entries(RUNTIMES)) {
+  for (const [id, title] of Object.entries(RUNTIME_TITLES)) {
     if (allowedSet && !allowedSet.has(id)) continue;
     if (!(await runtimeInstalled(id))) continue;
     if (id === "hermes") {
@@ -788,16 +745,20 @@ async function chatCatalog(
     }
     const mustInclude = id === ownRuntime || id === chat?.runtime || id === display.runtime;
     if (mustInclude) {
-      runtimes.push({ id, label: r.title });
+      runtimes.push({ id, label: title });
       continue;
     }
     const models = await runtimeCatalog(id, "", "", { wait: false }).catch(() => null);
     if (models === undefined) pending = true;
-    if (models?.models?.length) runtimes.push({ id, label: r.title });
+    if (models?.models?.length) runtimes.push({ id, label: title });
   }
 
+  // An agent left on a runtime hosts no longer run (Codex): named, so the picker shows what it is moving from.
+  const gone = !RUNTIME_IDS.has(display.runtime);
+  if (gone) runtimes.unshift({ id: display.runtime, label: runtimeTitle(display.runtime) });
+
   const activeConfigured = display.target === ownTarget ? configured : "";
-  const activeModels = await runtimeCatalog(display.runtime, display.profile, activeConfigured, { wait: true });
+  const activeModels = gone ? {} : await runtimeCatalog(display.runtime, display.profile, activeConfigured, { wait: true });
   const result = {
     ...forComposer({
       active: { ...display, ...activeModels },
@@ -1059,12 +1020,12 @@ const methods = {
     const allowedSet = isGuest ? new Set(session.limits?.allowedRuntimes ?? []) : null;
     const [allRuntimes, allRunners] = await Promise.all([
       Promise.all(
-        Object.entries(RUNTIMES).map(async ([id, r]) => {
-          // `native`: whether the native runner drives it here (codex: deferred, with the reason).
+        Object.entries(RUNTIME_TITLES).map(async ([id, title]) => {
+          // `native`: whether the native runner drives it here.
           const native = nativeRuntimeStatus(id);
           return {
             id,
-            title: r.title,
+            title,
             available: await runtimeInstalled(id),
             native: { available: native.available, ...(native.reason ? { reason: native.reason } : {}) },
           };
@@ -1136,8 +1097,6 @@ const methods = {
         }
       : { ...settings, concurrency: settings?.concurrency ?? NEW_AGENT_CONCURRENCY };
     const s = enforceGuestSettings(session, settingsFrom(rawSettings));
-    if (isLegacyRollback(s.runtime, s.harness))
-      throw new Error(`New ${s.runtime} agents run on the native harness; the legacy acp harness is only a rollback for existing agents`);
     await checkProfile(s.profile);
     await checkProfile(s.quotaRecovery.backupProfile);
     const { privateKey } = generateKeyPairSync("ec", { namedCurve: "secp256k1" });
@@ -1293,7 +1252,8 @@ const methods = {
       profile: m.profile || "",
       concurrency: checkConcurrency(m.concurrency, DEFAULT_CONCURRENCY),
       runner: m.runner || "host",
-      harness: harnessOf(m),
+      // For apps released before every agent ran natively.
+      harness: "native",
       respondTo: normalizeRespondTo(m.respondTo, "owner-only"),
       respondToAllowlist: Array.isArray(m.respondToAllowlist) ? m.respondToAllowlist : [],
       quotaRecovery: storedQuotaRecovery(m.quotaRecovery),
@@ -1306,24 +1266,18 @@ const methods = {
 
   async "settings.set"(
     config,
-    { pubkey, runtime, model, effort, profile, concurrency, runner, harness, respondTo, respondToAllowlist, quotaRecovery, allowRuntimeSchedulers },
+    { pubkey, runtime, model, effort, profile, concurrency, runner, respondTo, respondToAllowlist, quotaRecovery, allowRuntimeSchedulers },
     session,
   ) {
     const m = await ownedMeta(pubkey, session);
-    if (session?.role === "guest" && harness !== undefined && normalizeHarness(harness, harnessOf(m)) !== harnessOf(m)) {
-      throw new Error("Guest accounts cannot change the agent harness");
-    }
     if (session?.role === "guest" && allowRuntimeSchedulers === true) {
       throw new Error("Guest accounts cannot allow runtime schedulers");
     }
     const updated = enforceGuestSettings(
       session,
-      settingsFrom({ runtime, model, effort, profile, concurrency, runner, harness, respondTo, respondToAllowlist, quotaRecovery, allowRuntimeSchedulers }, m),
+      settingsFrom({ runtime, model, effort, profile, concurrency, runner, respondTo, respondToAllowlist, quotaRecovery, allowRuntimeSchedulers }, m),
     );
     const next = { ...m, ...updated };
-    assertHarnessRunnable(next, m);
-    if (isLegacyRollback(next.runtime, harnessOf(next)) && !(m.runtime === next.runtime && harnessOf(m) === "acp"))
-      throw new Error(`Roll an agent back to the legacy acp harness with \`buzz-host harness set <agent> acp\``);
     assertSandboxRestrictions(next);
     await checkProfile(next.profile);
     await checkProfile(next.quotaRecovery?.backupProfile);
@@ -1407,40 +1361,10 @@ const methods = {
     return { text: await services.logs(pubkey, lines) };
   },
 
-  // Switch an agent's execution harness between "native" (Node runner, the
-  // default for Claude, Hermes and Antigravity) and "acp" (legacy buzz-acp:
-  // Codex, or the rollback path for the others until the next release).
-  // Admin-only; restarts activated agents on change.
-  async "harness.set"(config, { pubkey, harness }, session) {
-    if (session?.role === "guest") throw new Error('Method "harness.set" is not permitted for guest accounts');
-    checkPubkey(pubkey);
-    if (harness === undefined || harness === null || harness === "") {
-      throw new Error('harness is required ("acp" or "native")');
-    }
-    const nextHarness = normalizeHarness(harness);
-    const m = await meta(pubkey);
-    const prevHarness = harnessOf(m);
-    const next = withHarnessChoice(m, nextHarness);
-    assertHarnessRunnable(next, m);
-    await assertLegacyRunnable(next);
-    await saveMeta(pubkey, next);
-    if (nextHarness !== prevHarness)
-      console.log(`harness: agent ${pubkey.slice(0, 8)} (${m.name ?? "?"}, ${m.runtime}) ${prevHarness} -> ${nextHarness}${isLegacyRollback(m.runtime, nextHarness) ? " (rollback; the legacy harness for this runtime goes away in the next release)" : ""}`);
-    if (m.activated && nextHarness !== prevHarness) {
-      await writeRuntimeEnv(pubkey, next);
-      await services.restart(pubkey);
-    }
-    return {
-      pubkey,
-      harness: nextHarness,
-      status: m.activated ? await active(pubkey) : "provisioned",
-    };
-  },
-
   // Model ids the runtime offers, from the cached ACP catalog probe.
   // For Hermes, the profile's: each profile has its own providers and sign-ins.
-  async models(config, { runtime, profile, pubkey }, session) {
-    if (!Object.hasOwn(RUNTIMES, runtime)) throw new Error("Unknown runtime");
+  async models(config, { runtime, profile }, session) {
+    checkRuntime(runtime);
     if (session?.role === "guest") {
       if (!session.limits?.allowedRuntimes?.includes(runtime)) {
         throw new Error(`Runtime "${runtime}" is not enabled for this guest token`);
@@ -1450,12 +1374,7 @@ const methods = {
     const { profile: home } = settingsFrom({ runtime, profile });
     await checkProfile(home);
     const probed = await probeRuntime(runtime, home, { wait: true });
-    let harness = defaultHarness(runtime);
-    if (pubkey) {
-      const m = await ownedMeta(pubkey, session).catch(() => null);
-      if (m) harness = harnessOf(m);
-    }
-    return { ...toModelList(probed), harness };
+    return toModelList(probed);
   },
 
   // The Hermes profiles an agent can run on, for the plugin's picker.
@@ -1477,7 +1396,7 @@ const methods = {
         profile: m.profile || "",
         concurrency: checkConcurrency(m.concurrency, DEFAULT_CONCURRENCY),
         runner: m.runner || "host",
-        harness: harnessOf(m),
+        harness: "native",
         respondTo: normalizeRespondTo(m.respondTo, "owner-only"),
         quotaRecovery: { autoResume: storedQuotaRecovery(m.quotaRecovery).autoResume, backupRuntime: storedQuotaRecovery(m.quotaRecovery).backupRuntime },
         // For the owner's kind:30177 record (the Self-hosted Agents plugin, in buzz-app).
@@ -1495,12 +1414,12 @@ const methods = {
     return { agents };
   },
 
-  // Quota recovery (native harness): holds, armed auto-resumes and failovers;
+  // Quota recovery: holds, armed auto-resumes and failovers;
   // cancel armed resumes; "Try primary now" releases a hold. Any owner of the
   // agent (admin or its guest); the live runner answers, else its state file.
   async "recovery.status"(config, { pubkey }, session) {
     const m = await ownedMeta(pubkey, session);
-    return recoveryRpc(pubkey, m).status({ harness: harnessOf(m), settings: m.quotaRecovery });
+    return recoveryRpc(pubkey, m).status({ settings: m.quotaRecovery });
   },
   async "recovery.cancel"(config, { pubkey, channelId, threadRootId, all }, session) {
     const m = await ownedMeta(pubkey, session);
@@ -1525,16 +1444,16 @@ const methods = {
 
   // The models and effort levels Buzz's composer offers for this agent's next
   // turn (Buzz's `Models`): its own runtime's, then other runtimes'
-  // ("codex::<id>"). When channelId (and optional threadRootId) is given,
+  // ("hermes::<id>"). When channelId (and optional threadRootId) is given,
   // `current` reflects that conversation's active runtime/model/effort from
-  // chat-settings.json. acp-proxy applies a pick from the message tags; one on
+  // chat-settings.json. The runner applies a pick from the message tags; one on
   // another runtime moves the chat there.
   async catalog(config, { pubkey, channelId, threadRootId, runtime: requestedRuntime }, session) {
     if (channelId != null) checkPlace(channelId, threadRootId);
     if (requestedRuntime != null && typeof requestedRuntime !== "string")
       throw new Error("Invalid runtime");
     const m = await ownedMeta(pubkey, session);
-    const { runtime, profile } = settingsFrom(m);
+    const { runtime, profile } = runtimeOf(m);
     const sandboxed = isSandboxed(m);
     const chat = channelId
       ? await chatSettingsFor(pubkey, channelId, threadRootId, runtime, profile, sandboxed)
@@ -1555,7 +1474,7 @@ const methods = {
   async "chat.settings.set"(config, { pubkey, channelId, threadRootId, runtime, model, effort }, session) {
     checkPlace(channelId, threadRootId);
     const m = await ownedMeta(pubkey, session);
-    // A model names no runtime here ("codex::gpt-5"): a move gives `runtime`.
+    // A model names no runtime here ("hermes::<id>"): a move gives `runtime`.
     const pickText = (name, value, pattern) => {
       if (value === undefined || value === null || value === "") return value;
       if (typeof value !== "string" || !pattern.test(value) || value.includes("::"))
@@ -1573,16 +1492,16 @@ const methods = {
     const isGuest = session?.role === "guest";
     if (picked.runtime && picked.runtime.toLowerCase() !== "default") {
       const parsed = parseTarget(picked.runtime, RUNTIME_IDS);
-      if (!parsed) throw new Error("Unknown runtime");
+      if (!parsed) throw new Error(runtimeProblem(picked.runtime.toLowerCase()));
       if (isGuest && !(session.limits?.allowedRuntimes ?? []).includes(parsed.runtime))
         throw new Error(`Runtime "${parsed.runtime}" is not enabled for this guest token`);
       if (parsed.profile) {
         if (isGuest || sandboxed) throw new Error("Host Hermes profiles are not available for guest agents");
         await checkProfile(parsed.profile);
       }
-      if (!(await runtimeInstalled(parsed.runtime))) throw new Error(`${RUNTIMES[parsed.runtime].title} isn't installed on this server`);
+      if (!(await runtimeInstalled(parsed.runtime))) throw new Error(`${RUNTIME_TITLES[parsed.runtime]} isn't installed on this server`);
     }
-    const { runtime: own, profile } = settingsFrom(m);
+    const { runtime: own, profile } = runtimeOf(m);
     const key = threadRootId ? `${channelId}_${threadRootId}` : channelId;
     await setChatPick(chatSettingsDir(pubkey, sandboxed), key, picked, {
       defaultTarget: formatTarget(own, profile),
@@ -1594,7 +1513,7 @@ const methods = {
   async "session.state"(config, { pubkey, channelId, threadRootId }, session) {
     checkPlace(channelId, threadRootId);
     const m = await ownedMeta(pubkey, session);
-    const { runtime, profile } = settingsFrom(m);
+    const { runtime, profile } = runtimeOf(m);
     const [reply, chat] = await Promise.all([
       proxyControl(
         pubkey,
@@ -2161,7 +2080,6 @@ const delegateExecutor = createDelegateExecutor({
   runDir: RUN_DIR,
   configDir: path.dirname(CONFIG),
   homeDir: HOME,
-  shimsDir: SHIMS,
   machineId: MACHINE_ID,
   config: () => config,
   tokenStore,
@@ -2180,7 +2098,7 @@ const linkManager = createLinkManager({
   onLinkRevoked: (link, reason) => void orchestrator?.handleLinkRevoked(link, reason),
 });
 async function installedRuntimes() {
-  const ids = await Promise.all(Object.keys(RUNTIMES).map(async (id) => ((await runtimeInstalled(id)) ? id : null)));
+  const ids = await Promise.all(Object.keys(RUNTIME_TITLES).map(async (id) => ((await runtimeInstalled(id)) ? id : null)));
   return ids.filter(Boolean);
 }
 // Automatic same-owner pairing, receiving side. config.json is read on every
@@ -2244,7 +2162,6 @@ const sidebarWorkspaces = createSidebarWorkspaces({
 orchestrator = createOrchestrator({
   dataDir: DATA,
   stateDir: path.join(HOME, ".local/share/buzz-host/orchestrator"),
-  shimsDir: SHIMS,
   runDir: RUN_DIR,
   machineId: MACHINE_ID,
   links: linkManager,
@@ -2352,24 +2269,6 @@ for (const name of (await fs.readdir(DATA).catch(() => [])).filter((n) => HEX64.
   const m = await meta(name).catch(() => undefined);
   if (m) allAgentMetas.push(m);
 }
-// Claude, Hermes and Antigravity agents still on (or defaulting to) the legacy
-// acp harness move to the native runner, once each, logged per agent
-// (server/harness-migration.mjs). Their runtime.env is rewritten and they
-// restart below, once buzz-host is serving.
-{
-  const off = migrationDisabled(process.env, await readJson(CONFIG, {}).catch(() => ({})));
-  if (off) console.log("harness migration: off (BUZZ_HOST_HARNESS_MIGRATION=off or config harnessMigration: false); agents keep the legacy harness");
-  try {
-    const log = (line) => console.log(line);
-    const changed = off ? await pinLegacyAgents({ fs, dataDir: DATA, log }) : await migrateAgents({ fs, dataDir: DATA, log });
-    for (const entry of changed) {
-      const i = allAgentMetas.findIndex((m) => m.pubkey === entry.pubkey);
-      if (i >= 0) allAgentMetas[i] = entry.meta;
-    }
-  } catch (error) {
-    console.error(`harness migration failed: ${error.message}`);
-  }
-}
 await runnerManager.reconcileOnStartup(allAgentMetas);
 // Machine discovery: this host's status, encrypted to each owner, on their relay.
 discovery = config.discovery
@@ -2382,7 +2281,7 @@ discovery = config.discovery
       config: () => config,
       runtimes: async () => {
         const ids = await Promise.all(
-          Object.keys(RUNTIMES).map(async (id) => ((await runtimeInstalled(id)) ? id : null)),
+          Object.keys(RUNTIME_TITLES).map(async (id) => ((await runtimeInstalled(id)) ? id : null)),
         );
         return ids.filter(Boolean);
       },
@@ -2413,22 +2312,22 @@ try {
 } catch (error) {
   console.warn(`agy guard plugin sync skipped: ${error.message}`);
 }
-// Activated agents on the native harness whose runtime.env still says
-// otherwise (the ones the migration just moved, or a start that stopped
-// before this point): rewrite runtime.env and restart the running ones, so
-// they come back up on the native runner.
+// Agents an older release last set up for its acp runner: rewrite their
+// runtime.env for the native runner and restart the running ones. meta.json
+// says so too, so a rollback keeps them there. (A Codex agent is left as it
+// is: the runner answers that hosts don't run it any more.)
 for (const m of allAgentMetas) {
-  if (!m?.activated || harnessOf(m) !== "native") continue;
+  if (!m?.activated || !isSupportedRuntime(m.runtime)) continue;
   const env = await fs.readFile(path.join(dir(m.pubkey), "runtime.env"), "utf8").catch(() => "");
-  if (env.includes("BUZZ_HOST_HARNESS='native'")) continue;
+  if (m.harness !== "acp" && env.includes("BUZZ_HOST_HARNESS='native'")) continue;
   try {
+    m.harness = "native";
+    await saveMeta(m.pubkey, m);
     await writeRuntimeEnv(m.pubkey, m);
-    if ((await active(m.pubkey)) === "active") {
-      await services.restart(m.pubkey);
-      console.log(`harness migration: agent ${m.pubkey.slice(0, 8)} restarted on the native harness`);
-    }
+    if ((await active(m.pubkey)) === "active") await services.restart(m.pubkey);
+    console.log(`agent ${m.pubkey.slice(0, 8)}: moved to the native runner`);
   } catch (error) {
-    console.error(`harness migration: agent ${m.pubkey.slice(0, 8)} not restarted: ${error.message}`);
+    console.error(`agent ${m.pubkey.slice(0, 8)}: not moved to the native runner: ${error.message}`);
   }
 }
 // Agents set up before the "buzz" MCP server (memory, 2026-11-17) still name

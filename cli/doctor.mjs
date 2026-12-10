@@ -5,6 +5,7 @@
 import { constants } from "node:fs";
 import path from "node:path";
 import { parseListenerConfig } from "../server/auth.mjs";
+import { runtimeProblem } from "../server/runner/drivers/registry.mjs";
 import { readClaudeToken } from "../server/runner/claude-token.mjs";
 import { resolvePublicUrl } from "../server/tokens-cli.mjs";
 import { listenerPorts, parseArgs, printJson } from "./host.mjs";
@@ -12,7 +13,7 @@ import { listenerPorts, parseArgs, printJson } from "./host.mjs";
 export const DOCTOR_USAGE = `Usage: buzz-host doctor [--json]
 
 Check this machine: user service manager, linger, installed files, config,
-buzz-host and its ports, iroh, agent runtimes (installed + signed in), Python,
+buzz-host and its ports, iroh, agent runtimes (installed + signed in),
 Docker and tokens. Read-only; fixes are printed, never applied.
 Exits 1 when a check fails, 0 otherwise (warnings don't fail it).
 
@@ -41,9 +42,8 @@ async function onPath(fs, name, env) {
   return null;
 }
 
-/** What each runtime runs (the native runner's binary; Codex: its ACP adapter), and where its sign-in lives (null when it can't be checked here). */
+/** What each runtime runs and where its sign-in lives (null when it can't be checked here). */
 function runtimeSpecs(host) {
-  const lib = host.paths.lib;
   const h = host.home;
   const mac = host.platform === "darwin";
   return [
@@ -63,14 +63,6 @@ function runtimeSpecs(host) {
       // `buzz-host claude-token set` (a long-lived `claude setup-token` token): checkable on macOS too.
       storedToken: true,
       loginHint: "run `claude` once and sign in, or store a long-lived `claude setup-token` token with `buzz-host claude-token set`",
-    },
-    {
-      id: "codex",
-      adapter: path.join(lib, "npm/node_modules/.bin/codex-acp"),
-      installHint: "run `buzz-host up` (it installs the Codex adapter)",
-      signedIn: [path.join(h, ".codex/auth.json")],
-      envKeys: ["OPENAI_API_KEY"],
-      loginHint: "run `codex login`",
     },
     {
       id: "hermes",
@@ -177,24 +169,15 @@ export async function runChecks(host) {
     else add("iroh", state === "active" ? "warn" : "info", "the iroh endpoint is not up yet", "give it a few seconds after start; see `buzz-host logs`");
   }
 
-  // --- binaries agents need. Every agent needs `buzz`; only agents on the
-  // legacy acp harness (Codex, or a rolled-back agent) need buzz-acp,
-  // acp-proxy and python3.
-  const legacyAgents = (await host.agents().catch(() => [])).filter((a) => a.harness === "acp");
-  const legacyLevel = legacyAgents.length ? "fail" : "info";
-  const legacyWhy = legacyAgents.length
-    ? `needed by ${legacyAgents.map((a) => a.name).join(", ")} (acp harness)`
-    : "only needed for Codex agents (acp harness)";
+  // --- the binary every agent needs
   if (!(await exists(fs, path.join(paths.bin, "buzz")))) add("binaries", "fail", `missing from ${paths.bin}: buzz`, "run `buzz-host up` (bundle) or `./deploy.sh` (checkout)");
   else add("binaries", "ok", "buzz is installed");
-  const missingLegacy = [];
-  for (const name of ["buzz-acp", "acp-proxy"]) {
-    if (!(await exists(fs, path.join(paths.bin, name)))) missingLegacy.push(name);
+
+  // --- agents on a runtime hosts don't run (Codex, since 2026-12)
+  for (const agent of await host.agents().catch(() => [])) {
+    const problem = agent.runtime ? runtimeProblem(agent.runtime) : "";
+    if (problem) add("agent-runtime", "warn", `${agent.name}: ${problem}`, "change its runtime in the app (Settings → Agents)");
   }
-  if (missingLegacy.length) add("legacy-harness", legacyLevel, `missing from ${paths.bin}: ${missingLegacy.join(", ")}; ${legacyWhy}`, "run `buzz-host up` (bundle) or `./deploy.sh` + `./build-acp.sh` (checkout)");
-  else add("legacy-harness", "ok", `buzz-acp and acp-proxy are installed (${legacyWhy})`);
-  const python = await onPath(fs, "python3", env);
-  add("python", python ? "ok" : legacyLevel, python ? `python3 is ${python}` : `python3 is not on PATH (acp-proxy needs it; ${legacyWhy})`, python ? undefined : "install python3");
 
   // --- runtimes: on PATH/installed, and signed in
   let anyRuntime = false;

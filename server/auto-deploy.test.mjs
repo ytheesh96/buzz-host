@@ -50,7 +50,6 @@ function makeFixture(t) {
 
   // Populate minimal buzz-host tree matching deploy.sh expectations.
   fs.mkdirSync(path.join(work, "server", "desktop"), { recursive: true });
-  fs.mkdirSync(path.join(work, "server", "shims"), { recursive: true });
   fs.mkdirSync(path.join(work, "server", "agent-bin"), { recursive: true });
   fs.mkdirSync(path.join(work, "hermes-plugin", "buzz-host-session-env"), { recursive: true });
   fs.mkdirSync(path.join(work, "agy-plugin", "buzz-host-guards"), { recursive: true });
@@ -95,7 +94,6 @@ function makeFixture(t) {
     "delegate-executor.mjs",
     "quota-recovery.mjs",
     "runtime-schedulers.mjs",
-    "harness-migration.mjs",
     "host-update.mjs",
     "agent-restart.mjs",
     "worker-watch.mjs",
@@ -105,8 +103,6 @@ function makeFixture(t) {
     fs.writeFileSync(p, `// ${f} v1\n`);
     if (f === "buzz-host.mjs" || f === "agent-run") fs.chmodSync(p, 0o755);
   }
-  fs.writeFileSync(path.join(work, "server", "acp-proxy"), "#!/bin/sh\necho v1\n");
-  fs.chmodSync(path.join(work, "server", "acp-proxy"), 0o755);
   fs.writeFileSync(path.join(work, "server", "buzz-host-tokens"), "#!/bin/sh\necho v1\n");
   fs.chmodSync(path.join(work, "server", "buzz-host-tokens"), 0o755);
   fs.writeFileSync(path.join(work, "server", "buzz-host-links"), "#!/bin/sh\necho v1\n");
@@ -116,8 +112,6 @@ function makeFixture(t) {
   fs.writeFileSync(path.join(work, "server", "desktop", "launcher.sh"), "#!/bin/sh\n");
   fs.chmodSync(path.join(work, "server", "desktop", "launcher.sh"), 0o755);
   fs.writeFileSync(path.join(work, "server", "desktop", "wallpaper.png"), "PNG");
-  fs.writeFileSync(path.join(work, "server", "shims", "claude-agent-acp"), "#!/bin/sh\n");
-  fs.chmodSync(path.join(work, "server", "shims", "claude-agent-acp"), 0o755);
   fs.writeFileSync(path.join(work, "server", "agent-bin", "buzz"), "#!/bin/sh\n");
   fs.chmodSync(path.join(work, "server", "agent-bin", "buzz"), 0o755);
   fs.writeFileSync(path.join(work, "server", "buzz-host.service"), "[Unit]\nDescription=v1\n");
@@ -392,20 +386,18 @@ test("auto-deploy: agent-loaded changes restart agents when idle after buzz-host
   assert.match(r3.stdout, /agent files changed \(server\/noble\.mjs\)/);
   assert.equal(fx.countLines(fx.agentRestartLog), 2);
 
-  // So do agent-run, acp-proxy and the agent unit.
+  // So do agent-run and the agent unit.
   commitAndPush(
     fx,
     {
       "server/agent-run": "// agent-run v2\n",
-      "server/acp-proxy": "#!/bin/sh\necho v2\n",
       "server/buzz-agent@.service": "[Unit]\nDescription=agent v2\n",
-      "server/shims/claude-agent-acp": "#!/bin/sh\n# v2\n",
     },
     "agent entrypoints",
   );
   const r4 = fx.runDeploy();
   assert.equal(r4.code, 0, r4.stderr);
-  assert.match(r4.stdout, /agent files changed \(server\/acp-proxy server\/agent-run server\/buzz-agent@\.service \+1 more\)/);
+  assert.match(r4.stdout, /agent files changed \(server\/agent-run server\/buzz-agent@\.service\)/);
   assert.equal(fx.countLines(fx.agentRestartLog), 3);
 
   // Host-only and test-only changes restart buzz-host but not the agents.
