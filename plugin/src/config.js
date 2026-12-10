@@ -46,7 +46,8 @@ export const sharedWithPeople = (respondTo) => respondTo === "allowlist" || resp
 /** Shown wherever a host agent is shared: informational, it blocks nothing. */
 export const HOST_SHARED_NOTE =
   "This agent runs on the host: people you share it with can run commands on this computer as you.";
-export const DEFAULT_CONCURRENCY = 4;
+/** For a new agent; an existing one keeps its saved setting. */
+export const DEFAULT_CONCURRENCY = 2;
 export const CONCURRENCY_VALUES = [1, 2, 4, 6, 8, 12, 16];
 export const CONCURRENCY_OPTIONS = CONCURRENCY_VALUES.map((n) => ({
   value: String(n),

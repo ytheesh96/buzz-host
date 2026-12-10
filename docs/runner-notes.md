@@ -60,6 +60,23 @@ Handled from the OpenMausBot references (`antigravity-turn-outcome.ts`, `antigra
 - Crash failover: when an adapter exits, every in-flight request rejects with `-32000 "<runtime> adapter exited unexpectedly (<code>)"`. The turn settles, `_acp_turn_done` carries that error code, and the next turn respawns the adapter and reloads the session (`session/load`).
 - `BUZZ_PRIVATE_KEY` is scrubbed from every MCP server `env` list. The adapter's own env keeps the agent markers (`BUZZ_HOST_AGENT`, `BUZZHOST_AGENT`, `BUZZ_MANAGED_AGENT`) that `buzz-host-guards` and the Hermes plugin key on.
 
+## Low memory
+
+Before a turn opens a *new* session, the runner checks that there is memory for
+it (`server/runner/session/memory.mjs`). It needs 512 MB of room
+(`BUZZ_HOST_MEMORY_FLOOR_MB`, 0 turns the check off) below the agent unit's
+`MemoryHigh`/`MemoryMax` and in the machine's `MemAvailable`, and `full` memory
+pressure (PSI: machine, unit and the slices above it) under 10% over the last
+10 s and minute. systemd-oomd kills on pressure, at 60% for 10 s, and a unit
+held at its own `MemoryHigh` builds that pressure while the machine still has
+memory. On macOS only the kernel's critical pressure level counts.
+
+Without room, the runner first closes the agent's idle sessions (their next
+turn resumes them), then the turn waits, checked every 3 s. It is logged, its
+chat is told after 30 s (not for wakes or worker chats), `/stop` ends it, and
+after 5 minutes it starts anyway, one such turn a minute. Turns in open
+sessions go ahead meanwhile, and an agent with nothing else open never waits.
+
 ## Runtime switching
 
 `/runtime <target> [<model>]`, `/profile <name>` and a composer pick that

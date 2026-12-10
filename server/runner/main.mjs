@@ -23,6 +23,7 @@ import { appendReplyFallbackNote, appendSessionModel, framedSystemPrompt, loadBa
 import { nativeDriverMode } from "./drivers/registry.mjs";
 import { createTurnNotes } from "./prompt/notes.mjs";
 import { SessionPool } from "./session/pool.mjs";
+import { memoryCheckFrom } from "./session/memory.mjs";
 import { createActivityPublisher, observerControlFilter } from "./activity/frames.mjs";
 import { createUsagePublisher } from "./activity/usage.mjs";
 import { serveControl } from "./session/control.mjs";
@@ -429,6 +430,13 @@ export async function createRunner(options = {}) {
       const title = runtimeTitle(turnOptions.target || move.to);
       await chatReply(scope, `${gone.map((miss) => `${miss.kind} \`${miss.value}\``).join(" and ")} isn't offered on ${title}, so this chat uses ${title}'s default.`).catch(() => {});
     },
+    memoryCheck: options.memoryCheck ?? null,
+    // Only someone waiting for an answer is told: not a wake, and not a worker chat, where it would read as the result.
+    onMemoryWait: async (scope, batch) => {
+      if (!scope?.channelId || !batch?.events?.length) return;
+      if (config.noOrchestrate || wantedFor(await settingsProvider(scope).catch(() => ({})), scope.key, scope.channelId).noOrchestrate === true) return;
+      await chatReply(scope, "This computer is low on memory, so I'll start on this when some frees up, or in a few minutes either way.");
+    },
     freshDir: config.freshDir,
     activity,
     usagePublisher,
@@ -571,12 +579,12 @@ export async function createRunner(options = {}) {
         : { kind: "heartbeat", key: `wake-${metadata.id}` };
       // A thread wake's fallback reply belongs in its thread.
       if (request.channel && request.root) scope.replyTo = request.root;
-      const execute = async () => {
+      const execute = async (active) => {
         try {
           const batch = { events: [], wake: request, wakePrompt: request.prompt, scope, channelInfo: request.channel ? channelDirectory.channelInfo(request.channel) : {} };
           // A chat wake runs on the chat's (or thread's) own model and effort, as a message there does.
           const pickResult = request.channel ? await wakePicks(scope) : null;
-          const baseOptions = { wake: true, turnId: metadata.id, fresh: !request.channel, ...(pickResult ? { picks: pickResult } : {}) };
+          const baseOptions = { wake: true, turnId: metadata.id, fresh: !request.channel, onHold: active?.onHold, ...(pickResult ? { picks: pickResult } : {}) };
           // Quota recovery: a chat wake may run on the backup runtime; a heartbeat only feeds the hold ledger.
           const result = await runRecoverable({ scope, batch, kind: request.channel ? "wake" : "heartbeat", pickResult, baseOptions });
           return { turnId: result.turnId, ...wakeOutcome(result) };
@@ -586,7 +594,7 @@ export async function createRunner(options = {}) {
         }
       };
       if (request.channel) {
-        return handlers.beginWake(scope.key, request.prompt, () => execute());
+        return handlers.beginWake(scope.key, request.prompt, (_batch, active) => execute(active));
       }
       return execute();
     },
@@ -877,6 +885,7 @@ export async function createRunner(options = {}) {
     },
     async stop() {
       await recovery.stop().catch(() => {});
+      pool.stopMemoryWaits?.();
       await wakeScanner?.stop();
       for (const id of observerSubIds.splice(0)) relay.closeSubscription?.(id);
       await channelDirectory.stop();
@@ -913,7 +922,7 @@ export async function main(argv = process.argv.slice(2), { env = process.env, ru
   }
   let runner;
   try {
-    runner = await createRunner({ env, config, identity, log, ...runnerOptions });
+    runner = await createRunner({ env, config, identity, log, memoryCheck: memoryCheckFrom(config), ...runnerOptions });
     await runner.start();
   } catch (error) {
     await runner?.stop().catch((stopError) => log.warn?.(`native runner: cleanup after failed start: ${stopError.message}`));

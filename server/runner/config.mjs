@@ -46,6 +46,8 @@ export function loadConfig(env = process.env) {
     concurrency,
     lazyPool: bool(env.BUZZ_ACP_LAZY_POOL, true),
     idlePoolSleepMs: integer(env.BUZZ_ACP_IDLE_POOL_SLEEP, 300, 0, 86_400) * 1000,
+    // Free memory a new session needs; 0 turns the check off (session/memory.mjs).
+    memoryFloorMb: integer(env.BUZZ_HOST_MEMORY_FLOOR_MB, 512, 0, 65_536),
     batchWindowMs: integer(env.BUZZ_ACP_BATCH_WINDOW_MS, 250, 0, 10_000),
     // buzz-acp defaults (config.rs): idle 1500s (above the 1200s max shell timeout), max turn 7200s.
     turnIdleTimeoutMs: integer(env.BUZZ_ACP_IDLE_TIMEOUT, 1500, 1, 86_400) * 1000,
