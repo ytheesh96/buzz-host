@@ -1,6 +1,6 @@
 // node --test plugin/
 // The plugin split: Self-hosted Agents owns the one buzz-host client and
-// provides it as `buzzHostClient`; Host Sharing, Orchestrator and Viewport
+// provides it as `buzzHostClient`; Orchestrator and Viewport
 // consume it through a deferred inject. Lifecycle tests run the
 // real plugin modules (source and generated bundles) in buzz-app's Cordis;
 // render tests use buzz-app's React and jsdom (BUZZ_APP or ~/Work/buzz-app).
@@ -19,8 +19,6 @@ import * as inviteCore from "./src/invite.js";
 import { ui } from "./src/ui.js";
 import * as coreSrc from "./src/index.js";
 import * as coreBuilt from "./plugin.js";
-import * as sharingSrc from "../plugins/sharing/src/index.js";
-import * as sharingBuilt from "../plugins/sharing/plugin.js";
 import * as orchestratorSrc from "../plugins/orchestrator/src/index.js";
 import * as orchestratorBuilt from "../plugins/orchestrator/plugin.js";
 import {
@@ -123,8 +121,6 @@ test("only Self-hosted Agents constructs a client; consumer sources and bundles 
     assert.doesNotMatch(src, /\.close\(\)/, `${p} must not close the client`);
     if (p.endsWith("/index.js")) assert.match(src, /withBuzzHostClient\(ctx,/, `${p} defers on the service`);
   }
-  // Host Sharing is retired: an empty plugin with no client of its own.
-  assert.doesNotMatch(read("plugins/sharing/plugin.js"), /createClient|buzzHostClient|tokens\./);
   for (const p of ["plugins/orchestrator/plugin.js", "plugins/viewport/plugin.js"]) {
     const bundle = read(p);
     assert.doesNotMatch(bundle, /function createClient\(/, `${p} bundles no client`);
@@ -301,14 +297,13 @@ test("Cordis: one provider, deferred consumers; disable tears down consumers and
     "pages.registerOverlay:guest-invite",
   ];
 
-  for (const [core, sharing, orchestrator, viewport] of [
-    [coreSrc, sharingSrc, orchestratorSrc, viewportSrc],
-    [coreBuilt, sharingBuilt, orchestratorBuilt, viewportBuilt],
+  for (const [core, orchestrator, viewport] of [
+    [coreSrc, orchestratorSrc, viewportSrc],
+    [coreBuilt, orchestratorBuilt, viewportBuilt],
   ]) {
     live.clear();
     // Consumers first: they load and stay active without the provider.
     const consumers = [
-      plugin("local.buzz-host.sharing", sharing),
       plugin("local.buzz-host.orchestrator", orchestrator),
       plugin("local.buzz-host.viewport", viewport),
     ];
@@ -316,7 +311,7 @@ test("Cordis: one provider, deferred consumers; disable tears down consumers and
     assert.deepEqual([...live.keys()], [], "no consumer contributions without Self-hosted Agents");
     for (const fiber of consumers) assert.equal(fiber.state, 2, "consumer stays active (not failed or waiting)");
 
-    // Passive invite acceptance needs only the core plugin (Host Sharing may be off).
+    // Passive invite acceptance needs only the core plugin.
     let provider = plugin("local.buzz-host", core);
     await tick();
     for (const key of [...coreKeys, ...consumerKeys]) assert.ok(live.has(key), `missing ${key}`);
@@ -341,13 +336,13 @@ test("Cordis: one provider, deferred consumers; disable tears down consumers and
     assert.ok(second && second !== first);
 
     // Disabling a consumer removes only its own contributions.
-    consumers[0].dispose();
+    consumers[1].dispose();
     await tick();
     assert.ok(live.has("agents.registerTab:orchestrator"));
-    assert.ok(live.has("conversation.registerMessage:guest-invite"), "invites still accepted with Host Sharing off");
+    assert.ok(live.has("conversation.registerMessage:guest-invite"), "invites still accepted");
 
     provider.dispose();
-    for (const fiber of consumers.slice(1)) fiber.dispose();
+    for (const fiber of consumers.slice(0, 1)) fiber.dispose();
     await tick();
     assert.deepEqual([...live.keys()], []);
   }

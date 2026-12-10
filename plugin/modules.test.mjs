@@ -42,8 +42,6 @@ import {
 import { formatInviteMessage, sendInviteDm } from "./src/invite-send.js";
 import * as remoteAgentsSrc from "./src/index.js";
 import * as remoteAgentsBuilt from "./plugin.js";
-import * as sharingSrc from "../plugins/sharing/src/index.js";
-import * as sharingBuilt from "../plugins/sharing/plugin.js";
 import * as orchestratorSrc from "../plugins/orchestrator/src/index.js";
 import * as orchestratorBuilt from "../plugins/orchestrator/plugin.js";
 import * as viewportSrc from "../plugins/viewport/src/index.js";
@@ -325,13 +323,7 @@ test("Self-hosted Agents: src and bundled plugin.js expose the same API surface"
   assert.equal(typeof remoteAgentsBuilt.catalogParams, "function");
   assert.equal(typeof remoteAgentsBuilt.composerModels, "function");
 
-  for (const mod of [sharingSrc, sharingBuilt]) {
-    // Host Sharing is retired: it loads and contributes nothing.
-    assert.deepEqual(mod.inject, []);
-    assert.equal(mod.apply({}), undefined);
-  }
   assert.deepEqual(Object.keys(orchestratorBuilt).sort(), Object.keys(orchestratorSrc).sort());
-  assert.deepEqual(Object.keys(sharingBuilt).sort(), Object.keys(sharingSrc).sort());
 
   for (const mod of [remoteAgentsSrc, remoteAgentsBuilt]) {
     const cleanups = [];
@@ -826,21 +818,19 @@ test("all plugin bundles match their sources via plugin/build.mjs --check", { sk
   execFileSync(process.execPath, [path.join(here, "build.mjs"), "--check", app], { stdio: "pipe" });
 });
 
-test("public build emits Self-hosted Agents, Host Sharing, Orchestrator and Viewport only, private-free and self-contained", { skip: !hasRolldown && "no buzz-app rolldown" }, (t) => {
+test("public build emits Self-hosted Agents, Orchestrator and Viewport only, private-free and self-contained", { skip: !hasRolldown && "no buzz-app rolldown" }, (t) => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "buzz-public-plugins-"));
   t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
   execFileSync(process.execPath, [path.join(here, "build.mjs"), "--public", "--out-public", tmp, app], { stdio: "pipe" });
-  assert.deepEqual(fs.readdirSync(tmp).sort(), ["orchestrator", "remote-agents", "sharing", "viewport"]);
+  assert.deepEqual(fs.readdirSync(tmp).sort(), ["orchestrator", "remote-agents", "viewport"]);
   const local = {
     "remote-agents": path.join(here, "plugin.js"),
-    sharing: path.join(here, "..", "plugins", "sharing", "plugin.js"),
     orchestrator: path.join(here, "..", "plugins", "orchestrator", "plugin.js"),
     viewport: path.join(here, "..", "plugins", "viewport", "plugin.js"),
   };
   for (const dir of Object.keys(local)) {
     const bundle = fs.readFileSync(path.join(tmp, dir, "plugin.js"), "utf8");
-    // Host Sharing is retired and empty; the others are full bundles.
-    assert.ok(bundle.length > (dir === "sharing" ? 100 : 1000), `${dir} bundle should be non-empty`);
+    assert.ok(bundle.length > 1000, `${dir} bundle should be non-empty`);
     assert.ok(!/\.ts\.net/i.test(bundle), `${dir} public bundle must not contain private tailnet hostname`);
     assert.doesNotMatch(bundle, /\bfrom\s*["']\.?\.\//, `${dir} public bundle must not keep relative imports`);
     if (bundle.includes("DEFAULT_URL")) {
@@ -856,7 +846,6 @@ test("manifests: stable IDs, display names, categories and tags for every split 
   const read = (p) => JSON.parse(fs.readFileSync(path.join(here, "..", p), "utf8"));
   const expected = [
     ["plugin/manifest.json", "local.buzz-host", "Self-hosted Agents", "agents", ["self-hosted", "remote"]],
-    ["plugins/sharing/manifest.json", "local.buzz-host.sharing", "Host Sharing", "agent-tools", ["sharing", "guests", "self-hosted"]],
     ["plugins/orchestrator/manifest.json", "local.buzz-host.orchestrator", "Orchestrator", "agent-tools", ["orchestration", "workers", "self-hosted"]],
     ["plugins/viewport/manifest.json", "local.buzz-host.viewport", "Viewport", "agent-tools", ["desktop", "vnc", "self-hosted"]],
   ];
@@ -875,7 +864,7 @@ test("manifests: stable IDs, display names, categories and tags for every split 
     assert.doesNotMatch(readme, /Remote Agents/, `${file} README uses the new name`);
   }
   const sync = fs.readFileSync(path.join(here, "..", "tools", "sync-public-plugin.sh"), "utf8");
-  for (const folder of ["remote-agents|plugin|", "sharing|plugins/sharing|", "orchestrator|plugins/orchestrator|", "viewport|plugins/viewport|"]) {
+  for (const folder of ["remote-agents|plugin|", "orchestrator|plugins/orchestrator|", "viewport|plugins/viewport|"]) {
     assert.ok(sync.includes(`"${folder}`), `sync covers ${folder}`);
   }
 });

@@ -38,8 +38,6 @@ answering while this computer is off.
 These use this plugin's connection to your machines and add nothing while it
 is off:
 
-- **Host Sharing (retired):** sharing moved to the Machines page; the plugin
-  adds nothing now.
 - **Orchestrator:** an **Orchestrator** tab on each self-hosted agent, so it
   can hand tasks to Solo-chat workers.
 - **Viewport:** agent desktops inside Buzz.
