@@ -17,6 +17,8 @@ import {
   applyRunnerChange,
   asConfig,
   formatAllowlistText,
+  accessOptions,
+  accessPatch,
   isSelfHostedAgent,
   parseAllowlistText,
   parseInviteInput,
@@ -575,6 +577,19 @@ test("DM guest invite helpers format, parse, validate, persist decisions, send D
   } finally {
     delete globalThis.window;
   }
+});
+
+test("Settings access: a save of anything else leaves Share access's people alone", () => {
+  const people = ["a".repeat(64), "b".repeat(64)];
+  const loaded = { respondTo: "allowlist", respondToAllowlist: people };
+  assert.deepEqual(accessPatch({ ...loaded, concurrency: 8 }, loaded), {}, "nothing to send");
+  assert.deepEqual(accessPatch({ respondTo: "owner-agents" }, { respondTo: "owner-agents" }), {}, "Me and my agents too");
+  assert.deepEqual(accessPatch({ respondTo: "owner-agents", respondToAllowlist: people }, loaded), { respondTo: "owner-agents", respondToAllowlist: [] });
+  const values = (...args) => accessOptions(...args).map((o) => o.value);
+  assert.deepEqual(values([], "owner-only"), ["owner-only", "owner-agents", "anyone"], "people are picked in Share access");
+  assert.deepEqual(values(people, "owner-only"), ["owner-only", "owner-agents", "allowlist", "anyone"], "saved people can be picked again");
+  assert.equal(accessOptions(people).find((o) => o.value === "allowlist").label, "2 people you added");
+  assert.ok(values([], "allowlist").includes("allowlist"), "what is saved always shows");
 });
 
 // A React stand-in that renders a component once and returns its element tree.

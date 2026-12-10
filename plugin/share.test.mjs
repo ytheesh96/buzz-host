@@ -69,7 +69,9 @@ test("shareAccess reads and writes through buzz-host settings", async () => {
       return {};
     },
   };
-  const { shareAccess } = createShareAccess({ client });
+  const { shareAccess, onShared } = createShareAccess({ client });
+  const shared = [];
+  const stop = onShared((params) => shared.push(params.respondTo));
   const agent = { pubkey: AGENT, owner: OWNER };
   assert.equal(shareAccess.saveNote, SAVE_NOTE);
   const signal = new AbortController().signal;
@@ -85,4 +87,8 @@ test("shareAccess reads and writes through buzz-host settings", async () => {
   assert.equal(calls.at(-1).params.respondTo, "owner-only");
   await shareAccess.write(agent, { access: "anyone", people: [ALEX] });
   assert.deepEqual(calls.at(-1).params, { pubkey: AGENT, respondTo: "anyone", respondToAllowlist: [] });
+  assert.deepEqual(shared, ["allowlist", "owner-only", "anyone"], "an open Settings tab hears of each save");
+  stop();
+  await shareAccess.write(agent, { access: "people", people: [ALEX] });
+  assert.equal(shared.length, 3);
 });

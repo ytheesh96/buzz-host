@@ -24,6 +24,23 @@ export const RESPOND_TO_OPTIONS = [
   { value: "allowlist", label: "Specific people" },
   { value: "anyone", label: "Everyone in this community" },
 ];
+/**
+ * RESPOND_TO_OPTIONS for an agent with these saved `people`. Share access (the
+ * agent's profile) is where people are picked, so the choice is offered only
+ * to an agent that has some, or is set to it.
+ */
+export const accessOptions = (people = [], respondTo = "") =>
+  RESPOND_TO_OPTIONS.filter((o) => o.value !== "allowlist" || people.length > 0 || respondTo === "allowlist").map((o) =>
+    o.value === "allowlist" ? { ...o, label: `${people.length} ${people.length === 1 ? "person" : "people"} you added` } : o,
+  );
+/**
+ * The access part of a Settings save: nothing unless it was changed there, so
+ * a save of anything else leaves the people Share access holds alone.
+ */
+export function accessPatch(draft, loaded) {
+  const respondTo = draft?.respondTo || "owner-only";
+  return respondTo === (loaded?.respondTo || "owner-only") ? {} : { respondTo, respondToAllowlist: respondTo === "allowlist" ? parseAllowlistText(draft.respondToAllowlist) : [] };
+}
 /** True when people other than the owner can start this agent's turns. */
 export const sharedWithPeople = (respondTo) => respondTo === "allowlist" || respondTo === "anyone";
 /** Shown wherever a host agent is shared: informational, it blocks nothing. */
