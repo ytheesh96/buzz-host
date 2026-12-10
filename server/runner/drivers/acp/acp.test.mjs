@@ -12,7 +12,7 @@ import { fileURLToPath } from "node:url";
 import { decrypt, getConversationKey } from "../../../nip44.mjs";
 import { bytesToHex, hexToBytes, schnorr } from "../../../noble.mjs";
 import { signEvent } from "../../../attention-relay.mjs";
-import { buildTurns } from "../../../../plugin/src/activity.js";
+import { buildTurns } from "../../build-turns.test.mjs";
 import { probe } from "../../../catalog.mjs";
 import { writeSandboxEnv } from "../../../sandbox/docker.mjs";
 import { createRunner } from "../../main.mjs";
@@ -777,7 +777,7 @@ test("runner: a message during a running ACP turn is queued (not lost) and answe
   assert.match(prompts[1], /second message/);
 });
 
-test("runner: kind:24200 frames of an ACP turn rebuild in plugin/src/activity.js buildTurns", async (t) => {
+test("runner: kind:24200 frames of an ACP turn rebuild into Buzz's turns", async (t) => {
   const { runner, done, relay } = await makeRunner(t, { runtime: "antigravity" });
   await runner.handleEvent(ownerMessage("[[tool]] list the files"), { channelId: SOLO, channelInfo: SOLO_INFO });
   assert.ok(await until(() => done.length === 1));

@@ -10,7 +10,7 @@ import { fileURLToPath } from "node:url";
 import { decrypt, getConversationKey } from "../nip44.mjs";
 import { bytesToHex, hexToBytes, schnorr } from "../noble.mjs";
 import { signEvent } from "../attention-relay.mjs";
-import { buildTurns } from "../../plugin/src/activity.js";
+import { buildTurns } from "./build-turns.test.mjs";
 import { createRunner, scrubMcpEnv } from "./main.mjs";
 import { createMockDriver } from "./drivers/mock/driver.mjs";
 import { writeSandboxEnv } from "../sandbox/docker.mjs";
@@ -248,7 +248,7 @@ test("end-to-end: fake relay + mock driver runs mention, drops stranger, publish
   assert.equal(openCall.options.mcp.env.some((e) => e.name === "BUZZ_PRIVATE_KEY"), false);
   assert.equal(scrubMcpEnv([{ name: "BUZZ_PRIVATE_KEY", value: "sec" }, { name: "BUZZHOST_CHAT", value: CHANNEL }]).length, 1);
 
-  // Verify kind:24200 activity frames rebuild cleanly in plugin/src/activity.js buildTurns
+  // Verify kind:24200 activity frames rebuild cleanly into Buzz's turns
   const ownerConvKey = getConversationKey(hexToBytes(OWNER_SK), AGENT_PK);
   const activityEvents = fakeRelay.published.filter((e) => e.kind === 24200);
   assert.ok(activityEvents.length >= 4);

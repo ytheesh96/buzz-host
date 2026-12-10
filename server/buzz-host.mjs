@@ -1480,7 +1480,7 @@ const methods = {
         harness: harnessOf(m),
         respondTo: normalizeRespondTo(m.respondTo, "owner-only"),
         quotaRecovery: { autoResume: storedQuotaRecovery(m.quotaRecovery).autoResume, backupRuntime: storedQuotaRecovery(m.quotaRecovery).backupRuntime },
-        // For the owner's kind:30177 record (plugin/src/agent-records.js).
+        // For the owner's kind:30177 record (the Self-hosted Agents plugin, in buzz-app).
         owner: m.owner,
         community: m.community,
         record: agentRecordFields(m),

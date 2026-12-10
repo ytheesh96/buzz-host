@@ -8,7 +8,7 @@ import { fileURLToPath } from "node:url";
 
 import { decrypt, getConversationKey } from "../nip44.mjs";
 import { bytesToHex, hexToBytes, schnorr, sha256 } from "../noble.mjs";
-import { buildTurns } from "../../plugin/src/activity.js";
+import { buildTurns } from "./build-turns.test.mjs";
 import {
   OBSERVER_BYTE_BUDGET,
   OBSERVER_KIND,
@@ -77,7 +77,7 @@ test("activity frames: kind:24200 NIP-44 round-trip, tags, budget trimmer preser
   assert.equal(trimmed.payload.method, "session/update");
 });
 
-test("plugin/src/activity.js buildTurns golden compatibility with SessionPool + createActivityPublisher", async () => {
+test("Buzz rebuilds the turns of SessionPool + createActivityPublisher", async () => {
   const published = [];
   const activity = createActivityPublisher({
     privateKey: AGENT_SK,
