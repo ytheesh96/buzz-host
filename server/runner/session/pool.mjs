@@ -13,6 +13,8 @@ function normalizeStopReason(result) {
 }
 
 const SHUTTING_DOWN = "The runner is shutting down";
+/** A turn the runner's own stop cut short (systemd ends the runtime's process along with the runner). */
+export const RESTARTED = "The agent was restarted partway through this turn. Its files are as it left them.";
 
 export class SessionPool {
   constructor({ maxConcurrent = 4, idlePoolSleepMs = 0, agentDir = "", agentPubkey = "", ownerPubkey = "", driverFactory, promptBuilder, activity, usagePublisher, relay, freshDir = "", notifyHost = async () => {}, replyFallback = async () => false, settingsProvider = async () => ({}), sessionOptions = async () => ({}), workspace = async () => ({}), targetOf = null, onOpenFailed = null, onPicksApplied = null, classifyLimit = null, onToolEvent = null, clock = Date.now, log = console } = {}) {
@@ -49,6 +51,7 @@ export class SessionPool {
     this.running = 0;
     this.slotWaiters = [];
     this.closed = false;
+    this.stopping = false; // set by the runner's stop(), before anything is closed
   }
 
   state(key) {
@@ -314,6 +317,10 @@ export class SessionPool {
       result = await state.driver.prompt(session, [text], { turnId, steerOf: options.steerOf, signal: options.signal, onEvent: emit, onResumeMiss });
       let stopReason = normalizeStopReason(result);
       result = { ...result, stopReason };
+      if (this.stopping && stopReason !== "end_turn") {
+        stopReason = "error";
+        result = { ...result, stopReason, error: RESTARTED, restarted: true };
+      }
       if (this.classifyLimit && stopReason !== "cancelled") {
         const detected = await this.bestEffort("limit classify", () => this.classifyLimit({
           target: state.target,
@@ -379,7 +386,7 @@ export class SessionPool {
       }
       state.firstTurn = false;
       state.lastUsed = this.clock();
-      await this.bestEffort("host turn done", () => this.notifyHost("_acp_turn_done", { channel: scope?.channelId, root: scope?.root, runtime: state.runtime, model: state.model, effort: state.effort, turnId, stopReason, error: result.error, ...(result.errorCode !== undefined ? { errorCode: result.errorCode } : {}), ...(result.limit ? { usageLimited: true, limit: result.limit } : {}), finalText: result.text, fallbackPosted: Boolean(fallbackPosted) }));
+      await this.bestEffort("host turn done", () => this.notifyHost("_acp_turn_done", { channel: scope?.channelId, root: scope?.root, runtime: state.runtime, model: state.model, effort: state.effort, turnId, stopReason, error: result.error, ...(result.restarted ? { restarted: true } : {}), ...(result.errorCode !== undefined ? { errorCode: result.errorCode } : {}), ...(result.limit ? { usageLimited: true, limit: result.limit } : {}), finalText: result.text, fallbackPosted: Boolean(fallbackPosted) }));
       return { ...result, turnId, fallbackPosted: Boolean(fallbackPosted), hadTool: Boolean(result.hadTool) };
     } catch (cause) {
       error = cause;

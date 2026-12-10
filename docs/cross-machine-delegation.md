@@ -196,8 +196,7 @@ There is also a server push on the same socket:
 `{ method: "delegate.event", params: { ref, seq, type: "turn_start" | "turn_done" | "ended" | "wake_unclaimed", ...payload } }`.
 The `turn_*` payloads are the existing `_acp_turn_start` / `_acp_turn_done`
 fields (`runtime, model, effort, stopReason, error, finalText, fallbackPosted`).
-`ended` reports a B-side stop (lease expiry, revocation, B restart →
-`interrupted`).
+`ended` reports a B-side stop (lease expiry, revocation).
 `wake_unclaimed` (`{ wakeSeq, followUp }`) means the worker never picked up
 its wake file: an agent on `BUZZ_ACP_LAZY_POOL` only reads wake files while
 its pool is up, and a sleeping pool only wakes on a relay event. After 15 s B
@@ -253,8 +252,7 @@ path in `orchestrator.mjs`.
   - the token expires or is revoked.
 
   B persists its thin records in `~/.local/share/buzz-host/delegate/<tokenId>.json`
-  (0600). On restart it marks live records `interrupted`, cancels them, and
-  reports `ended` on the next `sync`.
+  (0600). On restart it picks live records up again (§ Failure modes).
 
 ### A: admin RPCs and CLI
 
@@ -318,8 +316,10 @@ path in `orchestrator.mjs`.
 | Link drops mid-task | The worker keeps running on B. Its replies still land in the Solo chat, and A's relay watch records them. A reconnects with backoff and calls `delegate.sync` to replay missed turn signals. The task stays `running` meanwhile, with a transcript line "link to m1 lost; reconnecting". |
 | Link stays down past A's timeout | A settles `timed_out` with the error `"m1 unreachable; m1 stops the worker within 10 min"`. B's lease cancels it. If the link comes back first, A also sends `delegate.cancel`. |
 | Link down when the owner cancels | A marks the task `cancelling`, settles `cancelled` after the grace period, and queues `delegate.cancel` for the reconnect. B's lease is the backstop. |
-| B restarts mid-task | B marks the task `interrupted` and cancels it. On reconnect, `sync` returns `ended(interrupted)`, and A settles `interrupted`. |
-| A restarts mid-task | A's tasks become `interrupted`, as they do today. On start, A calls `delegate.release` for those refs on each link. If A never comes back, B's lease ends them. |
+| B's buzz-host restarts mid-task | The worker runs on in its own process, so B picks the task up again and `sync` replays the rest on reconnect. If its token was revoked meanwhile, or its agent runs on the old acp harness, B cancels it and A settles `interrupted`. |
+| The worker itself is killed or restarted mid-task | B notices within about a minute (`server/worker-watch.mjs`) and sends a failed `turn_done`; A settles `failed`. |
+| B is out of reach for 15 min | Its lease has stopped the worker by then; A settles `failed`. |
+| A restarts mid-task | A picks its tasks up again and replays what it missed (`delegate.sync`). If A never comes back, B's lease ends them. |
 | Token expired / revoked | B closes the socket within 15 s and cancels live tasks (`ended(revoked)`). A marks the link `revoked`/`expired`, fails its queued tasks, and hides the host in `orch_capabilities` (it is still listed with `error`). |
 | iroh unreachable, wss works | A falls back to the next route and records which one worked. |
 | B's iroh node id changed | A refuses the connection (`"m1's identity changed; pair again"`). B only gets a new node id if `iroh.key` was deleted. |
