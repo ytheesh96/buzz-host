@@ -10,13 +10,11 @@ import path from "node:path";
 
 import { EMPTY, applyGuestConstraints, asConfig } from "./src/config.js";
 import {
-  OwnQuotaRecoveryRows,
   QuotaRecoveryRows,
   RecoveryStatusCard,
   backupOptions,
   formatResetRelative,
   normalizeRecoveryDraft,
-  plainUi,
   recoveryActions,
   recoveryChanged,
   summarizeRecoveryStatus,
@@ -187,9 +185,9 @@ test("rendered: Quota recovery rows toggle auto-resume, pick a backup (not the p
   assert.doesNotMatch(r.text(), /native harness/, "no hint on the native harness");
 });
 
-test("rendered: the plugin's own controls say recovery needs the native harness", { skip: !hasReact && "no buzz-app react/jsdom" }, async (t) => {
+test("rendered: an agent off the native harness is told recovery needs it", { skip: !hasReact && "no buzz-app react/jsdom" }, async (t) => {
   const own = await renderer(t);
-  await own.render(own.React.createElement(OwnQuotaRecoveryRows, { React: own.React, uiKit: uiKitOf(own.React), client: stubClient(), draft: { ...EMPTY, runtime: "claude" }, harness: "acp", onChange() {} }));
+  await own.render(own.React.createElement(QuotaRecoveryRows, { React: own.React, ui: fakeAgentUi(own.React), client: stubClient(), draft: { ...EMPTY, runtime: "claude" }, harness: "acp", onChange() {} }));
   assert.match(own.text(), /Quota recovery runs on the native harness/);
 });
 
@@ -212,9 +210,6 @@ test("rendered: status card shows the hold and runs Try primary now / Cancel aut
   // Compact (Identity banner): nothing while idle.
   await r.render(r.React.createElement(RecoveryStatusCard, { React: r.React, ui, status: { settings: {}, holds: [], pendingResumes: [], failovers: [] }, compact: true }));
   assert.equal(r.text(), "");
-  // Plain fallback kit renders the same card.
-  await r.render(r.React.createElement(RecoveryStatusCard, { React: r.React, ui: plainUi(r.React, uiKitOf(r.React)), status }));
-  assert.match(r.text(), /Try primary now/);
 });
 
 test("rendered: Identity (agentUi) keeps Harness/Model/Instructions + hold banner; Settings owns access, sessions and quota recovery, each saving only its own fields", { skip: !hasReact && "no buzz-app react/jsdom" }, async (t) => {

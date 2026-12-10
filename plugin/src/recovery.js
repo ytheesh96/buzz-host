@@ -3,7 +3,7 @@
 // automatic switchback), and a live status card with "Try primary now" and
 // "Cancel auto-resume". The native runner does the work (server/runner/recovery).
 import { EMPTY_RECOVERY, RUNTIMES, normalizeRecoveryDraft } from "./config.js";
-import { modelChoices, ModelField, ProfileField, profileOptions, useModels, useProfiles } from "./ui.js";
+import { modelChoices, profileOptions, useModels, useProfiles } from "./ui.js";
 
 export { EMPTY_RECOVERY, normalizeRecoveryDraft };
 /** Runtimes the native runner drives: a backup must be one of these (whatever the harness). */
@@ -230,50 +230,6 @@ function BackupModelPicker({ React, ui, client, runtime, profile, machineId, val
   });
 }
 
-/** SettingsGroup / PreferenceRow / Button stand-ins on this plugin's own kit (a Buzz without agentUi). */
-export function plainUi(React, uiKit) {
-  const h = React.createElement;
-  return {
-    SettingsGroup: ({ children }) => h("div", { style: { display: "grid", gap: "var(--space-2)" } }, children),
-    PreferenceRow: ({ title, subtitle, trailing }) =>
-      h(
-        "div",
-        { style: { display: "flex", gap: "var(--space-3)", alignItems: "center", justifyContent: "space-between" } },
-        h("div", { style: { display: "grid", gap: "var(--space-1)" } }, h("span", { style: { fontWeight: 600 } }, title), subtitle && h(uiKit.Note, null, subtitle)),
-        trailing,
-      ),
-    Button: ({ size: _size, children, ...props }) => h("button", { type: "button", ...props }, children),
-  };
-}
-
-/** The same fields with this plugin's own controls (a Buzz without agentUi). */
-export function OwnQuotaRecoveryRows({ React, uiKit, client, draft, onChange, disabled, serverInfo, harness = "acp", machineId = "" }) {
-  const { h, Row, Select, Note } = uiKit;
-  const value = normalizeRecoveryDraft(draft.quotaRecovery, draft.runtime);
-  const isGuest = serverInfo?.role === "guest";
-  const hermesBackup = value.backupRuntime === "hermes" && (draft.runner || "host") === "host" && !isGuest;
-  const set = (patch) => onChange(normalizeRecoveryDraft({ ...value, ...patch }, draft.runtime));
-  return h(
-    React.Fragment,
-    null,
-    h(
-      Row,
-      { label: "Auto-resume after quota reset", hint: AUTO_SUBTITLE },
-      h("input", { type: "checkbox", checked: value.autoResume, disabled, "aria-label": "Auto-resume after quota reset", onChange: (e) => set({ autoResume: e.target.checked }) }),
-    ),
-    h(
-      Row,
-      { label: "Backup runtime on quota hold", hint: BACKUP_SUBTITLE },
-      h(Select, { value: value.backupRuntime, disabled, options: backupOptions({ primary: draft.runtime, serverInfo }), onChange: (backupRuntime) => set({ backupRuntime, backupModel: "", backupProfile: "" }) }),
-    ),
-    hermesBackup &&
-      h(Row, { label: "Backup Hermes profile" }, h(ProfileField, { React, client, machineId, value: value.backupProfile, disabled, onChange: (backupProfile) => set({ backupProfile, backupModel: "" }) })),
-    value.backupRuntime &&
-      h(Row, { label: "Backup model" }, h(ModelField, { React, client, machineId, runtime: value.backupRuntime, profile: hermesBackup ? value.backupProfile : "", value: value.backupModel, disabled, onChange: (backupModel) => set({ backupModel }) })),
-    harness !== "native" && h(Note, null, HARNESS_HINT),
-  );
-}
-
 const TONE_STYLE = {
   ok: { color: "var(--text-success, var(--text-secondary))" },
   warning: { color: "var(--text-warning, #b45309)" },
@@ -286,7 +242,7 @@ export function RecoveryStatusCard({ React, ui, status, error = "", busy = "", o
   const h = React.createElement;
   const summary = summarizeRecoveryStatus(status, now);
   if (compact && !summary.active) return null;
-  const Button = ui?.Button ?? "button";
+  const { Button } = ui;
   const badge = h("span", { className: "text-body-sm", "data-recovery-tone": summary.tone, style: TONE_STYLE[summary.tone] }, summary.label);
   const rows = [];
   rows.push(h(ui.PreferenceRow, {

@@ -3,45 +3,6 @@
 //#region plugin/src/ui.js
 function ui(React) {
 	const h = React.createElement;
-	const control = {
-		font: "inherit",
-		color: "var(--text-standard)",
-		background: "var(--surface-inset)",
-		border: "1px solid var(--border-standard)",
-		borderRadius: "var(--radius-control)",
-		padding: "var(--space-1) var(--space-2)",
-		minWidth: 0
-	};
-	const Row = ({ label, hint, children }) => h("label", { style: {
-		display: "grid",
-		gap: "var(--space-1)"
-	} }, h("span", { style: { fontWeight: 600 } }, label), children, hint && h("span", { className: "text-body-sm text-secondary" }, hint));
-	const Select = ({ value, onChange, options, disabled }) => h("select", {
-		value,
-		disabled,
-		style: control,
-		onChange: (e) => onChange(e.target.value)
-	}, options.map((o) => h("option", {
-		key: o.value,
-		value: o.value
-	}, o.label)));
-	const Text = (props) => h("input", {
-		...props,
-		style: {
-			...control,
-			...props.style
-		}
-	});
-	const Area = (props) => h("textarea", {
-		rows: 8,
-		...props,
-		style: {
-			...control,
-			resize: "vertical",
-			fontFamily: "inherit",
-			...props.style
-		}
-	});
 	const Note = ({ tone, children }) => h("p", {
 		role: tone === "error" ? "alert" : void 0,
 		className: "m-0 text-body-sm " + (tone === "error" ? "text-danger" : "text-secondary"),
@@ -52,12 +13,7 @@ function ui(React) {
 	}, children);
 	return {
 		h,
-		Row,
-		Select,
-		Text,
-		Area,
-		Note,
-		control
+		Note
 	};
 }
 
