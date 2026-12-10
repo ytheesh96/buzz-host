@@ -2260,10 +2260,10 @@ orchestrator = createOrchestrator({
     return guestRuntimeLimit(tokens, m);
   },
 });
-// Remote tasks that were live when buzz-host stopped: resync them with their peers.
-void orchestrator.resumeRemoteTasks().then(
-  (n) => n && console.log(`orchestrator: resyncing remote tasks for ${n} agent(s)`),
-  (error) => console.warn(`orchestrator: remote task resync failed: ${error.message}`),
+// Tasks that were live when buzz-host stopped: follow their workers again, here and on linked hosts.
+void orchestrator.resumeTasks().then(
+  (n) => n && console.log(`orchestrator: picking up the live tasks of ${n} agent(s)`),
+  (error) => console.warn(`orchestrator: picking up live tasks failed: ${error.message}`),
 );
 // Route _acp_turn_start / _acp_turn_done to delegateExecutor first for channels
 // owned by a cross-machine delegate task, falling through to local orchestrator.

@@ -45,6 +45,7 @@ SERVER_FILES=(
   harness-migration.mjs
   host-update.mjs
   agent-restart.mjs
+  worker-watch.mjs
 )
 
 atomic_copy() {

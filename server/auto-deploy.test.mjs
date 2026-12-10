@@ -5,6 +5,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { isTestOnly, relativeImports } from "./agent-files.mjs";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const AUTO_DEPLOY = path.join(REPO_ROOT, "server", "auto-deploy.sh");
@@ -98,6 +99,7 @@ function makeFixture(t) {
     "harness-migration.mjs",
     "host-update.mjs",
     "agent-restart.mjs",
+    "worker-watch.mjs",
   ];
   for (const f of serverFiles) {
     const p = path.join(work, "server", f);
@@ -195,6 +197,24 @@ function makeFixture(t) {
     countLines,
   };
 }
+
+test("deploy.sh ships every server module the shipped ones import", () => {
+  const list = fs.readFileSync(DEPLOY_SH, "utf8").match(/^SERVER_FILES=\(\n([\s\S]*?)^\)/m)[1];
+  const shipped = new Set(list.trim().split(/\s+/));
+  const modules = [...shipped].filter((f) => f.endsWith(".mjs"));
+  for (const dir of ["runner", "sandbox", "connectors", "desktop"]) {
+    for (const f of fs.readdirSync(path.join(REPO_ROOT, "server", dir), { recursive: true })) {
+      if (f.endsWith(".mjs") && !isTestOnly(`server/${dir}/${f}`)) modules.push(path.join(dir, f));
+    }
+  }
+  const missing = modules.flatMap((f) =>
+    relativeImports(fs.readFileSync(path.join(REPO_ROOT, "server", f), "utf8"))
+      .map((spec) => path.join(path.dirname(f), spec))
+      .filter((target) => path.dirname(target) === "." && !shipped.has(target))
+      .map((target) => `${f} imports ${target}`),
+  );
+  assert.deepEqual(missing, []);
+});
 
 test("auto-deploy: initial deploy, no-op repeat, path-filtered skip, and server deploy", (t) => {
   const fx = makeFixture(t);

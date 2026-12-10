@@ -12,6 +12,7 @@ import { fileURLToPath } from "node:url";
 import { signEvent } from "./attention-relay.mjs";
 import { isTokenExpired, tokenRole } from "./auth.mjs";
 import { proxyControl } from "./control.mjs";
+import { canWatch, createWorkerWatch } from "./worker-watch.mjs";
 import { assertNoSymlinkBelow } from "./file-lock.mjs";
 import { machineName as resolveMachineName, readRoutes, validAuthTag } from "./discovery.mjs";
 import { pruneExpiredChatSettingsInPlace, updateChatSettings } from "./runner/session/chat-settings.mjs";
@@ -398,6 +399,7 @@ export function createDelegateExecutor({
   leaseMs = DEFAULT_LEASE_MS,
   soloTtlSecs = DEFAULT_SOLO_TTL_SECS,
   wakeNudgeMs = DEFAULT_WAKE_NUDGE_MS,
+  workerWatch: workerWatchOptions = {},
   checkShimAccess = !verifySoloChat,
   now = () => Date.now(),
   log = console,
@@ -431,6 +433,8 @@ export function createDelegateExecutor({
   // Replay cache for delegate.start auth event ids
   const replayCache = new Map();
   let closed = false;
+  // Ends a task whose worker was killed or restarted mid-turn (worker-watch.mjs).
+  const workerWatch = createWorkerWatch({ dataDir, runDir, log, ...workerWatchOptions });
 
   const taskKey = (tokenId, ref) => `${tokenId}:${ref}`;
   const tokenFile = (tokenId) => path.join(stateDir, `${tokenId}.json`);
@@ -601,6 +605,16 @@ export function createDelegateExecutor({
     }).catch(() => {});
   }
 
+  function watchWorker(tokenId, rec, wakeId) {
+    rec.wakeId = wakeId;
+    workerWatch.watch(taskKey(tokenId, rec.ref), {
+      workerPubkey: rec.workerPubkey,
+      channelId: rec.channelId,
+      wakeId,
+      onGone: (done) => onProxyTurnEvent(rec.workerPubkey, "_acp_turn_done", { channel: rec.channelId, ...done }),
+    });
+  }
+
   function clearWakeTimer(tokenId, ref) {
     const k = taskKey(tokenId, ref);
     const t = wakeTimers.get(k);
@@ -650,6 +664,7 @@ export function createDelegateExecutor({
   async function endTask(tokenId, rec, reason, error = "") {
     if (!isLivePhase(rec.phase)) return;
     clearPromptTimer(tokenId, rec.ref);
+    workerWatch.unwatch(taskKey(tokenId, rec.ref));
     await unlinkPendingWake(rec);
     byChannel.delete(rec.channelId);
     rec.phase = "ended";
@@ -927,14 +942,16 @@ export function createDelegateExecutor({
     byChannel.set(channelId, rec);
 
     try {
+      const wakeId = `orch-del-${ref.replace(/[^A-Za-z0-9_-]/g, "-")}-1`;
       const wake = await wakeWorker({
         workerPubkey,
-        wakeId: `orch-del-${ref.replace(/[^A-Za-z0-9_-]/g, "-")}-1`,
+        wakeId,
         channelId,
         prompt: buildWorkerWakePrompt({ channelId, runtime, label, workspace: resolvedWs, prompt, isFollowUp: false }),
       });
       rec.pendingWakePath = wake?.path || "";
       scheduleWakeCheck(token.id, rec);
+      watchWorker(token.id, rec, wakeId);
     } catch (err) {
       byChannel.delete(channelId);
       tokenMap.delete(ref);
@@ -942,6 +959,7 @@ export function createDelegateExecutor({
       throw err;
     }
 
+    rec.promptAt = now();
     armPromptTimer(token.id, rec, token.maxTaskMs);
     await persistToken(token.id);
     return { ref, workerPubkey, workspace: resolvedWs, acceptedAt };
@@ -962,9 +980,10 @@ export function createDelegateExecutor({
     }
     rec.wakeSeq = (rec.wakeSeq || 1) + 1;
     rec.phase = "starting";
+    const wakeId = `orch-del-${ref.replace(/[^A-Za-z0-9_-]/g, "-")}-${rec.wakeSeq}`;
     const wake = await wakeWorker({
       workerPubkey: rec.workerPubkey,
-      wakeId: `orch-del-${ref.replace(/[^A-Za-z0-9_-]/g, "-")}-${rec.wakeSeq}`,
+      wakeId,
       channelId: rec.channelId,
       prompt: buildWorkerWakePrompt({
         channelId: rec.channelId,
@@ -977,7 +996,9 @@ export function createDelegateExecutor({
     });
     rec.pendingWakePath = wake?.path || "";
     scheduleWakeCheck(token.id, rec);
+    watchWorker(token.id, rec, wakeId);
     rec.updatedAt = now();
+    rec.promptAt = now();
     armPromptTimer(token.id, rec, token.maxTaskMs);
     await persistToken(token.id);
     return { ok: true };
@@ -1005,6 +1026,7 @@ export function createDelegateExecutor({
     const rec = byToken.get(token.id)?.get(ref);
     if (!rec) return { ok: true };
     clearPromptTimer(token.id, ref);
+    workerWatch.unwatch(taskKey(token.id, ref));
     await unlinkPendingWake(rec);
     if (isLivePhase(rec.phase)) {
       await cancelWorker(rec.workerPubkey, rec.channelId).catch(() => {});
@@ -1061,6 +1083,7 @@ export function createDelegateExecutor({
 
     if (name === "_acp_turn_start") {
       clearWakeTimer(rec.tokenId, rec.ref);
+      workerWatch.seen(taskKey(rec.tokenId, rec.ref), { started: true });
       rec.pendingWakePath = "";
       rec.phase = "running";
       pushEvent(rec.tokenId, rec, "turn_start", {
@@ -1074,6 +1097,7 @@ export function createDelegateExecutor({
 
     if (name === "_acp_turn_done") {
       clearWakeTimer(rec.tokenId, rec.ref);
+      workerWatch.unwatch(taskKey(rec.tokenId, rec.ref));
       rec.pendingWakePath = "";
       clearPromptTimer(rec.tokenId, rec.ref);
       const wasCancelling = rec.phase === "cancelling";
@@ -1135,7 +1159,20 @@ export function createDelegateExecutor({
           seq: Number(raw.seq) || 0,
         };
         tokenMap.set(rec.ref, rec);
-        if (isLivePhase(rec.phase)) {
+        // The worker runs on in its own process, so its task goes on too: the peer replays what it
+        // missed once it reconnects (delegate.sync). A lease still ends it if the peer doesn't.
+        if (isLivePhase(rec.phase) && await canAdopt(tokenId, rec)) {
+          byChannel.set(rec.channelId, rec);
+          // Past any event the peer got that a crash kept from being saved.
+          rec.seq += MAX_EVENTS_PER_TASK;
+          const token = await tokenStore.getById(tokenId);
+          const spent = now() - (Number(rec.promptAt) || Number(rec.updatedAt) || now());
+          if (rec.phase !== "idle") {
+            armPromptTimer(tokenId, rec, token.maxTaskMs > 0 ? Math.max(1_000, token.maxTaskMs - spent) : token.maxTaskMs);
+            watchWorker(tokenId, rec, rec.wakeId);
+          }
+          if (rec.phase === "starting") scheduleWakeCheck(tokenId, rec);
+        } else if (isLivePhase(rec.phase)) {
           dirty = true;
           rec.phase = "ended";
           rec.endedReason = "interrupted";
@@ -1146,10 +1183,20 @@ export function createDelegateExecutor({
         }
       }
       if (dirty) await persistToken(tokenId);
+      maybeArmLeaseTimer(tokenId);
     }
   }
 
+  /** Can a task that was live when this host stopped go on? Its worker must be one worker-watch can ask. */
+  async function canAdopt(tokenId, rec) {
+    if (!rec.wakeId || rec.phase === "cancelling" || !canWatch(await readJson(agentMetaFile(rec.workerPubkey), null))) return false;
+    const token = await tokenStore.getById(tokenId).catch(() => null);
+    return Boolean(token && !token.revokedAt && !isTokenExpired(token, now()));
+  }
+
   async function close() {
+    // Saves skip themselves once closed; a restart goes on from what they wrote.
+    await Promise.all([...saveChains.values()].map((p) => p.catch(() => {})));
     closed = true;
     for (const t of leaseTimers.values()) clearTimeout(t);
     leaseTimers.clear();
@@ -1157,6 +1204,7 @@ export function createDelegateExecutor({
     promptTimers.clear();
     for (const t of wakeTimers.values()) clearTimeout(t);
     wakeTimers.clear();
+    workerWatch.close();
     tokenSockets.clear();
     await Promise.all([...saveChains.values()].map((p) => p.catch(() => {})));
   }
