@@ -109,6 +109,7 @@ included for `orch_status` and `full: true`).
   label: "short owner-facing label",
   prompt: "<first prompt, ≤ 64 KiB>",
   workspace: "/abs/path",
+  sidebarWorkspace?: { workspace, status, requestId?, name?, error? }, // docs/sidebar-workspaces.md
   status: "queued" | "starting" | "running" | "completed" | "failed" | "cancelled" | "timed_out" | "interrupted",
   createdAt: 1763..., startedAt: 0, updatedAt: 1763..., endedAt: 0,
   elapsedMs: 0,
