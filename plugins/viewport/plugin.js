@@ -12,6 +12,7 @@ const CLIENT_FACADE_METHODS = Object.freeze([
 	"resolveUrlsForAgent",
 	"listMachines",
 	"subscribe",
+	"tryMachine",
 	"reconnect"
 ]);
 /**

@@ -20,6 +20,12 @@ import {
   isSelfHostedAgent,
   parseAllowlistText,
   parseInviteInput,
+  ACTIVE_MACHINE_KEY,
+  MACHINES_CHANGED_EVENT,
+  MACHINES_KEY,
+  TOKEN_KEY,
+  URL_KEY,
+  activeMachine,
   storedToken,
   storedUrl,
 } from "./src/config.js";
@@ -449,8 +455,9 @@ test("DM guest invite helpers format, parse, validate, persist decisions, send D
   const unbound = parseInviteMessage(formatInviteMessage({ url, token }));
   assert.equal(isInviteForViewer(unbound, "c".repeat(64), sender), true);
 
-  assert.equal(isAlreadyConfigured(parsed, `${url}/`, token), true);
-  assert.equal(isAlreadyConfigured(parsed, url, `bhg_${"2".repeat(48)}`), false);
+  const saved = (u, t) => [{ id: "other", url: "wss://mine.example", token: "", routes: [] }, { id: "m", url: u, token: t, routes: [{ type: "wss", url: u }] }];
+  assert.equal(isAlreadyConfigured(parsed, saved(`${url}/`, token)), true, "any saved machine, not just the one in use");
+  assert.equal(isAlreadyConfigured(parsed, saved(url, `bhg_${"2".repeat(48)}`)), false);
 
   // Decision persistence + listener
   let ticks = 0;
@@ -494,34 +501,80 @@ test("DM guest invite helpers format, parse, validate, persist decisions, send D
     ["delivered", "evt-999", "dm-123"],
   ]);
 
-  // acceptInvite saves URL + token, reconnects, calls hello, and records decision
-  const calls = [];
+  // ---- acceptInvite ----
+  const read = () => JSON.parse(storage.get(MACHINES_KEY));
+  const tried = [];
   const okClient = {
-    reconnect: async () => calls.push("reconnect"),
-    call: async (method) => {
-      calls.push(method);
-      return { role: "guest", label: "Alex" };
+    tryMachine: async (m) => {
+      tried.push([m.url, m.token]);
+      return { role: "guest", label: "Alex", host: "box", machineId: "uuid-1", platform: "linux" };
     },
+    reconnect: async (id) => tried.push(["reconnect", id]),
   };
-  const accepted = await acceptInvite(okClient, parsed, "m2");
-  assert.equal(accepted.hello.label, "Alex");
-  assert.deepEqual(calls, ["reconnect", "hello"]);
-  assert.equal(storedUrl(), url);
-  assert.equal(storedToken(), token);
-  assert.equal(getInviteDecision("m2"), "accepted");
+  const failClient = { ...okClient, tryMachine: async () => { throw new Error("Invalid guest token"); } };
+  const events = [];
+  globalThis.window = { dispatchEvent: (e) => events.push(e.type) };
+  try {
+    // The user's own machine, saved and in use; Buzz keeps fields this plugin doesn't know.
+    const own = { id: "m_own", name: "Mine", url: "wss://mine.example", token: `bha_${"7".repeat(48)}`, routes: [{ type: "wss", url: "wss://mine.example" }, { type: "ssh", target: "me@box", remotePort: 1, localPort: 2 }], source: "manual", lastSeen: 5 };
+    const second = { ...own, id: "m_two", name: "Two", url: "wss://two.example", routes: [{ type: "wss", url: "wss://two.example" }] };
+    const reset = () => {
+      storage.clear();
+      storage.set(MACHINES_KEY, JSON.stringify([own, second]));
+      storage.set(ACTIVE_MACHINE_KEY, "m_two");
+      storage.set(URL_KEY, second.url);
+      storage.set(TOKEN_KEY, second.token);
+      events.length = tried.length = 0;
+    };
+    reset();
+    const before = [...storage];
+    await assert.rejects(() => acceptInvite(failClient, parsed, "m3"), /Invalid guest token/);
+    assert.deepEqual([...storage], before, "a failed accept leaves no trace");
+    assert.deepEqual(events, []);
+    assert.equal(getInviteDecision("m3"), undefined);
 
-  // acceptInvite restores previous URL + token when hello fails
-  const badInvite = parseInviteMessage(formatInviteMessage({ url: "wss://other.example/_buzz-host", token: `bhg_${"9".repeat(48)}` }));
-  const failClient = {
-    reconnect: async () => {},
-    call: async () => {
-      throw new Error("Invalid guest token");
-    },
-  };
-  await assert.rejects(() => acceptInvite(failClient, badInvite, "m3"), /Invalid guest token/);
-  assert.equal(storedUrl(), url);
-  assert.equal(storedToken(), token);
-  assert.equal(getInviteDecision("m3"), undefined);
+    const accepted = await acceptInvite(okClient, parsed, "m2");
+    assert.equal(accepted.hello.label, "Alex");
+    assert.deepEqual(tried, [[url, token]], "verified against the invited machine");
+    const [a, b, added, ...rest] = read();
+    assert.deepEqual([a, b, rest], [own, second, []], "the other machines are untouched");
+    assert.match(added.id, /^m_/);
+    assert.deepEqual({ ...added, id: "" }, { id: "", name: "Host", url, token, routes: [{ type: "wss", url }], source: "manual", role: "guest", machineId: "uuid-1", host: "box", platform: "linux" });
+    assert.equal(activeMachine().id, "m_two");
+    assert.deepEqual([storedUrl(), storedToken()], [second.url, second.token], "the legacy keys still name the machine in use");
+    assert.deepEqual(events, [MACHINES_CHANGED_EVENT], "Buzz's store is told");
+    assert.equal(getInviteDecision("m2"), "accepted");
+    assert.equal(isAlreadyConfigured(parsed), true);
+
+    // Reconnect: the same machine, not a second copy.
+    await acceptInvite(okClient, parsed, "m2");
+    assert.equal(read().length, 3);
+    assert.deepEqual(tried.at(-1), ["reconnect", added.id]);
+
+    // A newer invite to the same machine replaces the old guest access.
+    const renewed = { ...parsed, token: `bhg_${"3".repeat(48)}` };
+    await acceptInvite(okClient, renewed, "m4");
+    assert.deepEqual(read().map((m) => [m.id, m.token]), [[own.id, own.token], [second.id, second.token], [added.id, renewed.token]]);
+
+    // …but never the user's own access to a machine at that address.
+    reset();
+    await acceptInvite(okClient, { ...parsed, url: own.url }, "m5");
+    assert.deepEqual(read().slice(0, 2), [own, second]);
+    assert.equal(read().length, 3);
+
+    // A first machine, with nothing saved; and one saved before Buzz had a registry.
+    storage.clear();
+    await acceptInvite(okClient, parsed, "m6");
+    assert.deepEqual(read().map((m) => m.url), [url]);
+    assert.deepEqual([storedUrl(), storedToken()], [url, token]);
+    storage.clear();
+    storage.set(URL_KEY, "wss://old-box.example");
+    await acceptInvite(okClient, parsed, "m7");
+    assert.deepEqual(read().map((m) => [m.id === "default", m.name, m.url]), [[true, "Old Box", "wss://old-box.example"], [false, "Host", url]]);
+    assert.equal(storedUrl(), "wss://old-box.example");
+  } finally {
+    delete globalThis.window;
+  }
 });
 
 // A React stand-in that renders a component once and returns its element tree.

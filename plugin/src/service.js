@@ -20,6 +20,7 @@ export const CLIENT_FACADE_METHODS = Object.freeze([
   "resolveUrlsForAgent",
   "listMachines",
   "subscribe",
+  "tryMachine",
   "reconnect",
 ]);
 
@@ -49,6 +50,10 @@ export function createClientService(client) {
     },
     listMachines: () => client.listMachines(),
     subscribe: (listener) => client.subscribe(listener),
+    tryMachine(machine) {
+      if (closed) return Promise.reject(disabledError());
+      return client.tryMachine(machine);
+    },
     reconnect(machineId) {
       if (closed) return Promise.reject(disabledError());
       return client.reconnect(machineId);
