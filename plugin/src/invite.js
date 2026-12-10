@@ -4,12 +4,7 @@
 // invite while Host Sharing is off. Creating and sending invites belongs to
 // Host Sharing (see invite-send.js).
 
-import {
-  setStoredToken,
-  setStoredUrl,
-  storedToken,
-  storedUrl,
-} from "./config.js";
+import { machineNameFromUrl, saveStoredMachine, storedMachines } from "./config.js";
 
 export const INVITE_FENCE = "buzz-host-invite";
 export const INVITE_STATE_KEY = "local.buzz-host.invite-state.v1";
@@ -142,28 +137,59 @@ export function isInviteForViewer(invite, viewer, authorId) {
   return true;
 }
 
-export function isAlreadyConfigured(invite, currentUrl = storedUrl(), currentToken = storedToken()) {
-  if (!invite) return false;
-  return normalizeWsUrl(currentUrl) === normalizeWsUrl(invite.url) && String(currentToken ?? "").trim() === invite.token;
+const machineHasUrl = (machine, url) =>
+  [machine.url, ...machine.routes.filter((r) => r?.type === "wss").map((r) => r.url)].some((u) => normalizeWsUrl(u) === url);
+
+/** The saved machine this invite already connects to, or undefined. */
+export function configuredMachine(invite, machines = storedMachines()) {
+  if (!invite) return undefined;
+  const url = normalizeWsUrl(invite.url);
+  return machines.find((m) => m.token === invite.token && machineHasUrl(m, url));
 }
 
+export const isAlreadyConfigured = (invite, machines) => Boolean(configuredMachine(invite, machines));
+
+/**
+ * Connect to the invited machine and, once it answers, add it to the saved
+ * machines as a guest. A machine already saved as a guest at the same address
+ * gets the new invite's access; every other machine, and the one in use, stays
+ * as it is. A failure saves nothing.
+ */
 export async function acceptInvite(client, invite, messageId) {
   if (!invite) throw new Error("Invalid invite.");
-  const prevUrl = storedUrl();
-  const prevToken = storedToken();
-  setStoredUrl(invite.url);
-  setStoredToken(invite.token);
-  try {
-    await client.reconnect();
-    const hello = await client.call("hello");
-    if (messageId) setInviteDecision(messageId, "accepted");
-    return { hello };
-  } catch (error) {
-    setStoredUrl(prevUrl);
-    setStoredToken(prevToken);
-    void client.reconnect().catch(() => {});
-    throw error;
+  const url = normalizeWsUrl(invite.url);
+  const machines = storedMachines();
+  const current = configuredMachine(invite, machines);
+  const hello = await client.tryMachine(
+    current ?? { id: "invite", url, token: invite.token, routes: [{ type: "wss", url }] },
+  );
+  if (current) {
+    await client.reconnect(current.id);
+  } else {
+    const renewed = machines.find((m) => TOKEN_RE.test(m.token) && machineHasUrl(m, url));
+    const ids = new Set(machines.map((m) => m.id));
+    let id = renewed?.id;
+    while (!id || (!renewed && ids.has(id))) id = `m_${crypto.randomUUID().slice(0, 8)}`;
+    saveStoredMachine(
+      renewed
+        ? { id, url: renewed.url, routes: renewed.routes, token: invite.token }
+        : {
+            id,
+            name: machineNameFromUrl(url),
+            url,
+            token: invite.token,
+            routes: [{ type: "wss", url }],
+            source: "manual",
+            role: hello?.role === "admin" ? "admin" : "guest",
+            ...(hello?.machineId ? { machineId: hello.machineId } : {}),
+            ...(hello?.host ? { host: hello.host } : {}),
+            ...(hello?.platform ? { platform: hello.platform } : {}),
+            ...(hello?.capabilities ? { capabilities: hello.capabilities } : {}),
+          },
+    );
   }
+  if (messageId) setInviteDecision(messageId, "accepted");
+  return { hello };
 }
 
 function findChannel(session, channelId) {
@@ -337,7 +363,7 @@ export function createInviteFeature({ React, client, relay, uiKit, Btn }) {
         const list = session.channels.list();
         if (list?.status !== "ready" || !Array.isArray(list.channels)) return;
         const nowSecs = Math.floor(Date.now() / 1000);
-        const hasConfiguredServer = Boolean(storedUrl().trim());
+        const hasConfiguredServer = storedMachines().length > 0;
         const dms = list.channels
           .filter((ch) => isOneToOneDm(ch))
           .filter((ch) => {
@@ -412,11 +438,6 @@ export function createInviteFeature({ React, client, relay, uiKit, Btn }) {
       setError("");
       setQueue((prev) => prev.filter((item) => item.messageId !== active.messageId));
     };
-
-    const existingUrl = storedUrl().trim();
-    const replacingExisting = Boolean(
-      active && existingUrl && normalizeWsUrl(existingUrl) !== normalizeWsUrl(active.invite.url),
-    );
 
     return h(
       "div",
@@ -507,14 +528,8 @@ export function createInviteFeature({ React, client, relay, uiKit, Btn }) {
               h(
                 Note,
                 null,
-                "Clicking Accept & Connect configures Self-hosted Agents automatically so you can create agents in Agents → New agent.",
+                "Accept & Connect adds it to your machines, so you can create agents on it in Agents → New agent.",
               ),
-              replacingExisting &&
-                h(
-                  Note,
-                  null,
-                  `Note: this will replace your current Self-hosted Agents server (${extractHost(existingUrl) || existingUrl}).`,
-                ),
               error && h(Note, { tone: "error" }, error),
               h(
                 "div",
@@ -535,7 +550,8 @@ export function createInviteFeature({ React, client, relay, uiKit, Btn }) {
     const relaySnap = useRelaySnapshot();
     const session = relaySnap?.status === "ready" ? relaySnap.session : undefined;
     const viewer = relaySnap?.status === "ready" ? relaySnap.viewer : undefined;
-    const clientSnap = React.useSyncExternalStore(client.subscribe, client.snapshot);
+    // Renders again when the saved machines change.
+    React.useSyncExternalStore(client.subscribe, client.snapshot);
     const decision = useDecision(message?.id);
     const [, setListTick] = React.useState(0);
     const [busy, setBusy] = React.useState(false);
@@ -558,7 +574,7 @@ export function createInviteFeature({ React, client, relay, uiKit, Btn }) {
     const wrongRecipient = Boolean(
       !isOwn && invite.ownerPubkey && viewer && invite.ownerPubkey.toLowerCase() !== viewer.toLowerCase(),
     );
-    const configuredNow = isAlreadyConfigured(invite, clientSnap?.url || storedUrl(), storedToken());
+    const configuredNow = isAlreadyConfigured(invite);
 
     const handleAccept = async () => {
       if (busy) return;
@@ -586,9 +602,11 @@ export function createInviteFeature({ React, client, relay, uiKit, Btn }) {
 
     const statusBadge = isOwn
       ? "Sent"
-      : configuredNow || decision === "accepted"
+      : configuredNow
         ? "Connected ✓"
-        : decision === "declined"
+        : decision === "accepted"
+          ? "Accepted"
+          : decision === "declined"
           ? "Declined"
           : "";
 

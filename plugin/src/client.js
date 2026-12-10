@@ -503,6 +503,15 @@ export function createClient() {
       listeners.add(listener);
       return () => listeners.delete(listener);
     },
+    /** Sign in to a machine that isn't saved yet, and return its `hello`. Leaves nothing behind. */
+    async tryMachine(machine) {
+      const conn = createMachineSocket({ machine });
+      try {
+        return await conn.call("hello");
+      } finally {
+        conn.close();
+      }
+    },
     reconnect(machineId) {
       if (machineId) {
         const target = resolveTarget({}, { machineId });
