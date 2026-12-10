@@ -152,7 +152,7 @@ if [ -z "$short_old" ]; then
 fi
 short_new="${target_sha:0:7}"
 
-# 4. Path filter: skip restart when only plugins/docs changed.
+# 4. Path filter: skip restart when only docs changed.
 needs_deploy=1
 changed=""
 if [ -n "$deployed_sha" ] && git -C "$DEPLOY_REPO" cat-file -e "${deployed_sha}^{commit}" 2>/dev/null; then

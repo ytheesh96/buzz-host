@@ -9,7 +9,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { decrypt, encrypt, getConversationKey } from "../nip44.mjs";
-import { buildTurns } from "../../plugin/src/activity.js";
+import { buildTurns } from "./build-turns.test.mjs";
 import { bytesToHex, hexToBytes, schnorr } from "../noble.mjs";
 import { signEvent } from "../attention-relay.mjs";
 import { createRunner, wakeOutcome, EXIT_CONFIG, EXIT_TRANSIENT } from "./main.mjs";

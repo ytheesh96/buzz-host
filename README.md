@@ -40,9 +40,6 @@ Each agent runs on one **harness** (see "Harness" below): the native runner
 | `server/service-manager.mjs` | `~/.local/lib/buzz-host/` | Runs each agent: `systemd --user` units on Linux, launchd LaunchAgents (`~/Library/LaunchAgents/com.buzz-host.agent.<pubkey>.plist`, logs in `~/Library/Logs/buzz-host/`) on macOS |
 | `server/com.buzz-host.server.plist` | `~/Library/LaunchAgents/` (macOS) | buzz-host itself on macOS, filled in by `deploy.sh --local` |
 | `server/desktop/` | `~/.local/lib/buzz-host/desktop/` | Agent desktops (see below): `desktop.mjs` (Xvnc + Xfce + cua-driver per agent), `lease.mjs` (take over / hand back), `computer.mjs` (the agent's computer tools), `rfb-bridge.mjs` + `rfb-filter.mjs` (the `/desktop` live view), `launcher.sh` (Hermes Bot Desktop's) |
-| `plugin/` | installed in Buzz | **Self-hosted Agents** plugin (ID `local.buzz-host`): source modules under `plugin/src/` bundled into `plugin/plugin.js` by `node plugin/build.mjs`. Registers the **Self-hosted** agent type (ID `omarchy`, tabs: Activity, Attention, Settings), composer runtime/model/effort picker & session controls, accepting DM invites, and the type's `machineSharing` adapter behind Buzz's Machines page Share dialog (`plugin/src/machine-share.js`). Owns the one buzz-host client and provides it to the companion plugins below as the `buzzHostClient` service; they add nothing while it is off |
-| `plugins/orchestrator/` | installed in Buzz | **Orchestrator** plugin (ID `local.buzz-host.orchestrator`): **Orchestrator** tab on self-hosted agents (per-agent switch, worker tasks, stop) |
-| `plugins/viewport/` | installed in Buzz | **Viewport** plugin (ID `local.buzz-host.viewport`): adds dedicated **Desktop** tab on self-hosted agents, in-chat desktop preview accessory, and full-screen noVNC viewer |
 | `hermes-plugin/` | `~/.hermes/plugins/` | Per-session agent identity for Hermes agents (see below) |
 
 Server-only state: `~/.config/buzz-host/config.json` (allowed Tailscale logins,
@@ -52,6 +49,12 @@ Binaries `buzz-acp` and `buzz` in `~/.local/lib/buzz-host/bin/` come from the
 bundle (or `./build-acp.sh`); the Codex ACP adapter is an npm package in
 `~/.local/lib/buzz-host/npm/`. Native Claude agents need the `claude` CLI on the
 agent's PATH (`~/.local/bin`, mise shims, `/usr/local/bin`, …).
+
+The Buzz side is three plugins that ship with the app: **Self-hosted Agents** (`local.buzz-host`),
+**Orchestrator** (`local.buzz-host.orchestrator`) and **Viewport** (`local.buzz-host.viewport`). Their
+source and tests are in [buzz-app](https://github.com/ytheesh96/buzz-app), under
+`src/bundled/self-hosted-agents/`, `src/bundled/orchestrator/` and `src/bundled/viewport/`. Self-hosted
+Agents adds the **Self-hosted** agent type (ID `omarchy`); the other two add nothing while it is off.
 
 ## Harness
 
@@ -346,7 +349,7 @@ buzz-host claude-token clear    # back to the interactive login
   (`allowlist`) or everyone in the community (`anyone`). That is the agent's `respondTo` in
   `meta.json`, independent of its runner: a shared agent may run on the host, where the
   people it answers can run commands as you (the tab says so). The plugin also keeps
-  the owner's kind:30177 record of each agent in step (`plugin/src/agent-records.js`:
+  the owner's kind:30177 record of each agent in step (its `agent-records.js`:
   at start, after a save, on reconnect and every 3 minutes), which is what other
   members' Buzz reads to list an agent as shared with them.
 - Agent logs on the server: `buzz-host logs [agent]`, i.e. `journalctl --user -u buzz-agent@<pubkey>` (macOS:
@@ -476,7 +479,7 @@ likewise gives the Activity tab Buzz's own panel. The plugin needs both: it has 
 
 **Attention tab:** patch 0005 provides Buzz's own Attention tab
 (`ctx.reflect.get("attentionTab").create(source, setting)`). Self-hosted Agents feeds it from buzz-host
-(`plugin/src/attention.js`) and registers it as the **Attention** tab on self-hosted agents. Without
+(its `attention.js`) and registers it as the **Attention** tab on self-hosted agents. Without
 that provider (stock Buzz, or Buzz's Attention plugin turned off) the tab is hidden; watches and timers
 still run on the server.
 
@@ -591,13 +594,12 @@ browser…, about 65), served through `desktop/computer.mjs`.
   (`BUZZHOST_CUA_DRIVER` overrides). Its tool list is cached per version in the desktop folder, so
   listing tools never starts a desktop. Needs `tigervnc`, `xfce4-panel`, `xfwm4`, `xfdesktop`,
   `xfce4-settings`, `bubblewrap` and a Chromium on the server.
-- **Watching and taking over:** a full-screen view with noVNC (bundled into `plugin/src/generated/novnc-client.js` by
-  `plugin/build-novnc.mjs` and inlined into `plugin/plugin.js` by `plugin/build.mjs`) over `wss://…/desktop?ticket=…` (same Tailscale login and Origin checks;
+- **Watching and taking over:** a full-screen view with noVNC over `wss://…/desktop?ticket=…` (same Tailscale login and Origin checks;
   `desktop.view` issues a single-use 60 s ticket and the viewer id that connection takes over with).
   **Take over** (`desktop.lease`) makes the agent's computer tools refuse every call, screenshots
   included; the bridge forwards keyboard, mouse, clipboard and resize only from the viewer holding
   control. **Hand back**, or closing the view, returns control. The lease file fails closed.
-- **Where:** the **Viewport** plugin (`plugins/viewport/`) registers a dedicated **Desktop** tab on self-hosted agents (on/off switch, which restarts the agent;
+- **Where:** the **Viewport** plugin registers a dedicated **Desktop** tab on self-hosted agents (on/off switch, which restarts the agent;
   **Open desktop**; **Stop desktop** while it runs), alongside the in-chat preview
   during a turn. Both open the same full-screen view (the plugin's `desktopViewer`): an overlay on
   `document.body`, refitted after it is placed (noVNC rescaled, back buffer redrawn: WebKitGTK

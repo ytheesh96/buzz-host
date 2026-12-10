@@ -54,7 +54,6 @@ function makeFixture(t) {
   fs.mkdirSync(path.join(work, "server", "agent-bin"), { recursive: true });
   fs.mkdirSync(path.join(work, "hermes-plugin", "buzz-host-session-env"), { recursive: true });
   fs.mkdirSync(path.join(work, "agy-plugin", "buzz-host-guards"), { recursive: true });
-  fs.mkdirSync(path.join(work, "plugin"), { recursive: true });
 
   fs.copyFileSync(DEPLOY_SH, path.join(work, "deploy.sh"));
   fs.chmodSync(path.join(work, "deploy.sh"), 0o755);
@@ -127,7 +126,6 @@ function makeFixture(t) {
   fs.writeFileSync(path.join(work, "agy-plugin", "buzz-host-guards", "plugin.json"), '{"name":"buzz-host-guards"}\n');
   fs.writeFileSync(path.join(work, "agy-plugin", "buzz-host-guards", "deny-schedule.sh"), "#!/bin/sh\n");
   fs.chmodSync(path.join(work, "agy-plugin", "buzz-host-guards", "deny-schedule.sh"), 0o755);
-  fs.writeFileSync(path.join(work, "plugin", "plugin.js"), "// plugin v1\n");
   fs.writeFileSync(path.join(work, "README.md"), "# v1\n");
 
   git(work, ["add", "."]);
@@ -245,11 +243,10 @@ test("auto-deploy: initial deploy, no-op repeat, path-filtered skip, and server 
   assert.equal(fx.countLines(fx.testLog), 1);
   assert.equal(fx.countLines(fx.restartLog), 1);
 
-  // 3. Plugin/docs-only commit advances deployed-sha without running tests or restarting.
-  fs.writeFileSync(path.join(fx.work, "plugin", "plugin.js"), "// plugin v2\n");
+  // 3. Docs-only commit advances deployed-sha without running tests or restarting.
   fs.writeFileSync(path.join(fx.work, "README.md"), "# v2\n");
   git(fx.work, ["add", "."]);
-  git(fx.work, ["commit", "-m", "plugin and docs only"]);
+  git(fx.work, ["commit", "-m", "docs only"]);
   git(fx.work, ["push", "origin", "main"]);
   const sha2 = git(fx.work, ["rev-parse", "HEAD"]);
 
