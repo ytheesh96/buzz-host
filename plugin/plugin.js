@@ -76,7 +76,8 @@ function accessPatch(draft, loaded) {
 const sharedWithPeople = (respondTo) => respondTo === "allowlist" || respondTo === "anyone";
 /** Shown wherever a host agent is shared: informational, it blocks nothing. */
 const HOST_SHARED_NOTE = "This agent runs on the host: people you share it with can run commands on this computer as you.";
-const DEFAULT_CONCURRENCY = 4;
+/** For a new agent; an existing one keeps its saved setting. */
+const DEFAULT_CONCURRENCY = 2;
 const CONCURRENCY_VALUES = [
 	1,
 	2,
@@ -88,7 +89,7 @@ const CONCURRENCY_VALUES = [
 ];
 const CONCURRENCY_OPTIONS = CONCURRENCY_VALUES.map((n) => ({
 	value: String(n),
-	label: n === 1 ? "1 (sequential)" : n === 4 ? `${n} (default)` : `${n} parallel`
+	label: n === 1 ? "1 (sequential)" : n === 2 ? `${n} (default)` : `${n} parallel`
 }));
 const EMPTY_RECOVERY = {
 	autoResume: true,
@@ -114,7 +115,7 @@ const EMPTY = {
 	effort: "",
 	instructions: "",
 	profile: "",
-	concurrency: 4,
+	concurrency: 2,
 	runner: "host",
 	respondTo: "owner-only",
 	respondToAllowlist: [],
@@ -2309,7 +2310,7 @@ function createType({ React, client, ctx, uiKit, invalidateCatalog, ActivityTab,
 	function moreSummary(effective, { hermes, canUseHost }) {
 		const respondTo = effective.respondTo || "owner-only";
 		const runner = effective.runner || (canUseHost ? "host" : "docker");
-		const concurrency = Number(effective.concurrency) || 4;
+		const concurrency = Number(effective.concurrency) || 2;
 		return [
 			hermes && `Profile ${effective.profile || "default"}`,
 			RESPOND_TO_OPTIONS.find((o) => o.value === respondTo)?.label ?? respondTo,
@@ -2426,12 +2427,12 @@ function createType({ React, client, ctx, uiKit, invalidateCatalog, ActivityTab,
 		}), collapsible && showMore && profileRow, showOperations && h(ui.Select, {
 			label: "Parallel conversations",
 			variant: "preference",
-			value: String(effective.concurrency ?? (isGuest ? serverInfo?.limits?.maxConcurrency ?? 2 : 4)),
+			value: String(effective.concurrency ?? (isGuest ? serverInfo?.limits?.maxConcurrency ?? 2 : 2)),
 			disabled,
 			groups: one(concurrencyOptionsFor(serverInfo)),
 			onValueChange: (v) => onChange({
 				...effective,
-				concurrency: Number(v) || 4
+				concurrency: Number(v) || 2
 			})
 		}), showOperations && h(ui.Select, {
 			label: "Who can talk to this agent",
@@ -2681,7 +2682,7 @@ function createType({ React, client, ctx, uiKit, invalidateCatalog, ActivityTab,
 		if (runtimeSide) {
 			const host = machinePlace(machineById(machineId) ?? client.machineFor?.(pubkey));
 			const access = accessPatch(draft, loaded);
-			const dirty = (draft.concurrency ?? 4) !== loaded.concurrency || (draft.runner || "host") !== (loaded.runner || "host") || Boolean(access.respondTo) || recoveryChanged(draft.quotaRecovery, loaded.quotaRecovery) || schedulersChanged(draft, loaded);
+			const dirty = (draft.concurrency ?? 2) !== loaded.concurrency || (draft.runner || "host") !== (loaded.runner || "host") || Boolean(access.respondTo) || recoveryChanged(draft.quotaRecovery, loaded.quotaRecovery) || schedulersChanged(draft, loaded);
 			const qr = normalizeRecoveryDraft(draft.quotaRecovery, loaded.runtime);
 			const savedRecovery = {
 				...qr,
@@ -2691,7 +2692,7 @@ function createType({ React, client, ctx, uiKit, invalidateCatalog, ActivityTab,
 			const save = () => act("save", async () => {
 				const { status } = await client.call("settings.set", {
 					pubkey,
-					concurrency: draft.concurrency ?? 4,
+					concurrency: draft.concurrency ?? 2,
 					runner: draft.runner || "host",
 					...access,
 					quotaRecovery: savedRecovery,
@@ -2699,7 +2700,7 @@ function createType({ React, client, ctx, uiKit, invalidateCatalog, ActivityTab,
 				});
 				invalidateCatalog(pubkey);
 				saved({
-					concurrency: draft.concurrency ?? 4,
+					concurrency: draft.concurrency ?? 2,
 					runner: draft.runner || "host",
 					...access,
 					quotaRecovery: savedRecovery,
@@ -2935,7 +2936,7 @@ function createType({ React, client, ctx, uiKit, invalidateCatalog, ActivityTab,
 						model: c.model.trim(),
 						effort: c.effort || "",
 						profile: c.runtime === "hermes" && c.runner === "host" ? c.profile : "",
-						concurrency: Number(c.concurrency) || 4,
+						concurrency: Number(c.concurrency) || 2,
 						runner: c.runner,
 						respondTo: c.respondTo,
 						respondToAllowlist: c.respondToAllowlist,
@@ -2960,7 +2961,7 @@ function createType({ React, client, ctx, uiKit, invalidateCatalog, ActivityTab,
 						model: c.model.trim(),
 						effort: c.effort || "",
 						profile: c.runtime === "hermes" && c.runner === "host" ? c.profile : "",
-						concurrency: Number(c.concurrency) || 4,
+						concurrency: Number(config?.concurrency) ? Number(c.concurrency) : void 0,
 						runner: c.runner,
 						respondTo: c.respondTo,
 						respondToAllowlist: c.respondToAllowlist,

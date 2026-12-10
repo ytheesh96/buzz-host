@@ -4,6 +4,7 @@ import { splitNoReply } from "./fallback.mjs";
 import { applyModelEffortToSession } from "./picks.mjs";
 import { UsageTracker, usageOfTurn } from "../activity/usage.mjs";
 import { consumeFreshMarker, inChannelScope, threadRoot } from "../intake/scope.mjs";
+import { SESSION_BYTES } from "./memory.mjs";
 
 function normalizeStopReason(result) {
   if (result?.error || result?.stopReason === "error") return "error";
@@ -13,9 +14,11 @@ function normalizeStopReason(result) {
 }
 
 const SHUTTING_DOWN = "The runner is shutting down";
+/** A turn waiting for memory: how often to look again, when its chat is told, and when it starts anyway (one a minute). */
+export const MEMORY_WAIT = Object.freeze({ pollMs: 3_000, noticeMs: 30_000, maxMs: 5 * 60_000, spacingMs: 60_000, settleMs: 20_000 });
 
 export class SessionPool {
-  constructor({ maxConcurrent = 4, idlePoolSleepMs = 0, agentDir = "", agentPubkey = "", ownerPubkey = "", driverFactory, promptBuilder, activity, usagePublisher, relay, freshDir = "", notifyHost = async () => {}, replyFallback = async () => false, settingsProvider = async () => ({}), sessionOptions = async () => ({}), workspace = async () => ({}), targetOf = null, onOpenFailed = null, onPicksApplied = null, classifyLimit = null, onToolEvent = null, clock = Date.now, log = console } = {}) {
+  constructor({ maxConcurrent = 4, idlePoolSleepMs = 0, agentDir = "", agentPubkey = "", ownerPubkey = "", driverFactory, promptBuilder, activity, usagePublisher, relay, freshDir = "", notifyHost = async () => {}, replyFallback = async () => false, settingsProvider = async () => ({}), sessionOptions = async () => ({}), workspace = async () => ({}), targetOf = null, onOpenFailed = null, onPicksApplied = null, classifyLimit = null, onToolEvent = null, memoryCheck = null, memoryWait = {}, onMemoryWait = null, clock = Date.now, log = console } = {}) {
     this.maxConcurrent = Math.max(1, Math.min(16, Number(maxConcurrent) || 4));
     this.idlePoolSleepMs = Math.max(0, Number(idlePoolSleepMs) || 0);
     this.agentDir = agentDir;
@@ -43,6 +46,13 @@ export class SessionPool {
     this.classifyLimit = classifyLimit;
     // Each tool event of a turn (scheduler-denial telemetry); never blocks or breaks the turn.
     this.onToolEvent = onToolEvent;
+    // `memoryCheck(reservedBytes)` says why a new session can't start yet ("" = it can).
+    // `onMemoryWait` tells a chat its turn is waiting.
+    this.memoryCheck = memoryCheck;
+    this.memoryWait = { ...MEMORY_WAIT, ...memoryWait };
+    this.onMemoryWait = onMemoryWait;
+    this.memoryWaits = []; // oldest first; only the first one is checked
+    this.forcedAt = -Infinity;
     this.clock = clock;
     this.log = log;
     this.scopes = new Map();
@@ -54,7 +64,7 @@ export class SessionPool {
   state(key) {
     let state = this.scopes.get(key);
     if (!state) {
-      state = { key, driver: null, session: null, sessionId: "", runtime: "", target: "", model: "", effort: "", active: null, tail: Promise.resolve(), pendingTurns: 0, lastUsed: 0, firstTurn: true, idleTimer: null };
+      state = { key, driver: null, session: null, sessionId: "", runtime: "", target: "", model: "", effort: "", active: null, tail: Promise.resolve(), pendingTurns: 0, lastUsed: 0, firstTurn: true, idleTimer: null, opening: false, openedAt: -Infinity, memoryWait: null };
       this.scopes.set(key, state);
     }
     return state;
@@ -73,14 +83,125 @@ export class SessionPool {
         this.scheduleIdleRelease(state);
         return;
       }
-      const driver = state.driver;
-      const session = state.session;
-      state.driver = null;
-      state.session = null;
-      state.hasSession = false;
-      void driver?.close?.(session)?.catch?.(() => {});
+      void this.releaseIdle(state);
     }, this.idlePoolSleepMs);
     state.idleTimer.unref?.();
+  }
+
+  /** Close an idle conversation's process; its next turn resumes the saved session. */
+  async releaseIdle(state) {
+    const { driver, session } = state;
+    clearTimeout(state.idleTimer);
+    state.idleTimer = null;
+    state.driver = null;
+    state.session = null;
+    state.hasSession = false;
+    await Promise.resolve(driver?.close?.(session)).catch(() => {});
+  }
+
+  /** Why a new session for `state` can't start now ("" = it can), after closing idle sessions to make room. */
+  async memoryShortage(state) {
+    for (;;) {
+      const others = [...this.scopes.values()].filter((other) => other !== state && (other.session || other.opening));
+      // An agent with nothing open always starts: waiting could not free anything of its own.
+      if (!others.length) return "";
+      const unseen = others.filter((other) => other.opening || this.clock() - other.openedAt < this.memoryWait.settleMs).length;
+      const reason = await this.bestEffort("memory check", () => this.memoryCheck?.(unseen * SESSION_BYTES));
+      if (!reason) return "";
+      const idle = others
+        .filter((other) => other.session && !other.active && !other.pendingTurns && !other.driver?.isActive?.(other.session))
+        .sort((a, b) => a.lastUsed - b.lastUsed)[0];
+      if (!idle) return reason;
+      this.log.log?.(`${idle.key}: closing this idle session, low on memory (${reason})`);
+      await this.releaseIdle(idle);
+    }
+  }
+
+  /**
+   * Take a slot for `state`'s turn, once there is also memory for the session it has to open. A turn
+   * in an open session needs none. False when the turn was cancelled while it waited.
+   */
+  async admit(state, scope, batch, options) {
+    let wait = null;
+    let admitted = false;
+    try {
+      while (!wait?.cancelled) {
+        if (this.memoryCheck && !state.session && !this.closed) {
+          const reason = await this.memoryReason(state, wait);
+          if (wait?.cancelled) break;
+          if (reason) {
+            wait ??= this.startMemoryWait(state, reason, options);
+            wait.reason = reason;
+            if (!wait.told && this.clock() - wait.since >= this.memoryWait.noticeMs) {
+              wait.told = true;
+              void this.bestEffort("memory notice", () => this.onMemoryWait?.(scope, batch, options));
+            }
+            await new Promise((resolve) => {
+              const timer = setTimeout(resolve, this.memoryWait.pollMs);
+              wait.wake = () => { clearTimeout(timer); resolve(); };
+            });
+            continue;
+          }
+        }
+        const asked = this.clock();
+        await this.acquireSlot();
+        // After a long wait for the slot, the memory may be gone again.
+        admitted = !wait?.cancelled && (!state.opening || this.closed || this.clock() - asked < this.memoryWait.pollMs);
+        if (admitted) return true;
+        this.releaseSlot();
+      }
+      return false;
+    } finally {
+      if (!admitted) state.opening = false;
+      if (wait) {
+        this.memoryWaits.splice(this.memoryWaits.indexOf(wait), 1);
+        this.memoryWaits[0]?.wake?.();
+        state.memoryWait = null;
+        options.onHold?.(false);
+      }
+    }
+  }
+
+  /** Why `state`'s turn has to wait for memory now; "" marks its session as opening. */
+  async memoryReason(state, wait) {
+    const first = this.memoryWaits[0];
+    if (first && first !== wait) return first.reason;
+    // Set before the check, so another turn starting right now counts this one.
+    state.opening = true;
+    const reason = await this.memoryShortage(state);
+    if (!reason) {
+      if (wait) this.log.log?.(`${state.key}: starting its session`);
+      return "";
+    }
+    const now = this.clock();
+    const waited = now - (wait?.since ?? now);
+    if (waited >= this.memoryWait.maxMs && now - this.forcedAt >= this.memoryWait.spacingMs) {
+      this.forcedAt = now;
+      this.log.warn?.(`${state.key}: still low on memory (${reason}) after ${Math.round(waited / 1000)}s; starting its session anyway`);
+      return "";
+    }
+    state.opening = false;
+    return reason;
+  }
+
+  startMemoryWait(state, reason, options) {
+    const wait = { since: this.clock(), reason, cancelled: false, told: false, wake: null };
+    this.memoryWaits.push(wait);
+    state.memoryWait = wait;
+    options.onHold?.(true);
+    this.log.warn?.(`${state.key}: low on memory (${reason}); its turn waits to start a session`);
+    return wait;
+  }
+
+  /** Shutdown: turns waiting for memory give up, so nothing waits for them. */
+  stopMemoryWaits() {
+    this.memoryCheck = null;
+    for (const wait of this.memoryWaits) this.cancelMemoryWait(wait);
+  }
+
+  cancelMemoryWait(wait) {
+    wait.cancelled = true;
+    wait.wake?.();
   }
 
   async acquireSlot() {
@@ -216,8 +337,13 @@ export class SessionPool {
   }
 
   async executeTurn(state, scope, batch, options = {}) {
-    await this.acquireSlot();
+    if (!await this.admit(state, scope, batch, options)) {
+      const ended = this.memoryCheck ? { stopReason: "cancelled" } : { stopReason: "error", error: SHUTTING_DOWN };
+      await this.bestEffort("host turn done", () => this.notifyHost("_acp_turn_done", { channel: scope?.channelId, root: scope?.root, runtime: state.runtime, turnId: options.turnId, ...ended }));
+      return { ...ended, turnId: options.turnId };
+    }
     if (this.closed) {
+      state.opening = false;
       this.releaseSlot();
       return { stopReason: "error", error: SHUTTING_DOWN, turnId: options.turnId };
     }
@@ -244,6 +370,9 @@ export class SessionPool {
       } catch (openError) {
         openError.openFailed = true;
         throw openError;
+      } finally {
+        if (state.opening) state.openedAt = this.clock();
+        state.opening = false;
       }
       context.sessionId = state.sessionId;
       if (options.picks) {
@@ -422,6 +551,10 @@ export class SessionPool {
     const targets = inChannel ? [...this.scopes].filter(([k]) => inChannelScope(k, key)).map(([, state]) => state) : [this.scopes.get(key)].filter(Boolean);
     let cancelled = false;
     for (const state of targets) {
+      if (state.memoryWait) {
+        cancelled = true;
+        this.cancelMemoryWait(state.memoryWait);
+      }
       if (!state.active) continue;
       cancelled = true;
       void state.driver?.interrupt?.(state.session).catch?.((error) => this.log.warn?.(`cancel: ${error.message}`));
@@ -483,6 +616,7 @@ export class SessionPool {
   async close() {
     // First: turns still queued behind a slot or a scope's tail must not open new children.
     this.closed = true;
+    this.stopMemoryWaits();
     const states = [...this.scopes.values()];
     for (const state of states) clearTimeout(state.idleTimer);
     // Settle protocol turns by closing their processes first. Awaiting the

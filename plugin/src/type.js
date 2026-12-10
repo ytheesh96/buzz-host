@@ -381,7 +381,7 @@ export function createType({
             model: s.model ?? "",
             effort: s.effort ?? "",
             profile: s.profile ?? "",
-            concurrency: Number(s.concurrency) || DEFAULT_CONCURRENCY,
+            concurrency: Number(s.concurrency) || 4,
             runner: s.runner || "host",
             respondTo: s.respondTo || "owner-only",
             respondToAllowlist: parseAllowlistText(s.respondToAllowlist),
@@ -796,7 +796,8 @@ export function createType({
                     model: c.model.trim(),
                     effort: c.effort || "",
                     profile: c.runtime === "hermes" && c.runner === "host" ? c.profile : "",
-                    concurrency: Number(c.concurrency) || DEFAULT_CONCURRENCY,
+                    // Left out when the agent's own config names none: the host keeps what it saved.
+                    concurrency: Number(config?.concurrency) ? Number(c.concurrency) : undefined,
                     runner: c.runner,
                     respondTo: c.respondTo,
                     respondToAllowlist: c.respondToAllowlist,
