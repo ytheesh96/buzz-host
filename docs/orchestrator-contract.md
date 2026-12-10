@@ -148,6 +148,15 @@ Over `attention.sock` (internal only; never listed in `ORCHESTRATOR_TOOLS`):
   `timed_out`. `all` covers every conversation in the task's worker channel
   (the channel and its `channel_<root>` scopes), never the agent's turns or
   pending resumes in other channels.
+- **Killed or restarted worker**: a live task's runner is asked every 15 s
+  whether anything is running or waiting in the worker's channel
+  (`server/worker-watch.mjs`, control op `running`). When nothing is for a
+  minute, or no runner answers at all, the task ends: as its wake's result
+  file says, else `failed` ("The worker was restarted partway through…"), with
+  the usual `wakeOnDone` wake. A buzz-host restart ends nothing: local tasks
+  re-attach as remote ones do. Workers on the acp harness can't be asked, so
+  they still run to the timeout, and a buzz-host restart marks them
+  `interrupted`.
 - **Owner-initiated chats**: `orch_delegate`, `orch_steer`, and `orch_cancel`
   require the latest person-turn in `chat` (`turn-authors.json`) to be
   `meta.owner`.

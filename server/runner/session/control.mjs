@@ -1,7 +1,7 @@
 import fs from "node:fs/promises";
 import net from "node:net";
 import path from "node:path";
-import { isValidConversation } from "../intake/scope.mjs";
+import { inChannelScope, isValidConversation } from "../intake/scope.mjs";
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const ROOT_RE = /^[0-9a-f]{64}$/i;
@@ -42,6 +42,12 @@ export function createControlHandler({ pool, recovery = null, drivers = {}, buil
       const keys = [...new Set(report.keys ?? [])].sort();
       const wakes = Number(report.wakes ?? 0);
       return { busy: keys.length > 0 || wakes > 0, turns: keys.length, wakes };
+    }
+    // Is a turn running or waiting anywhere in this channel? buzz-host asks for a delegated task (worker-watch.mjs).
+    if (op === "running") {
+      if (!isValidConversation(request.channel)) return { error: "invalid conversation" };
+      const report = busy ? await busy() : { keys: pool?.busyKeys?.() ?? [] };
+      return { running: [...(report.keys ?? []), ...(report.wakeScopes ?? [])].some((key) => inChannelScope(key, request.channel)) };
     }
     // Quota recovery: its live state, cancelling armed auto-resumes, and "Try primary now".
     if (op === "recovery_status") {

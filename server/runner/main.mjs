@@ -839,7 +839,7 @@ export async function createRunner(options = {}) {
 
   const control = options.control === false || (!config.controlDir && !config.controlSock)
     ? null
-    : await serveControl({ pool, recovery, controlDir: config.controlDir, sockPath: config.controlSock, freshDir: config.freshDir, drivers: options.driverInfo ?? {}, build: options.build ?? "native", busy: () => ({ keys: [...(pool.busyKeys?.() ?? []), ...handlers.busyKeys()], wakes: wakeScanner?.busyCount() ?? 0 }) });
+    : await serveControl({ pool, recovery, controlDir: config.controlDir, sockPath: config.controlSock, freshDir: config.freshDir, drivers: options.driverInfo ?? {}, build: options.build ?? "native", busy: () => ({ keys: [...(pool.busyKeys?.() ?? []), ...handlers.busyKeys()], wakes: wakeScanner?.busyCount() ?? 0, wakeScopes: [...(wakeScanner?.activeScopes ?? [])] }) });
 
   const observerSubIds = [];
   return {
@@ -884,6 +884,7 @@ export async function createRunner(options = {}) {
       return this;
     },
     async stop() {
+      pool.stopping = true;
       await recovery.stop().catch(() => {});
       pool.stopMemoryWaits?.();
       await wakeScanner?.stop();
