@@ -373,7 +373,7 @@ int main(int argc, char **argv) {
     fputs(USAGE, stderr);
     return 2;
   }
-  // Worker Solo chats set BUZZHOST_NO_ORCHESTRATE=1 via acp-proxy so even an
+  // Worker Solo chats set BUZZHOST_NO_ORCHESTRATE=1 via the runner so even an
   // orchestrator delegating to itself has zero orch_* tools (MAX_DEPTH = 1).
   const char *no_orch = getenv("BUZZHOST_NO_ORCHESTRATE");
   if (orchestrate && no_orch && !strcmp(no_orch, "1")) orchestrate = 0;

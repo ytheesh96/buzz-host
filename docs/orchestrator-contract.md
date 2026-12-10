@@ -1,10 +1,10 @@
 # Orchestrator v1.5 — Solo-chat workers & parallel conversations
 
-Cross-harness orchestration for buzz-host built on parallel conversations
-(`BUZZ_ACP_AGENTS`, default 4), per-chat runtime dispatch in `acp-proxy`, and
-operator wake files (`$BUZZ_ACP_WAKE_DIR`, patch 0004). This file is the shared
+Cross-runtime orchestration for buzz-host built on parallel conversations
+(`BUZZ_ACP_AGENTS`, default 4), per-chat runtime dispatch in the runner, and
+operator wake files (`$BUZZ_ACP_WAKE_DIR`). This file is the shared
 contract consumed by `server/orchestrator.mjs`, `server/buzz-mcp.mjs`,
-`server/buzz-host.mjs`, `server/acp-proxy`, `server/control.mjs`,
+`server/buzz-host.mjs`, `server/runner/`, `server/control.mjs`,
 `server/file-lock.mjs`, and Buzz's Orchestrator plugin
 (`src/bundled/orchestrator/` in buzz-app).
 
@@ -12,23 +12,20 @@ contract consumed by `server/orchestrator.mjs`, `server/buzz-mcp.mjs`,
 
 1. **Parallel conversations** — a new agent starts at `concurrency: 2`
    (`BUZZ_ACP_AGENTS=2`, configurable `1..16` in agent Settings; agents made
-   before that default keep their 4). `buzz-acp` spawns one `acp-proxy` worker process per slot so
+   before that default keep their 4). The runner gives each a slot, so
    independent chats/threads run concurrently instead of queuing.
-   - Each `acp-proxy` binds its own Unix control socket under
+   - A runner binds its Unix control socket under
      `$XDG_RUNTIME_DIR/buzz-host/<pubkey[:16]>.d/<pid>.sock` (16-hex prefix
      keeps paths well under Linux's 108-byte `sun_path` cap). `server/control.mjs`
-     fans out `state` / `cancel` / `new` / `compact` across all live workers.
+     sends `state` / `cancel` / `new` / `compact` there.
    - Shared per-agent JSON files (`chat-settings.json`, `model-restore.json`,
      `turn-authors.json`, `session-chats.json`) are updated under an advisory
-     cross-process `.lock` file (`server/file-lock.mjs` and `acp-proxy`) with
+     cross-process `.lock` file (`server/file-lock.mjs`) with
      inode-verified unlock, serialized stale-lock reaping, and PID-unique atomic
      renames (mode `0600`).
-2. **Per-chat runtime dispatch (backend)** — on `session/new` (and
-   `session/load` / `session/resume`), `acp-proxy` reads the chat's `runtime`
+2. **Per-chat runtime dispatch (backend)** — when a chat's session opens, the runner reads the chat's `runtime`
    from `chat-settings.json` (falling back to the agent's default runtime) and
-   lazily spawns/routes to that runtime's adapter (`claude`, `codex`, `hermes`,
-   `antigravity`). Secondary runtime session IDs are namespaced as
-   `rt:<runtime>:<adapterSessionId>` so sessions across runtimes never collide.
+   starts that runtime's driver (`claude`, `hermes`, `antigravity`).
 3. **Solo-chat workers on any agent (including self)** — no dedicated `Workers`
    agent is required. Any activated Omarchy agent owned by the same owner —
    **defaulting to the orchestrator itself** (e.g. Conductor), or another agent
@@ -38,7 +35,7 @@ contract consumed by `server/orchestrator.mjs`, `server/buzz-mcp.mjs`,
      creates a private ephemeral Buzz Solo chat (`kind: 9007`, `t=buzz.solo`,
      `ttl=86400`) with the owner (and the target agent when distinct from the
      orchestrator), posts the visible task prompt, and drops an operator wake
-     file into `<targetAgentDir>/wake/orch-<taskId>-<seq>.json` so `buzz-acp`
+     file into `<targetAgentDir>/wake/orch-<taskId>-<seq>.json` so its runner
      runs the turn in a parallel slot without needing a second identity to
      `@mention` it.
    - Because it is a real Buzz Solo chat, the owner can click the returned
@@ -46,7 +43,7 @@ contract consumed by `server/orchestrator.mjs`, `server/buzz-mcp.mjs`,
      live activity bubble, inspect the Activity tab, Stop it, or type to steer.
    - The in-chat live worker card (`orchestrator-tasks` accessory) is removed;
      Conductor links directly to the worker Solo chats in its replies.
-   - **`MAX_DEPTH = 1` is enforced per chat:** `acp-proxy` sees
+   - **`MAX_DEPTH = 1` is enforced per chat:** the runner sees
      `noOrchestrate: true` for the worker Solo chat and injects
      `BUZZHOST_NO_ORCHESTRATE=1` into `buzz-mcp.mjs`, hiding all `orch_*` tools
      for that session (even when Conductor delegates to itself). As defense in
@@ -61,7 +58,6 @@ import { createOrchestrator, ORCHESTRATOR_TOOLS } from "./orchestrator.mjs";
 const orchestrator = createOrchestrator({
   dataDir,      // ~/.local/share/buzz-host/agents
   stateDir,     // ~/.local/share/buzz-host/orchestrator
-  shimsDir,     // ~/.local/lib/buzz-host/shims
   runDir,       // $XDG_RUNTIME_DIR/buzz-host (control sockets for cancel)
   catalog,      // optional: async (runtime) => ({ current, models: [{id,label,efforts:[{id,label}]}] })
   ensureHermes, // optional: async (profile) => void
@@ -104,7 +100,7 @@ included for `orch_status` and `full: true`).
   channelId: "<uuid>",
   threadRootId: "" | "<hex64>",
   originEventId: "" | "<hex64>",
-  runtime: "claude" | "codex" | "hermes" | "antigravity",
+  runtime: "claude" | "hermes" | "antigravity",
   model: "" | "<model id>",
   effort: "" | "<effort id>",
   label: "short owner-facing label",
@@ -123,7 +119,7 @@ included for `orch_status` and `full: true`).
 }
 ```
 
-## Turn lifecycle signals (`acp-proxy` → `buzz-host`)
+## Turn lifecycle signals (runner → `buzz-host`)
 
 Over `attention.sock` (internal only; never listed in `ORCHESTRATOR_TOOLS`):
 
@@ -155,9 +151,7 @@ Over `attention.sock` (internal only; never listed in `ORCHESTRATOR_TOOLS`):
   minute, or no runner answers at all, the task ends: as its wake's result
   file says, else `failed` ("The worker was restarted partway through…"), with
   the usual `wakeOnDone` wake. A buzz-host restart ends nothing: local tasks
-  re-attach as remote ones do. Workers on the acp harness can't be asked, so
-  they still run to the timeout, and a buzz-host restart marks them
-  `interrupted`.
+  re-attach as remote ones do.
 - **Owner-initiated chats**: `orch_delegate`, `orch_steer`, and `orch_cancel`
   require the latest person-turn in `chat` (`turn-authors.json`) to be
   `meta.owner`.

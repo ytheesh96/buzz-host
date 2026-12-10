@@ -42,7 +42,6 @@ SERVER_FILES=(
   delegate-executor.mjs
   quota-recovery.mjs
   runtime-schedulers.mjs
-  harness-migration.mjs
   host-update.mjs
   agent-restart.mjs
   worker-watch.mjs
@@ -131,7 +130,7 @@ deploy_local() {
   local os_name
   os_name="$(uname -s)"
 
-  mkdir -p "$lib_dir"/{bin,shims,agent-bin}
+  mkdir -p "$lib_dir"/{bin,agent-bin}
   if [ "$os_name" != "Darwin" ]; then
     mkdir -p "$systemd_dir"
   fi
@@ -170,7 +169,7 @@ deploy_local() {
   rm -rf "$lib_dir/desktop"
   mv "$desktop_tmp" "$lib_dir/desktop"
 
-  # Sandbox runner scripts, shims, and proxy modules (exclude tests).
+  # Sandbox runner scripts and proxy modules (exclude tests).
   if [ -d "$SERVER_DIR/sandbox" ]; then
     local sandbox_tmp
     sandbox_tmp="$(mktemp -d "$lib_dir/.sandbox.tmp.XXXXXX")"
@@ -192,7 +191,7 @@ deploy_local() {
     mv "$connectors_tmp" "$lib_dir/connectors"
   fi
 
-  # Native runner core (flag-gated via meta.json harness="native"; exclude tests).
+  # Native runner (exclude tests).
   if [ -d "$SERVER_DIR/runner" ]; then
     local runner_tmp
     runner_tmp="$(mktemp -d "$lib_dir/.runner.tmp.XXXXXX")"
@@ -218,7 +217,6 @@ EOF
     fi
   fi
 
-  atomic_copy "$SERVER_DIR/acp-proxy" "$lib_dir/bin/acp-proxy" 0755
   if [ -f "$SERVER_DIR/buzz-host-tokens" ]; then
     atomic_copy "$SERVER_DIR/buzz-host-tokens" "$lib_dir/bin/buzz-host-tokens" 0755
   fi
@@ -250,11 +248,6 @@ EOF
       echo "warning: buzz-mcp-bridge.c did not compile; keeping any installed bridge" >&2
     fi
   fi
-
-  for f in "$SERVER_DIR"/shims/*; do
-    [ -f "$f" ] || continue
-    atomic_copy "$f" "$lib_dir/shims/$(basename "$f")" 0755
-  done
 
   for f in "$SERVER_DIR"/agent-bin/*; do
     [ -f "$f" ] || continue
@@ -323,7 +316,7 @@ EOF
 deploy_ssh() {
   local host="$1"
   cd "$SERVER_DIR"
-  ssh "$host" 'mkdir -p ~/.local/lib/buzz-host/{bin,shims,agent-bin} ~/.config/systemd/user'
+  ssh "$host" 'mkdir -p ~/.local/lib/buzz-host/{bin,agent-bin} ~/.config/systemd/user'
   scp -q "${SERVER_FILES[@]}" "$host":.local/lib/buzz-host/
   if [ -f auto-deploy.sh ]; then
     scp -q auto-deploy.sh "$host":.local/lib/buzz-host/
@@ -360,7 +353,6 @@ exec "$NODE_BIN" "$DIR/../runner/git-sign-nostr.mjs" "$@"
 EOF
       chmod 0755 ~/.local/lib/buzz-host/bin/git-sign-nostr'
   fi
-  scp -q acp-proxy "$host":.local/lib/buzz-host/bin/
   if [ -f buzz-host-tokens ]; then
     scp -q buzz-host-tokens "$host":.local/lib/buzz-host/bin/
   fi
@@ -392,7 +384,6 @@ EOF
         echo "warning: no C compiler on the host; skipping buzz-mcp-bridge" >&2
       fi'
   fi
-  scp -q shims/* "$host":.local/lib/buzz-host/shims/
   scp -q agent-bin/* "$host":.local/lib/buzz-host/agent-bin/
   scp -q buzz-host.service buzz-agent@.service "$host":.config/systemd/user/
   # Hermes plugin: per-session agent identity in the gateway. buzz-host installs

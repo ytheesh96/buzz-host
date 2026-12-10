@@ -2,8 +2,8 @@
 // (port of acp-proxy's parse_target / resolve_adapter_spec /
 // runtime_available / ensure_hermes_profile). A target is "claude",
 // "antigravity", "hermes" (the default Hermes profile) or
-// "hermes:<profile>". Codex, Pi and Goose are deferred: they parse, so a
-// legacy chat-settings entry naming one never crashes the runner, but they
+// "hermes:<profile>". Hosts don't run Codex, Pi and Goose: they parse, so an
+// old chat-settings entry naming one never crashes the runner, but they
 // resolve as unavailable with DEFERRED_REASON.
 //
 // `BUZZ_HOST_ADAPTERS_JSON` (the sandbox/test vector, kept under its legacy
@@ -19,7 +19,7 @@ export const ACP_RUNTIMES = Object.freeze(new Set(["hermes", "antigravity"]));
 export const NATIVE_RUNTIMES = Object.freeze(new Set(["claude", "hermes", "antigravity"]));
 export const DEFERRED_RUNTIMES = Object.freeze(new Set(["codex", "pi", "goose"]));
 export const KNOWN_RUNTIMES = Object.freeze(new Set([...NATIVE_RUNTIMES, ...DEFERRED_RUNTIMES]));
-export const DEFERRED_REASON = "deferred — the native runner does not drive this runtime yet";
+export const DEFERRED_REASON = "not supported on hosts";
 export const RUNTIME_TITLES = Object.freeze({ claude: "Claude Code", hermes: "Hermes", antigravity: "Antigravity", codex: "Codex", pi: "Pi", goose: "Goose" });
 /** The compact command each runtime takes until it advertises its own (acp-proxy DEFAULT_COMPACT). */
 export const DEFAULT_COMPACT = Object.freeze({ claude: "compact", antigravity: "compact", hermes: "compress", codex: "compact" });

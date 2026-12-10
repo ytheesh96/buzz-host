@@ -4,16 +4,14 @@
 // 1. Starts a localhost TCP -> Unix socket bridge (127.0.0.1:<port> <-> /run/buzz-sandbox/proxy.sock)
 //    so Hermes, Claude Code, and Antigravity reach the host-side credential proxy
 //    using ordinary http://127.0.0.1:<port>/... URLs without exposing any host port.
-// 2. Spawns /opt/buzz-host/bin/buzz-acp in /workspace and forwards termination signals.
+// 2. Spawns the runner (/opt/buzz-host/runner/main.mjs) in /workspace and forwards termination signals.
 
 import { createConnection, createServer } from "node:net";
 import { spawn } from "node:child_process";
 
 const proxySock = process.env.BUZZ_SANDBOX_PROXY_SOCK || "/run/buzz-sandbox/proxy.sock";
 const proxyPort = Number(process.env.BUZZ_SANDBOX_PROXY_PORT || 18461);
-const buzzAcp = process.env.BUZZ_SANDBOX_ACP_BIN || "/opt/buzz-host/bin/buzz-acp";
-const nativeRunner = process.env.BUZZ_SANDBOX_RUNNER_ENTRY || "/opt/buzz-host/runner/main.mjs";
-const useNative = process.env.BUZZ_HOST_HARNESS === "native";
+const runner = process.env.BUZZ_SANDBOX_RUNNER_ENTRY || "/opt/buzz-host/runner/main.mjs";
 
 const bridge = createServer((client) => {
   const upstream = createConnection(proxySock);
@@ -32,17 +30,11 @@ await new Promise((resolve, reject) => {
   bridge.listen(proxyPort, "127.0.0.1", resolve);
 });
 
-const child = useNative
-  ? spawn(process.execPath, [nativeRunner, ...(process.env.BUZZ_HOST_AGENT ? [process.env.BUZZ_HOST_AGENT] : [])], {
-      cwd: "/workspace",
-      env: { ...process.env, BUZZ_HOST_WORKSPACE: "/workspace" },
-      stdio: "inherit",
-    })
-  : spawn(buzzAcp, [], {
-      cwd: "/workspace",
-      env: process.env,
-      stdio: "inherit",
-    });
+const child = spawn(process.execPath, [runner, ...(process.env.BUZZ_HOST_AGENT ? [process.env.BUZZ_HOST_AGENT] : [])], {
+  cwd: "/workspace",
+  env: { ...process.env, BUZZ_HOST_WORKSPACE: "/workspace" },
+  stdio: "inherit",
+});
 
 let shuttingDown = false;
 function shutdown(signal) {

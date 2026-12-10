@@ -16,6 +16,7 @@ import { buildTurns } from "../../build-turns.test.mjs";
 import { probe } from "../../../catalog.mjs";
 import { writeSandboxEnv } from "../../../sandbox/docker.mjs";
 import { createRunner } from "../../main.mjs";
+import { CODEX_UNSUPPORTED } from "../registry.mjs";
 import { createMockDriver } from "../mock/driver.mjs";
 import { SessionPool } from "../../session/pool.mjs";
 import { applyModelEffortToSession } from "../../session/picks.mjs";
@@ -720,11 +721,26 @@ test("runner: worker chats refuse runtime moves (command and pick); deferred cod
   assert.equal(other.done[0].runtime, "hermes");
   assert.equal(other.done[0].stopReason, "end_turn");
   await other.runner.handleEvent(ownerMessage("/status"), { channelId: SOLO, channelInfo: SOLO_INFO });
-  assert.match(other.replies.at(-1), /runtime Codex \(deferred; running on Hermes\)/);
+  assert.match(other.replies.at(-1), /runtime Codex \(not supported on hosts; running on Hermes\)/);
   await other.runner.handleEvent(ownerMessage("/runtime codex"), { channelId: SOLO, channelInfo: SOLO_INFO });
-  assert.match(other.replies.at(-1), /Codex is not available on this runner \(deferred — the native runner does not drive this runtime yet\)/);
+  assert.match(other.replies.at(-1), /Codex is not available on this runner \(not supported on hosts\)/);
   await other.runner.handleEvent(ownerMessage("/runtime"), { channelId: SOLO, channelInfo: SOLO_INFO });
-  assert.match(other.replies.at(-1), /deferred on this runner, so turns run on Hermes/);
+  assert.match(other.replies.at(-1), /isn't supported on hosts, so turns run on Hermes/);
+});
+
+test("runner: an agent still on Codex answers that hosts don't run it, until its chat picks another runtime", async (t) => {
+  const { runner, done, replies } = await makeRunner(t, { runtime: "codex" });
+  await runner.handleEvent(ownerMessage("hello"), { channelId: SOLO, channelInfo: SOLO_INFO });
+  assert.ok(await until(() => done.length === 1));
+  assert.equal(done[0].stopReason, "end_turn");
+  assert.equal(done[0].finalText, CODEX_UNSUPPORTED);
+
+  await runner.handleEvent(ownerMessage("/runtime claude"), { channelId: SOLO, channelInfo: SOLO_INFO });
+  assert.match(replies.at(-1), /Runtime for this chat: Claude Code/);
+  await runner.handleEvent(ownerMessage("hello again"), { channelId: SOLO, channelInfo: SOLO_INFO });
+  assert.ok(await until(() => done.length === 2));
+  assert.equal(done[1].runtime, "claude");
+  assert.equal(done[1].stopReason, "end_turn");
 });
 
 test("runner: in a Solo chat with two agents only the addressed one handles /runtime (#43)", async (t) => {

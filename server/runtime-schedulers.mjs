@@ -3,7 +3,7 @@
 // `schedule`, Hermes `cronjob`) so delayed work goes through Buzz Attention,
 // which the owner can see. An owner can opt one host agent out with the
 // per-agent `allowRuntimeSchedulers` setting (meta.json, default false); every
-// guard reads it through BUZZ_HOST_ALLOW_RUNTIME_SCHEDULERS (runner, acp-proxy,
+// guard reads it through BUZZ_HOST_ALLOW_RUNTIME_SCHEDULERS (runner,
 // the Antigravity hook) or meta.json (the Hermes gateway plugin).
 
 /** The env line in runtime.env: "1" when the owner allowed runtime schedulers. */

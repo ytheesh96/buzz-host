@@ -1,9 +1,8 @@
 // Cross-process advisory file lock + atomic private JSON read-modify-write.
-// Matches server/acp-proxy's lock protocol (<file>.lock via O_CREAT|O_EXCL
-// containing the holder PID, inode-verified unlock, and serialized stale-lock
-// reaping via <file>.lock.reap) so Node (buzz-host / orchestrator) and
-// multiple Python acp-proxy worker processes can safely share per-agent JSON
-// files like chat-settings.json.
+// The lock is <file>.lock via O_CREAT|O_EXCL containing the holder PID, with
+// inode-verified unlock and serialized stale-lock reaping via
+// <file>.lock.reap, so buzz-host and its agents' runners can safely share
+// per-agent JSON files like chat-settings.json.
 
 import { randomBytes } from "node:crypto";
 import { constants as fsc } from "node:fs";

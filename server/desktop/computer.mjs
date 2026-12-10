@@ -182,7 +182,7 @@ export function createComputer(pubkey, { chat, sandboxed = false, workspaceDir }
     const lease = readLease(dir);
     if (lease.holder === HUMAN) return refused(new HumanHasControl().message);
     // The owner's in-chat preview shows while the agent's turn uses these;
-    // acp-proxy labels each session's buzz MCP server with BUZZHOST_CHAT. The
+    // the runner labels each session's buzz MCP server with BUZZHOST_CHAT. The
     // shared mcp.sock server passes the session's chat key in directly.
     desktop.recordUse(pubkey, name, opts.chat ?? chat ?? process.env.BUZZHOST_CHAT ?? "");
     try {

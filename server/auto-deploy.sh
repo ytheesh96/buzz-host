@@ -11,7 +11,7 @@
 #   6. Snapshot managed live files, atomically install via deploy.sh --local, restart,
 #      and verify service active + /health; roll back automatically on failure.
 #   7. When the deployed diff touches files the agents load (server/agent-files.mjs:
-#      the native runner and its imports, sandbox, acp-proxy, shims, agent-run, ...),
+#      the native runner and its imports, sandbox, agent-run, ...),
 #      start `buzz-host restart --when-idle` detached, so every agent restarts as
 #      soon as it has no turn in progress. Host-only changes leave agents alone.
 #
@@ -180,7 +180,6 @@ run_tests() {
   fi
   (
     cd "$DEPLOY_REPO"
-    python3 -m unittest discover -s server -p 'test_*.py'
     node --test server/
     node --test attention/ memory/
   )
@@ -193,7 +192,7 @@ if ! run_tests; then
   exit 1
 fi
 
-# 6. Snapshot managed live files (never touches bin/buzz, bin/buzz-acp, npm/, probe/).
+# 6. Snapshot managed live files (never touches bin/buzz, probe/).
 BACKUP_DIR="$STATE_DIR/backup"
 backup_live() {
   rm -rf "$BACKUP_DIR"
@@ -204,12 +203,12 @@ backup_live() {
       cp -p "$f" "$BACKUP_DIR/lib/"
     fi
   done
-  for f in acp-proxy buzz-host-tokens buzz-host-links buzz-mcp-bridge; do
+  for f in buzz-host-tokens buzz-host-links buzz-mcp-bridge; do
     if [ -f "$LIB_DIR/bin/$f" ]; then
       cp -p "$LIB_DIR/bin/$f" "$BACKUP_DIR/lib/bin/"
     fi
   done
-  for d in desktop sandbox runner shims agent-bin hermes-plugin agy-plugin; do
+  for d in desktop sandbox runner agent-bin hermes-plugin agy-plugin; do
     if [ -d "$LIB_DIR/$d" ]; then
       cp -rp "$LIB_DIR/$d" "$BACKUP_DIR/lib/"
     fi
@@ -234,14 +233,14 @@ restore_backup() {
       mv -f "$tmp" "$LIB_DIR/$(basename "$f")"
     fi
   done
-  for f in acp-proxy buzz-host-tokens buzz-host-links buzz-mcp-bridge; do
+  for f in buzz-host-tokens buzz-host-links buzz-mcp-bridge; do
     if [ -f "$BACKUP_DIR/lib/bin/$f" ]; then
       tmp="$(mktemp "$LIB_DIR/bin/.restore.tmp.XXXXXX")"
       cp -p "$BACKUP_DIR/lib/bin/$f" "$tmp"
       mv -f "$tmp" "$LIB_DIR/bin/$f"
     fi
   done
-  for d in desktop sandbox runner shims agent-bin hermes-plugin agy-plugin; do
+  for d in desktop sandbox runner agent-bin hermes-plugin agy-plugin; do
     if [ -d "$BACKUP_DIR/lib/$d" ]; then
       tmp="$(mktemp -d "$LIB_DIR/.restore-${d}.tmp.XXXXXX")"
       cp -rp "$BACKUP_DIR/lib/$d/." "$tmp/"

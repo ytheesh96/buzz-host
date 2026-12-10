@@ -68,7 +68,7 @@ Options:
   --no-agents          Don't restart agents afterwards (they keep the old runner)
   --agent-wait <min>   Give up on an agent still mid-turn after this long (default 360)
   --no-service         Install files only; don't restart anything (tests, containers)
-  --no-adapters        Passed to \`up\`: don't npm-install missing ACP adapters
+  --no-adapters        Passed to \`up\`; only releases up to v0.1.5 use it
   --scheduled          Run as the daily updater job (see README "Updates")
   -h, --help`;
 

@@ -305,7 +305,6 @@ async function setupTwoHosts(
       },
       leaseMs,
       workerWatch,
-      checkShimAccess: false,
       log: { log: () => {}, warn: () => {}, error: () => {} },
     });
 
@@ -379,7 +378,7 @@ async function setupTwoHosts(
     ownerPubkey: owner.pubkey,
     peerMachineId: machineA,
     agents: "all",
-    allowedRuntimes: ["claude", "codex"],
+    allowedRuntimes: ["claude", "hermes"],
     access,
     workspaces,
     maxConcurrency,
@@ -518,7 +517,7 @@ test("two-host delegate, steer, and release end-to-end", async (t) => {
   );
   assert.deepEqual(
     caps.hosts[0].runtimes.map((r) => r.id),
-    ["claude", "codex"],
+    ["claude", "hermes"],
   );
 
   // 2. Multiple eligible agents on m1 require specifying `agent`.
@@ -896,21 +895,21 @@ test("cancel sends delegate.cancel on B and per-host auth failure does not pollu
   const cancelled = await cancelP;
   assert.equal(cancelled.status, "cancelled");
 
-  // Auth error on B's codex must NOT mark A's local codex unavailable!
-  const t2 = await h.callA("orch_delegate", { host: "m1", agent: "M1Host", runtime: "codex", prompt: "Auth fail" });
+  // Auth error on B's hermes must NOT mark A's local hermes unavailable!
+  const t2 = await h.callA("orch_delegate", { host: "m1", agent: "M1Host", runtime: "hermes", prompt: "Auth fail" });
   h.getExecutorB().onProxyTurnEvent(h.workerHost.pubkey, "_acp_turn_done", {
     channel: t2.workerChannelId,
-    runtime: "codex",
+    runtime: "hermes",
     error: "Authentication required",
   });
   const w2 = await h.callA("orch_wait", { taskId: t2.taskId, timeoutMs: 5_000 });
   assert.equal(w2.task.status, "failed");
 
   const caps = await h.callA("orch_capabilities");
-  const localCodex = caps.runtimes.find((r) => r.id === "codex");
-  const remoteCodex = caps.hosts[0].runtimes.find((r) => r.id === "codex");
-  assert.equal(localCodex.available, true, "local runtime must remain available");
-  assert.equal(remoteCodex.available, false, "remote runtime on m1 should be marked unavailable");
+  const localHermes = caps.runtimes.find((r) => r.id === "hermes");
+  const remoteHermes = caps.hosts[0].runtimes.find((r) => r.id === "hermes");
+  assert.equal(localHermes.available, true, "local runtime must remain available");
+  assert.equal(remoteHermes.available, false, "remote runtime on m1 should be marked unavailable");
 });
 
 test("security: sandboxed access, workspace realpath jail, auth event verification, and cross-token isolation", async (t) => {
@@ -1084,7 +1083,7 @@ test("CLI round-trip: create-delegate prints pairing blob, links CLI adds/lists/
       "--access",
       "host",
       "--runtimes",
-      "claude,codex",
+      "claude,hermes",
       "--expires",
       "30d",
       "--url",
