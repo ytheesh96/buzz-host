@@ -60,8 +60,7 @@ test("an older buzz-host's single-runtime answer is used as it is", () => {
   assert.deepEqual(composerModels(old), { models: old, ttlMs: 5 * 60_000 });
 });
 
-test("stock Buzz: the type registers again without models", () => {
-  // Stock Buzz refuses `models` on a hosted type; the fallback registers without models/sessionControls.
+test("the type registers with models, session controls and saved picks", () => {
   const calls = [];
   const cleanups = [];
   try {
@@ -69,28 +68,20 @@ test("stock Buzz: the type registers again without models", () => {
       react: { createElement: () => null },
       effect: (fn) => cleanups.push(fn()),
       provide: () => {},
-      agents: {
-        register: (type) => {
-          calls.push(type);
-          if ("models" in type) throw new Error("A hosted agent type has no run, models or timeoutMs");
-        },
-        registerTab: () => {},
-      },
+      agents: { register: (type) => calls.push(type), registerTab: () => {} },
       conversation: { registerAccessory: () => {} },
       settingsCards: { register: () => {} },
     });
-    assert.equal(calls.length, 2);
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].id, "omarchy");
     assert.equal(typeof calls[0].models, "function");
     assert.ok(calls[0].sessionControls);
     assert.equal(typeof calls[0].savePick, "function", "picks save as the chat's setting");
-    assert.equal("models" in calls[1], false);
-    assert.equal("sessionControls" in calls[1], false);
-    assert.equal(calls[1].id, "omarchy");
   } finally {
     for (const fn of cleanups) fn?.();
   }
 
-  // Unrelated register errors are rethrown rather than silently swallowed.
+  // A type Buzz refuses fails loudly.
   assert.throws(() => {
     const c = [];
     try {
@@ -111,8 +102,6 @@ test("stock Buzz: the type registers again without models", () => {
       for (const fn of c) fn?.();
     }
   }, /duplicate type id/);
-
-  assert.match(source, /ctx\.agents\.register\(omarchyType\)/);
 });
 
 test("catalogKey and catalogParams scope requests to channel/thread when place is given", () => {

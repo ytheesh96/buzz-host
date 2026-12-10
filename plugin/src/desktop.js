@@ -39,6 +39,16 @@ export function previewKeys(snap, channelId, messageId, agents) {
     .join("\n");
 }
 
+// Lines the preview up under the activity bubble: an empty column as wide as
+// the avatar beside Buzz's messages, then the gap Buzz leaves after it.
+export const PREVIEW_ROW_CSS = [
+  "[data-buzz-host-preview-row]{display:flex;gap:var(--space-2);width:min(100%,var(--timeline-measure,52rem));margin-inline:auto;padding-block:var(--space-half)}",
+  "[data-buzz-host-preview-row]::before{content:'';flex:0 0 var(--size-message-avatar)}",
+  "[data-buzz-host-preview-row]>div{flex:1;min-width:0}",
+  "[data-buzz-host-preview-row=timeline]{gap:var(--space-3);padding-bottom:var(--space-2)}",
+  "html[data-message-density=compact] [data-buzz-host-preview-row]{gap:var(--space-5);padding-block:var(--space-1) calc(var(--space-1) + var(--space-half))}",
+].join("");
+
 export function createDesktop({ React, client, ctx, uiKit, Btn, Icon }) {
   const { h, Note } = uiKit;
 
@@ -344,8 +354,7 @@ export function createDesktop({ React, client, ctx, uiKit, Btn, Icon }) {
   }
 
   function DesktopPopup({ pubkey, take, turn, close }) {
-    const conversation = ctx.conversation;
-    const ui = conversation?.ui;
+    const { ui } = ctx.conversation;
     const agents = React.useSyncExternalStore(desktopAgents.subscribe, desktopAgents.snapshot);
     const name = agents.get(pubkey)?.name || pubkey.slice(0, 8);
     const viewer = desktopViewer(pubkey);
@@ -448,103 +457,33 @@ export function createDesktop({ React, client, ctx, uiKit, Btn, Icon }) {
 
     let pane =
       chat && session && scope
-        ? ui?.Chat
-          ? h(ui.Chat, {
-              session,
-              scope,
-              channelId: chat.channelId,
-              channelName: chat.channelName,
-              threadRootId: chat.threadRootId,
-              label: `Message ${name}`,
-            })
-          : chat.threadRootId && ui?.Thread
-            ? h(ui.Thread, { session, scope, channelId: chat.channelId, channelName: chat.channelName ?? "", messageId: chat.threadRootId })
-            : ui?.Conversation && ui?.Composer
-              ? h(ui.Conversation, { session, scope, channelId: chat.channelId, channelName: chat.channelName }, () =>
-                  h(ui.Composer, {
-                    session,
-                    scope,
-                    channelId: chat.channelId,
-                    channelName: chat.channelName ?? "",
-                    ...(chat.threadRootId ? { threadRootId: chat.threadRootId } : {}),
-                    label: `Message ${name}`,
-                  }))
-              : null
+        ? h(ui.Chat, {
+            session,
+            scope,
+            channelId: chat.channelId,
+            channelName: chat.channelName,
+            threadRootId: chat.threadRootId,
+            label: `Message ${name}`,
+          })
         : null;
 
     const title = `${name}’s desktop`;
     if (pane && InPopupPane) pane = h(InPopupPane.Provider, { value: true }, pane);
-    if (ui?.ReviewViewer)
-      return h(ui.ReviewViewer, {
-        title,
-        actions,
-        stage,
-        aside: pane
-          ? {
-              title: turn ? "Conversation" : "Messages",
-              icon: Icon ? h(Icon, { name: "chat", size: 20 }) : undefined,
-              open: paneOpen,
-              onOpenChange: setPaneOpen,
-              content: pane,
-            }
-          : undefined,
-        onClose: close,
-      });
-    return h(FallbackPopup, { title, actions, stage, pane, paneOpen, setPaneOpen, close });
-  }
-
-  // A plain modal for an app without `conversation.ui.ReviewViewer`.
-  function FallbackPopup({ title, actions, stage, pane, paneOpen, setPaneOpen, close }) {
-    const dialogRef = React.useRef(null);
-    React.useEffect(() => {
-      dialogRef.current?.focus({ preventScroll: true });
-    }, []);
-    const content = h(
-      "div",
-      {
-        role: "presentation",
-        style: { position: "fixed", inset: 0, zIndex: 1000, display: "grid", placeItems: "center", padding: "2rem", background: "rgba(0,0,0,.6)" },
-        onMouseDown: (e) => {
-          if (e.button === 0 && e.target === e.currentTarget) close();
-        },
-      },
-      h(
-        "section",
-        {
-          ref: dialogRef,
-          role: "dialog",
-          "aria-modal": "true",
-          "aria-label": title,
-          tabIndex: -1,
-          // The stage keeps Escape while someone controls the desktop (it stops the event).
-          onKeyDown: (e) => {
-            if (e.key === "Escape" && !e.defaultPrevented) {
-              e.stopPropagation();
-              close();
-            }
-          },
-          style: {
-            display: "grid", gridTemplateRows: "auto minmax(0,1fr)", gridTemplateColumns: pane && paneOpen ? "minmax(0,1fr) 24rem" : "minmax(0,1fr)",
-            width: "min(96rem,100%)", height: "100%", overflow: "hidden", borderRadius: "var(--radius-card, 12px)",
-            background: "var(--surface-panel, #1b1b1b)", boxShadow: "var(--elevation-popover)", outline: "none",
-          },
-        },
-        h(
-          "header",
-          { "data-buzz-ui": "", className: "panel-header", style: { gridColumn: "1 / -1", display: "flex", alignItems: "center", gap: "var(--space-2)" } },
-          h("h2", { className: "text-label text-primary", style: { margin: 0, flex: 1, minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" } }, title),
-          actions,
-          pane &&
-            h(Btn, { size: "sm", variant: "ghost", "aria-pressed": paneOpen, "aria-label": paneOpen ? "Hide conversation" : "Show conversation", onClick: () => setPaneOpen(!paneOpen) },
-              Icon ? h(Icon, { name: "sidebarRight", size: 16 }) : "Conversation"),
-          h(Btn, { size: "sm", variant: "ghost", "aria-label": "Close", onClick: close }, Icon ? h(Icon, { name: "x", size: 16 }) : "Close"),
-        ),
-        h("div", { style: { minWidth: 0, minHeight: 0, background: "#000", padding: "var(--space-4)" } }, stage),
-        pane && paneOpen &&
-          h("aside", { "aria-label": "Conversation", style: { display: "flex", flexDirection: "column", minHeight: 0, borderInlineStart: "1px solid var(--border-standard)" } }, pane),
-      ),
-    );
-    return content;
+    return h(ui.ReviewViewer, {
+      title,
+      actions,
+      stage,
+      aside: pane
+        ? {
+            title: turn ? "Conversation" : "Messages",
+            icon: h(Icon, { name: "chat", size: 20 }),
+            open: paneOpen,
+            onOpenChange: setPaneOpen,
+            content: pane,
+          }
+        : undefined,
+      onClose: close,
+    });
   }
 
   // ----- Desktop, in the agent's Settings / Desktop tab -----
@@ -581,14 +520,11 @@ export function createDesktop({ React, client, ctx, uiKit, Btn, Icon }) {
     if (desktopUnsupported) {
       const hostName = machine?.name || "this machine";
       const subtitle = `${name} runs on ${hostName} (macOS). Virtual Linux desktops in Viewport are only available on Linux hosts.`;
-      if (ui) {
-        return h(
-          ui.SettingsGroup,
-          null,
-          h(ui.PreferenceRow, { title: "Desktop unavailable on macOS", subtitle }),
-        );
-      }
-      return h(Note, null, subtitle);
+      return h(
+        ui.SettingsGroup,
+        null,
+        h(ui.PreferenceRow, { title: "Desktop unavailable on macOS", subtitle }),
+      );
     }
     const act = async (label, task) => {
       setBusy(label);
@@ -655,7 +591,7 @@ export function createDesktop({ React, client, ctx, uiKit, Btn, Icon }) {
               h("span", { className: "buzz-switch-thumb", "data-checked": on ? "" : undefined }),
             )
           : error
-            ? h(ui?.Button ?? "button", { size: "sm", type: "button", onClick: () => refresh() }, "Retry")
+            ? h(ui.Button, { size: "sm", type: "button", onClick: () => refresh() }, "Retry")
             : null,
       },
       on && {
@@ -674,33 +610,19 @@ export function createDesktop({ React, client, ctx, uiKit, Btn, Icon }) {
     ].filter(Boolean);
 
     const popupHost = !overlayHost && h(DesktopPopupHost, { owner: popupOwner });
-    if (ui)
-      return h(
-        ui.SettingsGroup,
-        null,
-        popupHost,
-        ...rows.map((row) =>
-          h(ui.PreferenceRow, {
-            key: row.key,
-            title: row.title,
-            subtitle: row.subtitle,
-            trailing:
-              row.trailing ??
-              (row.action && h(ui.Button, { size: "sm", disabled: working, onClick: row.action.onClick }, row.action.label)),
-          }),
-        ),
-      );
     return h(
-      "div",
-      { style: { display: "grid", gap: "var(--space-2)" } },
+      ui.SettingsGroup,
+      null,
       popupHost,
       ...rows.map((row) =>
-        h(
-          "div",
-          { key: row.key, style: { display: "flex", gap: "var(--space-3)", alignItems: "center", justifyContent: "space-between" } },
-          h("div", { style: { display: "grid", gap: 2, minWidth: 0 } }, h("strong", null, row.title), h(Note, { tone: row.key === "desktop" && error ? "error" : undefined }, row.subtitle)),
-          row.trailing ?? (row.action && h("button", { type: "button", disabled: working, onClick: row.action.onClick }, row.action.label)),
-        ),
+        h(ui.PreferenceRow, {
+          key: row.key,
+          title: row.title,
+          subtitle: row.subtitle,
+          trailing:
+            row.trailing ??
+            (row.action && h(ui.Button, { size: "sm", disabled: working, onClick: row.action.onClick }, row.action.label)),
+        }),
       ),
     );
   }
@@ -765,53 +687,12 @@ export function createDesktop({ React, client, ctx, uiKit, Btn, Icon }) {
   const turnStarts = new Map(); // turnId -> ms
   const noSubscribe = () => () => {};
 
-  // Buzz's incoming-message geometry (Messages.module.css, hashed), so the card
-  // lines up under the activity bubble; padding if a future Buzz renames it.
-  let rowClasses;
-  let rowLookedAt = 0;
-  function messageRowClasses() {
-    if (rowClasses || Date.now() - rowLookedAt < 5000) return rowClasses;
-    rowLookedAt = Date.now();
-    const modules = new Map();
-    const scan = (rules) => {
-      for (const rule of rules) {
-        for (const [name, local, hash] of rule.selectorText?.matchAll(
-          /\._(message|messageGutter|messageBody|messageContent|messageAvatar|messageBubble)_([a-z0-9]+)_\d+/g,
-        ) ?? []) {
-          const found = modules.get(hash) ?? {};
-          found[local] ??= name.slice(1);
-          modules.set(hash, found);
-        }
-        if (rule.cssRules) scan(rule.cssRules);
-      }
-    };
-    for (const sheet of document.styleSheets) {
-      try {
-        scan(sheet.cssRules);
-      } catch {}
-    }
-    rowClasses = [...modules.values()].find(
-      (c) => c.message && c.messageGutter && c.messageBody && c.messageContent && c.messageAvatar && c.messageBubble,
-    );
-    return rowClasses;
-  }
   function PreviewRow({ layout, children }) {
-    const c = messageRowClasses();
-    if (!c) return h("div", { style: { paddingInlineStart: "3.25rem", paddingBlock: "var(--space-1)" } }, children);
     return h(
       "div",
-      { className: c.message, "data-layout": layout ?? "timeline", "data-stack-previous": "true" },
-      h("span", { className: c.messageGutter }),
-      h(
-        "div",
-        { className: c.messageBody },
-        h(
-          "div",
-          { className: c.messageContent },
-          h("div", { className: c.messageAvatar, "aria-hidden": "true" }),
-          h("div", { className: c.messageBubble, style: { background: "none", padding: 0, border: "none", boxShadow: "none" } }, children),
-        ),
-      ),
+      { "data-buzz-host-preview-row": layout ?? "timeline" },
+      h("style", null, PREVIEW_ROW_CSS),
+      h("div", null, children),
     );
   }
 

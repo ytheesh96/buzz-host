@@ -471,9 +471,8 @@ from them:
   Buzz's save bar;
 - its **Settings** tab: Server, Sessions, Restart and Logs rows, then Buzz's agent details.
 
-The Model menu is Buzz's `ModelPicker`, with Hermes models grouped by provider. On an unpatched
-Buzz the plugin falls back to its own plain controls. Patch 0002 likewise gives the Activity tab
-Buzz's own panel.
+The Model menu is Buzz's `ModelPicker`, with Hermes models grouped by provider. Patch 0002
+likewise gives the Activity tab Buzz's own panel. The plugin needs both: it has no controls of its own.
 
 **Attention tab:** patch 0005 provides Buzz's own Attention tab
 (`ctx.reflect.get("attentionTab").create(source, setting)`). Self-hosted Agents feeds it from buzz-host
@@ -536,7 +535,6 @@ With Buzz patch `0006-models-for-hosted.patch`, a hosted type may offer `models`
   `/compact` (Claude, Codex, Antigravity) or `/compress` (Hermes) run as acp-proxy's turn (buzz-acp never sees
   it; its next prompt waits), New session to `/new`, Interrupt to the Stop path. `catalog`,
   `chat.settings.set`, `session.*` and `interrupt` skip buzz-host's per-agent call queue.
-- On stock Buzz the type refuses `models`; the plugin then registers without them.
 
 ## Workspaces
 

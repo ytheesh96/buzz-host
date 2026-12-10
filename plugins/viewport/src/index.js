@@ -23,14 +23,7 @@ export function apply(ctx) {
   const React = ctx.react;
   const uiKit = ui(React);
   const { Btn, Icon } = createBuzzPrimitives(React);
-  const agentUi = () => {
-    try {
-      const value = ctx.reflect?.get?.("agentUi");
-      return value?.version >= 1 ? value : undefined;
-    } catch {
-      return undefined;
-    }
-  };
+  const agentUi = () => ctx.reflect.get("agentUi");
 
   withBuzzHostClient(ctx, (scope, client) => {
     const {
@@ -92,6 +85,7 @@ export function apply(ctx) {
 
     function DesktopTab({ agent }) {
       const ui = agentUi();
+      if (!ui) return null;
       return React.createElement(
         "div",
         { className: "grid gap-4 [container-type:inline-size]" },

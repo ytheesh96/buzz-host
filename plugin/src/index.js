@@ -52,7 +52,7 @@ export function apply(ctx) {
   });
 
   const { invalidateCatalog, hostedModels, hostedSessions, savePick } = createComposer({ client, ctx });
-  const { ActivityTab } = createActivity({ React, ctx, uiKit, relay });
+  const { ActivityTab } = createActivity({ React, ctx });
   const { InviteOverlay, InviteMessageCard, matchesInviteMessage } = createInviteFeature({
     React,
     client,
