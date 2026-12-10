@@ -3,6 +3,7 @@
 // automatic switchback), and a live status card with "Try primary now" and
 // "Cancel auto-resume". The native runner does the work (server/runner/recovery).
 import { EMPTY_RECOVERY, RUNTIMES, normalizeRecoveryDraft } from "./config.js";
+import { whileVisible } from "./visible.js";
 import { modelChoices, profileOptions, useModels, useProfiles } from "./ui.js";
 
 export { EMPTY_RECOVERY, normalizeRecoveryDraft };
@@ -107,26 +108,39 @@ export function summarizeRecoveryStatus(status, now = Date.now()) {
   return { tone, label, lines, active, holds, pending, failovers };
 }
 
+/** Nothing to redraw: the same status, whose times still read as they did when it was drawn. */
+const looksTheSame = (drawn, status) =>
+  !drawn.error &&
+  JSON.stringify(drawn.status) === JSON.stringify(status) &&
+  JSON.stringify(summarizeRecoveryStatus(status, drawn.shownAt)) === JSON.stringify(summarizeRecoveryStatus(status));
+
 /** `recovery.status` for an agent: loaded once; refreshed every 15s only while something is held, queued or failed over. */
 export function useRecoveryStatus(React, client, pubkey, enabled = true) {
   const [state, setState] = React.useState({ status: undefined, error: "" });
-  const [revision, setRevision] = React.useState(0);
+  const read = React.useRef(() => {});
   React.useEffect(() => {
     if (!enabled || !pubkey) return undefined;
-    const controller = new AbortController();
-    client.call("recovery.status", { pubkey }, { signal: controller.signal }).then(
-      (status) => !controller.signal.aborted && setState({ status, error: "" }),
-      (e) => !controller.signal.aborted && setState((prev) => ({ status: prev.status, error: String(e.message ?? e) })),
-    );
-    return () => controller.abort();
-  }, [client, pubkey, enabled, revision]);
+    let controller;
+    read.current = () => {
+      controller?.abort();
+      const { signal } = (controller = new AbortController());
+      client.call("recovery.status", { pubkey }, { signal }).then(
+        (status) => !signal.aborted && setState((prev) => (looksTheSame(prev, status) ? prev : { status, error: "", shownAt: Date.now() })),
+        (e) => !signal.aborted && setState((prev) => ({ ...prev, error: String(e.message ?? e) })),
+      );
+    };
+    read.current();
+    return () => {
+      controller.abort();
+      read.current = () => {};
+    };
+  }, [client, pubkey, enabled]);
   const active = summarizeRecoveryStatus(state.status).active;
   React.useEffect(() => {
     if (!enabled || !active) return undefined;
-    const timer = setInterval(() => setRevision((r) => r + 1), POLL_MS);
-    return () => clearInterval(timer);
+    return whileVisible(() => read.current(), POLL_MS);
   }, [enabled, active]);
-  return { ...state, refresh: () => setRevision((r) => r + 1), setStatus: (status) => setState({ status, error: "" }) };
+  return { ...state, refresh: () => read.current(), setStatus: (status) => setState({ status, error: "" }) };
 }
 
 export function Switch({ h, on, label, disabled, onToggle }) {

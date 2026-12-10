@@ -531,7 +531,7 @@ With Buzz patch `0006-models-for-hosted.patch`, a hosted type may offer `models`
   `savesPicks: true` (this buzz-host saves picks) and `saved: { model?, effort? }` (the chat's own
   pick, apart from the runtime default in `current`).
 - **Session buttons:** `sessionControls` state comes from buzz-host `session.state` (the plugin
-  polls every 2–5 s while Buzz reads it); `session.control` maps Compact to the session's own
+  polls every 2–5 s while Buzz reads it and its window is visible); `session.control` maps Compact to the session's own
   `/compact` (Claude, Codex, Antigravity) or `/compress` (Hermes) run as acp-proxy's turn (buzz-acp never sees
   it; its next prompt waits), New session to `/new`, Interrupt to the Stop path. `catalog`,
   `chat.settings.set`, `session.*` and `interrupt` skip buzz-host's per-agent call queue.

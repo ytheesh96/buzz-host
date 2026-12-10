@@ -13,7 +13,10 @@
 // records the owner already has are updated (Buzz creates them), and only
 // on the community this Buzz is connected to. Passes run at start (the
 // backfill for agents saved before this existed), after a save, on reconnect,
-// and every few minutes (catching edits made elsewhere, e.g. another Buzz).
+// and every few minutes while the window is visible (catching edits made
+// elsewhere, e.g. another Buzz).
+
+import { whileVisible } from "./visible.js";
 
 const HEX64 = /^[0-9a-f]{64}$/;
 const KIND_AGENT = 30177;
@@ -121,7 +124,7 @@ export function createAgentRecordSync({ client, relay, intervalMs = RECORD_INTER
   let running = null;
   let again = false;
   let timer = null;
-  let interval = null;
+  let stopInterval = null;
   let unsubscribe = () => {};
   let lastReady = "";
 
@@ -208,7 +211,7 @@ export function createAgentRecordSync({ client, relay, intervalMs = RECORD_INTER
       };
     },
     start() {
-      if (stopped || interval) return;
+      if (stopped || stopInterval) return;
       // A pass whenever this Buzz becomes ready on a community (start, reconnect,
       // community switch): the one-time backfill and catch-up after being offline.
       const onRelay = () => {
@@ -219,12 +222,12 @@ export function createAgentRecordSync({ client, relay, intervalMs = RECORD_INTER
       };
       unsubscribe = relay?.subscribe?.(onRelay) ?? (() => {});
       onRelay();
-      interval = setInterval(() => void run(), intervalMs);
+      stopInterval = whileVisible(() => void run(), intervalMs);
     },
     stop() {
       stopped = true;
       clearTimeout(timer);
-      clearInterval(interval);
+      stopInterval?.();
       unsubscribe();
     },
   };

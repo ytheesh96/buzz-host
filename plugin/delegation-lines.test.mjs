@@ -93,16 +93,14 @@ test("chatOrchestrators: members of the chat with Orchestrator on", () => {
 function fakeTimers() {
   const pending = new Map();
   let id = 0;
-  const add = (fn, ms, every) => (pending.set(++id, { fn, ms, every }), id);
   return {
     pending,
-    setTimeout: (fn, ms) => add(fn, ms, false),
+    setTimeout: (fn, ms) => (pending.set(++id, { fn, ms }), id),
     clearTimeout: (t) => pending.delete(t),
-    setInterval: (fn, ms) => add(fn, ms, true),
-    clearInterval: (t) => pending.delete(t),
-    timeouts: () => [...pending.values()].filter((t) => !t.every).map((t) => t.ms),
+    /** When each chat reads next (not the slower list of agents). */
+    polls: () => [...pending.values()].map((t) => t.ms).filter((ms) => ms <= LINES_POLL_IDLE_MS),
     fireTimeouts() {
-      for (const [t, entry] of [...pending]) if (!entry.every) (pending.delete(t), entry.fn());
+      for (const [t, entry] of [...pending]) (pending.delete(t), entry.fn());
     },
   };
 }
@@ -151,14 +149,14 @@ test("source: reads tasks only for chats on screen with an orchestrator, live fa
   assert.deepEqual(lines.source.items(dm).map((i) => i.id), ["t1:start"]);
   assert.deepEqual(lines.source.items(plain), []);
   // The plain chat looks for a task that opened it, at the idle pace, for WORKER_LOOKUP_MS.
-  assert.deepEqual(timers.timeouts(), [LINES_POLL_LIVE_MS, LINES_POLL_IDLE_MS], "a live task polls at the live pace");
+  assert.deepEqual(timers.polls(), [LINES_POLL_LIVE_MS, LINES_POLL_IDLE_MS], "a live task polls at the live pace");
 
   // It ends: the next read adds the finish line, then polling slows down.
   state.tasks = [task({ status: "completed", endedAt: NOW })];
   timers.fireTimeouts();
   await settle();
   assert.deepEqual(lines.source.items(dm).map((i) => i.id), ["t1:start", "t1:end"]);
-  assert.deepEqual(timers.timeouts(), [LINES_POLL_IDLE_MS, LINES_POLL_IDLE_MS]);
+  assert.deepEqual(timers.polls(), [LINES_POLL_IDLE_MS, LINES_POLL_IDLE_MS]);
 
   offDm();
   offPlain();
