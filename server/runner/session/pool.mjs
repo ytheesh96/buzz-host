@@ -103,6 +103,14 @@ export class SessionPool {
     }
   }
 
+  /** Say (once per session, not every turn) that a wanted model or effort isn't what the turn runs on. */
+  logRefusedPicks(state, picks, applied) {
+    const refused = picks.accepted ? (applied.missed ?? []).map((miss) => `${miss.kind} ${miss.value} not applied`).join(", ") : `model and effort not applied: ${picks.reason ?? "refused"}`;
+    const seen = refused && `${state.sessionId} ${refused}`;
+    if (refused && seen !== state.refusedPicks) this.log.warn?.(`${state.key}: ${state.target}: ${refused}; keeping the session's own`);
+    state.refusedPicks = seen;
+  }
+
   runTurn(scope, batch, options = {}) {
     const key = typeof scope === "string" ? scope : scope.key;
     if (!key) return Promise.reject(new Error("scope key is required"));
@@ -250,6 +258,7 @@ export class SessionPool {
         });
         if (applied.modelApplied) state.model = applied.model;
         if (applied.effortApplied) state.effort = applied.effort;
+        this.logRefusedPicks(state, options.picks, applied);
         await this.bestEffort("picks applied", () => this.onPicksApplied?.(scope, options.picks, applied, { ...options, target: state.target }));
       }
       // Before the prompt, as acp-proxy does: buzz-host's owner-initiated chat
