@@ -9,7 +9,7 @@ answering while this computer is off.
    agent on your relay are discovered automatically over Nostr and connect via
    Iroh (with `wss://` fallback).
 2. Open **Machines** in the dock to see your machines, add one (pairing link
-   `wss://...#token=...`, SSH, or this computer), and share it with friends.
+   `wss://...#token=...` or this computer), and share it with friends.
 3. In **Agents**, choose **New agent**, pick your machine under **Run on**,
    and select its **Harness** (Claude Code, Codex, Hermes, or Antigravity).
 

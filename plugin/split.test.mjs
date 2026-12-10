@@ -342,7 +342,7 @@ test("Cordis: one provider, deferred consumers; disable tears down consumers and
     assert.ok(live.has("conversation.registerMessage:guest-invite"), "invites still accepted");
 
     provider.dispose();
-    for (const fiber of consumers.slice(0, 1)) fiber.dispose();
+    consumers[0].dispose();
     await tick();
     assert.deepEqual([...live.keys()], []);
   }
