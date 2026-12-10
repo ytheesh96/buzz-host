@@ -17,6 +17,7 @@ import {
   formatAllowlistText,
   machineById,
   machineForAgent,
+  machineWssUrl,
   parseAllowlistText,
 } from "./config.js";
 import {
@@ -604,7 +605,7 @@ export function createType({
       setNotice("Saved. The agent restarted with the new settings.");
     };
     if (runtimeSide) {
-      const host = client.snapshot().url.replace(/^wss:\/\//, "").replace(/:\d+$/, "");
+      const host = machinePlace(machineById(machineId) ?? client.machineFor?.(pubkey));
       const draftAllowlist = parseAllowlistText(draft.allowlistText ?? draft.respondToAllowlist);
       const loadedAllowlist = parseAllowlistText(loaded.respondToAllowlist);
       const dirty =
@@ -1156,6 +1157,13 @@ export function createType({
   // active machine, or another machine's runtimes show up in its settings.
   function agentMachineId(agent) {
     return (machineById(agent?.config?.machineId) ?? machineForAgent(agent?.pubkey))?.id ?? "";
+  }
+
+  // Where a machine is, for "buzz-host on …": its host name, or its own name
+  // when it is reached some other way (an SSH forward, Iroh).
+  function machinePlace(machine) {
+    const url = machine ? machineWssUrl(machine) : "";
+    return /^wss:/.test(url) ? url.replace(/^wss:\/\//, "").replace(/[:/].*$/, "") : machine?.name || "your server";
   }
 
   // "Runs on <machine>" for the agent card: the machine the agent was created on
