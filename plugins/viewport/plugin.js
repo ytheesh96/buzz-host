@@ -97,7 +97,8 @@ function createBuzzPrimitives(React) {
 //#region plugin/src/config.js
 const URL_KEY = "local.buzz-host.url";
 const DEFAULT_URL = "";
-const DEFAULT_CONCURRENCY = 4;
+/** For a new agent; an existing one keeps its saved setting. */
+const DEFAULT_CONCURRENCY = 2;
 const CONCURRENCY_VALUES = [
 	1,
 	2,
@@ -109,7 +110,7 @@ const CONCURRENCY_VALUES = [
 ];
 const CONCURRENCY_OPTIONS = CONCURRENCY_VALUES.map((n) => ({
 	value: String(n),
-	label: n === 1 ? "1 (sequential)" : n === 4 ? `${n} (default)` : `${n} parallel`
+	label: n === 1 ? "1 (sequential)" : n === 2 ? `${n} (default)` : `${n} parallel`
 }));
 const AGENT_TYPE_ID = "omarchy";
 const CORE_PLUGIN_ID = "local.buzz-host";
