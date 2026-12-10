@@ -1642,7 +1642,7 @@ export function createOrchestrator({
       async onTurnDone({ stopReason = "", error = "", model = "", effort = "", finalText = "", fallbackPosted = false, restarted = false } = {}) {
         if (finished || closed) return;
         pendingWakePath = "";
-        workerWatch.seen(task.taskId);
+        workerWatch.unwatch(task.taskId); // a follow-up watches again
         if (turnTimer) {
           clearTimeout(turnTimer);
           turnTimer = null;
