@@ -1,7 +1,7 @@
-// Activity tab: turns rebuilt from the agent's observer frames.
-// buzz-acp (BUZZ_ACP_RELAY_OBSERVER) publishes each turn's ACP traffic to the
-// owner, encrypted; Buzz decrypts it into session.agentActivity records:
-// { agent, createdAt, plaintext: {kind, channelId, sessionId, turnId, timestamp, payload} }.
+// How Buzz rebuilds an agent's turns from its observer frames, for the tests
+// that check the runner publishes frames Buzz can read. The app's own copy is
+// src/bundled/self-hosted-agents/activity.js in buzz-app. The name ends in
+// .test.mjs so deploys and bundles leave it out.
 
 export function parseFrame(record) {
   try {
@@ -56,15 +56,4 @@ export function buildTurns(records, agent) {
     }
   }
   return [...turns.values()].sort((a, b) => b.at - a.at);
-}
-
-export function createActivity({ React, ctx }) {
-  // Buzz's own Activity panel (the one Builderlab's hosted agents get), from
-  // the local Buzz patch 0002-published-activity.
-  function ActivityTab(props) {
-    const Published = ctx.reflect.get("publishedActivity")?.component;
-    return Published ? React.createElement(Published, props) : null;
-  }
-
-  return { ActivityTab };
 }

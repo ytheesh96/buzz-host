@@ -5,7 +5,8 @@ Cross-harness orchestration for buzz-host built on parallel conversations
 operator wake files (`$BUZZ_ACP_WAKE_DIR`, patch 0004). This file is the shared
 contract consumed by `server/orchestrator.mjs`, `server/buzz-mcp.mjs`,
 `server/buzz-host.mjs`, `server/acp-proxy`, `server/control.mjs`,
-`server/file-lock.mjs`, and `plugin/plugin.js`.
+`server/file-lock.mjs`, and Buzz's Orchestrator plugin
+(`src/bundled/orchestrator/` in buzz-app).
 
 ## Model
 
