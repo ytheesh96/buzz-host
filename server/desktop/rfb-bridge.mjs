@@ -12,6 +12,7 @@
 import { createConnection } from "node:net";
 import { createHash } from "node:crypto";
 import { RfbClientFilter } from "./rfb-filter.mjs";
+import { closeWebSocket, watchWebSocket } from "../ws-security.mjs";
 import { readLease, viewerMaySendInput, HUMAN } from "./lease.mjs";
 
 const GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
@@ -63,8 +64,10 @@ export function bridge(socket, { rfbSocket, leaseDir, viewerId }) {
     closed = true;
     clearInterval(evictWatch);
     vnc.destroy();
-    if (!socket.destroyed) socket.end(frame(8, Buffer.from([0x03, 0xe8, ...Buffer.from(why ?? "")].slice(0, 125))));
+    closeWebSocket(socket, frame(8, Buffer.from([0x03, 0xe8, ...Buffer.from(why ?? "")].slice(0, 125))));
   };
+
+  watchWebSocket(socket, { pingFrame: frame(9, Buffer.alloc(0)) });
 
   vnc.on("data", (d) => {
     // Split large framebuffer updates so no frame exceeds what clients buffer comfortably.
