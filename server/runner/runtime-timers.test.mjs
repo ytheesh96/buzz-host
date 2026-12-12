@@ -24,14 +24,24 @@ const SID = "11111111-2222-3333-4444-555555555555";
 // Local-time anchor: Dec 12 2026 06:33:20 local.
 const T0 = new Date(2026, 11, 12, 6, 33, 20).getTime();
 
+// agentDir → every ledger opened on it. `t.after` hooks run in the order they
+// were added, so the dir's owner must flush the later ledgers too before it
+// removes the dir: otherwise a later ledger's save lands mid-`rm` (ENOTEMPTY).
+const ledgersByDir = new Map();
+
 async function ledger(t, { now = T0, dir = null } = {}) {
   const agentDir = dir ?? await fs.mkdtemp(path.join(os.tmpdir(), "rt-timers-"));
   let clock = now;
   const reports = [];
   const timers = new RuntimeTimers({ agentDir, clock: () => clock, log: quiet, onChange: (list) => reports.push(list) });
+  if (!ledgersByDir.has(agentDir)) ledgersByDir.set(agentDir, new Set());
+  ledgersByDir.get(agentDir).add(timers);
   t.after(async () => {
     await timers.flush();
-    if (!dir) await fs.rm(agentDir, { recursive: true, force: true });
+    if (dir) return;
+    for (const other of ledgersByDir.get(agentDir)) await other.flush();
+    ledgersByDir.delete(agentDir);
+    await fs.rm(agentDir, { recursive: true, force: true });
   });
   await timers.load();
   const call = (id, name, input, result, { error = false } = {}) => {
@@ -173,9 +183,9 @@ test("ledger: persisted per scope and session; a new runner marks every wakeup l
 
 test("ledger: an unreadable file starts empty, and timers of sub-agents or other tools are ignored", async (t) => {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), "rt-timers-bad-"));
-  t.after(() => fs.rm(dir, { recursive: true, force: true }));
   await fs.writeFile(path.join(dir, TIMERS_FILE), "{not json");
   const h = await ledger(t, { dir });
+  t.after(() => fs.rm(dir, { recursive: true, force: true })); // after the ledger's own flush hook
   assert.equal(h.timers.count(), 0);
   h.timers.observe(SCOPE.key, SID, { type: "tool_start", id: "x", name: "Bash", input: {} });
   assert.equal(h.timers.observe(SCOPE.key, SID, { type: "tool_result", id: "x", tool_use_id: "x", preview: ONE_SHOT("abcd1234", "1 1 1 1 *") }), false);
