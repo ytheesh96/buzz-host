@@ -34,8 +34,8 @@ const WAIT_OPEN_MS = 12_000;
 const WAIT_CLOSED_MS = 5_000;
 const MAX_WAITING = 50;
 const MAX_SETTLED = 100;
-/** Workspaces the agents made, with the signed request that proves it. */
-const MAX_CREATED = 500;
+/** Workspaces each agent made, with the signed request that proves it. */
+const MAX_CREATED = 200;
 
 const str = { type: "string" };
 const tool = (name, description, properties, required = []) => ({
@@ -204,8 +204,13 @@ export function createSidebarWorkspaces({ dataDir, file, log = console, now = Da
     }
     const settled = [...requests.values()].filter((r) => r.status !== "waiting").sort((a, b) => b.settledAt - a.settledAt);
     for (const r of settled.slice(MAX_SETTLED)) requests.delete(r.id);
-    const made = [...created.values()].sort((a, b) => b.at - a.at);
-    for (const w of made.slice(MAX_CREATED)) created.delete(w.id);
+    // Per agent, so one agent's many Workspaces don't drop another's.
+    const perAgent = new Map();
+    for (const w of [...created.values()].sort((a, b) => b.at - a.at)) {
+      const count = (perAgent.get(w.pubkey) ?? 0) + 1;
+      perAgent.set(w.pubkey, count);
+      if (count > MAX_CREATED) created.delete(w.id);
+    }
     const body = `${JSON.stringify({ requests: [...requests.values()], created: [...created.values()] })}\n`;
     saving = saving
       .then(async () => {
@@ -241,7 +246,8 @@ export function createSidebarWorkspaces({ dataDir, file, log = console, now = Da
     }
     const mine = created.get(request.target);
     if (!mine || mine.pubkey !== request.pubkey) return;
-    if (result.status === "renamed") mine.name = result.workspace.name;
+    mine.at = now();
+    if (result.status === "renamed" && result.workspace?.name) mine.name = result.workspace.name;
     if (result.status === "removed") created.delete(mine.id);
   }
 
@@ -256,7 +262,7 @@ export function createSidebarWorkspaces({ dataDir, file, log = console, now = Da
     if (byName.length === 1) return byName[0];
     if (byName.length > 1) throw new Error(`You created more than one Workspace called “${wanted}”. Use its ID.`);
     throw new Error(
-      `“${wanted}” isn't a Workspace you created, or your owner's app hasn't made it yet. You can change only your own; your owner changes the others in their sidebar.`,
+      `“${wanted}” isn't a Workspace you created, or your owner's app hasn't made it yet, or your owner renamed it (use its ID from workspace_list). You can change only your own; your owner changes the others in their sidebar.`,
     );
   }
 

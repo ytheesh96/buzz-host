@@ -59,7 +59,9 @@ event's, so doing it twice makes one. A `retry` error is offered again, five tim
 - **Its own Workspaces only.** A created Workspace's ID comes from its `create` request's ID, so the
   app accepts a rename, remove or order only with a `proof` that the same agent signed for this
   community and purpose and that gives that ID. The owner's Workspaces, another agent's, and those
-  made before this check (whose requests weren't kept) can't be proven.
+  made before this check (whose requests weren't kept) can't be proven. The host keeps the last 200
+  per agent. A rename isn't checked against the owner's names (that would tell the agent one), so
+  two Workspaces can end up with one name; filing by that name then asks for the ID.
 - **Names** are listed only in a private chat whose members are all the owner and their agents, and no
   other answer gives a name the agent didn't (`order`'s answer has none). `file` needs a conversation
   the owner can see.
