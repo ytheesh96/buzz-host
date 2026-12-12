@@ -100,7 +100,7 @@ import { createIrohSupervisor } from "./iroh-supervisor.mjs";
 import { isSupportedRuntime, nativeDriverMode, RUNTIME_TITLES, runtimeProblem } from "./runner/drivers/registry.mjs";
 import { probeClaudeCatalog } from "./runner/drivers/claude/probe.mjs";
 import { createRecoveryRpc, hostRecoveryDir, normalizeQuotaRecovery, quotaRecoveryEnv, storedQuotaRecovery } from "./quota-recovery.mjs";
-import { allowRuntimeSchedulersEnv, normalizeAllowRuntimeSchedulers, storedAllowRuntimeSchedulers } from "./runtime-schedulers.mjs";
+import { createRuntimeTimersHost } from "./runtime-timers-host.mjs";
 import { readDenialSummary } from "./runner/scheduler-denials.mjs";
 import { nativeRuntimeStatus, resolveTarget, runtimeTitle, targetEnv } from "./runner/drivers/acp/targets.mjs";
 import { dropInheritedPicks, setChatPick } from "./runner/session/runtimes.mjs";
@@ -419,15 +419,9 @@ function settingsFrom(input, previous = {}) {
   const concurrency = checkConcurrency(input?.concurrency, previous.concurrency ?? DEFAULT_CONCURRENCY);
   // Quota recovery: auto-resume on unless explicitly false; backup off unless set; never the primary as backup.
   const quotaRecovery = normalizeQuotaRecovery(input?.quotaRecovery, previous.quotaRecovery, { runtime, runner });
-  // Runtime schedulers: denied unless the owner allows them for this host agent (#1). A sandboxed
-  // agent's guards are written into its container and always deny.
-  // A move to a sandbox drops a stored opt-in; asking for it there is refused.
-  let allowRuntimeSchedulers = normalizeAllowRuntimeSchedulers(input?.allowRuntimeSchedulers, previous.allowRuntimeSchedulers);
-  if (allowRuntimeSchedulers && runner !== "host") {
-    if (input?.allowRuntimeSchedulers === true) throw new Error("Runtime schedulers can only be allowed for agents that run on the host");
-    allowRuntimeSchedulers = false;
-  }
-  return { runtime, model, effort, profile, concurrency, runner, respondTo, respondToAllowlist, quotaRecovery, allowRuntimeSchedulers };
+  // No runtime-scheduler setting (owner decision 2026-12-12): Claude's own timers are always
+  // allowed and shown to the owner; an old app's `allowRuntimeSchedulers` is ignored.
+  return { runtime, model, effort, profile, concurrency, runner, respondTo, respondToAllowlist, quotaRecovery };
 }
 function checkInstructions(text) {
   if (typeof text !== "string") throw new Error("Instructions must be text");
@@ -481,8 +475,6 @@ async function writeRuntimeEnv(pubkey, m) {
     BUZZ_HOST_HERMES_PROFILE: profile || undefined,
     // Quota recovery: auto-resume always explicit (1/0), backup lines only when set.
     ...quotaRecoveryEnv(sandboxed ? { ...storedQuotaRecovery(m.quotaRecovery), backupProfile: "" } : m.quotaRecovery),
-    // Read by every scheduler guard (runner, the Antigravity hook); absent = deny.
-    ...(sandboxed ? {} : allowRuntimeSchedulersEnv(m.allowRuntimeSchedulers)),
     BUZZ_ACP_SYSTEM_PROMPT_FILE: m.hasInstructions
       ? path.join(dir(pubkey), "instructions.md")
       : undefined,
@@ -1257,8 +1249,7 @@ const methods = {
       respondTo: normalizeRespondTo(m.respondTo, "owner-only"),
       respondToAllowlist: Array.isArray(m.respondToAllowlist) ? m.respondToAllowlist : [],
       quotaRecovery: storedQuotaRecovery(m.quotaRecovery),
-      allowRuntimeSchedulers: storedAllowRuntimeSchedulers(m.allowRuntimeSchedulers),
-      // Today's blocked runtime-scheduler attempts, by tool (#2).
+      // Today's blocked runtime-scheduler attempts, by tool (#2): RemoteTrigger, Hermes and Antigravity schedulers.
       schedulerDenials: await readDenialSummary(denialsDir(pubkey, m)).catch(() => ({ tools: {} })),
       status: await active(pubkey),
     };
@@ -1266,18 +1257,17 @@ const methods = {
 
   async "settings.set"(
     config,
-    { pubkey, runtime, model, effort, profile, concurrency, runner, respondTo, respondToAllowlist, quotaRecovery, allowRuntimeSchedulers },
+    { pubkey, runtime, model, effort, profile, concurrency, runner, respondTo, respondToAllowlist, quotaRecovery },
     session,
   ) {
     const m = await ownedMeta(pubkey, session);
-    if (session?.role === "guest" && allowRuntimeSchedulers === true) {
-      throw new Error("Guest accounts cannot allow runtime schedulers");
-    }
     const updated = enforceGuestSettings(
       session,
-      settingsFrom({ runtime, model, effort, profile, concurrency, runner, respondTo, respondToAllowlist, quotaRecovery, allowRuntimeSchedulers }, m),
+      settingsFrom({ runtime, model, effort, profile, concurrency, runner, respondTo, respondToAllowlist, quotaRecovery }, m),
     );
     const next = { ...m, ...updated };
+    // The retired per-agent switch (owner decision 2026-12-12) is not kept.
+    delete next.allowRuntimeSchedulers;
     assertSandboxRestrictions(next);
     await checkProfile(next.profile);
     await checkProfile(next.quotaRecovery?.backupProfile);
@@ -2205,15 +2195,12 @@ const hermesHostExtra = {
     return { ok: true, profile };
   },
 };
+// Each agent's Claude timers as its runner last reported them (the owner's waiting list).
+const runtimeTimersHost = createRuntimeTimersHost();
 const attention = createAttention({
   dataDir: DATA,
   runDir: RUN_DIR,
-  // Owner opt-in (#1): notes and wake prompts drop the "never use your runtime scheduler" line.
-  allowsRuntimeSchedulers: async (pubkey) => {
-    const m = await meta(pubkey).catch(() => ({}));
-    return storedAllowRuntimeSchedulers(m.allowRuntimeSchedulers) && !isSandboxed(m);
-  },
-  extra: [memory, sidebarWorkspaces, turnAndOrchExtra, hermesHostExtra],
+  extra: [memory, sidebarWorkspaces, turnAndOrchExtra, hermesHostExtra, runtimeTimersHost],
 });
 const runnerManager = createRunnerManager({
   dataDir: DATA,
@@ -2225,7 +2212,7 @@ const runnerManager = createRunnerManager({
   // orchestrator and turn notices answer here, Attention the rest (no host
   // Hermes profile tools).
   callTool: (pubkey, name, args) => {
-    const handler = [memory, turnAndOrchExtra].find((h) => h?.handles?.(name));
+    const handler = [memory, turnAndOrchExtra, runtimeTimersHost].find((h) => h?.handles?.(name));
     return handler ? handler.call(pubkey, name, args ?? {}) : attention.callTool(pubkey, name, args);
   },
   isAttentionEnabled: async (pubkey) => (await attention.load(pubkey)).record.attentionEnabled,

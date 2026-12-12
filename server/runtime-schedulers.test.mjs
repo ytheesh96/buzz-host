@@ -1,50 +1,37 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import {
-  ALLOW_RUNTIME_SCHEDULERS_ENV,
-  allowRuntimeSchedulersEnv,
-  normalizeAllowRuntimeSchedulers,
-  runtimeSchedulersAllowed,
-  schedulerToolOf,
-  storedAllowRuntimeSchedulers,
-} from "./runtime-schedulers.mjs";
+import { CLAUDE_TIMERS_NOTE, CLAUDE_TIMERS_OFF_NOTE, RUNTIME_SCHEDULER_TOOLS, schedulerPolicyLine, schedulerToolOf } from "./runtime-schedulers.mjs";
+import * as policy from "./runtime-schedulers.mjs";
 import { enforceGuestSettings } from "./auth.mjs";
 
-test("allowRuntimeSchedulers: default deny, booleans only, absent keeps the stored value", () => {
-  assert.equal(storedAllowRuntimeSchedulers(undefined), false);
-  assert.equal(storedAllowRuntimeSchedulers("true"), false, "only a real boolean true allows");
-  assert.equal(storedAllowRuntimeSchedulers(true), true);
-  assert.equal(normalizeAllowRuntimeSchedulers(undefined), false);
-  assert.equal(normalizeAllowRuntimeSchedulers(undefined, true), true, "an omitted field keeps the opt-in");
-  assert.equal(normalizeAllowRuntimeSchedulers(null, true), true);
-  assert.equal(normalizeAllowRuntimeSchedulers(true, false), true, "opt in");
-  assert.equal(normalizeAllowRuntimeSchedulers(false, true), false, "opt back out");
-  for (const bad of ["yes", 1, "1", {}, []]) {
-    assert.throws(() => normalizeAllowRuntimeSchedulers(bad), /must be true or false/);
+test("no per-agent switch (owner decision 2026-12-12): Claude's own timers are not blocked; RemoteTrigger, Hermes and Antigravity are", () => {
+  assert.deepEqual([...RUNTIME_SCHEDULER_TOOLS.claude], ["RemoteTrigger"]);
+  for (const name of ["ALLOW_RUNTIME_SCHEDULERS_ENV", "allowRuntimeSchedulersEnv", "runtimeSchedulersAllowed", "normalizeAllowRuntimeSchedulers", "storedAllowRuntimeSchedulers"]) {
+    assert.equal(policy[name], undefined, `${name} is gone`);
   }
-});
-
-test("allowRuntimeSchedulers: runtime.env line only when allowed, read back by every guard", () => {
-  assert.deepEqual(allowRuntimeSchedulersEnv(false), {});
-  assert.deepEqual(allowRuntimeSchedulersEnv(undefined), {});
-  assert.deepEqual(allowRuntimeSchedulersEnv(true), { [ALLOW_RUNTIME_SCHEDULERS_ENV]: "1" });
-  assert.equal(runtimeSchedulersAllowed({}), false);
-  assert.equal(runtimeSchedulersAllowed({ [ALLOW_RUNTIME_SCHEDULERS_ENV]: "0" }), false);
-  assert.equal(runtimeSchedulersAllowed({ [ALLOW_RUNTIME_SCHEDULERS_ENV]: "1" }), true);
-});
-
-test("allowRuntimeSchedulers: guests never get it (owner-only)", () => {
+  // An old app may still send it: guests and admins alike, it is not carried through.
   const guest = { role: "guest", limits: { maxAgents: 2, maxConcurrency: 2, allowedRuntimes: ["claude"], allowHostDesktop: true } };
-  const clamped = enforceGuestSettings(guest, { runtime: "claude", runner: "host", concurrency: 1, respondTo: "owner-only", allowRuntimeSchedulers: true });
-  assert.equal(clamped.allowRuntimeSchedulers, false);
-  const admin = { role: "admin" };
-  const kept = enforceGuestSettings(admin, { runtime: "claude", runner: "host", concurrency: 1, respondTo: "owner-only", allowRuntimeSchedulers: true });
-  assert.equal(kept.allowRuntimeSchedulers, true);
+  const clamped = enforceGuestSettings(guest, { runtime: "claude", runner: "docker", concurrency: 1, respondTo: "owner-only" });
+  assert.equal("allowRuntimeSchedulers" in clamped, false);
 });
 
-test("schedulerToolOf: Claude names, ACP titles, a guard's block message; ordinary tools are not schedulers", () => {
-  assert.equal(schedulerToolOf({ name: "CronCreate" }), "CronCreate");
-  assert.equal(schedulerToolOf({ name: "ScheduleWakeup", title: "ScheduleWakeup" }), "ScheduleWakeup");
+test("schedulerPolicyLine: Claude may use its timers (with the reply and Attention notes); other runtimes keep the deny line", () => {
+  assert.equal(schedulerPolicyLine({ runtime: "claude", attentionEnabled: true, denyLine: "DENY" }), CLAUDE_TIMERS_NOTE);
+  assert.equal(schedulerPolicyLine({ runtime: "claude", attentionEnabled: false, denyLine: "DENY" }), CLAUDE_TIMERS_OFF_NOTE);
+  assert.equal(schedulerPolicyLine({ runtime: "hermes", denyLine: "DENY" }), "DENY");
+  assert.equal(schedulerPolicyLine({ runtime: "antigravity", denyLine: "DENY" }), "DENY");
+  assert.equal(schedulerPolicyLine({ denyLine: "DENY" }), "DENY", "unknown runtime: deny");
+  assert.match(CLAUDE_TIMERS_NOTE, /You may use CronCreate and ScheduleWakeup/);
+  assert.match(CLAUDE_TIMERS_NOTE, /your owner sees them in Buzz as waiting items/);
+  assert.match(CLAUDE_TIMERS_NOTE, /runs in the chat that set it/);
+  assert.match(CLAUDE_TIMERS_NOTE, /Use Buzz Attention .* another channel or outlive a day/);
+  assert.match(CLAUDE_TIMERS_NOTE, /RemoteTrigger is blocked/);
+});
+
+test("schedulerToolOf: blocked names, ACP titles, a guard's block message; Claude's own timers and ordinary tools are not counted", () => {
+  assert.equal(schedulerToolOf({ name: "CronCreate" }), "", "allowed and mirrored, never a denial");
+  assert.equal(schedulerToolOf({ name: "ScheduleWakeup", title: "ScheduleWakeup" }), "");
+  assert.equal(schedulerToolOf({ name: "CronCreate" }, "claude"), "");
   assert.equal(schedulerToolOf({ title: "schedule" }), "schedule");
   assert.equal(schedulerToolOf({ title: "cronjob: create every 5m" }), "cronjob");
   assert.equal(schedulerToolOf({ title: "tool", status: "failed", text: "Runtime scheduling (cronjob_manage) is disabled for Buzz agents because …" }), "cronjob_manage");

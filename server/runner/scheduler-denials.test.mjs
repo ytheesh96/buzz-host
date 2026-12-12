@@ -8,7 +8,7 @@ import { DENIALS_FILE, LOG_INTERVAL_MS, createSchedulerDenials, readDenialSummar
 const AGENT = "a".repeat(64);
 const DAY = Date.parse("2026-12-06T10:00:00Z");
 
-async function harness(t, { allowed = false, start = DAY } = {}) {
+async function harness(t, { start = DAY } = {}) {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), "sched-denials-"));
   t.after(() => fs.rm(dir, { recursive: true, force: true }));
   let now = start;
@@ -17,7 +17,6 @@ async function harness(t, { allowed = false, start = DAY } = {}) {
   const denials = createSchedulerDenials({
     agentPubkey: AGENT,
     agentDir: dir,
-    allowed,
     clock: () => now,
     log: { warn: (line) => lines.push(line) },
     notify: async (scope, text) => notices.push({ scope, text }),
@@ -31,7 +30,7 @@ const scope = { channelId: "chan-1", key: "chan-1", replyTo: "evt-1" };
 test("a blocked attempt is one structured journal line: agent, runtime, tool, timestamp, capped args", async (t) => {
   const h = await harness(t);
   await h.denials.observe(
-    { type: "tool_start", id: "tc1", name: "CronCreate", input: { cron: "*/5 * * * *", prompt: `check the build and ping me ${"x".repeat(200)}`, recurring: true, token: "sk-secretsecretsecret" } },
+    { type: "tool_start", id: "tc1", name: "RemoteTrigger", input: { action: "create", prompt: `check the build and ping me ${"x".repeat(200)}`, recurring: true, token: "sk-secretsecretsecret" } },
     { scope, runtime: "claude", ownerTurn: true },
   );
   const [line] = h.parsed();
@@ -39,9 +38,9 @@ test("a blocked attempt is one structured journal line: agent, runtime, tool, ti
   assert.equal(line.event, "runtime_scheduler_denied");
   assert.equal(line.agent, AGENT);
   assert.equal(line.runtime, "claude");
-  assert.equal(line.tool, "CronCreate");
+  assert.equal(line.tool, "RemoteTrigger");
   assert.equal(line.ts, new Date(DAY).toISOString());
-  assert.equal(line.args.cron, "*/5 * * * *");
+  assert.equal(line.args.action, "create");
   assert.equal(line.args.recurring, "true");
   assert.ok(line.args.prompt.length <= 41, "the prompt is cut to a short summary");
   assert.ok(!JSON.stringify(line).includes("sk-secret"), "unlisted keys (secrets) never logged");
@@ -81,46 +80,47 @@ test("the same tool call (start + updates) is one attempt", async (t) => {
 test("owner notice: at most once per agent/tool/day, only in a turn the owner started", async (t) => {
   const h = await harness(t);
   // A turn someone else started: counted and logged, but no notice to other people.
-  await h.denials.observe({ type: "tool_start", id: "g1", name: "CronCreate" }, { scope, runtime: "claude", ownerTurn: false });
+  await h.denials.observe({ type: "tool_start", id: "g1", name: "RemoteTrigger" }, { scope, runtime: "claude", ownerTurn: false });
   assert.equal(h.notices.length, 0);
-  await h.denials.observe({ type: "tool_start", id: "o1", name: "CronCreate" }, { scope, runtime: "claude", ownerTurn: true });
-  await h.denials.observe({ type: "tool_start", id: "o2", name: "CronCreate" }, { scope, runtime: "claude", ownerTurn: true });
+  await h.denials.observe({ type: "tool_start", id: "o1", name: "RemoteTrigger" }, { scope, runtime: "claude", ownerTurn: true });
+  await h.denials.observe({ type: "tool_start", id: "o2", name: "RemoteTrigger" }, { scope, runtime: "claude", ownerTurn: true });
   assert.equal(h.notices.length, 1, "repeated attempts are counted, not re-notified");
   assert.equal(h.notices[0].scope, scope);
-  assert.match(h.notices[0].text, /Blocked a runtime scheduler call \(`CronCreate` on claude\)/);
+  assert.match(h.notices[0].text, /Blocked a runtime scheduler call \(`RemoteTrigger` on claude\)/);
+  assert.match(h.notices[0].text, /Buzz can't show it to you/);
   // Another tool the same day gets its own notice.
-  await h.denials.observe({ type: "tool_start", id: "o3", name: "ScheduleWakeup" }, { scope, runtime: "claude", ownerTurn: true });
+  await h.denials.observe({ type: "tool_start", id: "o3", title: "cronjob" }, { scope, runtime: "hermes", ownerTurn: true });
   assert.equal(h.notices.length, 2);
   // The next day starts over.
   h.advance(24 * 3600 * 1000);
-  await h.denials.observe({ type: "tool_start", id: "o4", name: "CronCreate" }, { scope, runtime: "claude", ownerTurn: true });
+  await h.denials.observe({ type: "tool_start", id: "o4", name: "RemoteTrigger" }, { scope, runtime: "claude", ownerTurn: true });
   assert.equal(h.notices.length, 3);
   const summary = await readDenialSummary(h.dir, h.now());
-  assert.deepEqual(Object.keys(summary.tools), ["CronCreate"], "yesterday's counts are not today's");
-  assert.equal(summary.tools.CronCreate.count, 1);
+  assert.deepEqual(Object.keys(summary.tools), ["RemoteTrigger"], "yesterday's counts are not today's");
+  assert.equal(summary.tools.RemoteTrigger.count, 1);
 });
 
 test("the once-a-day notice survives a runner restart (persisted)", async (t) => {
   const h = await harness(t);
-  await h.denials.observe({ type: "tool_start", id: "a", name: "CronCreate" }, { scope, runtime: "claude", ownerTurn: true });
+  await h.denials.observe({ type: "tool_start", id: "a", name: "RemoteTrigger" }, { scope, runtime: "claude", ownerTurn: true });
   const notices = [];
   const again = createSchedulerDenials({ agentPubkey: AGENT, agentDir: h.dir, clock: () => DAY + 1000, log: { warn() {} }, notify: async (_s, text) => notices.push(text) });
-  await again.observe({ type: "tool_start", id: "b", name: "CronCreate" }, { scope, runtime: "claude", ownerTurn: true });
+  await again.observe({ type: "tool_start", id: "b", name: "RemoteTrigger" }, { scope, runtime: "claude", ownerTurn: true });
   assert.equal(notices.length, 0);
   const saved = JSON.parse(await fs.readFile(path.join(h.dir, DENIALS_FILE), "utf8"));
-  assert.equal(saved.tools.CronCreate.count, 2);
+  assert.equal(saved.tools.RemoteTrigger.count, 2);
 });
 
-test("no telemetry for allowed tools, ordinary tools, or an agent whose owner allowed runtime schedulers", async (t) => {
+test("no telemetry for Claude's own timers (allowed and mirrored) or ordinary tools", async (t) => {
   const h = await harness(t);
   assert.equal(await h.denials.observe({ type: "tool_start", id: "x", name: "Bash", title: "Bash: ls" }, { scope, ownerTurn: true }), false);
   assert.equal(await h.denials.observe({ type: "message", text: "Runtime scheduling (schedule) is disabled for Buzz agents" }, { scope }), false);
+  for (const name of ["CronCreate", "CronDelete", "CronList", "ScheduleWakeup"]) {
+    assert.equal(await h.denials.observe({ type: "tool_start", id: `own-${name}`, name, title: name }, { scope, runtime: "claude", ownerTurn: true }), false, name);
+  }
   assert.equal(h.lines.length, 0);
-  const allowed = await harness(t, { allowed: true });
-  assert.equal(await allowed.denials.observe({ type: "tool_start", id: "c", name: "CronCreate" }, { scope, runtime: "claude", ownerTurn: true }), false);
-  assert.equal(allowed.lines.length, 0);
-  assert.equal(allowed.notices.length, 0);
-  assert.deepEqual((await readDenialSummary(allowed.dir, allowed.now())).tools, {});
+  assert.equal(h.notices.length, 0);
+  assert.deepEqual((await readDenialSummary(h.dir, h.now())).tools, {});
 });
 
 test("an ACP tool call blocked by a guard (failed, block message) counts; its runtime decides which names are schedulers", async (t) => {

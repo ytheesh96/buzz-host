@@ -42,6 +42,7 @@ SERVER_FILES=(
   delegate-executor.mjs
   quota-recovery.mjs
   runtime-schedulers.mjs
+  runtime-timers-host.mjs
   host-update.mjs
   agent-restart.mjs
   worker-watch.mjs

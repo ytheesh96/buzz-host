@@ -6,6 +6,12 @@
 //   [crash-early] [host-request] [big] [junk] [hang] [max] [limit-chat]
 //   [silent] (with [tool]: no text after the tool) ; "/compact" compacts.
 //   [bg-agent]: a background agent that runs FAKE_CLAUDE_BG_MS; `idle` is withheld until it ends.
+//   Timers (CLI 2.1.337 shapes): [cron-once:<ms>] CronCreate a one-shot job firing in <ms>
+//   (kept in FAKE_CLAUDE_SESSIONS/<sid>.crons and restored on --resume, as Claude does);
+//   [cron-every:<ms>] a recurring one; [cron-delete:<id>]; [wakeup:<ms>] ScheduleWakeup
+//   firing in <ms> (never restored); [wakeup-stop]. A fire is an autonomous turn:
+//   `command_lifecycle started` with `wakeup_source` (loop_wakeup | schedule_wakeup).
+//   With `hooks` in `initialize`, each CronCreate/ScheduleWakeup first asks the host (hook_callback).
 // Env: FAKE_CLAUDE_LOG (JSON-lines log of argv + stdin), FAKE_CLAUDE_SESSIONS
 // (dir of known session ids), FAKE_CLAUDE_TOOL_MS, FAKE_CLAUDE_IGNORE_TERM=1,
 // FAKE_CLAUDE_COMPACT_FAIL=1, FAKE_CLAUDE_NO_STATE=1 (old CLI: no state events),
@@ -45,6 +51,19 @@ let bgAgent = false;
 let interruptRequested = false;
 let settingsFailures = Number(env.FAKE_CLAUDE_SETTINGS_FAILURES || 0);
 const pendingHost = new Map();
+let timerHook = "";
+const crons = new Map(); // id -> { fireAt, prompt, every, timer }
+let wakeup = null; // { timer, prompt, fireAt }
+const cronFile = () => (sessionsDir ? path.join(sessionsDir, `${sessionId}.crons`) : "");
+const saveCrons = () => { if (cronFile()) fs.writeFileSync(cronFile(), JSON.stringify([...crons].map(([id, job]) => ({ id, fireAt: job.fireAt, prompt: job.prompt, every: job.every })))); };
+
+// Claude restores a resumed session's cron jobs (verified on 2.1.337); a ScheduleWakeup is not restored.
+if (resume && sessionsDir && fs.existsSync(path.join(sessionsDir, `${resume}.crons`))) {
+  for (const job of JSON.parse(fs.readFileSync(path.join(sessionsDir, `${resume}.crons`), "utf8"))) {
+    if (job.every || job.fireAt > Date.now()) armCron(job.id, { fireAt: job.fireAt, prompt: job.prompt, every: job.every });
+  }
+  log({ restoredCrons: [...crons.keys()] });
+}
 
 if (env.FAKE_CLAUDE_IGNORE_TERM === "1") process.on("SIGTERM", () => log({ signal: "SIGTERM-ignored" }));
 
@@ -71,6 +90,77 @@ function hostRequest(request) {
   const id = `cli-${randomUUID()}`;
   out({ type: "control_request", request_id: id, request });
   return new Promise((resolve) => pendingHost.set(id, resolve));
+}
+
+function armCron(id, job) {
+  clearTimeout(job.timer);
+  job.timer = setTimeout(() => {
+    if (job.every) { job.fireAt = Date.now() + job.every; armCron(id, job); }
+    else crons.delete(id);
+    saveCrons();
+    queue.push({ fire: { source: "schedule_wakeup", prompt: job.prompt } });
+    void pump();
+  }, Math.max(0, job.fireAt - Date.now()));
+  crons.set(id, job);
+}
+
+/** A scheduling tool call: the host's hook may deny it first; then the result Claude prints. */
+async function timerTool(name, input, resultText) {
+  const toolId = `toolu_${randomUUID().slice(0, 8)}`;
+  assistant([{ type: "tool_use", id: toolId, name, input }]);
+  if (timerHook && (name === "CronCreate" || name === "ScheduleWakeup")) {
+    const answer = await hostRequest({ subtype: "hook_callback", callback_id: timerHook, input: { session_id: sessionId, hook_event_name: "PreToolUse", tool_name: name, tool_input: input }, tool_use_id: toolId });
+    const denied = answer?.response?.hookSpecificOutput;
+    if (denied?.permissionDecision === "deny") {
+      out({ type: "user", message: { role: "user", content: [{ type: "tool_result", tool_use_id: toolId, is_error: true, content: `PreToolUse:${name} hook error: ${denied.permissionDecisionReason}` }] }, parent_tool_use_id: null, ...base() });
+      return false;
+    }
+  }
+  out({ type: "user", message: { role: "user", content: [{ type: "tool_result", tool_use_id: toolId, is_error: false, content: resultText }] }, parent_tool_use_id: null, ...base() });
+  return true;
+}
+
+async function timerMarkers(text) {
+  let used = false;
+  for (const match of text.matchAll(/\[cron-(once|every):(\d+)\]/g)) {
+    used = true;
+    const every = match[1] === "every" ? Number(match[2]) : 0;
+    const fireAt = Date.now() + Number(match[2]);
+    const at = new Date(fireAt);
+    const cron = every ? "*/5 * * * *" : `${at.getMinutes()} ${at.getHours()} ${at.getDate()} ${at.getMonth() + 1} *`;
+    const id = randomUUID().slice(0, 8);
+    const prompt = `CRON-${match[1].toUpperCase()}`;
+    // As Claude prints it ("Dec 12 6:37am"): minute-rounded, so tests that need sub-minute timing set nextFireAt themselves.
+    const h12 = at.getHours() % 12 || 12;
+    const nextRun = `${at.toLocaleString("en-US", { month: "short" })} ${at.getDate()} ${h12}:${String(at.getMinutes()).padStart(2, "0")}${at.getHours() < 12 ? "am" : "pm"}`;
+    const ok = await timerTool("CronCreate", { cron, prompt, recurring: Boolean(every) }, every
+      ? `Scheduled recurring job ${id} (Every 5 minutes). Next run: ${nextRun}. Session-only (not written to disk, dies when Claude exits). Auto-expires after 30 days. Use CronDelete to cancel sooner.`
+      : `Scheduled one-shot task ${id} (${cron}). Next run: ${nextRun}. Session-only (not written to disk, dies when Claude exits). It will fire once then auto-delete.`);
+    if (ok) { armCron(id, { fireAt, prompt, every }); saveCrons(); }
+  }
+  for (const match of text.matchAll(/\[cron-delete:([0-9a-z]+)\]/g)) {
+    used = true;
+    const job = crons.get(match[1]);
+    if (job) { clearTimeout(job.timer); crons.delete(match[1]); saveCrons(); }
+    await timerTool("CronDelete", { id: match[1] }, job ? `Cancelled job ${match[1]}.` : `No job ${match[1]}.`);
+  }
+  for (const match of text.matchAll(/\[wakeup:(\d+)\]/g)) {
+    used = true;
+    const ms = Number(match[1]);
+    const ok = await timerTool("ScheduleWakeup", { delaySeconds: 60, prompt: "WAKE-FIRE", reason: "test", noop: false }, `Next wakeup scheduled for 06:35:00 (in ${Math.round(ms / 1000)}s). If you owe the user a status update this tick, write it now as ordinary response text; then end the turn — the harness re-invokes you when the wakeup fires or a task-notification arrives.`);
+    if (ok) {
+      clearTimeout(wakeup?.timer);
+      const fireAt = Date.now() + ms;
+      wakeup = { fireAt, prompt: "WAKE-FIRE", timer: setTimeout(() => { wakeup = null; queue.push({ fire: { source: "loop_wakeup", scheduledFor: fireAt, prompt: "WAKE-FIRE" } }); void pump(); }, ms) };
+    }
+  }
+  if (text.includes("[wakeup-stop]")) {
+    used = true;
+    clearTimeout(wakeup?.timer);
+    wakeup = null;
+    await timerTool("ScheduleWakeup", { stop: true }, "Stopped the dynamic loop.");
+  }
+  return used;
 }
 
 async function runTurn(item) {
@@ -124,6 +214,11 @@ async function runTurn(item) {
     result({ result: "background work drained" });
     return;
   }
+  if (await timerMarkers(text)) {
+    assistant([{ type: "text", text: "timers set" }]);
+    result({ result: "timers set" });
+    return;
+  }
   if (text.includes("[thinking]")) assistant([{ type: "thinking", thinking: "considering the request", signature: "sig" }]);
   if (text.includes("[host-request]")) {
     const answer = await hostRequest({ subtype: "can_use_tool", tool_name: "Bash", input: { command: "ls" } });
@@ -175,7 +270,8 @@ async function runTurn(item) {
     const content = text.includes("[big]") ? "x".repeat(10 * 1024 * 1024) : "On branch main";
     out({ type: "user", message: { role: "user", content: [{ type: "tool_result", tool_use_id: toolId, is_error: false, content }] }, parent_tool_use_id: null, ...base() });
     // Messages that arrived during the tool fold into this turn at the tool boundary.
-    const folded = queue.splice(0);
+    const folded = queue.filter((queued) => queued.message);
+    for (const steer of folded) queue.splice(queue.indexOf(steer), 1);
     for (const steer of folded) {
       if (env.FAKE_CLAUDE_NO_STEER_ACK === "1") continue;
       out({ type: "user", message: { role: "user", content: steer.message.message.content }, parent_tool_use_id: null, isReplay: true, ...base(), uuid: steer.message.uuid });
@@ -200,6 +296,15 @@ async function pump() {
     if (item.notification) {
       assistant([{ type: "text", text: "agent finished" }]);
       result({ result: "agent finished", origin: { kind: "task-notification" } });
+      continue;
+    }
+    if (item.fire) {
+      const uuid = randomUUID();
+      out({ type: "command_lifecycle", command_uuid: uuid, state: "started", wakeup_source: item.fire.source, ...(item.fire.scheduledFor ? { scheduled_for: item.fire.scheduledFor } : {}), ...base() });
+      await sleep(Number(env.FAKE_CLAUDE_FIRE_MS || 0));
+      assistant([{ type: "text", text: `fired: ${item.fire.prompt}` }]);
+      result({ result: `fired: ${item.fire.prompt}` });
+      out({ type: "command_lifecycle", command_uuid: uuid, state: "completed", ...base() });
       continue;
     }
     running = runTurn(item);
@@ -233,6 +338,7 @@ process.stdin.on("data", (chunk) => {
       const reply = (response, ok = true) => out({ type: "control_response", response: ok ? { subtype: "success", request_id: message.request_id, response } : { subtype: "error", request_id: message.request_id, error: response } });
       if (resumeMiss) continue; // a missing --resume never answers (verified on 2.1.332)
       if (subtype === "initialize") {
+        timerHook = message.request.hooks?.PreToolUse?.find((entry) => /CronCreate/.test(entry.matcher ?? ""))?.hookCallbackIds?.[0] ?? "";
         reply({ commands: [{ name: "compact" }], models: [
           { value: "default", resolvedModel: "claude-opus-5-5", displayName: "Default (recommended)", description: "Opus 5.5 · Best for everyday, complex tasks", supportsEffort: true, supportedEffortLevels: ["low", "medium", "high", "xhigh", "max"] },
           { value: "sonnet", resolvedModel: "claude-sonnet-5-5", displayName: "Sonnet 5.5", description: "Most efficient", supportsEffort: true, supportedEffortLevels: ["low", "medium", "high", "xhigh", "max"] },

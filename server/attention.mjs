@@ -33,7 +33,6 @@
 // Not yet: classifiers (reported unavailable, events pass unchecked) and source
 // watches (saved, never run).
 
-import { schedulerPolicyLine } from "./runtime-schedulers.mjs";
 import { createServer } from "node:net";
 import { randomBytes } from "node:crypto";
 import fs from "node:fs/promises";
@@ -77,17 +76,21 @@ const TICK_MOVE_S = 30;
 const HOST_ONE_OFF =
   "On this host, post with the buzz CLI: `buzz messages send --channel <uuid> --content <text>` (add `--reply-to <event-id>` to reply in a thread).";
 
-const NO_RUNTIME_SCHEDULER_ON =
-  "Never use your runtime's built-in timer, cron, or background scheduler (such as `schedule`, `CronCreate`, `ScheduleWakeup`, or `cronjob`) — those wake invisibly outside Buzz without your owner's visibility. Always use Buzz Attention (`interest_set` + `watch_add`) for any delayed check, recurring task, or watch.";
+// Runtime-neutral (one note serves every runtime the agent's chats use). The runner adds
+// the runtime's own line: Claude may use its CronCreate/ScheduleWakeup, which the owner sees.
+const RUNTIME_SCHEDULER_ON =
+  "Use Buzz Attention (`interest_set` + `watch_add`) for delayed checks, recurring tasks and watches. Schedulers Buzz can't show your owner are blocked: Hermes `cronjob`, Antigravity `schedule` and Claude `RemoteTrigger`. Claude's own `CronCreate` and `ScheduleWakeup` are allowed: your owner sees them in Buzz.";
 
-const NO_RUNTIME_SCHEDULER_OFF =
-  "Never fall back to your runtime's built-in timer, cron, or background scheduler (such as `schedule`, `CronCreate`, `ScheduleWakeup`, or `cronjob`) — those wake invisibly outside Buzz without your owner's visibility. Tell your owner that Attention is off instead.";
+const RUNTIME_SCHEDULER_OFF =
+  "Schedulers Buzz can't show your owner are blocked: Hermes `cronjob`, Antigravity `schedule` and Claude `RemoteTrigger`. Claude's own `CronCreate` and `ScheduleWakeup` are allowed: your owner sees them in Buzz. For anything else, tell your owner that Attention is off.";
 
-/** `allowSchedulers`: the owner allowed this agent's runtime schedulers (#1): the "never use" line becomes a "prefer Attention" one. */
-export function withSchedulerGuard(note, enabled, { allowSchedulers = false } = {}) {
-  const guard = schedulerPolicyLine({ allowed: allowSchedulers, attentionEnabled: enabled, denyLine: enabled ? NO_RUNTIME_SCHEDULER_ON : NO_RUNTIME_SCHEDULER_OFF });
+/** Marks a note that already has the scheduler line. */
+const GUARD_MARKER = "Schedulers Buzz can't show your owner are blocked";
+
+export function withSchedulerGuard(note, enabled) {
+  const guard = enabled ? RUNTIME_SCHEDULER_ON : RUNTIME_SCHEDULER_OFF;
   if (!note) return `<attention>\n${guard}\n</attention>`;
-  if (note.includes("built-in timer, cron, or background scheduler") || note.includes(guard)) return note;
+  if (note.includes(GUARD_MARKER)) return note;
   const close = "</attention>";
   return note.endsWith(close)
     ? `${note.slice(0, -close.length).trimEnd()}\n${guard}\n${close}`
@@ -103,9 +106,7 @@ const emptyRecord = (pubkey) => ({
   timers: {},
 });
 
-export function createAttention({ dataDir, runDir, log = console, extra, allowsRuntimeSchedulers = async () => false }) {
-  /** pubkey → the owner allowed its runtime schedulers (refreshed with each note write). */
-  const schedulersAllowed = new Map();
+export function createAttention({ dataDir, runDir, log = console, extra }) {
   const extras = Array.isArray(extra) ? extra.filter(Boolean) : extra ? [extra] : [];
   const agentDir = (pubkey) => path.join(dataDir, pubkey);
   const stateFile = (pubkey) => path.join(agentDir(pubkey), "attention.json");
@@ -194,9 +195,7 @@ export function createAttention({ dataDir, runDir, log = console, extra, allowsR
       : core.interestIds(record).length
         ? core.ATTENTION_REVIEW
         : core.ATTENTION_NONE;
-    const allowSchedulers = (await allowsRuntimeSchedulers(pubkey).catch(() => false)) === true;
-    schedulersAllowed.set(pubkey, allowSchedulers);
-    await fs.writeFile(file, withSchedulerGuard(base, record.attentionEnabled === true, { allowSchedulers }), { mode: 0o600 });
+    await fs.writeFile(file, withSchedulerGuard(base, record.attentionEnabled === true), { mode: 0o600 });
   }
 
   /** Runs `change(state)` after the agent's earlier changes; it returns the
@@ -376,8 +375,7 @@ export function createAttention({ dataDir, runDir, log = console, extra, allowsR
   }
 
   function finishPrompt(text, channel, pubkey) {
-    const allowSchedulers = schedulersAllowed.get(pubkey) === true;
-    return [text, channel ? undefined : HOST_ONE_OFF, withSchedulerGuard(core.ATTENTION_REVIEW, true, { allowSchedulers })]
+    return [text, channel ? undefined : HOST_ONE_OFF, withSchedulerGuard(core.ATTENTION_REVIEW, true)]
       .filter(Boolean)
       .join("\n\n");
   }

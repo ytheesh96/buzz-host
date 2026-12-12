@@ -136,8 +136,8 @@ export function createReplyFallback({ relay, agentPubkey, post, isWorkerChat = a
     const { text, noReply } = splitNoReply(result?.text);
     const channelId = scope?.channelId;
     if (result?.noReply || noReply || !text || !channelId || typeof post !== "function" || typeof relay?.query !== "function") return false;
-    // A quota-recovery continuation answers an earlier addressed message.
-    const asked = Boolean(batch?.recoveryPrompt) || (batch?.events ?? []).some((event) => addressesAgent(event, agentPubkey));
+    // A quota-recovery continuation answers an earlier addressed message; a fired Claude timer answers whoever set it.
+    const asked = Boolean(batch?.recoveryPrompt) || Boolean(batch?.timerFire) || (batch?.events ?? []).some((event) => addressesAgent(event, agentPubkey));
     if (!asked && !(await isWorkerChat(scope).catch(() => false))) return false;
     if (isSilenceNote(text, batch?.events)) {
       log.log?.(`${channelId}: the agent's final text reads as a note that it is not replying; not posting it (${text.length} chars)`);

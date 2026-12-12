@@ -346,25 +346,43 @@ buzz-host adds the switch and "Recent wakes on your server".
 - **Not yet (phase 3):** classifiers (saved, reported unavailable, events pass unchecked),
   source watches (saved, never run).
 
-### Runtime schedulers (off by default)
+### Runtime schedulers
 
-Each runtime has its own scheduler: Claude's `CronCreate`/`ScheduleWakeup` (and `RemoteTrigger` for cloud agents), Antigravity's
-`schedule`, Hermes's `cronjob`. Buzz-hosted agents are denied them, so delayed and recurring work
-goes through Attention, where the owner can see, pause and cancel it. A runtime schedule is
-invisible in Buzz, and it dies with the runtime process (an agent restart, a lazy-pool sleep).
+Each runtime has its own scheduler: Claude's `CronCreate`/`ScheduleWakeup` (and `RemoteTrigger`
+for claude.ai cloud tasks), Antigravity's `schedule`, Hermes's `cronjob`. The rule (owner decision
+2026-12-12): **the owner can always see what will wake an agent.** There is no per-agent switch;
+an old saved `allowRuntimeSchedulers` is ignored.
 
-- **Guards.** Native Claude launches with `--disallowed-tools CronCreate,CronDelete,CronList,ScheduleWakeup,RemoteTrigger`
-  (RemoteTrigger manages claude.ai cloud scheduled agents)
-  and `CLAUDE_CODE_DISABLE_CRON=1`.
-  Antigravity's `agy-plugin/buzz-host-guards` PreToolUse hook denies `schedule`. Hermes's
-  `buzz-host-session-env` plugin blocks the `cronjob` tools for buzz-host sessions. The turn notes
-  and wake prompts tell the agent to use Attention instead.
-- **Per-agent opt-in.** Settings → **Allow runtime schedulers** (`allowRuntimeSchedulers` in
-  `meta.json`, default `false`) lifts every guard for that agent only. Saving restarts the agent.
-  The prompt line becomes "prefer Attention" instead of "never use". Only the owner can turn it
-  on: guests can't, and sandboxed agents always block (their guards live in the container).
-  buzz-host passes the setting to the agent as `BUZZ_HOST_ALLOW_RUNTIME_SCHEDULERS=1` in
-  `runtime.env`. The Hermes plugin runs in the shared gateway, so it reads `meta.json` instead.
+- **Claude's own timers are allowed and mirrored.** Claude launches with `--disallowed-tools RemoteTrigger`
+  only, and without `CLAUDE_CODE_DISABLE_CRON` (dropped even when inherited). The runner reads every
+  `CronCreate`/`CronDelete`/`ScheduleWakeup` call and its result from the stream into a ledger,
+  `<agentDir>/runtime-timers.json` (by chat and session: job id, prompt, cron, next run, 30-day expiry
+  for recurring jobs; `server/runner/runtime-timers.mjs`), and reports the whole waiting list to
+  buzz-host as `_runtime_timers` on every change (`server/runtime-timers-host.mjs` keeps the latest).
+- **A fired timer runs in the chat that set it.** Claude announces a fire as a turn it starts itself
+  (`command_lifecycle started` with `wakeup_source`: `loop_wakeup` for ScheduleWakeup,
+  `schedule_wakeup` for cron). The Claude driver adopts it, and the runner runs it like an Attention
+  wake of that chat: Stop works, activity and usage are published, and its final text is posted
+  there unless it ends with `[no-reply]`. A message that arrives meanwhile waits for it. Background
+  work that comes back while the agent is idle (a yielded turn's agent finishing) is adopted the same way.
+- **Processes.** An idle session whose next timer is within 10 minutes keeps its process. Otherwise
+  the lazy pool releases it and arms a reopen alarm: about 60 s before the next cron run it resumes
+  the session (`--resume`), and Claude's own restore fires the job; buzz-host never fires a cron
+  itself, so nothing fires twice. A `ScheduleWakeup` lives only in the process that set it: when
+  that process is gone (released, crashed, agent restarted), the runner delivers its prompt as a
+  wake turn when it is due. On start, the runner re-arms everything in the ledger. `/new`, a runtime
+  move or a resume miss drops that session's timers.
+- **Guests.** A guest's (shared-access) agent may hold at most 5 timers, and no recurring job (or
+  ScheduleWakeup, which re-arms itself) more often than every 5 minutes. The runner enforces it with
+  an in-process PreToolUse hook (`initialize` `hooks`), so the denial reason reaches Claude.
+- **Still blocked.** `RemoteTrigger` (above). Antigravity's `agy-plugin/buzz-host-guards` PreToolUse
+  hook denies `schedule`. Hermes's `buzz-host-session-env` plugin blocks the `cronjob` tools for
+  buzz-host sessions. Their turn notes say to use Attention instead; Claude's say it may use its
+  own timers, and to use Attention for waits in another channel or longer than a day.
+- **Canary.** `node tools/claude-timer-canary.mjs` drives the real `claude` through the runner's Claude
+  driver: it sets a ScheduleWakeup and a one-shot CronCreate, checks the `loop_wakeup` fire, exits,
+  resumes and checks the cron's `schedule_wakeup` fire. Run it after every Claude Code upgrade
+  (about 5 minutes, a few cents). Verified on 2.1.337.
 - **Denial log.** The runner records every blocked attempt it sees in a turn's tool calls:
   - **Journal line.** It writes `scheduler-denied {"event":"runtime_scheduler_denied","agent",…,"runtime","tool","ts","args"}`
     to the agent's journal (`journalctl --user -u buzz-agent@<pubkey>`). `args` holds timing
@@ -372,13 +390,12 @@ invisible in Buzz, and it dies with the runtime process (an agent restart, a laz
     gets at most one line a minute; the next line carries `suppressed`, the number of attempts it
     left out.
   - **Daily counts.** It saves today's count per tool in `scheduler-denials.json`. The agent's
-    Settings show them ("Blocked today: CronCreate ×3").
+    Settings show them ("Blocked today: RemoteTrigger ×3").
   - **Owner notice.** The first blocked attempt per tool per day posts a short notice in the
     conversation, but only when the owner started that turn. Later attempts are counted, not
     re-notified.
 
-  A Claude agent never sees its denied tools, so its attempts are rare. Agents whose owner
-  allowed runtime schedulers get no denial log.
+  A Claude agent never sees `RemoteTrigger`, so its attempts are rare.
 
 ## Memory
 

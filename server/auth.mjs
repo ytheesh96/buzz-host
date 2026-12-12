@@ -744,8 +744,6 @@ export function enforceGuestSettings(session, settings) {
     runner,
     profile: "",
     concurrency,
-    // Runtime schedulers stay blocked for guests (owner-only opt-in, #1).
-    allowRuntimeSchedulers: false,
     // Quota recovery: a backup only among the token's runtimes, never a host Hermes profile.
     ...(settings.quotaRecovery !== undefined ? { quotaRecovery: enforceGuestQuotaRecovery(settings.quotaRecovery, limits) } : {}),
   };

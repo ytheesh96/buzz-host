@@ -8,8 +8,9 @@
 //     shows the owner in the agent's Settings;
 //   - at most one owner notice per agent/tool/day, posted in the conversation
 //     only when the owner started that turn (never to other people).
-// Nothing is recorded when the owner allowed runtime schedulers, and only
-// Buzz sessions run here.
+// Claude's own timers are allowed (and mirrored, runtime-timers.mjs); what is
+// still counted is RemoteTrigger and the Hermes/Antigravity schedulers.
+// Only Buzz sessions run here.
 import fs from "node:fs/promises";
 import path from "node:path";
 import { schedulerToolOf } from "../runtime-schedulers.mjs";
@@ -43,7 +44,7 @@ export function summarizeArgs(input) {
 
 /** Owner notice text for the first blocked attempt of `tool` today. */
 export function noticeText(tool, runtime) {
-  return `Blocked a runtime scheduler call (\`${tool}\` on ${runtime || "this runtime"}). Scheduled work on Buzz goes through Attention so you can see it; I'll use Attention instead. Further attempts today are only counted (agent Settings → Runtime schedulers).`;
+  return `Blocked a runtime scheduler call (\`${tool}\` on ${runtime || "this runtime"}). It would run where Buzz can't show it to you, so I'll use Attention instead. Further attempts today are only counted (agent Settings → Runtime schedulers).`;
 }
 
 async function readState(file) {
@@ -59,10 +60,9 @@ async function readState(file) {
  * @param {object} options
  * @param {string} options.agentPubkey
  * @param {string} [options.agentDir] where the day's counts persist ("" keeps them in memory)
- * @param {boolean} [options.allowed] the owner allowed runtime schedulers: record nothing
  * @param {(scope, text) => Promise} [options.notify] posts the owner notice in a conversation
  */
-export function createSchedulerDenials({ agentPubkey = "", agentDir = "", allowed = false, notify = async () => {}, clock = Date.now, log = console } = {}) {
+export function createSchedulerDenials({ agentPubkey = "", agentDir = "", notify = async () => {}, clock = Date.now, log = console } = {}) {
   const file = agentDir ? path.join(agentDir, DENIALS_FILE) : "";
   const seen = new Set(); // tool call ids already recorded (a start and its updates are one attempt)
   const lastLogged = new Map(); // tool -> { at, suppressed }
@@ -113,7 +113,7 @@ export function createSchedulerDenials({ agentPubkey = "", agentDir = "", allowe
    * then does the conversation get the notice). Never throws.
    */
   function observe(event, { scope = null, runtime = "", ownerTurn = false } = {}) {
-    if (allowed || !event || !["tool_start", "tool_update"].includes(event.type)) return Promise.resolve(false);
+    if (!event || !["tool_start", "tool_update"].includes(event.type)) return Promise.resolve(false);
     const tool = schedulerToolOf(event, runtime);
     if (!tool) return Promise.resolve(false);
     const id = String(event.id ?? "");

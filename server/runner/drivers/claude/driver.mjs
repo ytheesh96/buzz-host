@@ -9,7 +9,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { ClaudeSession, DEFAULT_HARD_TIMEOUT_MS, DEFAULT_IDLE_TIMEOUT_MS } from "./session.mjs";
-import { cliFeatures, disallowedToolsFor, launchArgs, launchEnv, mcpConfigFor, writeMcpConfigFile } from "./spawn.mjs";
+import { cliFeatures, launchArgs, launchEnv, mcpConfigFor, writeMcpConfigFile } from "./spawn.mjs";
 import { catalogModels, normalizeEffort, normalizeModel } from "./protocol.mjs";
 import { claudeTokenEnv } from "../../claude-token.mjs";
 
@@ -103,6 +103,9 @@ export function createClaudeDriver({
   }
 
   const resolveValue = async (value, ...args) => (typeof value === "function" ? value(...args) : value);
+  const notify = (handle, name, info) => {
+    try { handle.options?.[name]?.(info); } catch (error) { log.warn?.(`claude: ${name}: ${error.message}`); }
+  };
 
   async function spawnSession(handle, { resume }) {
     const options = handle.options;
@@ -119,7 +122,6 @@ export function createClaudeDriver({
       mcp,
       mcpConfigFile,
       strictMcp,
-      disallowedTools: disallowedToolsFor(env),
       features: await featuresOf(),
     })];
     const child = new ClaudeSession({
@@ -135,6 +137,14 @@ export function createClaudeDriver({
       launchEffort: handle.launchEffort,
       idleTimeoutMs,
       hardTimeoutMs,
+      // A turn Claude starts by itself (a timer fired): the session's owner runs it as a wake turn.
+      onAutonomous: (auto) => {
+        if (handle.closed) return;
+        const hook = handle.options.onAutonomousTurn;
+        if (typeof hook === "function") hook({ ...auto, sessionId: handle.sessionId || auto.sessionId });
+        else void auto.attach({});
+      },
+      ...(typeof options.timerGuard === "function" ? { timerGuard: (tool, input) => options.timerGuard(tool, input, { sessionId: handle.sessionId || sessionId }) } : {}),
       ...(killGraceMs !== undefined ? { killGraceMs } : {}),
       ...(initTimeoutMs !== undefined ? { initTimeoutMs } : {}),
       ...(callTimeoutMs !== undefined ? { callTimeoutMs } : {}),
@@ -143,6 +153,9 @@ export function createClaudeDriver({
     await child.start();
     handle.process = child;
     handle.sessionId = sessionId;
+    // The runtime-timer ledger follows which sessions have a live process (Claude restores crons on --resume).
+    notify(handle, "onProcessStart", { sessionId, resumed: Boolean(resume) });
+    void child.exited.then((info) => notify(handle, "onProcessExit", { sessionId: child.sessionId || sessionId, code: info?.code ?? null, signal: info?.signal ?? null, closing: child.closing === true || handle.closed === true }));
     // A respawn (crash restart, resume-miss) launches with the open-time model/effort: re-apply the picks in force.
     if (handle.pickedModel) await child.setModel(handle.pickedModel);
     if (handle.pickedEffort) await child.setEffort(handle.pickedEffort);

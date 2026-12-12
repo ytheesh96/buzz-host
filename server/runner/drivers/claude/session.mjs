@@ -34,6 +34,11 @@ export const DEFAULT_HARD_TIMEOUT_MS = 7_200_000;
 export const COMPACT_TIMEOUT_MS = 900_000;
 /** A steer is delivered only when the CLI acknowledges its UUID; an unacknowledged write times out for requeue. */
 const STEER_ACK_MS = 2_000;
+/** The PreToolUse hook that vets timers (guest caps), registered at `initialize`. */
+export const TIMER_GUARD_HOOK = "bh_timer_guard";
+export const TIMER_GUARD_MATCHER = "CronCreate|ScheduleWakeup";
+/** Events an autonomous turn holds until something attaches to it. */
+const AUTONOMOUS_BUFFER = 5_000;
 
 export class ClaudeExitError extends Error {
   constructor(message, { code = null, signal = null, stderr = "" } = {}) {
@@ -67,9 +72,15 @@ export class ClaudeSession {
     killGraceMs = DEFAULT_KILL_GRACE_MS,
     idleTimeoutMs = DEFAULT_IDLE_TIMEOUT_MS,
     hardTimeoutMs = DEFAULT_HARD_TIMEOUT_MS,
+    onAutonomous = null,
+    timerGuard = null,
     log = console,
   } = {}) {
     Object.assign(this, { command, args, cwd, env, spawnImpl, systemPrompt, initTimeoutMs, callTimeoutMs, killGraceMs, idleTimeoutMs, hardTimeoutMs, log });
+    /** Told of each turn Claude starts by itself (a timer fired, background work came back while idle). */
+    this.onAutonomous = typeof onAutonomous === "function" ? onAutonomous : null;
+    /** `(tool, input) => reason`: a non-empty reason denies a CronCreate/ScheduleWakeup (guest caps). */
+    this.timerGuard = typeof timerGuard === "function" ? timerGuard : null;
     this.sessionId = sessionId;
     this.resuming = resuming;
     this.launchModel = normalizeModel(launchModel);
@@ -135,7 +146,8 @@ export class ClaudeSession {
     child.stdin.on("error", (error) => this.log.debug?.(`claude stdin: ${error.message}`));
     child.on("error", (error) => this.onExit(null, null, error));
     child.on("exit", (code, signal) => this.onExit(code, signal));
-    const answer = this.call({ subtype: "initialize", ...(this.systemPrompt ? { appendSystemPrompt: this.systemPrompt } : {}) }, { timeoutMs: this.initTimeoutMs });
+    const hooks = this.timerGuard ? { hooks: { PreToolUse: [{ matcher: TIMER_GUARD_MATCHER, hookCallbackIds: [TIMER_GUARD_HOOK] }] } } : {};
+    const answer = this.call({ subtype: "initialize", ...(this.systemPrompt ? { appendSystemPrompt: this.systemPrompt } : {}), ...hooks }, { timeoutMs: this.initTimeoutMs });
     const exited = this.exited.then((info) => { throw info.error; });
     const response = await Promise.race([answer, exited]).catch(async (error) => {
       if (this.alive) await this.close();
@@ -252,6 +264,8 @@ export class ClaudeSession {
    */
   send(text, { onEvent, shouldYield, compacting = false, timeoutMs } = {}) {
     if (!this.alive) return Promise.resolve({ ok: false, error: lastLine(this.stderr) || "Claude is not running", exited: true });
+    // A turn Claude started by itself (a timer fired) runs to its end first; Claude would queue this anyway.
+    if (this.work?.autonomous) return this.work.autonomous.settled.then(() => this.send(text, { onEvent, shouldYield, compacting, timeoutMs }));
     if (this.busy) return Promise.resolve({ ok: false, error: "Claude is already running a turn" });
     this.work = this.newWork({ onEvent, shouldYield, compacting, timeoutMs });
     this.replying = true;
@@ -416,6 +430,10 @@ export class ClaudeSession {
     if (typeof message.session_id === "string" && message.session_id) this.sessionId = message.session_id;
     switch (message.type) {
       case "control_request":
+        if (message.request?.subtype === "hook_callback" && message.request.callback_id === TIMER_GUARD_HOOK) {
+          void this.write(this.answerTimerGuard(message)).catch(() => {});
+          return;
+        }
         void this.write(answerHostRequest(message)).catch(() => {});
         return;
       case "control_response": {
@@ -434,13 +452,16 @@ export class ClaudeSession {
         return;
       case "command_lifecycle": {
         const commandUuid = String(message.command_uuid ?? "");
+        // Claude started something nobody sent now: a timer fired, or background work came back while idle.
+        if (message.state === "started" && !this.work && this.alive) this.adopt({ commandUuid, source: message.wakeup_source, scheduledFor: message.scheduled_for });
+        const current = this.work;
         if (message.state === "started") this.replying = true;
-        if (message.state === "started" && work?.uuids.has(commandUuid)) work.started = true;
-        if (message.state === "completed" && work?.uuids.has(commandUuid)) work.completed.add(commandUuid);
+        if (message.state === "started" && current?.uuids.has(commandUuid)) current.started = true;
+        if (message.state === "completed" && current?.uuids.has(commandUuid)) current.completed.add(commandUuid);
         const receipt = this.receipts.get(commandUuid);
         if (message.state === "queued" || message.state === "started") receipt?.acked?.();
         // Stop means stop: a message queued behind the stopped turn is stopped as it starts.
-        if (message.state === "started" && work?.stopping && this.alive) void this.call({ subtype: "interrupt" });
+        if (message.state === "started" && current?.stopping && this.alive) void this.call({ subtype: "interrupt" });
         this.yieldIfWanted();
         return;
       }
@@ -454,6 +475,8 @@ export class ClaudeSession {
         this.emitEvents(message, work);
         return;
       case "assistant":
+        // Output with no turn to own it (a CLI that does not say it started one): adopt it.
+        if (!work && !message.parent_tool_use_id && this.alive) return this.handleAdopted(message, () => this.adopt({ source: "background" }));
         if (!message.parent_tool_use_id) this.replying = true;
         // Background work's output before this turn started is not this turn's model either.
         if (work && this.ownsTurnEdge(work) && typeof message.message?.model === "string") work.model = message.message.model;
@@ -465,6 +488,8 @@ export class ClaudeSession {
       case "result":
         this.replying = false;
         this.handleResult(message, work);
+        // A follow-up adopted without a command of its own ends with its result while agents still run.
+        if (work?.autonomous && this.work === work && work.uuids.size === 0 && this.tasks > 0) this.done();
         this.yieldIfWanted();
         return;
       default:
@@ -503,6 +528,74 @@ export class ClaudeSession {
     if (message.subtype === "status" && work?.compacting && message.compact_result === "failed") {
       work.error = typeof message.compact_error === "string" && message.compact_error ? message.compact_error : "Claude could not compact the session";
     }
+  }
+
+  /** Re-dispatch `message` once `adoptFn` made a work for it. */
+  handleAdopted(message, adoptFn) {
+    adoptFn();
+    this.handle(message);
+  }
+
+  /**
+   * Claude started a turn by itself. Make it the current work so its events,
+   * usage and result are kept, and hand it to `onAutonomous` as an adoptable
+   * turn: `attach({onEvent, shouldYield})` replays what came so far and
+   * resolves with the turn's result once it settles.
+   */
+  adopt({ commandUuid = "", source = "", scheduledFor = null } = {}) {
+    const work = this.newWork({});
+    const buffered = [];
+    work.onEvent = (event) => { if (buffered.length < AUTONOMOUS_BUFFER) buffered.push(event); };
+    // Nobody waits on background agents a timer's turn starts: it ends once only they are left.
+    work.shouldYield = () => true;
+    work.behindBackground = false;
+    work.started = true;
+    if (commandUuid) work.uuids.add(commandUuid);
+    const settled = new Promise((resolve) => this.waiters.push(resolve));
+    const info = {
+      id: randomUUID(),
+      source: typeof source === "string" && source ? source : "background",
+      scheduledFor: Number.isFinite(scheduledFor) ? scheduledFor : null,
+      commandUuid,
+      sessionId: this.sessionId,
+      startedAt: Date.now(),
+    };
+    work.autonomous = { ...info, settled };
+    this.work = work;
+    this.pending = 1;
+    this.replying = true;
+    this.stopRequest = null;
+    const auto = {
+      ...info,
+      settled,
+      attach: ({ onEvent, shouldYield } = {}) => {
+        if (typeof onEvent === "function") {
+          for (const event of buffered.splice(0)) {
+            try { onEvent(event); } catch (error) { this.log.warn?.(`claude: activity handler: ${error.message}`); }
+          }
+          work.onEvent = onEvent;
+        }
+        if (typeof shouldYield === "function") work.shouldYield = shouldYield;
+        if (this.work === work) this.yieldIfWanted();
+        return settled;
+      },
+    };
+    this.log.log?.(`claude ${this.sessionId.slice(0, 8)}: Claude started a turn by itself (${info.source})`);
+    try { this.onAutonomous?.(auto); } catch (error) { this.log.warn?.(`claude: autonomous turn handler: ${error.message}`); }
+    return auto;
+  }
+
+  /** Answer the timer guard's PreToolUse hook: deny with the guard's reason, else let the call run. */
+  answerTimerGuard(message) {
+    const requestId = message.request_id;
+    const input = message.request?.input ?? {};
+    let reason = "";
+    try { reason = String(this.timerGuard?.(String(input.tool_name ?? ""), input.tool_input ?? {}) ?? ""); }
+    catch (error) { this.log.warn?.(`claude: timer guard: ${error.message}`); }
+    const response = reason
+      ? { hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: reason } }
+      : {};
+    return { type: "control_response", response: { subtype: "success", request_id: requestId, response } };
   }
 
   /**
