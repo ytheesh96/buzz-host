@@ -5,7 +5,6 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { randomBytes } from "node:crypto";
 import { CRON_GUARD_TOOLS, normalizeEffort, normalizeModel } from "./protocol.mjs";
-import { runtimeSchedulersAllowed } from "../../../runtime-schedulers.mjs";
 
 /** Never forwarded to an MCP server's env (argv is world-readable via /proc). */
 export const MCP_SECRET_ENV = Object.freeze(new Set(["BUZZ_PRIVATE_KEY", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN"]));
@@ -28,13 +27,19 @@ export const INHERITED_CLAUDE_ENV = Object.freeze([
   "CLAUDE_PID",
 ]);
 
-/** Always set for a driven `claude` (Buzz 1.0 `claude.ts` ENV + the legacy claude shim's cron guard). */
+/**
+ * Always set for a driven `claude` (Buzz 1.0 `claude.ts` ENV). Claude's own
+ * CronCreate/ScheduleWakeup stay on: the runner mirrors them so the owner sees
+ * them (runtime-timers.mjs).
+ */
 export const CLAUDE_ENV = Object.freeze({
   CLAUDE_CODE_ENTRYPOINT: "sdk-ts",
   CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS: "1",
   DISABLE_AUTOUPDATER: "1",
-  CLAUDE_CODE_DISABLE_CRON: "1",
 });
+
+/** Never passed on: an inherited cron switch would hide the timers the owner is meant to see. */
+const DROPPED_ENV = Object.freeze(["CLAUDE_CODE_DISABLE_CRON"]);
 
 /** `[{name,value}]` or `{k:v}` → `{k:v}` without secrets. */
 export function mcpEnvObject(env) {
@@ -141,23 +146,13 @@ export function launchArgs({
   return args;
 }
 
-/** The scheduler tools to deny: none when the owner allowed runtime schedulers (#1). */
-export function disallowedToolsFor(baseEnv = process.env) {
-  return runtimeSchedulersAllowed(baseEnv) ? [] : CRON_GUARD_TOOLS;
-}
-
-/**
- * The child env: the runner's own (agent identity, PATH with agent-bin first), minus parent-Claude markers, plus CLAUDE_ENV.
- * An agent whose owner allowed runtime schedulers (#1) launches without the cron guard.
- */
+/** The child env: the runner's own (agent identity, PATH with agent-bin first), minus parent-Claude markers, plus CLAUDE_ENV. */
 export function launchEnv(baseEnv = process.env, extra = {}) {
   const env = { ...baseEnv };
-  for (const key of INHERITED_CLAUDE_ENV) delete env[key];
+  for (const key of [...INHERITED_CLAUDE_ENV, ...DROPPED_ENV]) delete env[key];
   for (const [key, value] of Object.entries(extra ?? {})) {
     if (value === null || value === undefined) delete env[key];
     else env[key] = String(value);
   }
-  const merged = { ...env, ...CLAUDE_ENV };
-  if (runtimeSchedulersAllowed(baseEnv)) delete merged.CLAUDE_CODE_DISABLE_CRON;
-  return merged;
+  return { ...env, ...CLAUDE_ENV };
 }

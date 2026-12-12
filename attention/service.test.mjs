@@ -26,7 +26,7 @@ Date.now = () => realNow() + offset;
 const advance = (secs) => (offset += secs * 1000);
 const quiet = { log() {}, warn() {} };
 
-async function setup({ allowsRuntimeSchedulers } = {}) {
+async function setup() {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "bh-attention-"));
   tmpDirs.push(root);
   const dataDir = path.join(root, "agents");
@@ -34,7 +34,7 @@ async function setup({ allowsRuntimeSchedulers } = {}) {
   const runDir = path.join(xdg, "buzz-host");
   await fs.mkdir(path.join(dataDir, AGENT), { recursive: true });
   await fs.writeFile(path.join(dataDir, AGENT, "meta.json"), JSON.stringify({ pubkey: AGENT }));
-  const attention = createAttention({ dataDir, runDir, log: quiet, ...(allowsRuntimeSchedulers ? { allowsRuntimeSchedulers } : {}) });
+  const attention = createAttention({ dataDir, runDir, log: quiet });
   await attention.start();
   const agentDir = path.join(dataDir, AGENT);
   const tool = async (name, args) => JSON.parse(await attention.callTool(AGENT, name, args));
@@ -341,48 +341,50 @@ test("the app's check-ins (Bestie): a new Interest and timer expected absent, de
   assert.deepEqual(view.record.attention, {});
 });
 
-test("an agent whose owner allowed runtime schedulers gets a prefer-Attention line, not the never-use guardrail (#1)", async (t) => {
-  let allowed = true;
-  const s = await setup({ allowsRuntimeSchedulers: async (pubkey) => pubkey === AGENT && allowed });
+test("an old saved allowRuntimeSchedulers changes nothing: the note is the same for every agent (owner decision 2026-12-12)", async (t) => {
+  const s = await setup();
   t.after(() => s.attention.stop());
+  await fs.writeFile(path.join(s.agentDir, "meta.json"), JSON.stringify({ pubkey: AGENT, allowRuntimeSchedulers: true }));
   await s.attention.setEnabled(AGENT, true);
   const note = await fs.readFile(path.join(s.agentDir, "attention-note.txt"), "utf8");
-  assert.doesNotMatch(note, /built-in timer, cron, or background scheduler/);
-  assert.match(note, /Your owner has allowed your runtime's own scheduler/);
-  assert.match(note, /prefer Buzz Attention/);
+  assert.match(note, /Schedulers Buzz can't show your owner are blocked/);
+  assert.doesNotMatch(note, /Your owner has allowed your runtime's own scheduler/);
+});
+
+test("attention-note.txt and wake prompts carry the runtime-scheduler line both on and off: hidden schedulers blocked, Claude's own timers allowed", async (t) => {
+  const s = await setup();
+  t.after(() => s.attention.stop());
+
+  // Syncing notes while Attention is off writes an Attention-off note.
+  await s.attention.syncNotes([AGENT]);
+  const offNote = await fs.readFile(path.join(s.agentDir, "attention-note.txt"), "utf8");
+  assert.match(offNote, /Attention is off/);
+  assert.match(offNote, /Schedulers Buzz can't show your owner are blocked: Hermes `cronjob`, Antigravity `schedule` and Claude `RemoteTrigger`/);
+  assert.match(offNote, /Claude's own `CronCreate` and `ScheduleWakeup` are allowed/);
+  assert.match(offNote, /tell your owner that Attention is off/);
+  assert.doesNotMatch(offNote, /built-in timer, cron, or background scheduler/, "no blanket never-use line any more");
+
+  // Turning Attention on switches to the active note.
+  await s.attention.setEnabled(AGENT, true);
+  const onNote = await fs.readFile(path.join(s.agentDir, "attention-note.txt"), "utf8");
+  assert.match(onNote, /Use Buzz Attention \(`interest_set` \+ `watch_add`\) for delayed checks/);
+  assert.match(onNote, /Claude's own `CronCreate` and `ScheduleWakeup` are allowed: your owner sees them in Buzz/);
+  assert.equal(onNote.match(/Schedulers Buzz can't show your owner/g).length, 1, "the line is added once");
+
+  // A timer wake prompt carries it too.
   await s.tool("interest_set", { id: "ci", instructions: "Watch CI.", expected_state: ABSENT });
   await s.tool("watch_add", { interest: "ci", id: "poll", type: "timer", prompt: "Check CI.", interval_secs: 60, expected_state: ABSENT });
   advance(61);
   await s.attention.tick();
   const wake = await s.takeWake();
-  assert.doesNotMatch(wake.prompt, /built-in timer, cron, or background scheduler/);
-  assert.match(wake.prompt, /prefer Buzz Attention/);
-  // Opting back out restores the guardrail at the next note sync (a settings save calls syncNotes).
-  allowed = false;
-  await s.attention.syncNotes([AGENT]);
-  const restored = await fs.readFile(path.join(s.agentDir, "attention-note.txt"), "utf8");
-  assert.match(restored, /built-in timer, cron, or background scheduler/);
+  assert.match(wake.prompt, /Schedulers Buzz can't show your owner are blocked/);
+
+  // Turning Attention back off restores the Attention-off note (instead of deleting it).
+  await s.attention.setEnabled(AGENT, false);
+  const offAgain = await fs.readFile(path.join(s.agentDir, "attention-note.txt"), "utf8");
+  assert.match(offAgain, /Attention is off/);
+  assert.match(offAgain, /tell your owner that Attention is off/);
 });
-
-test("attention-note.txt and wake prompts carry the no-runtime-scheduler guardrail both on and off", async (t) => {
-  const s = await setup();
-  t.after(() => s.attention.stop());
-
-  // Syncing notes while Attention is off writes an Attention-off guardrail note.
-  await s.attention.syncNotes([AGENT]);
-  const offNote = await fs.readFile(path.join(s.agentDir, "attention-note.txt"), "utf8");
-  assert.match(offNote, /Attention is off/);
-  assert.match(offNote, /built-in timer, cron, or background scheduler/);
-  assert.match(offNote, /Tell your owner that Attention is off instead/);
-
-  // Turning Attention on switches to the active guardrail note.
-  await s.attention.setEnabled(AGENT, true);
-  const onNote = await fs.readFile(path.join(s.agentDir, "attention-note.txt"), "utf8");
-  assert.match(onNote, /Always use Buzz Attention/);
-  assert.match(onNote, /built-in timer, cron, or background scheduler/);
-
-  // Timer wake prompt also includes the guardrail.
-  await s.tool("interest_set", { id: "ci", instructions: "Watch CI.", expected_state: ABSENT });
   await s.tool("watch_add", { interest: "ci", id: "poll", type: "timer", prompt: "Check CI.", interval_secs: 60, expected_state: ABSENT });
   advance(61);
   await s.attention.tick();

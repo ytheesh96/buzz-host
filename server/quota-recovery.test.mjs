@@ -97,7 +97,7 @@ test("buzz-host registers the recovery RPCs and persists quotaRecovery through s
   const source = await fs.readFile(new URL("./buzz-host.mjs", import.meta.url), "utf8");
   for (const method of ['"recovery.status"', '"recovery.cancel"', '"recovery.releaseHold"']) assert.ok(source.includes(`async ${method}(`), method);
   assert.match(source, /quotaRecovery: storedQuotaRecovery\(m\.quotaRecovery\)/, "settings.get returns it");
-  assert.match(source, /respondTo, respondToAllowlist, quotaRecovery(?:, allowRuntimeSchedulers)? \},\s*session,/, "settings.set accepts it");
+  assert.match(source, /respondTo, respondToAllowlist, quotaRecovery \},\s*session,/, "settings.set accepts it");
   assert.match(source, /\.\.\.quotaRecoveryEnv\(/, "runtime.env carries it");
   const deploy = await fs.readFile(new URL("../deploy.sh", import.meta.url), "utf8");
   assert.match(deploy, /^\s+quota-recovery\.mjs$/m, "deployed with the server");

@@ -125,7 +125,7 @@ test("launch: argv/env contract (stream-json pair with --print, cron guard, fold
   assert.equal(pair("--system-prompt-snapshot"), "off");
   assert.equal(pair("--thinking-display"), "summarized");
   assert.equal(pair("--permission-mode"), "bypassPermissions");
-  assert.equal(pair("--disallowed-tools"), "CronCreate,CronDelete,CronList,ScheduleWakeup,RemoteTrigger");
+  assert.equal(pair("--disallowed-tools"), "RemoteTrigger", "only claude.ai cloud tasks stay blocked");
   assert.deepEqual(argv.filter((arg, i) => argv[i - 1] === "--add-dir"), [extra], "deduplicated --add-dir");
   assert.equal(pair("--model"), "sonnet");
   assert.equal(pair("--effort"), "xhigh", "max runs as xhigh in stream-json");
@@ -138,24 +138,22 @@ test("launch: argv/env contract (stream-json pair with --print, cron guard, fold
   assert.equal(launch.cwd, h.dir);
   assert.equal(launch.env.CLAUDECODE, undefined, "parent-Claude markers stripped");
   assert.equal(launch.env.CLAUDE_CODE_SESSION_ID, undefined);
-  assert.equal(launch.env.CLAUDE_CODE_DISABLE_CRON, "1");
+  assert.equal(launch.env.CLAUDE_CODE_DISABLE_CRON, undefined, "Claude's own timers stay on");
   assert.equal(launch.env.CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS, "1");
   assert.equal(launch.env.DISABLE_AUTOUPDATER, "1");
   const [init] = await h.controls("initialize");
   assert.equal(init.in.request.appendSystemPrompt, "<base>\nyou are an agent\n</base>", "system prompt goes over stdin");
+  assert.equal(init.in.request.hooks, undefined, "no timer guard hook unless one is configured");
 });
 
-test("launch: an agent whose owner allowed runtime schedulers launches without the cron guard (#1); others keep it", async (t) => {
-  const allowed = await harness(t, { env: { BUZZ_HOST_ALLOW_RUNTIME_SCHEDULERS: "1", CLAUDE_CODE_DISABLE_CRON: "1" } });
-  await allowed.open();
-  const [launch] = (await allowed.readLog()).filter((entry) => entry.argv);
-  assert.ok(!launch.argv.includes("--disallowed-tools"), "no scheduler tools denied");
-  assert.equal(launch.env.CLAUDE_CODE_DISABLE_CRON, undefined, "cron not disabled, even when inherited");
-  const denied = await harness(t, { env: { BUZZ_HOST_ALLOW_RUNTIME_SCHEDULERS: "0" } });
-  await denied.open();
-  const [deniedLaunch] = (await denied.readLog()).filter((entry) => entry.argv);
-  assert.equal(deniedLaunch.argv[deniedLaunch.argv.indexOf("--disallowed-tools") + 1], "CronCreate,CronDelete,CronList,ScheduleWakeup,RemoteTrigger");
-  assert.equal(deniedLaunch.env.CLAUDE_CODE_DISABLE_CRON, "1");
+test("launch: no per-agent switch: every agent gets the same launch (Claude's timers on, RemoteTrigger off), whatever it inherits", async (t) => {
+  for (const env of [{ BUZZ_HOST_ALLOW_RUNTIME_SCHEDULERS: "1", CLAUDE_CODE_DISABLE_CRON: "1" }, { BUZZ_HOST_ALLOW_RUNTIME_SCHEDULERS: "0" }]) {
+    const h = await harness(t, { env });
+    await h.open();
+    const [launch] = (await h.readLog()).filter((entry) => entry.argv);
+    assert.equal(launch.argv[launch.argv.indexOf("--disallowed-tools") + 1], "RemoteTrigger");
+    assert.equal(launch.env.CLAUDE_CODE_DISABLE_CRON, undefined, "an inherited cron switch is dropped");
+  }
 });
 
 test("launch: pure helpers (old CLI drops gated flags, resume XOR session-id, env extras, mcp secrets)", () => {

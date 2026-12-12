@@ -23,7 +23,8 @@ import { appendReplyFallbackNote, appendSessionModel, framedSystemPrompt, loadBa
 import { nativeDriverMode, runtimeProblem } from "./drivers/registry.mjs";
 import { createUnsupportedDriver } from "./drivers/unsupported.mjs";
 import { createTurnNotes } from "./prompt/notes.mjs";
-import { SessionPool } from "./session/pool.mjs";
+import { SessionPool, adoptedPromptText, lostWakeupPrompt } from "./session/pool.mjs";
+import { RuntimeTimers, guestTimerDenial } from "./runtime-timers.mjs";
 import { memoryCheckFrom } from "./session/memory.mjs";
 import { createActivityPublisher, observerControlFilter } from "./activity/frames.mjs";
 import { createUsagePublisher } from "./activity/usage.mjs";
@@ -341,7 +342,6 @@ export async function createRunner(options = {}) {
     },
     workspace: workspaceProvider,
     attentionEnabled: options.attentionEnabled ?? true,
-    allowSchedulers: config.allowRuntimeSchedulers === true,
   });
   // Multi-runtime: the agent's own target, one driver per target, and each chat's target from its settings.
   const defaultTarget = options.defaultTarget ?? defaultTargetOf(config);
@@ -390,10 +390,26 @@ export async function createRunner(options = {}) {
   const schedulerDenials = options.schedulerDenials ?? createSchedulerDenials({
     agentPubkey: identity.agentPubkey,
     agentDir: config.agentDir,
-    allowed: config.allowRuntimeSchedulers === true,
     notify: (scope, text) => chatReply(scope, text),
     clock: options.clock ?? Date.now,
     log,
+  });
+  // Claude's own timers (CronCreate/ScheduleWakeup), mirrored so the owner sees them; buzz-host gets the waiting list.
+  const notifyHost = options.notifyHost ?? ((name, args) => callAttention(identity.agentPubkey, name, args).catch(() => null));
+  let timersReport = null;
+  const runtimeTimers = options.runtimeTimers ?? new RuntimeTimers({
+    agentDir: config.agentDir,
+    clock: options.clock ?? Date.now,
+    log,
+    // Coalesced: a burst of changes in one turn is one report.
+    onChange: () => {
+      if (timersReport) return;
+      timersReport = setTimeout(() => {
+        timersReport = null;
+        void notifyHost("_runtime_timers", { timers: runtimeTimers.list() });
+      }, 250);
+      timersReport.unref?.();
+    },
   });
   const pool = options.pool ?? new SessionPool({
     maxConcurrent: config.concurrency,
@@ -443,7 +459,32 @@ export async function createRunner(options = {}) {
     activity,
     usagePublisher,
     relay,
-    notifyHost: options.notifyHost ?? ((name, args) => callAttention(identity.agentPubkey, name, args).catch(() => null)),
+    notifyHost,
+    runtimeTimers,
+    // A turn Claude starts by itself (a timer fired) runs like an Attention wake of the chat that set it.
+    onAutonomousTurn: (scope, auto) => {
+      const batch = { events: [], timerFire: auto.timer ?? null, scope, ...(scope?.channelId ? { channelInfo: channelDirectory.channelInfo(scope.channelId) ?? {} } : {}) };
+      const run = (active = {}) => pool.runTurn(scope, batch, { wake: true, adopt: auto, turnId: auto.id, onHold: active.onHold, shouldYield: active.shouldYield });
+      return scope?.channelId ? handlers.beginWake(scope.key, adoptedPromptText(auto), (_batch, active) => run(active)) : run();
+    },
+    // A ScheduleWakeup whose Claude process is gone: delivered as a wake turn carrying its prompt.
+    onLostWakeup: (scope, fire) => {
+      const prompt = lostWakeupPrompt(fire);
+      const request = { prompt, channel: scope.channelId, ...(scope.root ? { root: scope.root } : {}) };
+      const batch = { events: [], wake: request, wakePrompt: prompt, timerFire: fire, scope, channelInfo: channelDirectory.channelInfo(scope.channelId) ?? {} };
+      return handlers.beginWake(scope.key, prompt, async (_batch, active) => {
+        const pickResult = await wakePicks(scope);
+        return runRecoverable({ scope, batch, kind: "wake", pickResult, baseOptions: { wake: true, onHold: active.onHold, shouldYield: active.shouldYield, ...(pickResult ? { picks: pickResult } : {}) } });
+      });
+    },
+    // A guest's agent: at most 5 timers, none more often than every 5 minutes (a PreToolUse deny).
+    timerGuard: config.guestTimerCaps
+      ? (tool, input, { sessionId, scopeKey } = {}) => guestTimerDenial(tool, input, {
+        count: runtimeTimers.count(),
+        replacing: tool === "ScheduleWakeup" && runtimeTimers.forSession(scopeKey, sessionId).some((entry) => entry.kind === "wakeup"),
+        now: (options.clock ?? Date.now)(),
+      })
+      : null,
     replyFallback,
     settingsProvider,
     sessionOptions: options.sessionOptions ?? (async (scope, _state, { fresh = false, target = "", model: modelOverride } = {}) => {
@@ -478,8 +519,8 @@ export async function createRunner(options = {}) {
         ...(!fresh && runtimeTarget ? { resumeSessionId: await latestSessionFor(config.agentDir, scope.key, runtimeTarget) } : {}),
       };
     }),
-    promptBuilder: async (batch, { scope, session, sessionId, firstTurn, options: turnOptions, driver }) => {
-      const injected = await notes({ scope, sessionId, key: scope.key });
+    promptBuilder: async (batch, { scope, session, sessionId, firstTurn, options: turnOptions, driver, target }) => {
+      const injected = await notes({ scope, sessionId, key: scope.key, runtime: parseTarget(target)?.runtime ?? config.runtime });
       // A switch that ended where the live session already was (A → B → A with no turn between)
       // keeps that session: no switch note then.
       const move = turnOptions.runtimeSwitch === true && firstTurn ? switches.get(scope?.key) : null;
@@ -522,6 +563,7 @@ export async function createRunner(options = {}) {
         firstTurn,
         ...(standingContext?.length ? { standingContext } : {}),
         startedByAttention: turnOptions.wake === true,
+        ...(batch.timerFire ? { startedBy: `a ${batch.timerFire.tool || "Claude"} timer you set` } : {}),
         wakePrompt: batch.wakePrompt ?? batch.wake?.prompt,
         runtimeSwitch: turnOptions.runtimeSwitch === true && !rolledBack && (firstTurn || Boolean(turnOptions.historyNote)),
         historyNote: rolledBack ? "" : historyNote,
@@ -882,6 +924,8 @@ export async function createRunner(options = {}) {
       }
       relay.startPresence?.();
       wakeScanner?.start();
+      // Claude timers saved before a restart: reopen their sessions before they are due, deliver lost wakeups.
+      await pool.startTimers?.().catch((error) => log.warn?.(`runtime timers: ${error.message}`));
       // After the channel directory: a resume due while the runner was down needs live relay queries.
       if (recovery.enabled) await recovery.start().catch((error) => log.warn?.(`quota recovery: ${error.message}`));
       return this;
@@ -895,6 +939,7 @@ export async function createRunner(options = {}) {
       await channelDirectory.stop();
       await control?.close();
       await pool.close();
+      await runtimeTimers.flush?.();
       if (!options.driverSet) await driverSet.shutdown();
       await relay.close?.();
     },

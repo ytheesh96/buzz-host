@@ -293,7 +293,8 @@ export async function writeSandboxEnv({
     HERMES_ACP_SKIP_CONFIGURED_MCP: "1",
     ANTHROPIC_BASE_URL: `${proxyBase}/anthropic`,
     CLAUDE_CODE_OAUTH_TOKEN: proxyToken,
-    CLAUDE_CODE_DISABLE_CRON: "1",
+    // A guest's agent: Claude timers capped (5, none more often than every 5 min). Claude's own timers stay on.
+    BUZZ_HOST_GUEST_TIMER_CAPS: meta.createdByTokenId ? "1" : "",
     BUZZ_SANDBOX_AGY_ENDPOINT: `${proxyBase}/agy/cloudcode`,
     ...(useGeminiApiKey
       ? {

@@ -280,17 +280,21 @@ test("turn notes: core memory + drafts once per session, workspace & attention e
   const offNote = attentionNote("", false);
   assert.ok(offNote.includes(NO_SCHEDULER_OFF));
 
-  // The owner allowed runtime schedulers (#1): no "do not use" line, still pointing at Attention.
-  const allowedOn = attentionNote("", true, { allowSchedulers: true });
-  assert.ok(!allowedOn.includes(NO_SCHEDULER_ON));
-  assert.ok(allowedOn.includes("prefer Buzz Attention"));
-  const allowedOff = attentionNote("", false, { allowSchedulers: true });
-  assert.ok(!allowedOff.includes(NO_SCHEDULER_OFF));
-  assert.ok(allowedOff.includes("Attention is off"));
-  const notesAllowed = createTurnNotes({ agentDir: dir, attentionEnabled: true, allowSchedulers: true });
-  const allowedNotes = await notesAllowed({ sessionId: "s2" });
-  assert.ok(!allowedNotes.some((n) => n.includes(NO_SCHEDULER_ON)));
-  assert.ok(allowedNotes.some((n) => n.includes("prefer Buzz Attention")));
+  // Claude sessions (owner decision 2026-12-12): its own timers are allowed and visible; no "do not use" line.
+  const claudeOn = attentionNote("", true, { runtime: "claude" });
+  assert.ok(!claudeOn.includes(NO_SCHEDULER_ON));
+  assert.ok(claudeOn.includes("You may use CronCreate and ScheduleWakeup"));
+  assert.ok(claudeOn.includes("your owner sees them in Buzz as waiting items"));
+  const claudeOff = attentionNote("", false, { runtime: "claude" });
+  assert.ok(!claudeOff.includes(NO_SCHEDULER_OFF));
+  assert.ok(claudeOff.includes("Attention is off"));
+  // Hermes and Antigravity keep the block.
+  for (const runtime of ["hermes", "antigravity"]) assert.ok(attentionNote("", true, { runtime }).includes(NO_SCHEDULER_ON), runtime);
+  const claudeNotes = await notesOn({ sessionId: "s2", runtime: "claude" });
+  assert.ok(!claudeNotes.some((n) => n.includes(NO_SCHEDULER_ON)));
+  assert.ok(claudeNotes.some((n) => n.includes("You may use CronCreate and ScheduleWakeup")));
+  const hermesNotes = await notesOn({ sessionId: "s3", runtime: "hermes" });
+  assert.ok(hermesNotes.some((n) => n.includes(NO_SCHEDULER_ON)));
 });
 
 test("system prompt: the session policy's ## Session Model follows the base, once (buzz-acp append_session_model)", async () => {

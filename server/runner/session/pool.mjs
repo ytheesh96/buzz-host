@@ -17,11 +17,33 @@ function normalizeStopReason(result) {
 }
 
 const SHUTTING_DOWN = "The runner is shutting down";
+
+const TIMER_TOOL_OF_SOURCE = Object.freeze({ loop_wakeup: "ScheduleWakeup", schedule_wakeup: "CronCreate" });
+
+/** What an adopted turn's activity shows as its prompt: the timer that fired, or the background work that came back. */
+export function adoptedPromptText(auto = {}) {
+  const fire = auto.timer ?? {};
+  const tool = fire.tool || TIMER_TOOL_OF_SOURCE[auto.source] || "";
+  if (!tool) return "[Claude continued by itself: background work it started finished]";
+  return `[Claude ${tool} timer fired${fire.id && fire.id !== "wakeup" ? ` (${fire.id})` : ""}]${fire.prompt ? ` ${fire.prompt}` : ""}`;
+}
+
+/** The wake prompt for a ScheduleWakeup whose Claude process is gone, so Buzz delivers it. */
+export function lostWakeupPrompt(fire = {}) {
+  const at = Number.isFinite(fire.dueAt) ? ` (due ${new Date(fire.dueAt).toISOString()})` : "";
+  return `A ScheduleWakeup you set fired${at}. The Claude process that held it had stopped, so Buzz delivered it. Its prompt:\n\n${fire.prompt || "(no prompt)"}`;
+}
 /** A turn waiting for memory: how often to look again, when its chat is told, and when it starts anyway (one a minute). */
 export const MEMORY_WAIT = Object.freeze({ pollMs: 3_000, noticeMs: 30_000, maxMs: 5 * 60_000, spacingMs: 60_000, settleMs: 20_000 });
+/**
+ * Claude's own timers (runtime-timers.mjs): an idle session whose next timer is
+ * within `keepAliveMs` keeps its process; otherwise it is released and reopened
+ * (`--resume`, which restores its cron jobs) `reopenLeadMs` before the next cron run.
+ */
+export const RUNTIME_TIMER_POLICY = Object.freeze({ keepAliveMs: 10 * 60_000, reopenLeadMs: 60_000 });
 
 export class SessionPool {
-  constructor({ maxConcurrent = 4, idlePoolSleepMs = 0, agentDir = "", agentPubkey = "", ownerPubkey = "", driverFactory, promptBuilder, activity, usagePublisher, relay, freshDir = "", notifyHost = async () => {}, replyFallback = async () => false, settingsProvider = async () => ({}), sessionOptions = async () => ({}), workspace = async () => ({}), targetOf = null, onOpenFailed = null, onPicksApplied = null, classifyLimit = null, onToolEvent = null, memoryCheck = null, memoryWait = {}, onMemoryWait = null, clock = Date.now, log = console } = {}) {
+  constructor({ maxConcurrent = 4, idlePoolSleepMs = 0, agentDir = "", agentPubkey = "", ownerPubkey = "", driverFactory, promptBuilder, activity, usagePublisher, relay, freshDir = "", notifyHost = async () => {}, replyFallback = async () => false, settingsProvider = async () => ({}), sessionOptions = async () => ({}), workspace = async () => ({}), targetOf = null, onOpenFailed = null, onPicksApplied = null, classifyLimit = null, onToolEvent = null, memoryCheck = null, memoryWait = {}, onMemoryWait = null, runtimeTimers = null, timerPolicy = {}, onAutonomousTurn = null, onLostWakeup = null, timerGuard = null, setTimer = null, clock = Date.now, log = console } = {}) {
     this.maxConcurrent = Math.max(1, Math.min(16, Number(maxConcurrent) || 4));
     this.idlePoolSleepMs = Math.max(0, Number(idlePoolSleepMs) || 0);
     this.agentDir = agentDir;
@@ -56,6 +78,18 @@ export class SessionPool {
     this.onMemoryWait = onMemoryWait;
     this.memoryWaits = []; // oldest first; only the first one is checked
     this.forcedAt = -Infinity;
+    // Claude's own timers: the ledger, how a turn Claude starts by itself runs, how a wakeup
+    // whose process is gone is delivered, and the guest caps' PreToolUse check.
+    this.runtimeTimers = runtimeTimers;
+    this.timerPolicy = { ...RUNTIME_TIMER_POLICY, ...timerPolicy };
+    this.onAutonomousTurn = onAutonomousTurn;
+    this.onLostWakeup = onLostWakeup;
+    this.timerGuard = timerGuard;
+    this.setTimer = setTimer ?? ((ms, fn) => { const handle = setTimeout(fn, Math.min(Math.max(0, ms), 2_147_000_000)); handle.unref?.(); return handle; });
+    /** Sessions with a live Claude process (it holds their timers). */
+    this.liveSessions = new Set();
+    /** sessionId → { reopen, wakeup } alarm handles. */
+    this.alarms = new Map();
     this.clock = clock;
     this.log = log;
     this.scopes = new Map();
@@ -68,13 +102,13 @@ export class SessionPool {
   state(key) {
     let state = this.scopes.get(key);
     if (!state) {
-      state = { key, driver: null, session: null, sessionId: "", runtime: "", target: "", model: "", effort: "", active: null, tail: Promise.resolve(), pendingTurns: 0, lastUsed: 0, firstTurn: true, idleTimer: null, opening: false, openedAt: -Infinity, memoryWait: null };
+      state = { key, scope: null, driver: null, session: null, sessionId: "", runtime: "", target: "", model: "", effort: "", active: null, tail: Promise.resolve(), pendingTurns: 0, lastUsed: 0, firstTurn: true, idleTimer: null, opening: false, openedAt: -Infinity, memoryWait: null };
       this.scopes.set(key, state);
     }
     return state;
   }
 
-  scheduleIdleRelease(state) {
+  scheduleIdleRelease(state, delayMs = this.idlePoolSleepMs) {
     clearTimeout(state.idleTimer);
     state.idleTimer = null;
     if (!this.idlePoolSleepMs || !state.session || state.active || state.pendingTurns > 0) return;
@@ -87,9 +121,26 @@ export class SessionPool {
         this.scheduleIdleRelease(state);
         return;
       }
+      // A Claude timer due soon: keep the process that holds it, and look again after it fires.
+      const keep = this.timerKeepAlive(state);
+      if (keep > 0) {
+        this.scheduleIdleRelease(state, keep);
+        return;
+      }
       void this.releaseIdle(state);
-    }, this.idlePoolSleepMs);
+    }, delayMs);
     state.idleTimer.unref?.();
+  }
+
+  /** How long to keep `state`'s idle process for its next Claude timer (0 = release it). */
+  timerKeepAlive(state) {
+    if (!this.runtimeTimers || !state.sessionId) return 0;
+    const next = this.runtimeTimers.nextFire(state.key, state.sessionId);
+    if (next === null) return 0;
+    const until = next - this.clock();
+    if (until > this.timerPolicy.keepAliveMs) return 0;
+    // Past due: give the fire a little time to arrive before looking again.
+    return Math.max(until, 0) + Math.min(this.idlePoolSleepMs, 60_000);
   }
 
   /** Close an idle conversation's process; its next turn resumes the saved session. */
@@ -126,6 +177,8 @@ export class SessionPool {
    * in an open session needs none. False when the turn was cancelled while it waited.
    */
   async admit(state, scope, batch, options) {
+    // A turn Claude already runs needs no new session: only a slot.
+    if (options.adopt) { await this.acquireSlot(); return true; }
     let wait = null;
     let admitted = false;
     try {
@@ -241,6 +294,7 @@ export class SessionPool {
     if (!key) return Promise.reject(new Error("scope key is required"));
     if (this.closed) return Promise.resolve({ stopReason: "error", error: SHUTTING_DOWN });
     const state = this.state(key);
+    if (typeof scope === "object" && scope) state.scope = scope;
     clearTimeout(state.idleTimer);
     state.idleTimer = null;
     state.pendingTurns++;
@@ -266,6 +320,8 @@ export class SessionPool {
       if (wanted && state.target && wanted !== state.target) switchTarget = true;
     }
     if ((fresh || switchTarget) && state.session) {
+      // That session's Claude timers end with its process (a later resume would restore its crons, but nothing resumes it now).
+      this.forgetTimers(state, fresh ? "new session" : "runtime switch");
       await state.driver?.close?.(state.session).catch?.(() => {});
       state.driver = null;
       state.session = null;
@@ -286,7 +342,7 @@ export class SessionPool {
       selected = await this.driverFactory(scope, state, override ? { target: override } : {});
       driver = selected?.driver ?? selected;
       target = selected?.target ?? driver?.id ?? "";
-      options = { ...(await this.sessionOptions(scope, state, { fresh, target, driver, ...(modelOverride !== undefined ? { model: modelOverride } : {}) })), ...(selected?.options ?? {}), scopeKey: state.key };
+      options = { ...(await this.sessionOptions(scope, state, { fresh, target, driver, ...(modelOverride !== undefined ? { model: modelOverride } : {}) })), ...(selected?.options ?? {}), scopeKey: state.key, ...this.sessionHooks(state) };
       session = await driver.open(options);
     } catch (error) {
       // A chat that just moved to a runtime that can't start (not signed in) goes back and retries once,
@@ -364,13 +420,16 @@ export class SessionPool {
       // ignored or still-queued messages must leave it in place.
       // Wake turns leave it for the next conversational turn.
       let markerFresh = false;
-      if (options.wake !== true) {
+      if (options.wake !== true && !options.adopt) {
         try { markerFresh = await consumeFreshMarker({ key }, this.freshDir); }
         catch (markerError) { this.log.warn?.(`fresh marker: ${markerError.message}`); }
       }
       const fresh = markerFresh || scope?.fresh === true || batch?.fresh === true || options.fresh === true;
       try {
-        session = await this.ensureSession(state, scope, { fresh, consumeForceFresh: options.wake !== true, ...(options.target ? { target: options.target } : {}), ...(options.targetModel !== undefined ? { model: options.targetModel } : {}) });
+        // An adopted turn (Claude started it: a timer fired) runs in the session that started it, whatever the chat's settings say now.
+        session = options.adopt
+          ? state.session
+          : await this.ensureSession(state, scope, { fresh, consumeForceFresh: options.wake !== true, ...(options.target ? { target: options.target } : {}), ...(options.targetModel !== undefined ? { model: options.targetModel } : {}) });
       } catch (openError) {
         openError.openFailed = true;
         throw openError;
@@ -378,8 +437,8 @@ export class SessionPool {
         if (state.opening) state.openedAt = this.clock();
         state.opening = false;
       }
-      context.sessionId = state.sessionId;
-      if (options.picks) {
+      context.sessionId = options.adopt?.sessionId || state.sessionId;
+      if (options.picks && !options.adopt) {
         const applied = await applyModelEffortToSession({
           driver: state.driver,
           session,
@@ -411,9 +470,11 @@ export class SessionPool {
         threadRootEventId: threadRoot(batch?.events?.[0]),
       };
       await this.bestEffort("activity turnStarted", () => this.activity?.turnStarted?.(context, triggers));
-      const text = typeof this.promptBuilder === "function"
-        ? await this.promptBuilder(batch, { scope, session, sessionId: state.sessionId, firstTurn: state.firstTurn, options, driver: state.driver, target: state.target })
-        : Array.isArray(batch?.blocks) ? batch.blocks.join("\n") : String(batch?.prompt ?? batch?.content ?? "");
+      const text = options.adopt
+        ? adoptedPromptText(options.adopt)
+        : typeof this.promptBuilder === "function"
+          ? await this.promptBuilder(batch, { scope, session, sessionId: state.sessionId, firstTurn: state.firstTurn, options, driver: state.driver, target: state.target })
+          : Array.isArray(batch?.blocks) ? batch.blocks.join("\n") : String(batch?.prompt ?? batch?.content ?? "");
       await this.bestEffort("activity promptWrite", () => this.activity?.promptWrite?.(text, context, turnId));
       let emittedMessage = false;
       const publishUpdate = (update) => {
@@ -432,6 +493,10 @@ export class SessionPool {
         } else if (event?.type === "tool_result") {
           publishUpdate({ sessionUpdate: "tool_call_update", toolCallId: event.id ?? event.tool_use_id, status: event.is_error ? "failed" : "completed" });
         }
+        if (this.runtimeTimers && (event?.type === "tool_start" || event?.type === "tool_result")) {
+          const timerSession = options.adopt?.sessionId || session?.sessionId || state.sessionId;
+          try { this.runtimeTimers.observe(state.key, timerSession, event, state.scope ?? scope); } catch (error) { this.log.warn?.(`runtime timers: ${error.message}`); }
+        }
         if (this.onToolEvent && (event?.type === "tool_start" || event?.type === "tool_update")) {
           try {
             void Promise.resolve(this.onToolEvent(event, { scope, target: state.target, events: batch?.events ?? [], wake: options.wake === true })).catch((error) => this.log.warn?.(`tool event: ${error.message}`));
@@ -444,7 +509,9 @@ export class SessionPool {
       const onResumeMiss = typeof this.promptBuilder === "function"
         ? () => this.promptBuilder(batch, { scope, session, sessionId: state.sessionId, firstTurn: true, options, driver: state.driver, target: state.target })
         : undefined;
-      result = await state.driver.prompt(session, [text], { turnId, steerOf: options.steerOf, signal: options.signal, onEvent: emit, onResumeMiss, shouldYield: options.shouldYield });
+      result = options.adopt
+        ? { ...(await options.adopt.attach({ onEvent: emit, shouldYield: options.shouldYield })), sessionId: options.adopt.sessionId }
+        : await state.driver.prompt(session, [text], { turnId, steerOf: options.steerOf, signal: options.signal, onEvent: emit, onResumeMiss, shouldYield: options.shouldYield });
       let stopReason = normalizeStopReason(result);
       result = { ...result, stopReason };
       if (this.stopping && stopReason !== "end_turn") {
@@ -478,8 +545,10 @@ export class SessionPool {
         }
       }
       // A driver may replace its session mid-turn (Claude resume-miss → new session): follow it.
-      if (result.sessionId && result.sessionId !== state.sessionId) {
+      if (!options.adopt && result.sessionId && result.sessionId !== state.sessionId) {
         const previousSessionId = state.sessionId;
+        // The session Claude could not resume took its cron jobs with it.
+        if (this.runtimeTimers && previousSessionId) this.dropTimers(state.key, previousSessionId, "session not resumed");
         state.sessionId = result.sessionId;
         context.sessionId = state.sessionId;
         if (this.agentDir) {
@@ -581,6 +650,7 @@ export class SessionPool {
     if (state.active || state.pendingTurns > 0) return { error: "Wait for the turn to finish before starting a new session." };
     clearTimeout(state.idleTimer);
     state.idleTimer = null;
+    this.forgetTimers(state, "new session");
     await state.driver?.close?.(state.session);
     state.driver = null;
     state.session = null;
@@ -600,6 +670,8 @@ export class SessionPool {
     const state = this.scopes.get(key);
     if (!state || state.active || state.pendingTurns > 0) return false;
     clearTimeout(state.idleTimer);
+    // A one-off session's timers have no chat to come back to.
+    this.forgetTimers(state, "one-off session");
     this.scopes.delete(key);
     await state.driver?.close?.(state.session)?.catch?.((error) => this.log.warn?.(`release: ${error.message}`));
     return true;
@@ -627,10 +699,167 @@ export class SessionPool {
     return compactTask;
   }
 
+  // ---------- Claude's own timers (runtime-timers.mjs) ----------
+
+  /** Per-session callbacks a driver may call (Claude's): autonomous turns, process lifetime, the timer guard. */
+  sessionHooks(state) {
+    if (!this.runtimeTimers && !this.onAutonomousTurn) return {};
+    return {
+      onAutonomousTurn: (auto) => this.adoptAutonomous(state, auto),
+      onProcessStart: (info) => this.processStarted(state, info),
+      onProcessExit: (info) => this.processExited(state, info),
+      ...(typeof this.timerGuard === "function" ? { timerGuard: (tool, input, info = {}) => this.timerGuard(tool, input, { ...info, scopeKey: state.key }) } : {}),
+    };
+  }
+
+  /**
+   * Claude started a turn by itself in `state`'s session: a timer fired (its
+   * ledger entry moves on) or background work came back while idle. It runs
+   * as a wake turn of this conversation, so its reply, activity and usage
+   * reach the chat that set the timer.
+   */
+  adoptAutonomous(state, auto) {
+    clearTimeout(state.idleTimer);
+    state.idleTimer = null;
+    const entry = this.runtimeTimers?.fired(state.key, auto.sessionId, { source: auto.source, scheduledFor: auto.scheduledFor, at: this.clock() }) ?? null;
+    if (entry?.kind === "wakeup") this.clearAlarms(auto.sessionId, "wakeup");
+    const tool = entry?.tool || TIMER_TOOL_OF_SOURCE[auto.source] || "";
+    auto.timer = tool ? { source: auto.source, tool, id: entry?.id ?? "", prompt: entry?.prompt ?? "" } : null;
+    const scope = state.scope ?? entry?.scope ?? { key: state.key };
+    this.log.log?.(`${state.key}: ${tool ? `Claude ${tool} timer fired` : "Claude continued by itself"}${entry ? "" : tool ? " (not in the ledger)" : ""}; running it as a wake turn`);
+    const run = typeof this.onAutonomousTurn === "function"
+      ? this.onAutonomousTurn(scope, auto)
+      : this.runTurn(scope, { events: [], timerFire: auto.timer }, { wake: true, adopt: auto, turnId: auto.id });
+    Promise.resolve(run).catch((error) => {
+      this.log.warn?.(`${state.key}: autonomous turn: ${error.message}`);
+      void auto.attach({});
+    });
+  }
+
+  processStarted(state, { sessionId, resumed } = {}) {
+    if (!sessionId) return;
+    this.liveSessions.add(sessionId);
+    // A resumed process restored the session's cron jobs: no reopen needed. A lost wakeup stays armed.
+    if (resumed) this.clearAlarms(sessionId, "reopen");
+  }
+
+  processExited(state, { sessionId } = {}) {
+    if (!sessionId) return;
+    this.liveSessions.delete(sessionId);
+    if (!this.runtimeTimers || !this.runtimeTimers.forSession(state.key, sessionId).length) return;
+    // Its ScheduleWakeup died with it; its cron jobs come back when the session is resumed.
+    this.runtimeTimers.markWakeupLost(state.key, sessionId);
+    if (this.closed || this.stopping) return; // re-armed from the ledger when the runner starts again
+    this.armTimers(state.key, sessionId);
+  }
+
+  clearAlarms(sessionId, which = "") {
+    const alarms = this.alarms.get(sessionId);
+    if (!alarms) return;
+    for (const name of which ? [which] : ["reopen", "wakeup"]) {
+      clearTimeout(alarms[name]);
+      delete alarms[name];
+    }
+    if (!alarms.reopen && !alarms.wakeup) this.alarms.delete(sessionId);
+  }
+
+  /** A session with no live process: reopen it before its next cron run, and deliver a lost wakeup when it is due. */
+  armTimers(key, sessionId) {
+    if (!this.runtimeTimers || this.closed) return;
+    this.clearAlarms(sessionId);
+    const now = this.clock();
+    const alarms = {};
+    const cronNext = this.runtimeTimers.nextFire(key, sessionId, "cron");
+    if (cronNext !== null && !this.liveSessions.has(sessionId)) {
+      alarms.reopen = this.setTimer(cronNext - this.timerPolicy.reopenLeadMs - now, () => {
+        this.clearAlarms(sessionId, "reopen");
+        void this.reopenForTimers(key, sessionId).catch((error) => this.log.warn?.(`${key}: reopen for Claude timers: ${error.message}`));
+      });
+    }
+    const wakeup = this.runtimeTimers.forSession(key, sessionId).find((entry) => entry.kind === "wakeup" && entry.lost);
+    if (wakeup) {
+      alarms.wakeup = this.setTimer(wakeup.nextFireAt - now, () => {
+        this.clearAlarms(sessionId, "wakeup");
+        this.deliverLostWakeup(key, sessionId);
+      });
+    }
+    if (alarms.reopen || alarms.wakeup) this.alarms.set(sessionId, alarms);
+  }
+
+  /** Resume a released session shortly before its next cron run: Claude restores its jobs and fires them itself. */
+  async reopenForTimers(key, sessionId) {
+    if (this.closed || this.liveSessions.has(sessionId) || !this.runtimeTimers?.nextFire(key, sessionId, "cron")) return;
+    const record = this.runtimeTimers.sessions().find((entry) => entry.scopeKey === key && entry.sessionId === sessionId);
+    const state = this.state(key);
+    state.scope ??= record?.scope ?? { key };
+    const scope = state.scope;
+    if (state.forceFresh) { this.dropTimers(key, sessionId, "a new session was asked for"); return; }
+    if (state.session && state.sessionId !== sessionId) { this.dropTimers(key, sessionId, "the chat is on another session now"); return; }
+    if (state.session) return;
+    state.pendingTurns++;
+    const task = state.tail.catch(() => {}).then(async () => {
+      if (state.session || this.closed) return;
+      if (!await this.admit(state, scope, { events: [] }, {})) return;
+      try {
+        await this.ensureSession(state, scope, { consumeForceFresh: false });
+      } finally {
+        if (state.opening) state.openedAt = this.clock();
+        state.opening = false;
+        this.releaseSlot();
+      }
+      if (state.sessionId !== sessionId) this.dropTimers(key, sessionId, "the session could not be resumed");
+      else this.log.log?.(`${key}: resumed session ${sessionId.slice(0, 8)} for its Claude timers`);
+    });
+    state.tail = task.catch(() => {});
+    try { await task; } finally {
+      state.pendingTurns = Math.max(0, state.pendingTurns - 1);
+      this.scheduleIdleRelease(state);
+    }
+  }
+
+  /** A ScheduleWakeup whose process is gone: Buzz delivers its prompt as a wake turn of the chat that set it. */
+  deliverLostWakeup(key, sessionId) {
+    const entry = this.runtimeTimers?.forSession(key, sessionId).find((timer) => timer.kind === "wakeup");
+    if (!entry?.lost || this.closed) return;
+    const record = this.runtimeTimers.sessions().find((item) => item.scopeKey === key && item.sessionId === sessionId);
+    this.runtimeTimers.remove(key, sessionId, "wakeup");
+    const scope = this.scopes.get(key)?.scope ?? record?.scope ?? { key };
+    if (!scope.channelId) { this.log.warn?.(`${key}: a lost ScheduleWakeup has no chat to go to; dropped`); return; }
+    const fire = { source: "loop_wakeup", tool: "ScheduleWakeup", id: "wakeup", prompt: entry.prompt ?? "", delivered: true, setAt: entry.createdAt, dueAt: entry.nextFireAt };
+    this.log.log?.(`${key}: delivering a ScheduleWakeup whose Claude process is gone`);
+    const run = typeof this.onLostWakeup === "function"
+      ? this.onLostWakeup(scope, fire)
+      : this.runTurn(scope, { events: [], wakePrompt: lostWakeupPrompt(fire), timerFire: fire }, { wake: true });
+    Promise.resolve(run).catch((error) => this.log.warn?.(`${key}: lost wakeup: ${error.message}`));
+  }
+
+  forgetTimers(state, reason) {
+    if (this.runtimeTimers && state?.sessionId) this.dropTimers(state.key, state.sessionId, reason);
+  }
+
+  dropTimers(key, sessionId, reason) {
+    this.clearAlarms(sessionId);
+    this.runtimeTimers?.dropSession(key, sessionId, reason);
+  }
+
+  /** Runner start: load the ledger and re-arm every session's timers (no process holds any yet). */
+  async startTimers() {
+    if (!this.runtimeTimers) return;
+    await this.runtimeTimers.load();
+    this.runtimeTimers.prune();
+    for (const { scopeKey, sessionId, scope } of this.runtimeTimers.sessions()) {
+      const state = this.state(scopeKey);
+      state.scope ??= scope;
+      this.armTimers(scopeKey, sessionId);
+    }
+    this.runtimeTimers.changed();
+  }
+
   async close() {
     // First: turns still queued behind a slot or a scope's tail must not open new children.
     this.closed = true;
     this.stopMemoryWaits();
+    for (const sessionId of [...this.alarms.keys()]) this.clearAlarms(sessionId);
     const states = [...this.scopes.values()];
     for (const state of states) clearTimeout(state.idleTimer);
     // Settle protocol turns by closing their processes first. Awaiting the

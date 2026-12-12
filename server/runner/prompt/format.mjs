@@ -101,12 +101,13 @@ function contextBlock(batch, ctx) {
   const lines = [`Scope: ${scopeKind}`, `Session scope: ${sessionScope}`, `Channel: ${channelName}`];
   if (eventRoot) lines.push(`Thread root: ${eventRoot}`);
   if (isWake) {
+    const startedBy = `This turn was started by ${ctx.startedBy || "your Attention"}, not by a message.`;
     if (eventRoot) {
-      lines.push(`This turn was started by your Attention, not by a message. Use \`buzz messages thread --channel ${channelId} --event ${eventRoot}\` for thread context; reply in this thread with \`--reply-to ${eventRoot}\`.`);
+      lines.push(`${startedBy} Use \`buzz messages thread --channel ${channelId} --event ${eventRoot}\` for thread context; reply in this thread with \`--reply-to ${eventRoot}\`.`);
     } else if (channelId !== "unknown") {
-      lines.push(`This turn was started by your Attention, not by a message. Use \`buzz messages get --channel ${channelId}\` for recent messages if needed.`);
+      lines.push(`${startedBy} Use \`buzz messages get --channel ${channelId}\` for recent messages if needed.`);
     } else {
-      lines.push("This turn was started by your Attention, not by a message.");
+      lines.push(startedBy);
     }
   } else if (isDm) {
     lines.push(eventRoot ? "Use `buzz messages thread --channel <UUID> --event <ID>` for the reply chain." : "Use `buzz messages get --channel <UUID>` for conversation context.");

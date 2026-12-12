@@ -1,64 +1,46 @@
-// Runtime-scheduler policy (issues #1, #2). Buzz-hosted agents default-deny
-// their runtime's own scheduler (Claude CronCreate/ScheduleWakeup, Antigravity
-// `schedule`, Hermes `cronjob`) so delayed work goes through Buzz Attention,
-// which the owner can see. An owner can opt one host agent out with the
-// per-agent `allowRuntimeSchedulers` setting (meta.json, default false); every
-// guard reads it through BUZZ_HOST_ALLOW_RUNTIME_SCHEDULERS (runner,
-// the Antigravity hook) or meta.json (the Hermes gateway plugin).
+// Runtime-scheduler policy (issues #1, #2; owner decision 2026-12-12).
+//
+// Claude's own CronCreate, CronDelete, CronList and ScheduleWakeup are always
+// allowed for hosted agents: the runner mirrors them into Buzz, so the owner
+// sees them as waiting items (server/runner/runtime-timers.mjs). What stays
+// blocked is what Buzz can't see: Claude's RemoteTrigger (claude.ai cloud
+// tasks), Antigravity's `schedule` and Hermes's cron jobs. There is no
+// per-agent switch; an old saved `allowRuntimeSchedulers` is ignored.
 
-/** The env line in runtime.env: "1" when the owner allowed runtime schedulers. */
-export const ALLOW_RUNTIME_SCHEDULERS_ENV = "BUZZ_HOST_ALLOW_RUNTIME_SCHEDULERS";
-
-/** Runtime-native scheduler tools the guards block (by runtime). */
+/** Runtime-native scheduler tools the guards still block (by runtime). */
 export const RUNTIME_SCHEDULER_TOOLS = Object.freeze({
-  claude: Object.freeze(["CronCreate", "CronDelete", "CronList", "ScheduleWakeup", "RemoteTrigger"]),
+  claude: Object.freeze(["RemoteTrigger"]),
   antigravity: Object.freeze(["schedule"]),
   hermes: Object.freeze(["cronjob", "cronjob_manage", "schedule_cronjob", "list_cronjobs", "remove_cronjob"]),
 });
 const ALL_TOOLS = new Set(Object.values(RUNTIME_SCHEDULER_TOOLS).flat());
 
+/** Claude's timer tools the runner mirrors into Buzz (never blocked). */
+export const CLAUDE_TIMER_TOOLS = Object.freeze(["CronCreate", "CronDelete", "CronList", "ScheduleWakeup"]);
+
 /** Every guard's block message contains this; the runner spots a denial by it. */
 export const DENIAL_MARKER = "is disabled for Buzz agents";
 
-/** Prompt line for an agent whose owner allowed runtime schedulers (replaces the "never use" line). */
-export const RUNTIME_SCHEDULERS_ALLOWED_NOTE =
-  "Your owner has allowed your runtime's own scheduler for this agent, but prefer Buzz Attention (`interest_set` + `watch_add`) for delayed checks and recurring work: runtime schedules are invisible in Buzz and die with the runtime process.";
+/** The Claude prompt line (Attention on): its own timers are fine and visible. */
+export const CLAUDE_TIMERS_NOTE =
+  "You may use CronCreate and ScheduleWakeup: your owner sees them in Buzz as waiting items, and when one fires its turn runs in the chat that set it (your final text is posted there unless you end with [no-reply]). Use Buzz Attention (`interest_set` + `watch_add`) for waits that should wake you in another channel or outlive a day. RemoteTrigger is blocked.";
 
-/** Same, for an agent whose owner has Attention off. */
-export const RUNTIME_SCHEDULERS_ALLOWED_OFF_NOTE =
-  "Your owner has allowed your runtime's own scheduler for this agent, and Attention is off. Tell your owner whenever you schedule something: runtime schedules are invisible in Buzz and die with the runtime process.";
+/** The Claude prompt line when the owner has Attention off. */
+export const CLAUDE_TIMERS_OFF_NOTE =
+  "Attention is off. You may still use CronCreate and ScheduleWakeup for timed follow-ups in this chat: your owner sees them in Buzz as waiting items, and a fired timer's turn runs in the chat that set it. Tell your owner when you need a longer or cross-channel wait. RemoteTrigger is blocked.";
 
-/** The scheduler line for a prompt: the allowed note when the owner opted in, else `denyLine`. */
-export function schedulerPolicyLine({ allowed = false, attentionEnabled = true, denyLine = "" } = {}) {
-  if (!allowed) return denyLine;
-  return attentionEnabled ? RUNTIME_SCHEDULERS_ALLOWED_NOTE : RUNTIME_SCHEDULERS_ALLOWED_OFF_NOTE;
-}
-
-/** Stored value: only `true` allows (absent, false or anything else is the default deny). */
-export function storedAllowRuntimeSchedulers(value) {
-  return value === true;
-}
-
-/** A settings input: `undefined`/`null` keeps `previous`; anything but a boolean is refused. */
-export function normalizeAllowRuntimeSchedulers(value, previous = false) {
-  if (value === undefined || value === null) return storedAllowRuntimeSchedulers(previous);
-  if (typeof value !== "boolean") throw new Error("allowRuntimeSchedulers must be true or false");
-  return value;
-}
-
-/** runtime.env lines: present only when allowed (an absent line is the default deny). */
-export function allowRuntimeSchedulersEnv(value) {
-  return storedAllowRuntimeSchedulers(value) ? { [ALLOW_RUNTIME_SCHEDULERS_ENV]: "1" } : {};
-}
-
-/** Whether `env` carries the owner's opt-in. */
-export function runtimeSchedulersAllowed(env = process.env) {
-  return String(env?.[ALLOW_RUNTIME_SCHEDULERS_ENV] ?? "") === "1";
+/**
+ * The scheduler line for a prompt: Claude's (its own timers are allowed),
+ * else `denyLine` (Hermes and Antigravity keep the block).
+ */
+export function schedulerPolicyLine({ runtime = "", attentionEnabled = true, denyLine = "" } = {}) {
+  if (runtime === "claude") return attentionEnabled ? CLAUDE_TIMERS_NOTE : CLAUDE_TIMERS_OFF_NOTE;
+  return denyLine;
 }
 
 /**
- * The scheduler tool a tool event names, or "". Only `runtime`'s own scheduler
- * tools count (any runtime's when it is unknown). Claude events carry the exact
+ * The scheduler tool a tool event names, or "". Only `runtime`'s own blocked
+ * scheduler tools count (any runtime's when it is unknown). Claude events carry the exact
  * `name`; ACP events only a `title`, which for agy and Hermes is the tool name
  * itself or "<tool>: …" (a shell command titled `schedule.sh` is not one). A
  * guard's block message ("Runtime scheduling (schedule) is disabled for Buzz

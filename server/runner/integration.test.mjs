@@ -768,7 +768,7 @@ test("end-to-end: a blocked runtime-scheduler call in an owner's turn is logged,
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), "runner-sched-"));
   t.after(() => fs.rm(dir, { recursive: true, force: true }));
   const fakeRelay = createFakeRelay({ memberships: [CHANNEL] });
-  const attempt = (id) => (opts) => opts.onEvent?.({ type: "tool_start", id, name: "CronCreate", title: "CronCreate", kind: "other", input: { cron: "*/5 * * * *", prompt: "check CI" } });
+  const attempt = (id) => (opts) => opts.onEvent?.({ type: "tool_start", id, name: "RemoteTrigger", title: "RemoteTrigger", kind: "other", input: { action: "create", prompt: "check CI" } });
   const driver = createMockDriver({ script: [{ text: "Used Attention instead.", onStart: attempt("c1") }, { text: "Again.", onStart: attempt("c2") }] });
   const hostEvents = [];
   const warnings = [];
@@ -808,14 +808,14 @@ test("end-to-end: a blocked runtime-scheduler call in an owner's turn is logged,
   const logged = warnings.filter((line) => line.startsWith("scheduler-denied "));
   assert.equal(logged.length, 1, "second attempt within a minute is suppressed in the log");
   const line = JSON.parse(logged[0].slice("scheduler-denied ".length));
-  assert.equal(line.tool, "CronCreate");
+  assert.equal(line.tool, "RemoteTrigger");
   assert.equal(line.runtime, "claude");
   assert.equal(line.agent, AGENT_PK);
   const notices = replies.filter((r) => r.text.includes("Blocked a runtime scheduler call"));
   assert.equal(notices.length, 1, "one notice per tool per day");
   assert.equal(notices[0].channelId, CHANNEL);
   const saved = JSON.parse(await fs.readFile(path.join(dir, "scheduler-denials.json"), "utf8"));
-  assert.equal(saved.tools.CronCreate.count, 2);
+  assert.equal(saved.tools.RemoteTrigger.count, 2);
 });
 
 function startupRunnerEnv(dir) {
