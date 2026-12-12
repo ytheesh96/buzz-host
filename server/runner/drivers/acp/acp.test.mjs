@@ -774,7 +774,8 @@ test("runner: in a Solo chat with two agents only the addressed one handles /run
   // ...but not one addressed to the other agent, and that command never becomes a turn.
   const count = worker.replies.length;
   const forOther = await worker.runner.handleEvent(untagged("@buzzy /runtime hermes", [["p", OTHER_PK]]), { channelId: SOLO, channelInfo: workerInfo });
-  assert.equal(forOther.forOther, true);
+  // The agent picker's p-tag already keeps it from this agent at admission (not a turn, not a command).
+  assert.equal(forOther.reason, "not-addressed");
   await tick(30);
   assert.equal(worker.replies.length, count);
   assert.equal(worker.done.length, 0);

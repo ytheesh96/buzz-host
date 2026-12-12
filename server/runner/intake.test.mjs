@@ -134,6 +134,15 @@ test("admission: a Solo chat the agent created for another agent is the worker's
   assert.equal(classify(ev({ tags: [["h", CHANNEL], ["p", AGENT]], content: "/status" }), { ...base, channelInfo: hosted }).type, "answer", "a mention still reaches the host");
   assert.equal(classify(ev({ tags: [["h", CHANNEL]], content: `${bech32Npub(AGENT)} /status` }), { ...base, channelInfo: hosted }).type, "answer");
 
+  // The composer's agent picker p-tags the chosen agent: another agent in the same Solo chat stays out.
+  const OTHER = "c".repeat(64);
+  const picked = ev({ tags: [["h", CHANNEL], ["p", OTHER]], content: "for the other agent" });
+  assert.equal(classify(picked, { ...base, channelInfo: appSolo }).reason, "not-addressed", "picker chose another agent");
+  assert.equal(classify(ev({ tags: [["h", CHANNEL], ["p", OTHER], ["p", AGENT]] }), { ...base, channelInfo: appSolo }).type, "answer", "both picked");
+  assert.equal(classify(ev({ tags: [["h", CHANNEL], ["p", AGENT]] }), { ...base, channelInfo: appSolo }).type, "answer", "this agent picked");
+  assert.equal(classify(ev({ tags: [["h", CHANNEL], ["p", OTHER]], content: `${bech32Npub(AGENT)} hi` }), { ...base, channelInfo: appSolo }).type, "answer", "npub text still addresses it");
+  assert.equal(classify(ev({ tags: [["h", CHANNEL], ["p", OWNER]] }), { ...base, channelInfo: appSolo }).type, "answer", "tagging the owner is not picking an agent");
+
   // Another agent's command reply carries no p-tag: never a turn, in any respond-to mode.
   const reply = ev({ pubkey: GUEST, tags: [["h", CHANNEL]], content: "Runtime for this chat: Hermes." });
   for (const respondTo of ["owner-only", "owner-agents", "anyone"]) {
