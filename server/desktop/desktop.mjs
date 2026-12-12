@@ -519,7 +519,88 @@ async function sandboxLaunch(pubkey, dir, { waitMs, workspaceDir }) {
   return status(pubkey);
 }
 
-/** Stop the agent's cua-driver and desktop (Xvnc, Xfce, its browser). */
+/** Every process, as {pid, ppid, sid, comm}, read from `procRoot`/<pid>/stat.
+ *  `procRoot` is for tests. */
+export function processTable(procRoot = "/proc") {
+  const out = [];
+  let ents;
+  try {
+    ents = fs.readdirSync(procRoot);
+  } catch {
+    return out;
+  }
+  for (const ent of ents) {
+    if (!/^\d+$/.test(ent)) continue;
+    const st = read(path.join(procRoot, ent, "stat"));
+    if (!st) continue;
+    const close = st.lastIndexOf(")");
+    const comm = st.slice(st.indexOf("(") + 1, close);
+    const f = st.slice(close + 2).split(" "); // f[0] = state (field 3)
+    if (f[0] === "Z") continue;
+    out.push({ pid: Number(ent), ppid: Number(f[1]), sid: Number(f[3]), comm });
+  }
+  return out;
+}
+
+/** Which of the launcher's processes to close, and in what order, so nothing
+ *  on the desktop outlives its X server or session bus. The launcher starts
+ *  everything in one session (sid = launcher pid):
+ *
+ *    launcher.sh ─┬─ Xvnc ── grep          (the stderr filter)
+ *                 ├─ bash                  (the idle self-stop watcher)
+ *                 └─ dbus-run-session ─┬─ dbus-daemon
+ *                                      └─ xfce4-panel ─┬─ xfwm4, xfdesktop
+ *                                                      └─ plugin wrappers, apps
+ *    plus, in the same session but reparented: xfsettingsd (--daemon) and the
+ *    services the session bus starts (xfconfd, gvfsd, at-spi, portals).
+ *
+ *  Signalling that whole group at once (as stop() used to) races: the bus and
+ *  Xvnc go while xfdesktop and the panel are still handling window events, and
+ *  libwnck aborts in default_icon_at_size (SIGABRT, a core dump and a "Process
+ *  crashed" notification on the host). So:
+ *    `clients` first: the panel's children (xfwm4, xfdesktop, anything opened
+ *      from the desktop) and xfsettingsd, but not the panel's plugin wrappers
+ *      (it would restart them) nor the bus services (it would start them again);
+ *    then `panel`: it takes its plugins with it, and when it exits
+ *      dbus-run-session ends the bus and the launcher's EXIT trap stops Xvnc.
+ *  The bus services and anything else left go with the launcher's group. */
+export function stopPlan(procs, launcher) {
+  const inSession = procs.filter((p) => p.sid === launcher && p.pid !== launcher);
+  const children = (pid) => inSession.filter((p) => p.ppid === pid);
+  const run = children(launcher).find((p) => p.comm === "dbus-run-sessio");
+  const panel = run && children(run.pid).find((p) => p.comm !== "dbus-daemon");
+  const clients = [];
+  const add = (pid) => {
+    clients.push(pid);
+    for (const c of children(pid)) add(c.pid);
+  };
+  if (panel) for (const c of children(panel.pid)) if (c.comm !== "wrapper-2.0") add(c.pid);
+  for (const p of inSession) if (p.comm === "xfsettingsd") add(p.pid);
+  return { clients, panel: panel ? [panel.pid] : [] };
+}
+
+function signal(pids, sig, group = false) {
+  for (const pid of pids)
+    for (const target of group ? [-pid, pid] : [pid]) {
+      try {
+        process.kill(target, sig);
+      } catch {}
+    }
+}
+
+/** SIGTERM `pids` (and their groups when `group`), wait up to `ms` for them to
+ *  exit, then SIGKILL whatever is left. */
+async function terminate(pids, ms, group = false) {
+  if (!pids.length) return;
+  signal(pids, "SIGTERM", group);
+  const deadline = Date.now() + ms;
+  while (pids.some(alive) && Date.now() < deadline) await sleep(100);
+  signal(pids.filter(alive), "SIGKILL", group);
+}
+
+/** Stop the agent's cua-driver and desktop (Xvnc, Xfce, its browser), in order:
+ *  the browser (it aborts if the session bus goes first), cua-driver and what
+ *  it launched, the Xfce clients, the panel, and only then the bus and Xvnc. */
 export async function stop(pubkey) {
   const dir = desktopDir(pubkey);
   if (sidecar.isSidecar(dir)) {
@@ -528,21 +609,22 @@ export async function stop(pubkey) {
     for (const f of [rfbSock(pubkey), cuaSock(pubkey)]) fs.rmSync(f, { force: true });
     return status(pubkey);
   }
-  const pids = ["cua.pid", "launcher.pid"].map((f) => recordedPid(path.join(dir, f))).filter(Boolean);
+  const launcher = recordedPid(path.join(dir, "launcher.pid"));
+  const driver = recordedPid(path.join(dir, "cua.pid"));
   // Xvnc is in the launcher's group, but outlives the launcher by a moment
   // (the launcher's EXIT trap kills it): wait for it too.
   const xvnc = Number(read(`/tmp/.X${Number(read(path.join(dir, "display")))}-lock`));
-  if (pids.length && alive(xvnc) && (read(`/proc/${xvnc}/cmdline`) ?? "").includes(rfbSock(pubkey))) pids.push(xvnc);
+  const last = [launcher].filter(Boolean);
+  if ((launcher || driver) && alive(xvnc) && (read(`/proc/${xvnc}/cmdline`) ?? "").includes(rfbSock(pubkey)))
+    last.push(xvnc);
   await stopBrowser(dir);
-  for (const pid of pids) killGroup(pid);
-  const deadline = Date.now() + 5000;
-  while (pids.some(alive) && Date.now() < deadline) await sleep(100);
-  for (const pid of pids.filter(alive))
-    for (const target of [-pid, pid]) {
-      try {
-        process.kill(target, "SIGKILL");
-      } catch {}
-    }
+  if (driver) await terminate([driver], 3000, true);
+  if (launcher) {
+    const plan = stopPlan(processTable(), launcher);
+    await terminate(plan.clients, 3000);
+    await terminate(plan.panel, 3000);
+  }
+  await terminate(last, 5000, true);
   for (const f of ["launcher.pid", "cua.pid", "env"]) fs.rmSync(path.join(dir, f), { force: true });
   for (const f of [rfbSock(pubkey), cuaSock(pubkey)]) fs.rmSync(f, { force: true });
   return status(pubkey);
