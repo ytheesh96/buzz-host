@@ -593,6 +593,11 @@ function signal(pids, sig, group = false) {
 async function terminate(pids, ms, group = false) {
   if (!pids.length) return;
   signal(pids, "SIGTERM", group);
+  await settle(pids, ms, group);
+}
+
+/** Wait up to `ms` for `pids` to exit, then SIGKILL whatever is left. */
+async function settle(pids, ms, group = false) {
   const deadline = Date.now() + ms;
   while (pids.some(alive) && Date.now() < deadline) await sleep(100);
   signal(pids.filter(alive), "SIGKILL", group);
@@ -625,6 +630,17 @@ export async function stop(pubkey) {
     await terminate(plan.panel, 3000);
   }
   await terminate(last, 5000, true);
+  // The launcher exiting does not mean its session has: the rest of it (the
+  // bus's services, the panel's plugins, the idle watcher) got the group's
+  // SIGTERM but exits in its own time, and anything that left the group never
+  // got it at all. Wait for the whole session, and kill what stays.
+  if (launcher) {
+    const rest = processTable()
+      .filter((p) => p.sid === launcher)
+      .map((p) => p.pid);
+    signal(rest, "SIGTERM");
+    await settle(rest, 3000);
+  }
   for (const f of ["launcher.pid", "cua.pid", "env"]) fs.rmSync(path.join(dir, f), { force: true });
   for (const f of [rfbSock(pubkey), cuaSock(pubkey)]) fs.rmSync(f, { force: true });
   return status(pubkey);
