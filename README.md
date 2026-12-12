@@ -372,6 +372,21 @@ an old saved `allowRuntimeSchedulers` is ignored.
   that process is gone (released, crashed, agent restarted), the runner delivers its prompt as a
   wake turn when it is due. On start, the runner re-arms everything in the ledger. `/new`, a runtime
   move or a resume miss drops that session's timers.
+- **Seeing and cancelling them** (for the app's "Waiting on" list). Same access as the agent itself:
+  the owner/admin sees every agent, a guest only its own.
+  - `timers.list {pubkey}` → `{pubkey, timers, reportedAt, source}`; `timers.list {}` →
+    `{agents: [{pubkey, name, timers, reportedAt, source}]}` (only agents with timers). Each timer:
+    `{id, kind: "cron" | "wakeup", tool: "CronCreate" | "ScheduleWakeup", scopeKey, sessionId,
+    channelId?, root?, prompt, reason?, cron?, recurring, createdAt, nextFireAt, expiresAt?, lost?}`
+    (ms timestamps; `lost`: a ScheduleWakeup whose process is gone, which Buzz delivers). `source` is
+    `runner` (its last report) or `ledger` (no report since buzz-host started: read from the file).
+  - `timers.cancel {pubkey, scopeKey, sessionId, id}` → `{cancelled, timer?, runner: "running" |
+    "stopped", heldByClaude, reason?: "not_found"}`. A running runner gets control op
+    `timer_cancel`: the timer leaves the ledger and its reopen/delivery alarms. A Claude process
+    that still holds it (or restores it on `--resume`) may still fire it: a tombstone in the ledger's
+    `cancelled` list matches that fire, and the runner interrupts the turn instead of running it
+    (until a one-shot's run passes, or a recurring job's 30-day expiry). With no runner, buzz-host
+    edits the ledger file, tombstone included.
 - **Guests.** A guest's (shared-access) agent may hold at most 5 timers, and no recurring job (or
   ScheduleWakeup, which re-arms itself) more often than every 5 minutes. The runner enforces it with
   an in-process PreToolUse hook (`initialize` `hooks`), so the denial reason reaches Claude.

@@ -168,3 +168,28 @@ test("updateJsonLocked never reads through a planted symlink or FIFO (sandbox-wr
     await fs.rm(dir, { recursive: true, force: true });
   }
 });
+
+test("proxyControl timer_cancel: asks every worker; cancelled if one did, else the first error or not found", async () => {
+  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "buzz-ctrl-timer-"));
+  const sockDir = path.join(tmp, `${PUBKEY}.d`);
+  await fs.mkdir(sockDir, { recursive: true, mode: 0o700 });
+  const asked = [];
+  const workers = [];
+  try {
+    const request = { op: "timer_cancel", scopeKey: CHANNEL, sessionId: "s1", id: "ab12cd34" };
+    assert.deepEqual(await proxyControl(tmp, PUBKEY, request, 2_000, { notRunning: true }), { notRunning: true }, "no runner");
+    for (const name of ["w1", "w2"]) {
+      workers.push(await startFakeWorker(path.join(sockDir, `${name}.sock`), (req) => {
+        asked.push({ name, req });
+        return name === "w2" && req.id === "ab12cd34" ? { cancelled: true, live: true, timer: { id: req.id } } : { cancelled: false };
+      }));
+    }
+    const done = await proxyControl(tmp, PUBKEY, request, 2_000);
+    assert.deepEqual(done, { cancelled: true, live: true, timer: { id: "ab12cd34" } });
+    assert.deepEqual(asked.map((a) => a.name).sort(), ["w1", "w2"], "both workers asked");
+    assert.deepEqual(await proxyControl(tmp, PUBKEY, { ...request, id: "other" }, 2_000), { cancelled: false });
+  } finally {
+    for (const w of workers) await w.close();
+    await fs.rm(tmp, { recursive: true, force: true });
+  }
+});

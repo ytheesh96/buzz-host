@@ -92,3 +92,15 @@ test("SessionPool.cancel inChannel matches the channel and its scopes, not a cha
   assert.deepEqual(pool.cancel(lookalike, { inChannel: true }), { cancelled: true });
   await turn;
 });
+
+test("timer_cancel: validated, then handed to the pool's cancelTimer", async () => {
+  const calls = [];
+  const pool = { cancelTimer: (...args) => { calls.push(args); return { cancelled: true, live: false, timer: { id: args[2] } }; } };
+  const control = createControlHandler({ pool });
+  assert.deepEqual(await control({ op: "timer_cancel", scopeKey: `${CHANNEL}_${MESSAGE}`, sessionId: "11111111-2222-3333-4444-555555555555", id: "ab12cd34" }), { cancelled: true, live: false, timer: { id: "ab12cd34" } });
+  assert.deepEqual(calls, [[`${CHANNEL}_${MESSAGE}`, "11111111-2222-3333-4444-555555555555", "ab12cd34"]]);
+  assert.deepEqual(await control({ op: "timer_cancel", scopeKey: "a b", sessionId: "s", id: "x" }), { error: "invalid scope" });
+  assert.deepEqual(await control({ op: "timer_cancel", scopeKey: CHANNEL, sessionId: "../x/y", id: "x" }), { error: "invalid session" });
+  assert.deepEqual(await control({ op: "timer_cancel", scopeKey: CHANNEL, sessionId: "s", id: "x/../y" }), { error: "invalid timer id" });
+  assert.deepEqual(await createControlHandler({ pool: {} })({ op: "timer_cancel", scopeKey: CHANNEL, sessionId: "s", id: "x" }), { cancelled: false }, "a pool without timers");
+});

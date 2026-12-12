@@ -134,6 +134,16 @@ export async function proxyControl(
     return { cancelled: live.some((r) => !!r.reply?.cancelled) };
   }
 
+  // A timer lives in one worker's ledger: ask them all, cancelled if any did.
+  if (op === "timer_cancel") {
+    const live = await queryAll(sockets, request, timeoutMs);
+    if (!live.length) return notRunning;
+    const done = live.find((r) => r.reply?.cancelled === true);
+    if (done) return done.reply;
+    const err = live.find((r) => r.reply?.error);
+    return err ? err.reply : { cancelled: false };
+  }
+
   if (op === "new") {
     const states = await queryAll(
       sockets,

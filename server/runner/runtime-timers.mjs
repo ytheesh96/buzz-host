@@ -16,6 +16,12 @@
 // they are never fired from here. A ScheduleWakeup lives only in the process
 // that set it: the session pool delivers one whose process is gone.
 //
+// The owner can cancel a timer (buzz-host `timers.cancel` → control op
+// `timer_cancel` → `cancel()`). It leaves the ledger, and a tombstone stays in
+// `cancelled` until the timer could no longer fire: a live Claude process (or a
+// resumed one, which restores its crons) may still fire it, and the session pool
+// stops that turn instead of running it (`suppressed()`).
+//
 // Persisted to <agentDir>/runtime-timers.json, keyed by scope and session id.
 import fs from "node:fs/promises";
 import path from "node:path";
@@ -140,6 +146,18 @@ export function cronMinInterval(expression, from, count = 48) {
   return shortest;
 }
 
+/** How far `at` is from the cron's nearest run (ms); Infinity beyond FIRE_MATCH_MS or for a bad expression. */
+export function cronRunDistance(expression, at) {
+  let best = Infinity;
+  try {
+    const cron = parseCron(expression);
+    for (let run = nextCronRun(cron, at - FIRE_MATCH_MS - 60_000); run !== null && run <= at + FIRE_MATCH_MS; run = nextCronRun(cron, run)) {
+      if (Math.abs(run - at) <= FIRE_MATCH_MS) best = Math.min(best, Math.abs(run - at));
+    }
+  } catch { return Infinity; }
+  return best;
+}
+
 // ---------- tool results ----------
 
 const text = (value) => (typeof value === "string" ? value : value == null ? "" : JSON.stringify(value));
@@ -221,13 +239,17 @@ function scopeSnapshot(scope) {
 }
 
 export class RuntimeTimers {
-  constructor({ agentDir = "", clock = Date.now, log = console, onChange = () => {} } = {}) {
+  constructor({ agentDir = "", clock = Date.now, log = console, onChange = () => {}, readOnly = false } = {}) {
     this.file = agentDir ? path.join(agentDir, TIMERS_FILE) : "";
+    /** buzz-host reading a stopped agent's ledger: never write it. */
+    this.readOnly = readOnly === true;
     this.clock = clock;
     this.log = log;
     this.onChange = onChange;
     /** scopeKey → sessionId → { scope, timers: { id → entry } } */
     this.scopes = {};
+    /** Timers the owner cancelled that Claude may still fire: [{scopeKey, sessionId, id, kind, cron?, recurring, nextFireAt, expiresAt?, cancelledAt}]. */
+    this.cancelled = [];
     /** tool_use id → { tool, input, scopeKey, sessionId, scope } until its result. */
     this.pending = new Map();
     this.writing = Promise.resolve();
@@ -240,6 +262,7 @@ export class RuntimeTimers {
     try {
       const parsed = JSON.parse(await fs.readFile(this.file, "utf8"));
       if (parsed?.version === 1 && parsed.scopes && typeof parsed.scopes === "object") this.scopes = parsed.scopes;
+      if (parsed?.version === 1 && Array.isArray(parsed.cancelled)) this.cancelled = parsed.cancelled.filter((tomb) => tomb && typeof tomb === "object" && tomb.scopeKey && tomb.sessionId && tomb.id);
       // A new runner: no process holds a ScheduleWakeup any more (Claude does not restore them).
       for (const sessions of Object.values(this.scopes)) for (const slot of Object.values(sessions ?? {})) if (slot?.timers?.wakeup) slot.timers.wakeup.lost = true;
     } catch (error) {
@@ -258,8 +281,8 @@ export class RuntimeTimers {
   }
 
   changed() {
-    if (this.file) {
-      const data = JSON.stringify({ version: 1, scopes: this.scopes });
+    if (this.file && !this.readOnly) {
+      const data = JSON.stringify({ version: 1, scopes: this.scopes, ...(this.cancelled.length ? { cancelled: this.cancelled } : {}) });
       this.writing = this.writing.then(async () => {
         const tmp = `${this.file}.${process.pid}.tmp`;
         await fs.writeFile(tmp, data, { mode: 0o600 });
@@ -300,6 +323,11 @@ export class RuntimeTimers {
     if (tool === "CronDelete") {
       const jobId = String(input.id ?? "");
       const slot = this.scopes[scopeKey]?.[sessionId];
+      // Claude deleted a job the owner had cancelled: nothing left to stop.
+      if (jobId && this.dropTombstones((tomb) => tomb.scopeKey === scopeKey && tomb.sessionId === sessionId && tomb.id === jobId) && !slot?.timers?.[jobId]) {
+        this.changed();
+        return true;
+      }
       if (!jobId || !slot?.timers?.[jobId]) return false;
       delete slot.timers[jobId];
       this.tidy(scopeKey, sessionId);
@@ -309,6 +337,8 @@ export class RuntimeTimers {
     if (tool === "ScheduleWakeup") {
       const slot = this.slot(scopeKey, sessionId, scope);
       const had = Boolean(slot.timers.wakeup);
+      // Claude keeps one wakeup per session: a new one (or stop) replaces a cancelled one.
+      this.dropTombstones((tomb) => tomb.scopeKey === scopeKey && tomb.sessionId === sessionId && tomb.kind === "wakeup");
       if (input.stop === true) {
         delete slot.timers.wakeup;
         this.tidy(scopeKey, sessionId);
@@ -436,8 +466,87 @@ export class RuntimeTimers {
         this.tidy(scopeKey, sessionId);
       }
     }
+    if (this.dropTombstones((tomb) => !this.tombstoneLive(tomb, now))) dirty = true;
     if (dirty) this.changed();
     return dirty;
+  }
+
+  // ---------- the owner's cancels ----------
+
+  /**
+   * The owner cancelled one timer: it leaves the ledger, and a tombstone keeps
+   * a live (or resumed) Claude process from running it. Returns the entry as
+   * `list()` shows it, or null when there is no such timer.
+   */
+  cancel(scopeKey, sessionId, id, at = this.clock()) {
+    const slot = this.scopes[scopeKey]?.[sessionId];
+    const entry = slot?.timers?.[id];
+    if (!entry) return null;
+    const shown = this.list().find((timer) => timer.scopeKey === scopeKey && timer.sessionId === sessionId && timer.id === id) ?? null;
+    delete slot.timers[id];
+    this.tidy(scopeKey, sessionId);
+    const tomb = {
+      scopeKey,
+      sessionId,
+      id,
+      kind: entry.kind,
+      ...(entry.cron ? { cron: entry.cron } : {}),
+      recurring: entry.recurring === true,
+      nextFireAt: Number.isFinite(entry.nextFireAt) ? entry.nextFireAt : null,
+      ...(entry.expiresAt ? { expiresAt: entry.expiresAt } : {}),
+      cancelledAt: at,
+    };
+    this.dropTombstones((old) => old.scopeKey === scopeKey && old.sessionId === sessionId && old.id === id);
+    // A lost wakeup has no process to fire it, and a stale entry nothing will fire: no tombstone needed.
+    if (!entry.lost && this.tombstoneLive(tomb, at)) this.cancelled.push(tomb);
+    if (this.cancelled.length > 200) this.cancelled.splice(0, this.cancelled.length - 200);
+    this.changed();
+    return shown;
+  }
+
+  /** Could Claude still fire this cancelled timer at `now`? */
+  tombstoneLive(tomb, now) {
+    if (tomb.kind === "cron" && tomb.recurring) {
+      const until = Number.isFinite(tomb.expiresAt) ? tomb.expiresAt : (Number(tomb.cancelledAt) || now) + RECURRING_TTL_MS;
+      return now < until;
+    }
+    if (!Number.isFinite(tomb.nextFireAt)) return false;
+    return now - tomb.nextFireAt <= STALE_AFTER_MS;
+  }
+
+  dropTombstones(predicate) {
+    const before = this.cancelled.length;
+    this.cancelled = this.cancelled.filter((tomb) => !predicate(tomb));
+    return this.cancelled.length !== before;
+  }
+
+  /**
+   * Claude started a turn for a timer the ledger doesn't explain (call after
+   * `fired()` returned null): was it one the owner cancelled? Returns the
+   * tombstone (a one-shot's is used up), or null.
+   */
+  suppressed(scopeKey, sessionId, { source = "", scheduledFor = null, at = this.clock() } = {}) {
+    const due = Number.isFinite(scheduledFor) ? scheduledFor : at;
+    const mine = this.cancelled.filter((tomb) => tomb.scopeKey === scopeKey && tomb.sessionId === sessionId && this.tombstoneLive(tomb, at));
+    let match = null;
+    if (source === "loop_wakeup") match = mine.find((tomb) => tomb.kind === "wakeup") ?? null;
+    else if (source === "schedule_wakeup") {
+      // The cancelled job due nearest the fire.
+      let best = Infinity;
+      for (const tomb of mine) {
+        if (tomb.kind !== "cron") continue;
+        const distance = tomb.recurring
+          ? cronRunDistance(tomb.cron, due)
+          : Number.isFinite(tomb.nextFireAt) && Math.abs(tomb.nextFireAt - due) <= FIRE_MATCH_MS ? Math.abs(tomb.nextFireAt - due) : Infinity;
+        if (distance < best) { best = distance; match = tomb; }
+      }
+    }
+    if (!match) return null;
+    if (!(match.kind === "cron" && match.recurring)) {
+      this.dropTombstones((tomb) => tomb === match);
+      this.changed();
+    }
+    return { ...match };
   }
 
   /** Remove one entry (a delivered wakeup, a stale job). */
@@ -452,13 +561,15 @@ export class RuntimeTimers {
 
   /** Forget a session's timers (it ended: `/new`, a runtime move, a resume miss). */
   dropSession(scopeKey, sessionId, reason = "") {
+    // A session that ended can't fire what the owner cancelled in it.
+    const tombs = this.dropTombstones((tomb) => tomb.scopeKey === scopeKey && tomb.sessionId === sessionId);
     const slot = this.scopes[scopeKey]?.[sessionId];
-    if (!slot) return [];
+    if (!slot) { if (tombs) this.changed(); return []; }
     const gone = Object.values(slot.timers ?? {});
     delete this.scopes[scopeKey][sessionId];
     this.tidy(scopeKey, sessionId);
-    if (gone.length) {
-      this.log.log?.(`${scopeKey}: dropped ${gone.length} Claude timer(s) of session ${String(sessionId).slice(0, 8)}${reason ? ` (${reason})` : ""}`);
+    if (gone.length || tombs) {
+      if (gone.length) this.log.log?.(`${scopeKey}: dropped ${gone.length} Claude timer(s) of session ${String(sessionId).slice(0, 8)}${reason ? ` (${reason})` : ""}`);
       this.changed();
     }
     return gone;
