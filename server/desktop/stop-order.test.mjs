@@ -118,5 +118,6 @@ test("stop() signals the Xfce clients, then the panel, and Xvnc last", { timeout
   assert.ok(at("xfce4-panel") < at("Xvnc"), `the panel before Xvnc: ${order}`);
   // The real panel ends its own plugins; this stand-in leaves its to the group.
   assert.ok(at("wrapper-2.0") > at("xfce4-panel"), `plugin wrappers are left to the panel: ${order}`);
-  assert.equal(processTable().filter((p) => p.sid === child.pid).length, 0, "nothing left in the session");
+  const left = processTable().filter((p) => p.sid === child.pid);
+  assert.equal(left.length, 0, `nothing left in the session: ${JSON.stringify(left)}`);
 });
