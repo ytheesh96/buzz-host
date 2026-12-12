@@ -444,7 +444,7 @@ export class SessionPool {
       const onResumeMiss = typeof this.promptBuilder === "function"
         ? () => this.promptBuilder(batch, { scope, session, sessionId: state.sessionId, firstTurn: true, options, driver: state.driver, target: state.target })
         : undefined;
-      result = await state.driver.prompt(session, [text], { turnId, steerOf: options.steerOf, signal: options.signal, onEvent: emit, onResumeMiss });
+      result = await state.driver.prompt(session, [text], { turnId, steerOf: options.steerOf, signal: options.signal, onEvent: emit, onResumeMiss, shouldYield: options.shouldYield });
       let stopReason = normalizeStopReason(result);
       result = { ...result, stopReason };
       if (this.stopping && stopReason !== "end_turn") {
@@ -548,6 +548,12 @@ export class SessionPool {
     const state = this.scopes.get(key);
     if (!state) return { state: "idle", hasSession: false, lastUsed: 0 };
     return { state: state.active?.compacting ? "compacting" : state.active ? "active" : "idle", hasSession: Boolean(state.session), lastUsed: state.lastUsed ?? 0 };
+  }
+
+  /** Something waits behind the turn under `key`: end that turn if only background work holds it open. */
+  yieldTurn(key) {
+    const state = this.scopes.get(key);
+    return Boolean(state?.active && state.driver?.yieldTurn?.(state.session));
   }
 
   /**

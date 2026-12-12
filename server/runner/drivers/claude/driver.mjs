@@ -226,7 +226,7 @@ export function createClaudeDriver({
       return handle;
     },
 
-    async prompt(handle, blocks, { onEvent, onResumeMiss } = {}) {
+    async prompt(handle, blocks, { onEvent, onResumeMiss, shouldYield } = {}) {
       if (handle.closed) return { stopReason: "error", error: "Claude session is closed", sessionId: handle.sessionId };
       let child;
       try {
@@ -236,14 +236,14 @@ export function createClaudeDriver({
       }
       handle.id = handle.sessionId;
       const text = (Array.isArray(blocks) ? blocks : [blocks]).filter((block) => block != null && block !== "").join("\n");
-      let settled = await child.send(text, { onEvent });
+      let settled = await child.send(text, { onEvent, shouldYield });
       // A resume that still misses surfaces as an exit at the first message: run the turn once more in a new session.
       if (settled.resumeMiss && !handle.started) {
         try {
           child = await startFresh(handle);
           // The caller may rebuild the prompt for a new session (it was written for a resumed one).
           const rebuilt = typeof onResumeMiss === "function" ? await Promise.resolve(onResumeMiss()).catch(() => "") : "";
-          settled = await child.send(rebuilt || text, { onEvent });
+          settled = await child.send(rebuilt || text, { onEvent, shouldYield });
         } catch (error) {
           return { stopReason: "error", error: error.message, sessionId: handle.sessionId, ...takeResumeMiss(handle) };
         }
@@ -259,6 +259,11 @@ export function createClaudeDriver({
       const child = handle?.process;
       if (!child?.alive) return false;
       return child.steer(String(text ?? ""));
+    },
+
+    /** End the running turn if only background work holds it open (its message is already answered). */
+    yieldTurn(handle) {
+      return handle?.process?.yieldTurn() ?? false;
     },
 
     async interrupt(handle) {

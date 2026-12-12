@@ -5,10 +5,12 @@ import { inChannelScope } from "./scope.mjs";
 export const MAX_DELIVERED_IDS = 1_000;
 
 export class EventQueue {
-  constructor({ batchWindowMs = 250, maxConcurrent = 4, onError = console.error } = {}) {
+  /** `onWaiting(key)`: something was queued behind `key`'s running turn. */
+  constructor({ batchWindowMs = 250, maxConcurrent = 4, onError = console.error, onWaiting = () => {} } = {}) {
     this.batchWindowMs = batchWindowMs;
     this.maxConcurrent = maxConcurrent;
     this.onError = onError;
+    this.onWaiting = onWaiting;
     this.scopes = new Map();
     this.running = 0;
     this.handlers = new Map();
@@ -17,7 +19,7 @@ export class EventQueue {
   state(key) {
     let state = this.scopes.get(key);
     if (!state) {
-      state = { pending: [], active: null, cancelled: [], cancelReason: "", delivered: new Set(), pendingFresh: false, timer: null, wakePending: [], lastUsed: 0 };
+      state = { pending: [], active: null, cancelled: [], cancelReason: "", delivered: new Set(), pendingFresh: false, timer: null, wakePending: [], setAside: 0, lastUsed: 0 };
       this.scopes.set(key, state);
     }
     return state;
@@ -48,11 +50,22 @@ export class EventQueue {
         }
       }
       state.pending.push(item);
+      this.notifyWaiting(key);
       return "queued";
     }
     state.pending.push(item);
     this.schedule(key);
     return "queued";
+  }
+
+  /** Does a message or a wake wait for the turn running under `key`? */
+  isWaitedFor(key) {
+    const state = this.scopes.get(key);
+    return Boolean(state?.pending.length || state?.wakePending.length || state?.setAside);
+  }
+
+  notifyWaiting(key) {
+    try { this.onWaiting(key); } catch (error) { this.onError(error); }
   }
 
   schedule(key) {
@@ -122,6 +135,7 @@ export class EventQueue {
       driver: handler.driver,
       session: handler.session,
       steer: handler.steer,
+      shouldYield: () => this.isWaitedFor(key),
       turnId: `turn-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
       startedAt: Date.now(),
     };
@@ -153,6 +167,7 @@ export class EventQueue {
     const state = this.state(key);
     const wakeEvent = { id: `wake-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`, content: prompt, kind: "wake" };
     const savedPending = state.pending.splice(0);
+    state.setAside = savedPending.length;
     // A wake never inherits (or consumes) a message's fresh-session request.
     const savedFresh = state.pendingFresh;
     state.pendingFresh = false;
@@ -166,6 +181,7 @@ export class EventQueue {
         reject?.(error);
         throw error;
       } finally {
+        state.setAside = 0;
         if (savedPending.length) state.pending.unshift(...savedPending);
         state.pendingFresh = state.pendingFresh || savedFresh;
       }
@@ -179,6 +195,7 @@ export class EventQueue {
     if (state.active || state.wakePending.length || this.running >= this.maxConcurrent) {
       return new Promise((resolve, reject) => {
         state.wakePending.push({ prompt, handler, resolve, reject });
+        if (state.active) this.notifyWaiting(key);
       });
     }
     return new Promise((resolve, reject) => {
@@ -199,6 +216,7 @@ export class EventQueue {
       route: "recovery",
       wake: false,
       steerable: false,
+      shouldYield: () => this.isWaitedFor(key),
       turnId: `turn-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
       startedAt: Date.now(),
     };
