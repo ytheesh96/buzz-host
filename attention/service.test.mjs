@@ -195,7 +195,7 @@ test("the buzz MCP server lists Buzz's tools and calls the service", async (t) =
   child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" })}\n`);
   const list = await rpc(2, "tools/list", {});
   const names = list.result.tools.map((tool) => tool.name);
-  assert.equal(names.length, 18);
+  assert.equal(names.length, 21);
   assert.deepEqual(names.slice(0, 3), ["mem_get", "mem_set", "mem_rm"]);
   const set = await rpc(3, "tools/call", {
     name: "interest_set",
@@ -223,7 +223,7 @@ test("without Attention the buzz MCP server offers only memory and Workspaces", 
     return JSON.parse((await replies.next()).value);
   };
   const list = await rpc(1, "tools/list", {});
-  assert.deepEqual(list.result.tools.map((tool) => tool.name), ["mem_get", "mem_set", "mem_rm", "workspace_list", "workspace_create", "channel_move"]);
+  assert.deepEqual(list.result.tools.map((tool) => tool.name), ["mem_get", "mem_set", "mem_rm", "workspace_list", "workspace_create", "workspace_rename", "workspace_remove", "workspace_order", "channel_move"]);
   const refused = await rpc(2, "tools/call", { name: "watch_add", arguments: {} });
   assert.equal(refused.result.isError, true);
   assert.match(refused.result.content[0].text, /No tool watch_add/);
