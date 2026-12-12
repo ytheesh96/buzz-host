@@ -100,7 +100,7 @@ import { createIrohSupervisor } from "./iroh-supervisor.mjs";
 import { isSupportedRuntime, nativeDriverMode, RUNTIME_TITLES, runtimeProblem } from "./runner/drivers/registry.mjs";
 import { probeClaudeCatalog } from "./runner/drivers/claude/probe.mjs";
 import { createRecoveryRpc, hostRecoveryDir, normalizeQuotaRecovery, quotaRecoveryEnv, storedQuotaRecovery } from "./quota-recovery.mjs";
-import { createRuntimeTimersHost } from "./runtime-timers-host.mjs";
+import { createRuntimeTimersHost, createRuntimeTimersRpc } from "./runtime-timers-host.mjs";
 import { readDenialSummary } from "./runner/scheduler-denials.mjs";
 import { nativeRuntimeStatus, resolveTarget, runtimeTitle, targetEnv } from "./runner/drivers/acp/targets.mjs";
 import { dropInheritedPicks, setChatPick } from "./runner/session/runtimes.mjs";
@@ -923,8 +923,22 @@ const mcpRpc = createMcpRpc({
   listMetas: () => listAllMetas(),
 });
 
+// Each agent's Claude timers as its runner last reported them (the owner's
+// waiting list), and the app's timers.list / timers.cancel over them.
+const runtimeTimersHost = createRuntimeTimersHost();
+const timersRpc = createRuntimeTimersRpc({
+  host: runtimeTimersHost,
+  readMeta: meta,
+  listMetas: () => listAllMetas(),
+  canAccessAgent,
+  // The runner's agent dir, where runtime-timers.json lives (as scheduler-denials.json).
+  ledgerDir: (pubkey, m) => denialsDir(pubkey, m),
+  proxy: (pubkey, request, notRunning) => proxyControl(pubkey, request, 10_000, notRunning),
+});
+
 const methods = {
   ...mcpRpc,
+  ...timersRpc,
   async auth(config, { token }, session) {
     if (session.role === "admin" && session.authenticated) {
       return {
@@ -2195,8 +2209,6 @@ const hermesHostExtra = {
     return { ok: true, profile };
   },
 };
-// Each agent's Claude timers as its runner last reported them (the owner's waiting list).
-const runtimeTimersHost = createRuntimeTimersHost();
 const attention = createAttention({
   dataDir: DATA,
   runDir: RUN_DIR,

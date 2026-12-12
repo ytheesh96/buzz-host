@@ -724,6 +724,15 @@ export class SessionPool {
     clearTimeout(state.idleTimer);
     state.idleTimer = null;
     const entry = this.runtimeTimers?.fired(state.key, auto.sessionId, { source: auto.source, scheduledFor: auto.scheduledFor, at: this.clock() }) ?? null;
+    // A timer the owner cancelled that Claude still held: stop its turn, run nothing.
+    const cancelled = entry ? null : this.runtimeTimers?.suppressed?.(state.key, auto.sessionId, { source: auto.source, scheduledFor: auto.scheduledFor, at: this.clock() }) ?? null;
+    if (cancelled) {
+      this.log.log?.(`${state.key}: Claude fired ${cancelled.kind === "wakeup" ? "a ScheduleWakeup" : `cron job ${cancelled.id}`} the owner cancelled; stopping that turn`);
+      const settled = Promise.resolve(auto.attach({}));
+      void Promise.resolve(state.driver?.interrupt?.(state.session)).catch((error) => this.log.warn?.(`${state.key}: stopping a cancelled timer's turn: ${error.message}`));
+      void settled.catch(() => {}).finally(() => { if (!state.active) this.scheduleIdleRelease(state); });
+      return;
+    }
     if (entry?.kind === "wakeup") this.clearAlarms(auto.sessionId, "wakeup");
     const tool = entry?.tool || TIMER_TOOL_OF_SOURCE[auto.source] || "";
     auto.timer = tool ? { source: auto.source, tool, id: entry?.id ?? "", prompt: entry?.prompt ?? "" } : null;
@@ -836,6 +845,22 @@ export class SessionPool {
       ? this.onLostWakeup(scope, fire)
       : this.runTurn(scope, { events: [], prompt: lostWakeupPrompt(fire), wakePrompt: lostWakeupPrompt(fire), timerFire: fire }, { wake: true });
     Promise.resolve(run).catch((error) => this.log.warn?.(`${key}: lost wakeup: ${error.message}`));
+  }
+
+  /**
+   * The owner cancelled one timer (control op `timer_cancel`). It leaves the
+   * ledger at once; alarms are re-armed without it (no reopen or lost-wakeup
+   * delivery for it), and a fire from a process that still holds it is stopped
+   * (adoptAutonomous). Returns {cancelled, timer?, live}.
+   */
+  cancelTimer(key, sessionId, id) {
+    if (!this.runtimeTimers) return { cancelled: false };
+    const timer = this.runtimeTimers.cancel(key, sessionId, id, this.clock());
+    if (!timer) return { cancelled: false };
+    this.clearAlarms(sessionId);
+    if (this.runtimeTimers.forSession(key, sessionId).length) this.armTimers(key, sessionId);
+    this.log.log?.(`${key}: the owner cancelled Claude ${timer.tool} ${timer.id} of session ${String(sessionId).slice(0, 8)}`);
+    return { cancelled: true, timer, live: this.liveSessions.has(sessionId) };
   }
 
   forgetTimers(state, reason) {

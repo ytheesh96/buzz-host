@@ -2,8 +2,9 @@
 // the owner must always be able to see them). The agent's runner mirrors
 // CronCreate/ScheduleWakeup into its ledger (server/runner/runtime-timers.mjs)
 // and reports the whole waiting list here as `_runtime_timers` on every change.
-// This keeps the latest list per agent in memory; the next PR shows it in
-// `attention.view` and adds Cancel.
+// This keeps the latest list per agent in memory, and `createRuntimeTimersRpc`
+// serves it to the app (`timers.list`) with Cancel (`timers.cancel`).
+import { RuntimeTimers } from "./runner/runtime-timers.mjs";
 
 const HEX64 = /^[0-9a-f]{64}$/;
 export const RUNTIME_TIMERS_NOTICE = "_runtime_timers";
@@ -57,6 +58,97 @@ export function createRuntimeTimersHost({ clock = Date.now } = {}) {
     },
     reportedAt(pubkey) {
       return latest.get(pubkey)?.at ?? 0;
+    },
+    /** Did this agent's runner report since buzz-host started? */
+    has(pubkey) {
+      return latest.has(pubkey);
+    },
+    /** Drop one timer from the copy (cancelled; the runner's next report agrees). */
+    forget(pubkey, { scopeKey, sessionId, id }) {
+      const entry = latest.get(pubkey);
+      if (!entry) return;
+      entry.timers = entry.timers.filter((timer) => !(timer.scopeKey === scopeKey && timer.sessionId === sessionId && timer.id === id));
+    },
+  };
+}
+
+const SCOPE_KEY = /^[A-Za-z0-9:._@/+-]{1,200}$/;
+const SESSION_ID = /^[A-Za-z0-9._-]{1,80}$/;
+const TIMER_ID = /^[A-Za-z0-9_-]{1,64}$/;
+
+/**
+ * The app's view of each agent's Claude timers, with Cancel.
+ *
+ *   timers.list   {pubkey}  → {pubkey, timers: [Timer], reportedAt, source: "runner" | "ledger"}
+ *   timers.list   {}        → {agents: [{pubkey, name, timers, reportedAt, source}]}  (agents with any)
+ *   timers.cancel {pubkey, scopeKey, sessionId, id}
+ *                           → {cancelled, timer?, runner: "running" | "stopped", heldByClaude, reason?: "not_found"}
+ *
+ * Access is the agent's: the owner/admin sees every agent, a guest only its own
+ * (`canAccessAgent`). The list comes from the runner's last report; for an
+ * agent whose runner hasn't reported since buzz-host started (stopped), it is
+ * read from the agent's ledger file. Cancel goes to the live runner over its
+ * control socket (op `timer_cancel`); with no runner, the ledger file is
+ * edited, which the runner reads when it starts.
+ *
+ * deps: host (createRuntimeTimersHost), readMeta(pubkey), listMetas(),
+ * canAccessAgent(session, meta), ledgerDir(pubkey, meta), proxy(pubkey, request, notRunning).
+ */
+export function createRuntimeTimersRpc({ host, readMeta, listMetas, canAccessAgent, ledgerDir, proxy, clock = Date.now, log = console }) {
+  const checkPubkey = (pubkey) => {
+    if (typeof pubkey !== "string" || !HEX64.test(pubkey)) throw new Error("Invalid agent pubkey");
+  };
+  const accessible = async (pubkey, session) => {
+    checkPubkey(pubkey);
+    const m = await readMeta(pubkey);
+    if (!canAccessAgent(session, m)) throw new Error("Agent not found on this host");
+    return m;
+  };
+  const fromLedger = async (pubkey, m) => {
+    const agentDir = ledgerDir(pubkey, m);
+    if (!agentDir) return [];
+    const ledger = new RuntimeTimers({ agentDir, clock, log: { log() {}, warn() {} }, readOnly: true });
+    await ledger.load();
+    return ledger.list().map(cleanTimer).filter(Boolean);
+  };
+  const view = async (pubkey, m) => {
+    if (host.has(pubkey)) return { pubkey, timers: host.list(pubkey), reportedAt: host.reportedAt(pubkey), source: "runner" };
+    return { pubkey, timers: await fromLedger(pubkey, m).catch(() => []), reportedAt: 0, source: "ledger" };
+  };
+  return {
+    async "timers.list"(_config, { pubkey } = {}, session) {
+      if (pubkey !== undefined && pubkey !== "") return view(pubkey, await accessible(pubkey, session));
+      const agents = [];
+      for (const m of await listMetas()) {
+        if (!m?.pubkey || !HEX64.test(m.pubkey) || !canAccessAgent(session, m)) continue;
+        const one = await view(m.pubkey, m);
+        if (one.timers.length) agents.push({ ...one, name: typeof m.name === "string" ? m.name : "" });
+      }
+      return { agents };
+    },
+    async "timers.cancel"(_config, { pubkey, scopeKey, sessionId, id } = {}, session) {
+      const m = await accessible(pubkey, session);
+      if (typeof scopeKey !== "string" || !SCOPE_KEY.test(scopeKey)) throw new Error("Invalid timer scope");
+      if (typeof sessionId !== "string" || !SESSION_ID.test(sessionId)) throw new Error("Invalid timer session");
+      if (typeof id !== "string" || !TIMER_ID.test(id)) throw new Error("Invalid timer id");
+      const which = { scopeKey, sessionId, id };
+      const reply = await proxy(pubkey, { op: "timer_cancel", ...which }, { notRunning: true });
+      if (reply?.error) throw new Error(reply.error === "unknown op" ? "This agent's runner is too old to cancel timers; restart the agent and try again" : String(reply.error));
+      let result;
+      if (reply?.notRunning) {
+        // No runner: edit its ledger; the tombstone stops a cron Claude restores on --resume.
+        const agentDir = ledgerDir(pubkey, m);
+        const ledger = agentDir ? new RuntimeTimers({ agentDir, clock, log }) : null;
+        await ledger?.load();
+        const timer = ledger?.cancel(scopeKey, sessionId, id, clock()) ?? null;
+        await ledger?.flush();
+        result = { cancelled: Boolean(timer), ...(timer ? { timer: cleanTimer(timer) } : {}), runner: "stopped", heldByClaude: false };
+      } else {
+        result = { cancelled: reply?.cancelled === true, ...(reply?.timer ? { timer: cleanTimer(reply.timer) } : {}), runner: "running", heldByClaude: reply?.live === true };
+      }
+      // Gone either way (cancelled now, or already fired/cancelled): the app's list should drop it.
+      host.forget(pubkey, which);
+      return result.cancelled ? result : { ...result, reason: "not_found" };
     },
   };
 }
