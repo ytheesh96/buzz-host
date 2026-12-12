@@ -16,6 +16,11 @@ function hasPubkeyMention(event, pubkey) {
   return (event?.tags ?? []).some((tag) => tag?.[0] === "p" && String(tag?.[1] ?? "").toLowerCase() === pubkey.toLowerCase());
 }
 
+/** True when the event p-tags someone other than `owner` (the same test as commandForOther). */
+function tagsSomeoneBesides(event, owner) {
+  return (event?.tags ?? []).some((tag) => tag?.[0] === "p" && HEX64.test(String(tag?.[1] ?? "")) && String(tag[1]).toLowerCase() !== owner);
+}
+
 function hasTextMention(event, pubkey, npub = "") {
   const text = String(event?.content ?? "").toLowerCase();
   return text.includes(pubkey.toLowerCase()) || (npub && text.includes(npub.toLowerCase()));
@@ -123,8 +128,11 @@ export function classify(event, context = {}) {
     return { type: "answer", ...base };
   }
   const directMention = Boolean(agent) && (hasPubkeyMention(event, agent) || hasTextMention(event, agent, context.agentNpub));
-  // In a Solo chat this agent created for another agent, only a mention addresses it.
-  const soloAddressed = isSolo && !hostsSoloChat(channelInfo, context);
+  // In a Solo chat this agent created for another agent, only a mention addresses it. In any
+  // Solo chat, a message that p-tags another agent but not this one (the composer's agent
+  // picker) is for them alone; an untagged message still goes to the chat's agents.
+  const tagsOthersOnly = Boolean(agent) && !directMention && tagsSomeoneBesides(event, owner);
+  const soloAddressed = isSolo && !hostsSoloChat(channelInfo, context) && !tagsOthersOnly;
   const mentioned = context.noMentionFilter === true || isDm || soloAddressed || directMention;
   const repliesToAgent = Boolean(context.replyToPubkey && String(context.replyToPubkey).toLowerCase() === agent && threadRoot(event));
   if (!mentioned && !repliesToAgent) return { type: "ignore", reason: "not-addressed" };
