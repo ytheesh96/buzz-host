@@ -130,9 +130,12 @@ async function timerMarkers(text) {
     const cron = every ? "*/5 * * * *" : `${at.getMinutes()} ${at.getHours()} ${at.getDate()} ${at.getMonth() + 1} *`;
     const id = randomUUID().slice(0, 8);
     const prompt = `CRON-${match[1].toUpperCase()}`;
+    // As Claude prints it ("Dec 12 6:37am"): minute-rounded, so tests that need sub-minute timing set nextFireAt themselves.
+    const h12 = at.getHours() % 12 || 12;
+    const nextRun = `${at.toLocaleString("en-US", { month: "short" })} ${at.getDate()} ${h12}:${String(at.getMinutes()).padStart(2, "0")}${at.getHours() < 12 ? "am" : "pm"}`;
     const ok = await timerTool("CronCreate", { cron, prompt, recurring: Boolean(every) }, every
-      ? `Scheduled recurring job ${id} (Every 5 minutes). Next run: soon. Session-only (not written to disk, dies when Claude exits). Auto-expires after 30 days. Use CronDelete to cancel sooner.`
-      : `Scheduled one-shot task ${id} (${cron}). Next run: soon. Session-only (not written to disk, dies when Claude exits). It will fire once then auto-delete.`);
+      ? `Scheduled recurring job ${id} (Every 5 minutes). Next run: ${nextRun}. Session-only (not written to disk, dies when Claude exits). Auto-expires after 30 days. Use CronDelete to cancel sooner.`
+      : `Scheduled one-shot task ${id} (${cron}). Next run: ${nextRun}. Session-only (not written to disk, dies when Claude exits). It will fire once then auto-delete.`);
     if (ok) { armCron(id, { fireAt, prompt, every }); saveCrons(); }
   }
   for (const match of text.matchAll(/\[cron-delete:([0-9a-z]+)\]/g)) {

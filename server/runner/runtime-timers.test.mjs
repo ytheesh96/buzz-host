@@ -13,6 +13,7 @@ import {
   cronMinInterval,
   guestTimerDenial,
   nextCronRun,
+  nextRunOf,
   parseCron,
   wakeupDelayOf,
 } from "./runtime-timers.mjs";
@@ -42,7 +43,7 @@ async function ledger(t, { now = T0, dir = null } = {}) {
 
 // Result texts copied from CLI 2.1.337 (.scratch/cron-probe captures).
 const ONE_SHOT = (id, cron) => `Scheduled one-shot task ${id} (${cron}). Next run: Dec 12 6:37am. Session-only (not written to disk, dies when Claude exits). It will fire once then auto-delete.`;
-const RECURRING = (id) => `Scheduled recurring job ${id} (Every 5 minutes). Next run: Dec 12 6:42am. Session-only (not written to disk, dies when Claude exits). Auto-expires after 30 days. Use CronDelete to cancel sooner.`;
+const RECURRING = (id) => `Scheduled recurring job ${id} (Every 5 minutes). Next run: Dec 12 6:35am. Session-only (not written to disk, dies when Claude exits). Auto-expires after 30 days. Use CronDelete to cancel sooner.`;
 const WAKEUP = (s) => `Next wakeup scheduled for 06:35:00 (in ${s}s). If you owe the user a status update this tick, write it now as ordinary response text; then end the turn — the harness re-invokes you when the wakeup fires or a task-notification arrives.`;
 
 test("cron: 5 fields in local time, steps/ranges/lists/names, Vixie day matching", () => {
@@ -67,6 +68,11 @@ test("tool results: job ids and wakeup delays as Claude prints them", () => {
   assert.equal(cronJobIdOf(RECURRING("5f3143fb")), "5f3143fb");
   assert.equal(cronJobIdOf("nothing here"), "");
   assert.equal(wakeupDelayOf(WAKEUP(83)), 83);
+  assert.equal(nextRunOf(ONE_SHOT("f5d2d30d", "37 6 12 12 *"), T0), new Date(2026, 11, 12, 6, 37).getTime());
+  assert.equal(nextRunOf("Next run: Dec 12 12:05pm.", T0), new Date(2026, 11, 12, 12, 5).getTime());
+  assert.equal(nextRunOf("Next run: Dec 13 12:05am.", T0), new Date(2026, 11, 13, 0, 5).getTime());
+  assert.equal(nextRunOf("Next run: Jan 1 9:00am.", T0), new Date(2027, 0, 1, 9, 0).getTime(), "December to January rolls the year");
+  assert.equal(nextRunOf("Next run: soon.", T0), null);
   assert.equal(wakeupDelayOf("PreToolUse:ScheduleWakeup hook error: no"), null);
 });
 

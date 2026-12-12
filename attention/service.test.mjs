@@ -385,15 +385,3 @@ test("attention-note.txt and wake prompts carry the runtime-scheduler line both 
   assert.match(offAgain, /Attention is off/);
   assert.match(offAgain, /tell your owner that Attention is off/);
 });
-  await s.tool("watch_add", { interest: "ci", id: "poll", type: "timer", prompt: "Check CI.", interval_secs: 60, expected_state: ABSENT });
-  advance(61);
-  await s.attention.tick();
-  const wake = await s.takeWake();
-  assert.match(wake.prompt, /built-in timer, cron, or background scheduler/);
-
-  // Turning Attention back off restores the Attention-off guardrail note (instead of deleting it).
-  await s.attention.setEnabled(AGENT, false);
-  const offAgain = await fs.readFile(path.join(s.agentDir, "attention-note.txt"), "utf8");
-  assert.match(offAgain, /Attention is off/);
-  assert.match(offAgain, /Tell your owner that Attention is off instead/);
-});

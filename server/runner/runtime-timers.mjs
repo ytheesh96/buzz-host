@@ -149,6 +149,30 @@ export function cronJobIdOf(result) {
   return text(result).match(/\b(?:task|job)\s+([0-9A-Za-z_-]{4,40})\b/)?.[1] ?? "";
 }
 
+const MONTHS = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"];
+
+/**
+ * A CronCreate result's first run ("Next run: Dec 12 6:37am", local time, no
+ * year) as ms, or null. Claude's own word beats our cron reading for the first run.
+ */
+export function nextRunOf(result, now) {
+  const match = text(result).match(/Next run:\s*([A-Za-z]{3})[a-z]*\.?\s+(\d{1,2}),?\s+(\d{1,2}):(\d{2})\s*(am|pm)?/i);
+  if (!match) return null;
+  const month = MONTHS.indexOf(match[1].toLowerCase());
+  if (month < 0) return null;
+  let hour = Number(match[3]);
+  const meridiem = (match[5] ?? "").toLowerCase();
+  if (meridiem === "pm" && hour < 12) hour += 12;
+  if (meridiem === "am" && hour === 12) hour = 0;
+  const year = new Date(now).getFullYear();
+  for (const y of [year, year + 1]) {
+    const at = new Date(y, month, Number(match[2]), hour, Number(match[4])).getTime();
+    // A run is never more than a minute in the past; Dec → Jan rolls the year.
+    if (at >= now - 60_000) return at;
+  }
+  return null;
+}
+
 /** Seconds until a ScheduleWakeup fires, from its result ("… (in 83s)"), else null. */
 export function wakeupDelayOf(result) {
   const match = text(result).match(/\(in\s+(\d+)\s*s\)/i);
@@ -310,8 +334,10 @@ export class RuntimeTimers {
       if (!jobId) return false;
       const cron = String(input.cron ?? "");
       const recurring = input.recurring !== false;
-      let nextFireAt = null;
-      try { nextFireAt = nextCronRun(cron, now); } catch (error) { this.log.warn?.(`runtime timers: can't read cron "${cron}" (${error.message})`); }
+      let nextFireAt = nextRunOf(result, now);
+      if (nextFireAt === null) {
+        try { nextFireAt = nextCronRun(cron, now); } catch (error) { this.log.warn?.(`runtime timers: can't read cron "${cron}" (${error.message})`); }
+      }
       const slot = this.slot(scopeKey, sessionId, scope);
       slot.timers[jobId] = {
         id: jobId,

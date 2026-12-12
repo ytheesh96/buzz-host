@@ -306,7 +306,7 @@ export class SessionPool {
     });
   }
 
-  async ensureSession(state, scope, { fresh = false, consumeForceFresh = true, retried = false, target: override = "", model: modelOverride } = {}) {
+  async ensureSession(state, scope, { fresh = false, consumeForceFresh = true, retried = false, target: override = "", model: modelOverride, resumeSessionId: resumeOverride = "" } = {}) {
     // `/new` (newSession) asks for a fresh session too: never resume the old one.
     // A chat wake leaves that request pending for the next conversational turn.
     fresh = fresh || (consumeForceFresh && state.forceFresh === true);
@@ -342,7 +342,9 @@ export class SessionPool {
       selected = await this.driverFactory(scope, state, override ? { target: override } : {});
       driver = selected?.driver ?? selected;
       target = selected?.target ?? driver?.id ?? "";
-      options = { ...(await this.sessionOptions(scope, state, { fresh, target, driver, ...(modelOverride !== undefined ? { model: modelOverride } : {}) })), ...(selected?.options ?? {}), scopeKey: state.key, ...this.sessionHooks(state) };
+      // Reopening a session for its Claude timers: only Claude can resume it (the chat may have moved runtime since).
+      if (resumeOverride && driver?.id !== "claude") throw new Error(`this chat runs on ${target || "another runtime"} now`);
+      options = { ...(await this.sessionOptions(scope, state, { fresh, target, driver, ...(modelOverride !== undefined ? { model: modelOverride } : {}) })), ...(selected?.options ?? {}), ...(resumeOverride ? { resumeSessionId: resumeOverride } : {}), scopeKey: state.key, ...this.sessionHooks(state) };
       session = await driver.open(options);
     } catch (error) {
       // A chat that just moved to a runtime that can't start (not signed in) goes back and retries once,
@@ -801,7 +803,10 @@ export class SessionPool {
       if (state.session || this.closed) return;
       if (!await this.admit(state, scope, { events: [] }, {})) return;
       try {
-        await this.ensureSession(state, scope, { consumeForceFresh: false });
+        await this.ensureSession(state, scope, { consumeForceFresh: false, resumeSessionId: sessionId });
+      } catch (error) {
+        this.dropTimers(key, sessionId, `can't reopen: ${error.message}`);
+        return;
       } finally {
         if (state.opening) state.openedAt = this.clock();
         state.opening = false;
@@ -829,7 +834,7 @@ export class SessionPool {
     this.log.log?.(`${key}: delivering a ScheduleWakeup whose Claude process is gone`);
     const run = typeof this.onLostWakeup === "function"
       ? this.onLostWakeup(scope, fire)
-      : this.runTurn(scope, { events: [], wakePrompt: lostWakeupPrompt(fire), timerFire: fire }, { wake: true });
+      : this.runTurn(scope, { events: [], prompt: lostWakeupPrompt(fire), wakePrompt: lostWakeupPrompt(fire), timerFire: fire }, { wake: true });
     Promise.resolve(run).catch((error) => this.log.warn?.(`${key}: lost wakeup: ${error.message}`));
   }
 

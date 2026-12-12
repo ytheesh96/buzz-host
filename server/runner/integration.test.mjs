@@ -892,3 +892,77 @@ test("startup: when the membership query never succeeds, stored kind:39002 lists
   await new Promise((r) => setTimeout(r, 80));
   assert.equal(hostEvents.filter((e) => e.name === "_acp_turn_done").length, 0, "no turn for the old mention");
 });
+
+test("end-to-end: Claude's own CronCreate is mirrored to buzz-host, and its fire runs as a wake turn of the chat that set it (timer visibility)", async (t) => {
+  const { createClaudeDriver } = await import("./drivers/claude/driver.mjs");
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "runner-timers-"));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const sessions = path.join(dir, "sessions");
+  await fs.mkdir(sessions);
+  // The agent's workspace (the session's cwd).
+  await fs.mkdir(path.join(dir, "buzz-agents", AGENT_PK), { recursive: true });
+  const fakeLog = path.join(dir, "fake.jsonl");
+  const { CLAUDE_CODE_OAUTH_TOKEN: _ignored, ...baseEnv } = process.env;
+  const fake = path.join(REPO_ROOT, "server", "runner", "drivers", "claude", "testing", "fake-claude.mjs");
+  const claude = createClaudeDriver({
+    command: fake,
+    env: { ...baseEnv, BUZZ_HOST_CLAUDE_TOKEN_FILE: path.join(dir, "token"), FAKE_CLAUDE_SESSIONS: sessions, FAKE_CLAUDE_LOG: fakeLog },
+    version: "2.1.337 (Claude Code)",
+    sessionExists: async (id) => (await fs.stat(path.join(sessions, id)).catch(() => null)) !== null,
+    killGraceMs: 300,
+    log: { warn() {}, log() {}, debug() {} },
+  });
+  const fakeRelay = createFakeRelay({ memberships: [CHANNEL] });
+  const hostEvents = [];
+  const fallbacks = [];
+  const runner = await createRunner({
+    env: {
+      HOME: dir,
+      BUZZ_HOST_HARNESS: "native",
+      BUZZ_HOST_AGENT: AGENT_PK,
+      BUZZ_ACP_AGENT_OWNER: OWNER_PK,
+      BUZZ_PRIVATE_KEY: AGENT_SK,
+      BUZZ_AUTH_TAG: JSON.stringify(["auth", OWNER_PK, "", "0".repeat(128)]),
+      BUZZ_RELAY_URL: "wss://relay.local",
+      BUZZ_HOST_AGENT_DIR: dir,
+      BUZZ_HOST_RUNTIME: "claude",
+      BUZZ_ACP_BATCH_WINDOW_MS: "15",
+      BUZZ_ACP_NO_PRESENCE: "true",
+    },
+    WebSocketImpl: fakeRelay.WebSocketImpl,
+    driverFactory: async () => claude,
+    notifyHost: async (name, args) => { hostEvents.push({ name, args: JSON.parse(JSON.stringify(args)) }); },
+    replyFallback: async (args) => { fallbacks.push(args); return true; },
+    batchWindowMs: 15,
+    log: { warn() {}, error() {}, log() {} },
+  });
+  t.after(() => runner.stop());
+  await runner.start();
+  const wait = async (predicate, ms = 5_000) => {
+    for (let i = 0; i < ms / 20 && !predicate(); i++) await new Promise((r) => setTimeout(r, 20));
+    return predicate();
+  };
+  const done = () => hostEvents.filter((e) => e.name === "_acp_turn_done");
+  fakeRelay.deliver(signEvent(OWNER_SK, { kind: 9, tags: [["h", CHANNEL], ["p", AGENT_PK]], content: "remind me shortly [cron-once:1500]" }));
+  assert.ok(await wait(() => done().length === 1), "the owner's turn ran");
+  assert.equal(done()[0].args.stopReason, "end_turn", JSON.stringify(done()[0].args));
+  // The prompt told Claude its timers are allowed and visible.
+  const stdin = (await fs.readFile(fakeLog, "utf8")).split("\n").filter(Boolean).map((line) => JSON.parse(line)).filter((entry) => entry.in?.type === "user");
+  assert.match(stdin[0].in.message.content, /You may use CronCreate and ScheduleWakeup/);
+  // buzz-host hears the waiting list (coalesced).
+  assert.ok(await wait(() => hostEvents.some((e) => e.name === "_runtime_timers" && e.args.timers.length === 1)));
+  const [timer] = hostEvents.find((e) => e.name === "_runtime_timers" && e.args.timers.length === 1).args.timers;
+  assert.equal(timer.kind, "cron");
+  assert.equal(timer.channelId, CHANNEL);
+  assert.equal(timer.prompt, "CRON-ONCE");
+  assert.equal(timer.recurring, false);
+  // The fire: a wake turn of the same chat, its reply offered to the fallback as answering whoever set it.
+  assert.ok(await wait(() => done().length === 2, 6_000), "the fire ran as a turn");
+  const fired = done()[1].args;
+  assert.equal(fired.channel, CHANNEL);
+  assert.equal(fired.finalText, "fired: CRON-ONCE");
+  assert.equal(fired.stopReason, "end_turn");
+  assert.ok(await wait(() => fallbacks.length === 2));
+  assert.deepEqual(fallbacks[1].batch.timerFire, { source: "schedule_wakeup", tool: "CronCreate", id: timer.id, prompt: "CRON-ONCE" });
+  assert.ok(await wait(() => hostEvents.filter((e) => e.name === "_runtime_timers").at(-1).args.timers.length === 0), "the fired one-shot leaves the list");
+});
