@@ -142,3 +142,53 @@ test("a chat others can read isn't told any Workspace's name", async (t) => {
   // The list itself is never kept.
   assert.doesNotMatch(await fs.readFile(path.join(h.tmp, "requests.json"), "utf8"), /"w1"/);
 });
+
+test("an agent renames, orders and removes only the Workspaces it created, proving each", async (t) => {
+  const h = await host(t, { limits: { waitClosedMs: 5_000 } });
+  const agent = await h.addAgent(h.owner);
+  const other = await h.addAgent(h.owner);
+  /** Has the owner's app answer the next request with `result(request, content)`. */
+  async function app(result) {
+    const { request } = await h.next(h.owner, 1_000);
+    const content = JSON.parse(request.event.content);
+    await h.workspaces.answer({ owner: h.owner.pubkey, id: request.id, lease: request.lease, result: result(request, content) });
+    return content;
+  }
+  const uuid = (id) => id.replace(/^(.{8})(.{4})(.{4})(.{4})(.{12}).*$/, "$1-$2-$3-$4-$5");
+  async function create(by, name) {
+    const call = h.call(by, "workspace_create", { name });
+    let event;
+    await app((request) => ((event = request.event), { status: "created", workspace: { id: uuid(request.id), name } }));
+    return { ...(await call).workspace, event };
+  }
+  const work = await create(agent, "Work");
+  const theirs = await create(other, "Theirs");
+
+  // Not its own: the owner's, another agent's, or one only said to exist.
+  for (const workspace of ["mine", theirs.id, "Theirs"])
+    await assert.rejects(h.call(agent, "workspace_rename", { workspace, name: "X" }), /isn't a Workspace you created/);
+  await assert.rejects(h.call(agent, "workspace_order", { workspaces: [work.id, theirs.id] }), /isn't a Workspace you created/);
+
+  const renaming = h.call(agent, "workspace_rename", { workspace: "work", name: "Jobs" });
+  const asked = await app((_, content) => ({ status: "renamed", workspace: { id: content.workspace, name: content.name } }));
+  // The app checks that this is the agent's own request that made it.
+  assert.deepEqual(asked, { op: "rename", workspace: work.id, name: "Jobs", proof: work.event });
+  assert.deepEqual(await renaming, { workspace: { id: work.id, name: "Jobs" }, requestId: (await renaming).requestId, status: "renamed" });
+
+  // After a restart it still knows them, by their new name.
+  const reopened = h.start();
+  const ordering = h.call(agent, "workspace_order", { workspaces: ["Jobs"], at: "bottom" }, THREAD, reopened);
+  const { request } = await h.next(h.owner, 1_000, reopened);
+  assert.deepEqual(JSON.parse(request.event.content), { op: "order", workspaces: [work.id], proofs: [work.event], at: "bottom" });
+  await reopened.answer({ owner: h.owner.pubkey, id: request.id, lease: request.lease, result: { status: "ordered" } });
+  assert.equal((await ordering).status, "ordered");
+
+  const removing = h.call(agent, "workspace_remove", { workspace: work.id }, THREAD, reopened);
+  const removal = (await h.next(h.owner, 1_000, reopened)).request;
+  assert.deepEqual(JSON.parse(removal.event.content), { op: "remove", workspace: work.id, proof: work.event });
+  await reopened.answer({ owner: h.owner.pubkey, id: removal.id, lease: removal.lease, result: { status: "removed" } });
+  const removed = await removing;
+  assert.deepEqual(removed.workspace, { id: work.id });
+  assert.match(removed.note, /went back/);
+  await assert.rejects(h.call(agent, "workspace_remove", { workspace: work.id }, THREAD, reopened), /isn't a Workspace you created/);
+});

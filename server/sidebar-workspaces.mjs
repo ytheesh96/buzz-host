@@ -34,6 +34,8 @@ const WAIT_OPEN_MS = 12_000;
 const WAIT_CLOSED_MS = 5_000;
 const MAX_WAITING = 50;
 const MAX_SETTLED = 100;
+/** Workspaces each agent made, with the signed request that proves it. */
+const MAX_CREATED = 200;
 
 const str = { type: "string" };
 const tool = (name, description, properties, required = []) => ({
@@ -54,7 +56,7 @@ export const WORKSPACE_TOOLS = [
   ),
   tool(
     "workspace_create",
-    "Create a sidebar Workspace for your owner, when they ask. folders and instructions become the starting setup of new chats in it. Status `exists` means one with that name was already there and was left as it is. It can't be renamed, changed or deleted afterwards.",
+    "Create a sidebar Workspace for your owner, when they ask. folders and instructions become the starting setup of new chats in it. Status `exists` means one with that name was already there and was left as it is.",
     {
       name: { ...str, description: "Up to 80 characters." },
       icon: { ...str, description: "One emoji." },
@@ -62,6 +64,34 @@ export const WORKSPACE_TOOLS = [
       instructions: { ...str, description: "Markdown each new chat's agents read." },
     },
     ["name"],
+  ),
+  tool(
+    "workspace_rename",
+    "Rename a sidebar Workspace you created, when your owner asks. Others' Workspaces are your owner's to change in their sidebar.",
+    {
+      workspace: { ...str, description: "ID from workspace_create or workspace_list, or the name you gave it." },
+      name: { ...str, description: "Up to 80 characters." },
+    },
+    ["workspace", "name"],
+  ),
+  tool(
+    "workspace_remove",
+    "Remove a sidebar Workspace you created, when your owner asks. Its chats go back to their usual places in the sidebar; none is deleted.",
+    { workspace: { ...str, description: "ID from workspace_create or workspace_list, or the name you gave it." } },
+    ["workspace"],
+  ),
+  tool(
+    "workspace_order",
+    "Move sidebar Workspaces you created to the top or bottom of your owner's Workspaces, when they ask. The others keep their order.",
+    {
+      workspaces: {
+        type: "array",
+        items: str,
+        description: "Your Workspaces' IDs or names, in the order you want them, up to 20.",
+      },
+      at: { type: "string", enum: ["top", "bottom"], description: "Default: top." },
+    },
+    ["workspaces"],
   ),
   tool(
     "channel_move",
@@ -76,6 +106,9 @@ export const WORKSPACE_TOOLS = [
 const NAMES = new Set(WORKSPACE_TOOLS.map((t) => t.name));
 /** Tools whose call carries the session's chat, for the owner's-turn check. */
 export const isWorkspaceTool = (name) => NAMES.has(name);
+
+/** The Workspace a create request makes: the app derives it from the request's ID. */
+const workspaceId = (eventId) => String(eventId).replace(/^(.{8})(.{4})(.{4})(.{4})(.{12}).*$/, "$1-$2-$3-$4-$5");
 
 const clean = (value, max) => (typeof value === "string" ? value.trim().slice(0, max) : "");
 
@@ -100,7 +133,7 @@ async function readJson(file, fallback) {
 function readAnswer(raw) {
   const workspace = (w) => ({ id: clean(w?.id, 256), name: clean(w?.name, 256) });
   if (typeof raw?.error === "string" && raw.error) return { error: raw.error.slice(0, 500), retry: raw.retry === true };
-  const status = ["listed", "created", "exists", "filed", "kept"].find((s) => s === raw?.status);
+  const status = ["listed", "created", "exists", "filed", "kept", "renamed", "removed", "ordered"].find((s) => s === raw?.status);
   if (!status) return { error: "The app's answer could not be read." };
   return {
     status,
@@ -123,6 +156,8 @@ export function createSidebarWorkspaces({ dataDir, file, log = console, now = Da
 
   /** id → { id, pubkey, owner, community, op, event, status, createdAt, … } */
   let requests = null;
+  /** Workspace ID → { id, pubkey, name, proof, at }: what each agent made. */
+  let created = null;
   /** id → { lease, until }: which app is working on it. Not kept across a restart. */
   const leases = new Map();
   /** id → earliest next attempt. */
@@ -154,6 +189,10 @@ export function createSidebarWorkspaces({ dataDir, file, log = console, now = Da
       for (const r of Array.isArray(saved.requests) ? saved.requests : []) {
         if (typeof r?.id === "string") requests.set(r.id, r);
       }
+      created = new Map();
+      for (const w of Array.isArray(saved.created) ? saved.created : []) {
+        if (typeof w?.id === "string" && HEX64.test(String(w.pubkey))) created.set(w.id, w);
+      }
     })());
 
   let saving = Promise.resolve();
@@ -165,7 +204,14 @@ export function createSidebarWorkspaces({ dataDir, file, log = console, now = Da
     }
     const settled = [...requests.values()].filter((r) => r.status !== "waiting").sort((a, b) => b.settledAt - a.settledAt);
     for (const r of settled.slice(MAX_SETTLED)) requests.delete(r.id);
-    const body = `${JSON.stringify({ requests: [...requests.values()] })}\n`;
+    // Per agent, so one agent's many Workspaces don't drop another's.
+    const perAgent = new Map();
+    for (const w of [...created.values()].sort((a, b) => b.at - a.at)) {
+      const count = (perAgent.get(w.pubkey) ?? 0) + 1;
+      perAgent.set(w.pubkey, count);
+      if (count > MAX_CREATED) created.delete(w.id);
+    }
+    const body = `${JSON.stringify({ requests: [...requests.values()], created: [...created.values()] })}\n`;
     saving = saving
       .then(async () => {
         await fs.mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
@@ -178,6 +224,7 @@ export function createSidebarWorkspaces({ dataDir, file, log = console, now = Da
   }
 
   function settle(request, result) {
+    remember(request, result);
     request.status = result.error ? "failed" : result.status;
     if (result.error) request.error = result.error;
     if (result.workspace) request.workspace = result.workspace;
@@ -189,6 +236,34 @@ export function createSidebarWorkspaces({ dataDir, file, log = console, now = Da
     attempts.delete(request.id);
     notBefore.delete(request.id);
     if (request.op === "list") requests.delete(request.id);
+  }
+
+  /** Keeps what a settled request did to the agent's own Workspaces. */
+  function remember(request, result) {
+    if (result.status === "created" && request.event && result.workspace?.id === workspaceId(request.event.id)) {
+      const { id, name } = result.workspace;
+      created.set(id, { id, pubkey: request.pubkey, name, proof: request.event, at: now() });
+    }
+    const mine = created.get(request.target);
+    if (!mine || mine.pubkey !== request.pubkey) return;
+    mine.at = now();
+    if (result.status === "renamed" && result.workspace?.name) mine.name = result.workspace.name;
+    if (result.status === "removed") created.delete(mine.id);
+  }
+
+  /** One of `pubkey`'s own Workspaces, by ID or the name it last gave it. */
+  function own(pubkey, workspace) {
+    const wanted = clean(workspace, 256);
+    if (!wanted) throw new Error("workspace is required");
+    const mine = [...created.values()].filter((w) => w.pubkey === pubkey);
+    const byId = mine.find((w) => w.id === wanted);
+    if (byId) return byId;
+    const byName = mine.filter((w) => w.name.toLowerCase() === wanted.toLowerCase());
+    if (byName.length === 1) return byName[0];
+    if (byName.length > 1) throw new Error(`You created more than one Workspace called “${wanted}”. Use its ID.`);
+    throw new Error(
+      `“${wanted}” isn't a Workspace you created, or your owner's app hasn't made it yet, or your owner renamed it (use its ID from workspace_list). You can change only your own; your owner changes the others in their sidebar.`,
+    );
   }
 
   async function hostAgent(pubkey) {
@@ -234,6 +309,7 @@ export function createSidebarWorkspaces({ dataDir, file, log = console, now = Da
       op,
       ...(body.name || body.workspace ? { about: body.name || body.workspace } : {}),
       ...(body.channel ? { channel: body.channel } : {}),
+      ...(op === "rename" || op === "remove" ? { target: body.workspace } : {}),
       event,
       status: "waiting",
       createdAt: now(),
@@ -255,6 +331,7 @@ export function createSidebarWorkspaces({ dataDir, file, log = console, now = Da
       ...(request.workspace ? { workspace: request.workspace } : {}),
       ...(request.status === "waiting" ? { note: WAITING_NOTE } : {}),
       ...(request.status === "exists" ? { note: "A Workspace with this name was already there; nothing changed." } : {}),
+      ...(request.status === "removed" ? { note: "Its chats went back to their usual places in the sidebar." } : {}),
     };
   }
 
@@ -302,6 +379,37 @@ export function createSidebarWorkspaces({ dataDir, file, log = console, now = Da
       });
       // Until the app has made it, chats are filed into it by name.
       return { workspace: { name }, ...view(request) };
+    },
+
+    async workspace_rename(pubkey, args) {
+      const name = clean(args.name, 200);
+      if (!name || name.length > 80) throw new Error("name must be 1 to 80 characters");
+      await load();
+      const mine = own(pubkey, args.workspace);
+      const request = await ask(pubkey, "rename", { workspace: mine.id, name, proof: mine.proof });
+      return { workspace: { id: mine.id, name }, ...view(request) };
+    },
+
+    async workspace_remove(pubkey, args) {
+      await load();
+      const mine = own(pubkey, args.workspace);
+      return { workspace: { id: mine.id }, ...view(await ask(pubkey, "remove", { workspace: mine.id, proof: mine.proof })) };
+    },
+
+    async workspace_order(pubkey, args) {
+      const wanted = args.workspaces;
+      if (!Array.isArray(wanted) || !wanted.length || wanted.length > 20) throw new Error("workspaces must list 1 to 20 Workspaces");
+      if (args.at !== undefined && args.at !== "top" && args.at !== "bottom") throw new Error("at must be top or bottom");
+      await load();
+      const mine = wanted.map((w) => own(pubkey, w));
+      const ids = mine.map((w) => w.id);
+      if (new Set(ids).size !== ids.length) throw new Error("List each Workspace once.");
+      const request = await ask(pubkey, "order", {
+        workspaces: ids,
+        proofs: mine.map((w) => w.proof),
+        ...(args.at ? { at: args.at } : {}),
+      });
+      return { workspaces: ids, ...view(request) };
     },
 
     async channel_move(pubkey, args, current) {
