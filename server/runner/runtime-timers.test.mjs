@@ -10,6 +10,7 @@ import {
   STALE_AFTER_MS,
   TIMERS_FILE,
   cronJobIdOf,
+  cronRunDistance,
   cronMinInterval,
   guestTimerDenial,
   nextCronRun,
@@ -207,4 +208,84 @@ test("guest caps: at most 5 timers, recurring no more often than every 5 min, a 
   assert.equal(guestTimerDenial("ScheduleWakeup", { delaySeconds: 600 }, { count: 5, replacing: true }), "", "replacing its own wakeup adds none");
   assert.equal(guestTimerDenial("ScheduleWakeup", { stop: true }, { count: 9 }), "", "stopping is always fine");
   assert.equal(guestTimerDenial("CronDelete", { id: "x" }, { count: 9 }), "");
+});
+
+test("cancel: the timer leaves the ledger; a tombstone stops Claude's own fire of it, then goes", async (t) => {
+  const h = await ledger(t);
+  h.call("a", "CronCreate", { cron: "37 6 12 12 *", prompt: "ONCE", recurring: false }, ONE_SHOT("aaaa1111", "37 6 12 12 *"));
+  h.call("b", "CronCreate", { cron: "*/5 * * * *", prompt: "RECUR" }, RECURRING("bbbb2222"));
+  h.call("c", "ScheduleWakeup", { delaySeconds: 60, prompt: "WAKE", reason: "poll" }, WAKEUP(60));
+  assert.equal(h.timers.cancel(SCOPE.key, SID, "nope"), null, "no such timer");
+  assert.equal(h.timers.cancel("other", SID, "aaaa1111"), null, "another chat's");
+  const once = h.timers.cancel(SCOPE.key, SID, "aaaa1111");
+  assert.equal(once.id, "aaaa1111");
+  assert.equal(once.channelId, "chan-1", "shown as list() shows it");
+  const recur = h.timers.cancel(SCOPE.key, SID, "bbbb2222");
+  assert.equal(recur.recurring, true);
+  assert.equal(h.timers.cancel(SCOPE.key, SID, "wakeup").prompt, "WAKE");
+  assert.equal(h.timers.count(), 0);
+  assert.deepEqual(h.reports.at(-1), [], "reported to the host");
+  assert.equal(h.timers.cancelled.length, 3);
+
+  // Claude still holds them: each fire is matched to its tombstone.
+  const at635 = new Date(2026, 11, 12, 6, 35, 0, 400).getTime();
+  h.set(at635);
+  assert.equal(h.timers.fired(SCOPE.key, SID, { source: "schedule_wakeup", at: at635 }), null, "not in the ledger");
+  assert.equal(h.timers.suppressed(SCOPE.key, SID, { source: "schedule_wakeup", at: at635 }).id, "bbbb2222");
+  const at640 = new Date(2026, 11, 12, 6, 40, 1).getTime();
+  assert.equal(h.timers.suppressed(SCOPE.key, SID, { source: "schedule_wakeup", at: at640 }).id, "bbbb2222", "a recurring job's tombstone stays for its next runs");
+  assert.equal(h.timers.suppressed(SCOPE.key, SID, { source: "loop_wakeup", at: T0 + 60_000 }).id, "wakeup");
+  assert.equal(h.timers.suppressed(SCOPE.key, SID, { source: "loop_wakeup" }), null, "a wakeup fires once");
+  const at637 = new Date(2026, 11, 12, 6, 37, 1).getTime();
+  assert.equal(h.timers.suppressed(SCOPE.key, SID, { source: "schedule_wakeup", scheduledFor: new Date(2026, 11, 12, 6, 37).getTime(), at: at637 }).id, "aaaa1111");
+  assert.equal(cronRunDistance("0 9 * * *", new Date(2026, 11, 12, 6, 38).getTime()), Infinity, "off a recurring job's runs, no match");
+  assert.equal(cronRunDistance("0 9 * * *", new Date(2026, 11, 12, 9, 1).getTime()), 60_000);
+  assert.equal(h.timers.suppressed(SCOPE.key, SID, { source: "background" }), null, "background work is never stopped");
+  assert.equal(h.timers.suppressed("other", SID, { source: "schedule_wakeup", at: at640 }), null, "another chat's fire");
+  assert.deepEqual(h.timers.cancelled.map((tomb) => tomb.id), ["bbbb2222"]);
+
+  // Persisted: a new runner (and a --resume restore) still stops it.
+  await h.timers.flush();
+  const saved = JSON.parse(await fs.readFile(path.join(h.agentDir, TIMERS_FILE), "utf8"));
+  assert.deepEqual(saved.cancelled.map((tomb) => tomb.id), ["bbbb2222"]);
+  const again = await ledger(t, { dir: h.agentDir, now: at640 });
+  assert.equal(again.timers.suppressed(SCOPE.key, SID, { source: "schedule_wakeup", at: new Date(2026, 11, 12, 6, 45).getTime() }).id, "bbbb2222");
+  // CronDelete by Claude ends it; so does its 30-day expiry.
+  again.timers.cancelled.push({ ...again.timers.cancelled[0], id: "cccc3333" });
+  assert.equal(again.call("d", "CronDelete", { id: "bbbb2222" }, "Cancelled."), true);
+  assert.deepEqual(again.timers.cancelled.map((tomb) => tomb.id), ["cccc3333"]);
+  again.set(T0 + RECURRING_TTL_MS + 1);
+  again.timers.prune();
+  assert.deepEqual(again.timers.cancelled, [], "expired with the job");
+});
+
+test("cancel: a new ScheduleWakeup, a dropped session and staleness clear tombstones; a lost wakeup needs none; read-only never writes", async (t) => {
+  const h = await ledger(t);
+  h.call("a", "ScheduleWakeup", { delaySeconds: 60, prompt: "WAKE" }, WAKEUP(60));
+  h.timers.cancel(SCOPE.key, SID, "wakeup");
+  h.call("b", "ScheduleWakeup", { delaySeconds: 120, prompt: "NEXT" }, WAKEUP(120));
+  assert.deepEqual(h.timers.cancelled, [], "Claude replaced the cancelled wakeup");
+  assert.equal(h.timers.fired(SCOPE.key, SID, { source: "loop_wakeup" }).prompt, "NEXT", "the new one runs");
+  h.call("c", "CronCreate", { cron: "37 6 12 12 *", prompt: "ONCE", recurring: false }, ONE_SHOT("aaaa1111", "37 6 12 12 *"));
+  h.timers.cancel(SCOPE.key, SID, "aaaa1111");
+  h.timers.dropSession(SCOPE.key, SID, "new session");
+  assert.deepEqual(h.timers.cancelled, [], "an ended session can't fire it");
+  h.call("d", "CronCreate", { cron: "37 6 12 12 *", prompt: "ONCE", recurring: false }, ONE_SHOT("dddd4444", "37 6 12 12 *"));
+  h.timers.cancel(SCOPE.key, SID, "dddd4444");
+  h.set(new Date(2026, 11, 12, 6, 37).getTime() + STALE_AFTER_MS + 1);
+  h.timers.prune();
+  assert.deepEqual(h.timers.cancelled, [], "a one-shot long past its run can't fire");
+  h.call("e", "ScheduleWakeup", { delaySeconds: 60, prompt: "LOST" }, WAKEUP(60));
+  h.timers.markWakeupLost(SCOPE.key, SID);
+  assert.equal(h.timers.cancel(SCOPE.key, SID, "wakeup").lost, true);
+  assert.deepEqual(h.timers.cancelled, [], "no process holds a lost wakeup");
+
+  await h.timers.flush();
+  const file = path.join(h.agentDir, TIMERS_FILE);
+  const before = await fs.readFile(file, "utf8");
+  const reader = new RuntimeTimers({ agentDir: h.agentDir, clock: () => T0 + 10 * RECURRING_TTL_MS, log: quiet, readOnly: true });
+  await reader.load();
+  reader.changed();
+  await reader.flush();
+  assert.equal(await fs.readFile(file, "utf8"), before, "a read-only ledger never saves");
 });

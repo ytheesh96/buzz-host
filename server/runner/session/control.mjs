@@ -14,6 +14,8 @@ function replyLine(socket, value) {
 }
 
 const HOLD_KEY_RE = /^[A-Za-z0-9:._@/+-]{1,200}$/;
+const TIMER_SESSION_RE = /^[A-Za-z0-9._-]{1,80}$/;
+const TIMER_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
 
 // Buzz names a conversation by channel + thread root (a top-level message is
 // its own root), but Solo chats, DMs and channel-scoped agents keep one session
@@ -66,6 +68,14 @@ export function createControlHandler({ pool, recovery = null, drivers = {}, buil
       if (request.runtime != null && (typeof request.runtime !== "string" || !/^[a-z]{1,32}$/.test(request.runtime))) return { error: "invalid runtime" };
       if (request.all !== true && !request.holdKey && !request.runtime) return { error: "name a holdKey, a runtime, or all" };
       return recovery.releaseHolds({ holdKey: request.holdKey ?? "", runtime: request.runtime ?? "", all: request.all === true });
+    }
+    // The owner cancelled one of Claude's own timers (buzz-host `timers.cancel`).
+    if (op === "timer_cancel") {
+      const { scopeKey, sessionId, id } = request;
+      if (typeof scopeKey !== "string" || !HOLD_KEY_RE.test(scopeKey)) return { error: "invalid scope" };
+      if (typeof sessionId !== "string" || !TIMER_SESSION_RE.test(sessionId)) return { error: "invalid session" };
+      if (typeof id !== "string" || !TIMER_ID_RE.test(id)) return { error: "invalid timer id" };
+      return pool?.cancelTimer?.(scopeKey, sessionId, id) ?? { cancelled: false };
     }
     if (!["state", "cancel", "new", "compact"].includes(op)) return { error: "unknown op" };
     const channel = request.channel;

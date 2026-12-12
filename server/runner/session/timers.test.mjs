@@ -202,3 +202,71 @@ test("adoptedPromptText: what an adopted turn's activity shows", () => {
   assert.equal(adoptedPromptText({ source: "loop_wakeup", timer: { tool: "ScheduleWakeup", id: "wakeup", prompt: "x" } }), "[Claude ScheduleWakeup timer fired] x");
   assert.match(adoptedPromptText({ source: "background" }), /background work it started finished/);
 });
+
+test("cancel: a cron and a wakeup Claude still holds leave the ledger; their fires are stopped, never run as turns", async (t) => {
+  const h = await setup(t, { idlePoolSleepMs: 5_000, timerPolicy: { keepAliveMs: 5_000 } });
+  const before = Date.now();
+  await h.pool.runTurn(SCOPE, { prompt: "[cron-once:900] [wakeup:1100]" });
+  h.pin(before + 900);
+  const sessionId = h.state().sessionId;
+  const cron = h.runtimeTimers.list().find((timer) => timer.kind === "cron");
+  const interrupts = [];
+  const { driver } = h.state();
+  const interrupt = driver.interrupt.bind(driver);
+  driver.interrupt = (handle) => { interrupts.push(Date.now()); return interrupt(handle); };
+
+  assert.deepEqual(h.pool.cancelTimer(SCOPE.key, sessionId, "nope"), { cancelled: false });
+  const one = h.pool.cancelTimer(SCOPE.key, sessionId, cron.id);
+  assert.equal(one.cancelled, true);
+  assert.equal(one.live, true, "a live Claude process holds it");
+  assert.equal(one.timer.id, cron.id);
+  assert.equal(h.pool.cancelTimer(SCOPE.key, sessionId, "wakeup").timer.tool, "ScheduleWakeup");
+  assert.equal(h.runtimeTimers.count(), 0);
+  assert.ok(await waitFor(() => interrupts.length === 2, 3_000), "both fires were stopped");
+  await new Promise((r) => setTimeout(r, 300));
+  assert.equal(h.fired().length, 0, "neither ran as a Buzz turn");
+  assert.deepEqual(h.runtimeTimers.cancelled, [], "one-shot tombstones are used up");
+  // The session still works.
+  assert.equal((await h.pool.runTurn(SCOPE, { prompt: "hello" })).stopReason, "end_turn");
+});
+
+test("cancel: a lost ScheduleWakeup is not delivered, and a released session's cron is not reopened", async (t) => {
+  const h = await setup(t, { timerPolicy: { keepAliveMs: 100, reopenLeadMs: 600 } });
+  const before = Date.now();
+  await h.pool.runTurn(SCOPE, { prompt: "[wakeup:1200] [cron-once:1800]" });
+  h.pin(before + 1800);
+  const sessionId = h.state().sessionId;
+  assert.ok(await waitFor(() => h.runtimeTimers.list().find((timer) => timer.kind === "wakeup")?.lost === true, 1_500), "released; the wakeup is lost");
+  assert.ok(h.pool.alarms.get(sessionId)?.wakeup && h.pool.alarms.get(sessionId)?.reopen, "both armed");
+  assert.equal(h.pool.cancelTimer(SCOPE.key, sessionId, "wakeup").live, false);
+  assert.ok(!h.pool.alarms.get(sessionId)?.wakeup, "no delivery alarm");
+  assert.ok(h.pool.alarms.get(sessionId)?.reopen, "the cron still reopens");
+  const cron = h.runtimeTimers.list()[0];
+  h.pool.cancelTimer(SCOPE.key, sessionId, cron.id);
+  assert.equal(h.pool.alarms.has(sessionId), false, "nothing left to arm");
+  await new Promise((r) => setTimeout(r, 2_200));
+  assert.equal(h.delivered.length, 0);
+  assert.equal(h.fired().length, 0);
+  assert.equal(h.state().session, null, "never reopened");
+});
+
+test("cancel: a cron Claude restores when the session is resumed for a message is stopped when it fires", async (t) => {
+  const h = await setup(t, { idlePoolSleepMs: 1_000, timerPolicy: { keepAliveMs: 100, reopenLeadMs: 100 } });
+  const before = Date.now();
+  await h.pool.runTurn(SCOPE, { prompt: "[cron-once:3000]" });
+  h.pin(before + 3000);
+  const sessionId = h.state().sessionId;
+  assert.ok(await waitFor(() => !h.state().session, 2_000), "released");
+  assert.equal(h.pool.cancelTimer(SCOPE.key, sessionId, h.runtimeTimers.list()[0].id).cancelled, true);
+  // A message after the release window resumes the session: Claude restores the job (as the CLI does).
+  await waitFor(() => Date.now() - before >= 2_300, 3_000);
+  await h.pool.runTurn(SCOPE, { prompt: "hello" });
+  assert.equal(h.state().sessionId, sessionId, "resumed");
+  const interrupts = [];
+  const { driver } = h.state();
+  const interrupt = driver.interrupt.bind(driver);
+  driver.interrupt = (handle) => { interrupts.push(Date.now()); return interrupt(handle); };
+  assert.ok(await waitFor(() => interrupts.length === 1, 3_000), "the restored job's fire was stopped");
+  await new Promise((r) => setTimeout(r, 200));
+  assert.equal(h.fired().length, 0);
+});
