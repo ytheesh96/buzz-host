@@ -55,3 +55,15 @@ test("oversized clipboard and unknown message types are rejected", () => {
   g.feed(HANDSHAKE);
   assert.throws(() => g.feed(Buffer.from([77])), /unknown/);
 });
+
+// noVNC pastes with TigerVNC's extended clipboard (negative length): the app's
+// take-over paste must reach Xvnc for the holder and never for a watcher.
+test("extended clipboard messages follow the lease like plain cut text", () => {
+  const notify = Buffer.from([6, 0, 0, 0, 0xff, 0xff, 0xff, 0xfc, 0x08, 0, 0, 0x01]); // -4: Notify, text
+  const holder = new RfbClientFilter(() => true);
+  holder.feed(HANDSHAKE);
+  assert.deepEqual(holder.feed(Buffer.concat([notify, key])), Buffer.concat([notify, key]));
+  const watcher = new RfbClientFilter(() => false);
+  watcher.feed(HANDSHAKE);
+  assert.deepEqual(watcher.feed(Buffer.concat([notify, fbRequest])), fbRequest);
+});
