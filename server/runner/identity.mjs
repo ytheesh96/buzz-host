@@ -149,13 +149,12 @@ export function gitEnv(profile = {}, env = process.env) {
   if (!HEX64.test(pubkey)) throw new Error("git identity requires a 64-hex agent public key");
   if (!keyfile) throw new Error("git identity requires a private keyfile path");
   const relay = relayGitUrl(relayUrl);
-  const relayHost = new URL(relay).hostname;
-  const host = !relayHost || relayHost.startsWith("localhost") || relayHost.startsWith("127.") ? "buzz" : relayHost;
   const npub = profile.npub ?? bech32Npub(pubkey);
   const managed = mode === "agent"
     ? [
         ["user.name", safeName(profile.displayName ?? profile.name ?? env.BUZZ_ACP_DISPLAY_NAME, npub)],
-        ["user.email", `${pubkey}@${host}`],
+        // Never the relay host: commits are public, and the relay address is private.
+        ["user.email", `${pubkey}@buzz`],
         ["gpg.format", "x509"],
         ["gpg.x509.program", "git-sign-nostr"],
         ["commit.gpgSign", "true"],

@@ -11,6 +11,7 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { createTokenStore } from "../server/auth.mjs";
 import { main, usage } from "./main.mjs";
+import { resolvePublicUrl } from "../server/tokens-cli.mjs";
 import { bytesToHex, hexToBytes, schnorr, sha256 } from "../server/noble.mjs";
 import { connectUrl, ensureUpdater, formatHuman, parseUpArgs, tailscaleServe, up } from "./up.mjs";
 
@@ -378,6 +379,10 @@ test("argument parsing and the command table", async () => {
   assert.throws(() => parseUpArgs(["--guest-port", "0"]), /port number/);
   assert.throws(() => parseUpArgs(["--bogus"]), /unknown option/);
   assert.equal(connectUrl({ guestPort: 1, publicGuestUrl: " wss://a/b " }), "wss://a/b");
+  // No public URL, whether the key is empty or absent: the local token listener.
+  assert.equal(resolvePublicUrl({ guestPort: 9, publicGuestUrl: "" }), "ws://127.0.0.1:9");
+  assert.equal(resolvePublicUrl({ guestPort: 9 }), "ws://127.0.0.1:9");
+  assert.equal(resolvePublicUrl({}), "ws://127.0.0.1:8467");
   assert.match(usage(), /^ {2}up {2}/m);
   assert.match(usage(), /^ {2}version {2}/m);
   assert.equal(await main(["nope"]).catch(() => "threw"), 2);

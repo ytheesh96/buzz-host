@@ -21,8 +21,6 @@ import { encodeLinkBlob } from "./links.mjs";
 import { autoPairPolicy, machineIdentity, pairBlocked } from "./pairing.mjs";
 import { runDir as resolveRunDir } from "./service-manager.mjs";
 
-/** What buzz-host.mjs advertises when config.json has no publicGuestUrl. */
-export const LEGACY_PUBLIC_GUEST_URL = "wss://relay.example/_buzz-host";
 export const DEFAULT_GUEST_PORT = 8467;
 
 export function parseFlags(argv) {
@@ -46,16 +44,14 @@ export function parseFlags(argv) {
 }
 
 /**
- * The URL clients should connect to: config.publicGuestUrl when set; the
- * legacy default when the key is absent (what buzz-host.mjs itself uses); and
- * the local token listener when it is empty (a `buzz-host up` host that has no
- * public URL yet).
+ * The URL clients should connect to: config.publicGuestUrl when set, else the
+ * local token listener (a host that has no public URL yet). buzz-host.mjs
+ * also treats an absent publicGuestUrl as empty.
  */
 export function resolvePublicUrl(config) {
   const value = config?.publicGuestUrl;
   if (typeof value === "string" && value.trim()) return value.trim();
-  if (value === "") return `ws://127.0.0.1:${Number.isInteger(config?.guestPort) ? config.guestPort : DEFAULT_GUEST_PORT}`;
-  return LEGACY_PUBLIC_GUEST_URL;
+  return `ws://127.0.0.1:${Number.isInteger(config?.guestPort) ? config.guestPort : DEFAULT_GUEST_PORT}`;
 }
 
 export async function readConfig(configFile) {

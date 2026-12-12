@@ -362,7 +362,8 @@ test("git-sign-nostr: matches upstream NIP-GS vectors, signs/verifies with OA, a
 
   // Verify git user.name sanitization matched git.rs
   const author = execFileSync("git", ["log", "-1", "--format=%an <%ae>"], { cwd: repoDir, env: runEnv, encoding: "utf8" }).trim();
-  assert.equal(author, `Giraffe evil@x.com <${AGENT_PK}@relay.example.com>`);
+  // The relay host never appears in the email: commits are public.
+  assert.equal(author, `Giraffe evil@x.com <${AGENT_PK}@buzz>`);
 
   // git.rs edge cases: emoji truncation, Cf format chars, crud-only fallback
   assert.equal([...sanitizeGitUserName("🐝".repeat(120))].length, 80);
