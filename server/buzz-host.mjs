@@ -101,6 +101,7 @@ import { createIrohSupervisor } from "./iroh-supervisor.mjs";
 import { isCustomRuntime, isSupportedRuntime, nativeDriverMode, runtimeList, runtimeListTitle, RUNTIME_TITLES, runtimeProblem } from "./runner/drivers/registry.mjs";
 import { publicView as customRuntimeView, readDefinitions, resolveCustom } from "./runner/drivers/custom-runtimes.mjs";
 import { probeClaudeCatalog } from "./runner/drivers/claude/probe.mjs";
+import { createHostEvents, emitForMethod, EVENTS_VERSION } from "./host-events.mjs";
 import { createRecoveryRpc, hostRecoveryDir, normalizeQuotaRecovery, quotaRecoveryEnv, storedQuotaRecovery } from "./quota-recovery.mjs";
 import { createRuntimeTimersHost, createRuntimeTimersRpc } from "./runtime-timers-host.mjs";
 import { readDenialSummary } from "./runner/scheduler-denials.mjs";
@@ -825,6 +826,8 @@ const UNSERIALIZED = new Set([
   ...MCP_UNSERIALIZED,
   "auth",
   "hello",
+  "events.subscribe",
+  "events.unsubscribe",
   "tokens.list",
   "host.update.status",
   "catalog",
@@ -980,7 +983,80 @@ const mcpRpc = createMcpRpc({
 
 // Each agent's Claude timers as its runner last reported them (the owner's
 // waiting list), and the app's timers.list / timers.cancel over them.
-const runtimeTimersHost = createRuntimeTimersHost();
+// Server push (host-events.mjs): what changed, for clients that subscribed on
+// their control socket. The watch below runs only while someone is subscribed.
+/** pubkey → meta as last seen (this watch and the one before), so a removed
+ * agent's event still reaches its guest. */
+let eventMetas = new Map();
+let eventMetasBefore = new Map();
+const AGENT_PRINT_FIELDS = ["name", "runtime", "model", "profile", "concurrency", "runner", "respondTo", "quotaRecovery",
+  "owner", "community", "activated", "desktop", "orchestrate", "picture", "effort", "attentionEnabled"];
+const hostEvents = createHostEvents({
+  async canSee(session, pubkey) {
+    if (session?.role === "admin") return true;
+    const m = (await meta(pubkey).catch(() => undefined)) ?? eventMetas.get(pubkey) ?? eventMetasBefore.get(pubkey);
+    return canAccessAgent(session, m);
+  },
+  sources: [
+    {
+      // The agent list: its metas and desktops (cheap: local files and memory).
+      topic: "agents",
+      everyMs: 5_000,
+      async read() {
+        const out = new Map();
+        const seen = new Map();
+        for (const m of await listAllMetas()) {
+          seen.set(m.pubkey, m);
+          const dst = m.desktop === true ? desktop.status(m.pubkey) : null;
+          out.set(
+            m.pubkey,
+            JSON.stringify([
+              AGENT_PRINT_FIELDS.map((k) => m[k] ?? null),
+              agentRecordFields(m),
+              dst ? [dst.running === true, dst.lease ?? null] : null,
+            ]),
+          );
+        }
+        eventMetasBefore = eventMetas;
+        eventMetas = seen;
+        return out;
+      },
+    },
+    {
+      // Queued wakes and watches catching up: Attention's in-memory counts.
+      topic: "attention",
+      everyMs: 5_000,
+      read: async () => attention.liveSignatures(),
+    },
+    {
+      // Whether each agent runs: one systemctl call (crashes, idle restarts).
+      topic: "agents",
+      everyMs: 15_000,
+      async read() {
+        const metas = (await listAllMetas()).filter((m) => m.activated);
+        const pubkeys = metas.map((m) => m.pubkey);
+        if (services.statusMany) return services.statusMany(pubkeys);
+        return new Map(await Promise.all(pubkeys.map(async (p) => [p, await active(p)])));
+      },
+    },
+    {
+      // Quota recovery: the runner saves recovery-state.json on every change.
+      topic: "recovery",
+      everyMs: 5_000,
+      async read() {
+        const out = new Map();
+        for (const m of await listAllMetas()) {
+          if (!m.activated) continue;
+          const st = await fs.stat(path.join(denialsDir(m.pubkey, m), "recovery-state.json")).catch(() => null);
+          out.set(m.pubkey, st ? `${st.mtimeMs}:${st.size}` : "");
+        }
+        return out;
+      },
+    },
+  ],
+});
+
+const runtimeTimersHost = createRuntimeTimersHost({ onChange: (pubkey) => hostEvents.emit("timers", pubkey) });
 const timersRpc = createRuntimeTimersRpc({
   host: runtimeTimersHost,
   readMeta: meta,
@@ -1076,6 +1152,15 @@ const methods = {
     };
   },
 
+  // Server push: this socket gets host.changed events from now on (host-events.mjs).
+  async "events.subscribe"(config, { topics } = {}, session) {
+    if (session.role !== "admin" && session.role !== "guest") throw new Error("Events are for the owner's and guests' apps");
+    return hostEvents.subscribe(session, session.sendEvent, { topics });
+  },
+  async "events.unsubscribe"(config, _params, session) {
+    return hostEvents.unsubscribe(session);
+  },
+
   async hello(config, _params, session) {
     const isGuest = session?.role === "guest";
     const allowedSet = isGuest ? new Set(session.limits?.allowedRuntimes ?? []) : null;
@@ -1114,7 +1199,8 @@ const methods = {
       // fs/fsWrite: remote file browsing, preview and editing (fs.*). Admins
       // see this host's home; a guest sees only its shared sandbox folder
       // (~/buzz-sandboxes/<tokenId>, shown as /workspace).
-      capabilities: { desktop: DESKTOP_SUPPORTED, sandboxDesktop: DESKTOP_SUPPORTED, fs: true, fsWrite: true },
+      // events: the version of events.subscribe (server push), so clients stop polling.
+      capabilities: { desktop: DESKTOP_SUPPORTED, sandboxDesktop: DESKTOP_SUPPORTED, fs: true, fsWrite: true, events: EVENTS_VERSION },
       // Which access token this connection uses (never the secret).
       ...(session?.tokenId ? { tokenId: session.tokenId } : {}),
       ...(isGuest
@@ -2280,6 +2366,7 @@ orchestrator = createOrchestrator({
     if (!tokens) return [];
     return guestRuntimeLimit(tokens, m);
   },
+  onChange: (pubkey) => hostEvents.emit("orchestrator", pubkey),
 });
 // Tasks that were live when buzz-host stopped: follow their workers again, here and on linked hosts.
 void orchestrator.resumeTasks().then(
@@ -2347,7 +2434,10 @@ const watcher = createRelayWatcher({
   // Each (re)connect: catch the agent's watches up to it.
   onReady: (pubkey) => attention.connected(pubkey),
 });
-attention.onChange = (pubkey, record) => watcher.sync(pubkey, record);
+attention.onChange = (pubkey, record) => {
+  watcher.sync(pubkey, record);
+  hostEvents.emit("attention", pubkey);
+};
 attention.relay = watcher;
 await attention.start();
 // Every agent session's MCP bridge talks to this one server on mcp.sock: the
@@ -2501,7 +2591,9 @@ function serialized(key, task) {
 }
 
 function attachRpcSocket(socket, session) {
+  socket.once("close", () => hostEvents.unsubscribe(session));
   serveSocket(socket, async (text, send) => {
+    session.sendEvent ??= send;
     let id;
     try {
       const message = JSON.parse(text);
@@ -2521,6 +2613,7 @@ function attachRpcSocket(socket, session) {
             method(config, params, session),
           );
       send(JSON.stringify({ id, result }));
+      emitForMethod(hostEvents, methodName, params, result);
     } catch (error) {
       console.error(`error (${session.role}${session.tokenId ? `:${session.tokenId}` : ""}): ${error.message}`);
       send(JSON.stringify({ id, error: String(error.message ?? error) }));
@@ -2778,6 +2871,7 @@ async function shutdown(signal) {
   if (closing) return;
   closing = true;
   console.log(`buzz-host shutting down (${signal})`);
+  hostEvents.close();
   if (idleSweepTimer) clearInterval(idleSweepTimer);
   clearInterval(revokeSweepTimer);
   clearTimeout(pairRenewStart);

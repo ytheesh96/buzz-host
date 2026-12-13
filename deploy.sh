@@ -43,6 +43,7 @@ SERVER_FILES=(
   quota-recovery.mjs
   runtime-schedulers.mjs
   runtime-timers-host.mjs
+  host-events.mjs
   host-update.mjs
   agent-restart.mjs
   worker-watch.mjs
