@@ -1,4 +1,4 @@
-// Server push for the app (docs/host-events.md): instead of polling, a client
+// Server push for the app (README "Server push"): instead of polling, a client
 // sends `events.subscribe` once per connection and buzz-host then tells it
 // when something it shows has changed. Events say only *what* changed (a
 // topic and, for an agent's data, its pubkey); the client re-reads that with

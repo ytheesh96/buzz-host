@@ -264,6 +264,27 @@ The plugin's Activity tab rebuilds turns (request, tool steps, reply text, outco
 records (`session.agentActivity`, via `ctx.reflect.get("relay")`). Frames are ephemeral, so the tab
 shows only what arrived while Buzz was connected.
 
+## Server push (`events.subscribe`)
+
+The app doesn't poll the agent list, Attention, timers, quota recovery or orchestrator tasks on
+a host that pushes. Once per control connection it calls `events.subscribe {topics?}` →
+`{version, topics, heartbeatMs}`, and buzz-host then sends frames with no `id` on that socket:
+
+- `{event: "host.changed", data: {topic, pubkey?}}`: something the app shows changed. Topics:
+  `agents` (the `list` entry: settings, status, desktop), `attention`, `timers`, `recovery` and
+  `orchestrator` (that agent's tasks). The app re-reads it with the call it already uses, so
+  events carry no data and every access check stays in that call. A guest hears only about the
+  agents it can see; host-wide changes (no `pubkey`) go to admins only.
+- `{event: "host.ping", data: {at}}` every `heartbeatMs` (30 s), so the app can tell a dead
+  socket from a quiet one.
+
+Events come from the code that makes the change (RPC writes, Attention saves, runner timer
+reports, orchestrator saves) and, while anyone is subscribed, from a local watch of agent metas
+and desktops (5 s), service state (one `systemctl is-active` call, 15 s) and each runner's
+`recovery-state.json` (5 s), for changes no call announces (a crash, an idle restart).
+`hello` advertises `capabilities.events: 1`; clients of older hosts keep polling, slowly.
+`events.unsubscribe` stops the stream; closing the socket does too. Delegate tokens can't subscribe.
+
 ## Owner dotfiles on the server
 
 `~/.bashrc` and `~/.bash_profile` put `agent-bin` first when `BUZZ_HOST_AGENT` is set
