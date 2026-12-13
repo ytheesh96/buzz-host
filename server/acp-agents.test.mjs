@@ -8,6 +8,8 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 
+import { createTokenStore } from "./auth.mjs";
+
 const HERE = path.dirname(new URL(import.meta.url).pathname);
 const pk = (n) => n.toString(16).padStart(64, "0");
 
@@ -46,6 +48,14 @@ test("buzz-host start moves acp agents to the native runner once, and leaves Cod
   await add(1, { name: "Claudia", runtime: "claude", harness: "acp" });
   await add(2, { name: "Agnes", runtime: "antigravity" });
   await add(3, { name: "Cody", runtime: "codex" });
+  // Custom runtimes are opt-in: the owner's agent gets the line (no restart, it waits for the next one); an agent
+  // given to a guest (its owner is bound to a guest token) that has it loses it, and restarts.
+  const native = (pubkey, extra = "") => `export BUZZ_HOST_RUNNER='host'\nexport BUZZ_HOST_HARNESS='native'\n${extra}export BUZZ_ACP_MCP_COMMAND='${path.join(agents, pubkey, "mcp", "buzz")}'\n`;
+  await add(4, { name: "Olive", runtime: "claude", harness: "native" });
+  await fs.writeFile(path.join(agents, pk(4), "runtime.env"), native(pk(4)));
+  await add(5, { name: "Gus", runtime: "claude", harness: "native", owner: pk(8) });
+  await fs.writeFile(path.join(agents, pk(5), "runtime.env"), native(pk(5), "export BUZZ_HOST_CUSTOM_RUNTIMES='1'\n"));
+  await createTokenStore({ filePath: path.join(home, ".local/share/buzz-host/tokens.json") }).create({ label: "guest", ownerPubkey: pk(8), allowedRuntimes: ["claude"] });
 
   const boot = async () => {
     await fs.writeFile(calls, "");
@@ -77,6 +87,10 @@ test("buzz-host start moves acp agents to the native runner once, and leaves Cod
   assert.equal(await env(3), oldEnv(pk(3)));
   assert.equal((await meta(3)).harness, undefined);
   assert.deepEqual(restarted.filter((line) => line.includes(pk(3))), []);
+  for (const n of [1, 2, 4]) assert.match(await env(n), /^export BUZZ_HOST_CUSTOM_RUNTIMES='1'$/m);
+  assert.deepEqual(restarted.filter((line) => line.includes(pk(4))), []);
+  assert.doesNotMatch(await env(5), /CUSTOM_RUNTIMES/);
+  assert.equal(restarted.filter((line) => line.includes(pk(5))).length, 1);
 
   assert.deepEqual(await boot(), [], "the next start restarts nothing");
 });

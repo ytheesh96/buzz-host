@@ -16,6 +16,8 @@ const EFFORT = new Set(["thought_level", "effort", "reasoning_effort", "reasonin
 const PICKABLE = /^[\w.:/[\]-]{1,128}$/;
 const LEVEL = /^[a-z0-9-]{1,32}$/;
 export const PROFILE_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/;
+/** A custom runtime's id: "custom:<slug>" (runner/drivers/custom-runtimes.mjs SLUG_RE). */
+const CUSTOM_RE = /^custom:([a-z0-9][a-z0-9-]{0,31})$/;
 
 /** Canonical runtime target id: "claude", "hermes" (default profile), or "hermes:<profile>". */
 export function formatTarget(runtime, profile = "") {
@@ -25,12 +27,19 @@ export function formatTarget(runtime, profile = "") {
   return rt;
 }
 
-/** Parse a runtime target id ("claude", "hermes", "hermes:default", "hermes:career-lead")
- * into { runtime, profile, target }, or null when invalid. */
+/** Parse a runtime target id ("claude", "hermes", "hermes:default", "hermes:career-lead",
+ * "custom:opencode") into { runtime, profile, target }, or null when invalid.
+ * A custom runtime's runtime and target are its whole id. */
 export function parseTarget(spec, knownRuntimes = null) {
   if (typeof spec !== "string") return null;
   const trimmed = spec.trim();
   if (!trimmed) return null;
+  const custom = CUSTOM_RE.exec(trimmed.toLowerCase());
+  if (custom) {
+    const id = `custom:${custom[1]}`;
+    if (knownRuntimes && !knownRuntimes.has(id)) return null;
+    return { runtime: id, profile: "", target: id };
+  }
   const idx = trimmed.indexOf(":");
   const rt = (idx >= 0 ? trimmed.slice(0, idx) : trimmed).trim().toLowerCase();
   const rawProfile = idx >= 0 ? trimmed.slice(idx + 1).trim() : "";

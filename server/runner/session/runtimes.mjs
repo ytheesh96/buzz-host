@@ -10,7 +10,7 @@
 import path from "node:path";
 import fs from "node:fs/promises";
 import { readChatSettings, setChatSetting, updateChatSettings } from "./chat-settings.mjs";
-import { formatTarget, isDeferred, normalizeProfile, parseTarget, runtimeTitle } from "../drivers/acp/targets.mjs";
+import { formatTarget, isDeferred, isUnusableCustom, normalizeProfile, parseTarget, runtimeTitle } from "../drivers/acp/targets.mjs";
 
 /** Messages the relay is asked for, the newest kept, and their byte budget (acp-proxy HISTORY_*). */
 export const HISTORY_FETCH = 10;
@@ -52,11 +52,12 @@ export function chatTarget(settings, key, defaultTarget) {
 /**
  * The target a scope's turns run on. An old entry naming an unsupported
  * runtime (e.g. `runtime: "codex"`) keeps the agent's own runtime: it never
- * crashes the runner, and `/runtime` says so.
+ * crashes the runner, and `/runtime` says so. So does a chat on a custom
+ * runtime that was removed or disabled here (`buzz-host runtimes rm --force`).
  */
 export function effectiveTarget(settings, key, defaultTarget) {
   const configured = chatTarget(settings, key, defaultTarget);
-  return isDeferred(configured) ? defaultTarget : configured;
+  return isDeferred(configured) || (configured !== defaultTarget && isUnusableCustom(configured)) ? defaultTarget : configured;
 }
 
 /**

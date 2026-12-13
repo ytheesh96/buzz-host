@@ -2,7 +2,7 @@ import os from "node:os";
 import path from "node:path";
 import { latestSessionFor, readChatSettings, setChatSetting, requestFresh } from "./chat-settings.mjs";
 import { chatTarget, switchChatRuntime } from "./runtimes.mjs";
-import { hermesProfiles, isDeferred, NATIVE_RUNTIMES, parseTarget, resolveTarget, runtimeTitle } from "../drivers/acp/targets.mjs";
+import { hermesProfiles, isDeferred, isUnusableCustom, parseTarget, resolveTarget, runnableRuntimes, runtimeTitle } from "../drivers/acp/targets.mjs";
 
 const COMMANDS = new Set(["model", "effort", "runtime", "profile", "new", "stop", "status", "help", "workspace"]);
 const GENERIC_MENTION_RE = /^(?:\s*(?:@\S+|nostr:n(?:pub|profile)1[0-9a-z]+)[,:]?)+\s*/i;
@@ -104,7 +104,7 @@ function profileList(runtimes) {
 
 async function runtimeOptionsText(runtimes, catalog) {
   const items = [];
-  for (const runtime of NATIVE_RUNTIMES) {
+  for (const runtime of (typeof runtimes.list === "function" ? runtimes.list() : runnableRuntimes())) {
     const status = await targetStatus(runtime, { runtimes, catalog });
     items.push(`\`${runtime}\`${status.available ? "" : ` (${status.reason ?? "not available"})`}`);
     if (runtime === "hermes" && status.available) for (const name of profileList(runtimes).slice(1)) items.push(`\`hermes:${name}\``);
@@ -118,7 +118,9 @@ async function runtimeCommand({ args, key, agentDir, freshDir, noOrchestrate, ru
   const current = chatTarget(settings, key, defaultTarget);
   const place = where(key);
   if (!args.length) {
-    const deferredNote = isDeferred(current) ? ` It isn't supported on hosts, so turns run on ${runtimeTitle(defaultTarget)}.` : "";
+    const deferredNote = isDeferred(current)
+      ? ` It isn't supported on hosts, so turns run on ${runtimeTitle(defaultTarget)}.`
+      : (current !== defaultTarget && isUnusableCustom(current) ? ` It can't run here now (${(await targetStatus(current, { runtimes, catalog })).reason ?? "unavailable"}), so turns run on ${runtimeTitle(defaultTarget)}.` : "");
     return `Runtime for ${place}: ${runtimeTitle(current) || "agent default"}${current ? ` (\`${current}\`)` : ""}.${deferredNote} Options: ${await runtimeOptionsText(runtimes, catalog)}. Set with \`/runtime <name> [<model>]\` or \`/runtime default\`.`;
   }
   if (noOrchestrate) return `Worker chats cannot switch runtimes: the orchestrator runs ${place} on ${runtimeTitle(current)}.`;

@@ -810,3 +810,67 @@ test("runner: kind:24200 frames of an ACP turn rebuild into Buzz's turns", async
   assert.equal(turns[0].ended, true);
   assert.deepEqual([...turns[0].tools.values()].map((tool) => [tool.title, tool.status]), [["Run ls", "completed"]]);
 });
+
+// ---------- custom runtimes (`buzz-host runtimes add`) through the runner ----------
+
+/** Registers the fake adapter as `custom:fake` in `dir` (the runner's HOME). Titles are read through
+ *  process.env (one process per agent in production), so point it at the same file for the test. */
+async function registerFakeCustom(t, dir, def = {}) {
+  const previous = process.env.BUZZ_HOST_RUNTIMES_FILE;
+  process.env.BUZZ_HOST_RUNTIMES_FILE = path.join(dir, ".config", "buzz-host", "runtimes.json");
+  t.after(() => { if (previous === undefined) delete process.env.BUZZ_HOST_RUNTIMES_FILE; else process.env.BUZZ_HOST_RUNTIMES_FILE = previous; });
+  const bin = path.join(dir, "bin");
+  await fs.mkdir(bin, { recursive: true, mode: 0o700 });
+  const cli = path.join(bin, "fake-cli");
+  await fs.writeFile(cli, `#!/bin/sh\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(FAKE)} "$@"\n`, { mode: 0o700 });
+  const cfg = path.join(dir, ".config", "buzz-host");
+  await fs.mkdir(cfg, { recursive: true, mode: 0o700 });
+  await fs.writeFile(path.join(cfg, "runtimes.json"), JSON.stringify({ version: 1, runtimes: { fake: { title: "Fake CLI", command: cli, args: ["acp"], ...def } } }), { mode: 0o600 });
+}
+
+test("runner: /runtime lists a custom runtime and moves a chat to it; its turn runs on the CLI with the Buzz MCP server", async (t) => {
+  const { runner, done, replies, log, dir } = await makeRunner(t);
+  await registerFakeCustom(t, dir);
+  await runner.handleEvent(ownerMessage("/runtime"), { channelId: SOLO, channelInfo: SOLO_INFO });
+  assert.match(replies.at(-1), /`custom:fake`/);
+  await runner.handleEvent(ownerMessage("/runtime custom:fake"), { channelId: SOLO, channelInfo: SOLO_INFO });
+  assert.match(replies.at(-1), /Runtime for this chat: Fake CLI\. The next message starts a fresh Fake CLI session/);
+  assert.equal((await readChatSettings(dir))[SOLO].runtime, "custom:fake");
+  await runner.handleEvent(ownerMessage("[[tool]] go"), { channelId: SOLO, channelInfo: SOLO_INFO });
+  assert.ok(await until(() => done.length === 1));
+  assert.equal(done[0].runtime, "custom:fake");
+  assert.equal(done[0].stopReason, "end_turn");
+  const entries = await readLog(log);
+  const opened = entries.find((e) => e.type === "session/new");
+  assert.equal(opened.mcpServers[0].command, "/opt/mcp/buzz");
+  assert.equal(opened.mcpServers[0].env.some((e) => e.name === "BUZZ_PRIVATE_KEY"), false);
+  const prompt = entries.find((e) => e.message?.method === "session/prompt").message.params.prompt[0].text;
+  assert.match(prompt, /^<base>/m, "the standing context opens the session");
+  await runner.handleEvent(ownerMessage("/runtime claude"), { channelId: SOLO, channelInfo: SOLO_INFO });
+  assert.match(replies.at(-1), /Runtime for this chat: Claude Code/);
+});
+
+test("runner: a custom runtime that isn't signed in rolls the move back with its sign-in hint", async (t) => {
+  const { runner, done, replies, dir } = await makeRunner(t, { script: { newError: "not logged in" }, claudeScript: [{ text: "still claude" }] });
+  await registerFakeCustom(t, dir, { signInHint: "Run `fake login` on the host" });
+  await runner.handleEvent(ownerMessage("/runtime custom:fake"), { channelId: SOLO, channelInfo: SOLO_INFO });
+  await runner.handleEvent(ownerMessage("go"), { channelId: SOLO, channelInfo: SOLO_INFO });
+  assert.ok(await until(() => done.length === 1));
+  assert.equal(done[0].runtime, "claude");
+  assert.ok(replies.some((text) => /Couldn't start a Fake CLI session \(Fake CLI is not signed in on this server \(Run `fake login` on the host\)\), so this chat stays on Claude Code\./.test(text)), replies.join(" | "));
+  assert.equal((await readChatSettings(dir))[SOLO]?.runtime, undefined);
+});
+
+test("runner: an agent whose own runtime is a custom one runs its turns there; a guest's agent can't move to one", async (t) => {
+  const first = await makeRunner(t, { runtime: "custom:fake" });
+  await registerFakeCustom(t, first.dir);
+  await first.runner.handleEvent(ownerMessage("hello"), { channelId: SOLO, channelInfo: SOLO_INFO });
+  assert.ok(await until(() => first.done.length === 1));
+  assert.equal(first.done[0].runtime, "custom:fake");
+  assert.equal(first.done[0].finalText, "hello world");
+
+  const guest = await makeRunner(t, { extraEnv: { BUZZ_HOST_NO_CUSTOM_RUNTIMES: "1" } });
+  await registerFakeCustom(t, guest.dir);
+  await guest.runner.handleEvent(ownerMessage("/runtime custom:fake"), { channelId: SOLO, channelInfo: SOLO_INFO });
+  assert.match(guest.replies.at(-1), /not available on this runner \(custom runtimes are only for the host owner's own agents; one set up before them gets them after a restart\)\. Nothing changed\./);
+});

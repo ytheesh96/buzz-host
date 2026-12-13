@@ -78,6 +78,8 @@ export const DESKTOP_METHODS = new Set([
 // orchestrator to its owner's other sandboxed agents).
 export const ADMIN_ONLY_METHODS = new Set([
   "hermes.profiles",
+  // Read-only: custom runtime definitions are written only by `buzz-host runtimes` at a shell.
+  "runtimes.list",
   "tokens.create",
   "tokens.createDelegate",
   "tokens.list",

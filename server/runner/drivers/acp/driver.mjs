@@ -11,7 +11,9 @@
 // the next turn instead of losing them (docs/runner-notes.md).
 import { existsSync } from "node:fs";
 import { AcpError, AcpProcess, EXIT_ERROR_CODE } from "./process.mjs";
-import { AcpSession, DEFAULT_CANCEL_GRACE_MS, DEFAULT_HARD_TIMEOUT_MS, DEFAULT_IDLE_TIMEOUT_MS, isQuotaLine } from "./session.mjs";
+import { redact as redactSecrets } from "../../../connectors/redact.mjs";
+import { customFingerprint } from "../custom-runtimes.mjs";
+import { AcpSession, AUTH_ERROR_CODE, DEFAULT_CANCEL_GRACE_MS, DEFAULT_HARD_TIMEOUT_MS, DEFAULT_IDLE_TIMEOUT_MS, isAuthFailureText, isQuotaLine } from "./session.mjs";
 import { ensureHermesProfile, parseTarget, resolveTarget, targetEnv } from "./targets.mjs";
 
 /** Never forwarded to an MCP server's env (acp-proxy MCP_SECRET_ENV: argv/env lists are readable via /proc). */
@@ -36,7 +38,7 @@ export function mcpServersFor(mcp) {
 
 /**
  * @param {object} options
- * @param {string} options.target "hermes" | "hermes:<profile>" | "antigravity"
+ * @param {string} options.target "hermes" | "hermes:<profile>" | "antigravity" | "custom:<slug>"
  * @param {object} [options.env] the runner's env (child env base, target resolution)
  * @param {object|(() => object)} [options.extraEnv] e.g. git identity GIT_CONFIG_* pairs
  */
@@ -58,8 +60,11 @@ export function createAcpDriver({
   log = console,
 } = {}) {
   const parsed = parseTarget(String(target ?? ""));
-  if (!parsed || !["hermes", "antigravity"].includes(parsed.runtime)) throw new TypeError(`not an ACP runtime target: ${target}`);
+  if (!parsed || !(["hermes", "antigravity"].includes(parsed.runtime) || parsed.custom)) throw new TypeError(`not an ACP runtime target: ${target}`);
+  const custom = parsed.custom || "";
   const shape = resolve(parsed.target, { env });
+  // A custom runtime's definition (and secrets) as of its running process: an edit restarts it once idle.
+  const fingerprint = () => (custom ? customFingerprint(custom, env) : "");
   let proc = null;
   let starting = null;
   let profileReady = false;
@@ -125,12 +130,15 @@ export function createAcpDriver({
         profileReady = true;
       }
       const extras = typeof extraEnv === "function" ? extraEnv() : extraEnv;
+      const secretValues = spec.secretValues ?? [];
       const child = new AcpProcess({
         command: spec.command,
         args: spec.args,
         env: targetEnv(env, { ...(extras ?? {}), ...(spec.env ?? {}) }),
         cwd: cwd && existsSync(cwd) ? cwd : undefined,
         label: spec.title,
+        // A custom runtime's secret values never reach a log or a chat through its stderr or errors.
+        ...(secretValues.length ? { redact: (text) => redactSecrets(text, secretValues) } : {}),
         spawnImpl,
         ...(initTimeoutMs !== undefined ? { initTimeoutMs } : {}),
         ...(requestTimeoutMs !== undefined ? { requestTimeoutMs } : {}),
@@ -140,6 +148,7 @@ export function createAcpDriver({
       child.onNotification = (message) => onNotification(child, message);
       child.onStderrLine = (line, info) => onStderrLine(child, line, info);
       child.onExit = (info) => onExit(child, info);
+      child.fingerprint = fingerprint();
       await child.start();
       proc = child;
       return child;
@@ -159,9 +168,36 @@ export function createAcpDriver({
     const previous = session.sessionId;
     session.resumed = false;
     session.resumeMiss = "";
+    if (custom && !child.agentCapabilities?.sessionCapabilities?.additionalDirectories) session.additionalDirectories = [];
     await session.open(child, { resumeSessionId: previous });
     register(session);
     return session;
+  }
+
+  /**
+   * A custom runtime whose definition or secrets changed since its process
+   * started: stop that process once no turn is running on it, so the next
+   * turn starts the new one (each session loads back where the CLI can).
+   */
+  function retireIfRedefined() {
+    if (!custom || !proc || proc.retired) return;
+    if (proc.fingerprint === fingerprint()) return;
+    if (liveSessions(proc).some((session) => session.busy)) return;
+    log.info?.(`${shape.title}: its definition changed; restarting it`);
+    const child = proc;
+    child.retired = true;
+    proc = null;
+    void child.close();
+  }
+
+  /** session/new or load failed: on a custom runtime, an auth-shaped refusal reads as "not signed in", with its hint. */
+  function openError(error, child) {
+    if (!custom || error?.data?.exitCode !== undefined || error?.data?.authRequired) return error;
+    const methods = child?.initResult?.authMethods ?? [];
+    const authShaped = isAuthFailureText(error?.message) || (error?.code === -32000 && /auth/i.test(String(error?.message ?? "")));
+    if (!authShaped) return error;
+    const hint = shape.signInHint || methods.map((m) => m?.description || m?.name).filter(Boolean)[0] || "sign in with its own CLI on this server";
+    return new AcpError(`${shape.title} is not signed in on this server (${hint})`, { code: AUTH_ERROR_CODE, data: { authRequired: true } });
   }
 
   function closeProcessIfIdle() {
@@ -184,6 +220,7 @@ export function createAcpDriver({
 
     /** options: {cwd, agentWorkspace, additionalDirectories, mcp, resumeSessionId}. */
     async open(options = {}) {
+      retireIfRedefined();
       const cwd = sessionCwd(options);
       const session = new AcpSession({
         runtime: parsed.runtime,
@@ -195,21 +232,34 @@ export function createAcpDriver({
         hardTimeoutMs,
         cancelGraceMs,
         ...(sessionTimeoutMs !== undefined ? { sessionTimeoutMs } : {}),
+        ...(shape.signInHint ? { signInHint: shape.signInHint } : {}),
         clock,
         log,
       });
       session.spawnCwd = options.agentWorkspace || cwd;
       const child = await ensureProcess(session.spawnCwd);
-      await session.open(child, { resumeSessionId: options.resumeSessionId || "" });
+      // ACP sends extra folders only to a CLI that says it takes them.
+      if (custom && !child.agentCapabilities?.sessionCapabilities?.additionalDirectories) session.additionalDirectories = [];
+      try {
+        await session.open(child, { resumeSessionId: options.resumeSessionId || "" });
+      } catch (error) {
+        throw openError(error, child);
+      }
       register(session);
+      // A custom runtime's default model, applied as a chat's /model pick would be (a new session only).
+      if (custom && shape.defaultModel && !session.resumed && session.activeModel() !== shape.defaultModel) {
+        if (await session.setOption("model", shape.defaultModel)) session.ownModel = shape.defaultModel;
+      }
       return session;
     },
 
     async prompt(session, blocks, { onEvent } = {}) {
       if (!session || session.closed) return { stopReason: "error", error: `${shape.title} session is closed`, sessionId: session?.sessionId ?? "" };
+      retireIfRedefined();
       if (!usable(session.process)) {
         try { await reattach(session); }
-        catch (error) {
+        catch (rawError) {
+          const error = openError(rawError, proc);
           return { stopReason: "error", error: error.message, errorCode: error.code ?? EXIT_ERROR_CODE, sessionId: session.sessionId, ...(error.data?.authRequired ? { authFailed: true } : {}) };
         }
       }

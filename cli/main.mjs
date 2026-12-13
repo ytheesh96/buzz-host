@@ -11,6 +11,7 @@ import { runDown, runRestart, runStatus } from "./lifecycle.mjs";
 import { runLinksCommand } from "./links.mjs";
 import { runLogs } from "./logs.mjs";
 import { runPair } from "./pair.mjs";
+import { runRuntimesCommand } from "./runtimes.mjs";
 import { runTokensCommand } from "./tokens.mjs";
 import { formatHuman, parseUpArgs, up, UP_USAGE } from "./up.mjs";
 import { runUpdate } from "./update.mjs";
@@ -51,6 +52,7 @@ export const COMMANDS = {
   pair: managed("Print the URL, token and pairing URL for connecting a device (--qr for a QR code)", runPair),
   tokens: managed("Manage access tokens: create | create-admin | create-delegate | list | revoke", runTokensCommand),
   links: managed("Manage peer host links for cross-machine delegation: add | list | test | update | remove", runLinksCommand),
+  runtimes: managed("Custom runtimes (any ACP CLI): add | list | show | rm | enable | disable | secret | test", runRuntimesCommand),
   logs: managed("Show buzz-host's log, or one agent's", runLogs),
   "claude-token": managed("Store the long-lived `claude setup-token` sign-in for Claude agents: set | clear | status", runClaudeToken),
   doctor: managed("Check runtimes, sign-ins, ports, linger and install state", runDoctor),

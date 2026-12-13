@@ -55,6 +55,7 @@ Agents adds the **Self-hosted** agent type (ID `omarchy`); the other two add not
 | Claude | `runner/drivers/claude/`: the `claude` CLI over stream-json |
 | Hermes (any profile) | `runner/drivers/acp/`: `hermes-acp` |
 | Antigravity | `runner/drivers/acp/`: `agy acp` |
+| Custom (`custom:<name>`) | `runner/drivers/acp/`: any CLI that speaks ACP v1 over stdio, registered with `buzz-host runtimes add` (see [Custom runtimes](#custom-runtimes-bring-your-own-harness)) |
 
 Codex is no longer supported on hosts. An agent still set to it keeps its
 folder, instructions, memory and chats, and answers each message by saying so;
@@ -66,6 +67,67 @@ harness). At start, buzz-host moves any agent still saved that way to the
 native runner. It leaves that harness's files where they are
 (`~/.local/lib/buzz-host/`: `bin/buzz-acp*`, `bin/acp-proxy`, `shims/`, `npm/`,
 `harness-migration.mjs`), so going back to an older release still works.
+
+## Custom runtimes (bring your own harness)
+
+Any CLI that speaks [ACP](https://agentclientprotocol.com) v1 over stdio can be
+a runtime for your agents: `opencode acp`, `gemini --experimental-acp`, Zed's
+`codex-acp`, `goose acp` and others. Register it at a shell on the machine:
+
+```sh
+buzz-host runtimes add opencode --title OpenCode -- opencode acp
+buzz-host runtimes secret set opencode OPENAI_API_KEY   # only if it needs one; value from stdin
+buzz-host runtimes test opencode    # starts it and opens one session: no prompt, no model call
+buzz-host runtimes list | show <name> | enable <name> | disable <name> | rm <name>
+```
+
+It then shows up as `custom:opencode` ("OpenCode" in the app): `/runtime
+custom:opencode` in a chat, the composer's runtime menu (with the CLI's own
+models), the Harness dropdown in an agent's Settings, and `orch_delegate
+runtime: "custom:opencode"`. Turns get the same Buzz MCP tools, connectors,
+memory, Attention, Stop, session resume (when the CLI can load or resume
+sessions) and restarts as Hermes and Antigravity. `/compact` works when the CLI
+advertises a compact command. `add` options: `--env NAME=VALUE` (repeatable),
+`--path-prepend <dir>`, `--cwd folder|workspace`, `--default-model <id>`,
+`--sign-in-hint <text>`, `--icon <png|jpg|webp>`, `--disabled`, `--replace`.
+
+Where things live: definitions in `~/.config/buzz-host/runtimes.json`, secret
+values in `~/.config/buzz-host/runtime-secrets.json`, both 0600. An edit takes
+effect the next time the CLI starts: a running agent restarts an idle one on its
+own. `rm` and `disable` refuse while an agent or chat uses the runtime; with
+`--force`, those chats run on their agent's own runtime and `/runtime` says why.
+`buzz-host doctor` checks each one.
+
+What it can and can't do:
+
+- **Only add a CLI you would run in your own terminal.** It runs as you, on the
+  host runner, like `claude`, `hermes-acp` and `agy`: your files, your network,
+  the agent folders. Tool permission requests are allowed automatically.
+- **Only your shell adds or changes one.** No Buzz RPC writes these files, so no
+  token (an admin token on a phone or in the browser extension, a guest token,
+  a linked machine) can make the host run a new command. The read-only
+  `runtimes.list` RPC (admin only) returns names, titles, commands and the
+  *names* of env vars and secrets, never a value.
+- **Secrets reach only the CLI's environment**: never argv, `runtime.env`,
+  `meta.json`, `hello`, catalog answers or `doctor`. The CLI's stderr and error
+  text are redacted of its own secret values before they are logged or shown.
+  What the CLI itself (or a tool it runs) prints into a chat is up to it, and
+  the file permissions keep out other users, not your own host agents: they
+  run as you, like the CLI does.
+- **Files are checked**: a definitions file other users can write, a secrets
+  file they can read, a symlink, or a folder others can write turns custom
+  runtimes off. The command must be an absolute path to an executable that no
+  other user can change (nor any folder above it).
+- **Owner only, host runner only** (for now): guests never see or get custom
+  runtimes (nor do agents made for or given to a guest), Docker-sandboxed
+  agents can't use them, and they aren't delegated to another machine. An
+  agent opts in through its `runtime.env` (`BUZZ_HOST_CUSTOM_RUNTIMES=1`, which
+  buzz-host writes for your own host agents); a running agent set up before
+  custom runtimes gets them at its next restart.
+- **The command is checked, then that file runs**: the absolute path, its real
+  location, and every folder above both. The real file is what starts.
+- Usage limits: a JSON-RPC error that reads like a rate limit or quota stops
+  the turn as a usage limit; auto-resume arms only when it says when it resets.
 
 ## Security
 
@@ -813,7 +875,8 @@ exits 2).
 | `links pair <wss://url \| link> [--access sandboxed\|host] [--name …] [--replace]` | Pair with another of the owner's machines, or renew an automatic link now |
 | `logs [agent] [-n 80] [-f]` | buzz-host's log, or one agent's: `journalctl --user` on Linux, `~/Library/Logs/buzz-host` on macOS |
 | `claude-token set \| clear \| status` | Store or remove the long-lived `claude setup-token` sign-in for Claude agents (read from stdin; see [Claude sign-in that doesn't expire](#claude-sign-in-that-doesnt-expire-claude-setup-token)) |
-| `doctor` | Read-only checks: user service manager and linger, installed files, config, buzz-host and its ports, iroh, runtimes installed and signed in (Claude, Hermes, Antigravity), agents still on Codex, Docker, tokens. Prints a fix for each problem; exit 1 if a check fails |
+| `runtimes add \| list \| show \| rm \| enable \| disable \| secret \| test` | Custom runtimes: any CLI that speaks ACP over stdio (see [Custom runtimes](#custom-runtimes-bring-your-own-harness)) |
+| `doctor` | Read-only checks: user service manager and linger, installed files, config, buzz-host and its ports, iroh, runtimes installed and signed in (Claude, Hermes, Antigravity; custom runtimes installed and usable), agents still on Codex, Docker, tokens. Prints a fix for each problem; exit 1 if a check fails |
 
 An `agent` is a name (case-insensitive) or a pubkey prefix of 4+ hex digits. `status --json` looks like:
 

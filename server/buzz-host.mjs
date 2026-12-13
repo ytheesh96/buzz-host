@@ -97,7 +97,8 @@ import {
 } from "./auth.mjs";
 import { createServiceManager, ensurePrivateDir, runDir, runtimeBase } from "./service-manager.mjs";
 import { createIrohSupervisor } from "./iroh-supervisor.mjs";
-import { isSupportedRuntime, nativeDriverMode, RUNTIME_TITLES, runtimeProblem } from "./runner/drivers/registry.mjs";
+import { isCustomRuntime, isSupportedRuntime, nativeDriverMode, runtimeList, runtimeListTitle, RUNTIME_TITLES, runtimeProblem } from "./runner/drivers/registry.mjs";
+import { publicView as customRuntimeView, readDefinitions, resolveCustom } from "./runner/drivers/custom-runtimes.mjs";
 import { probeClaudeCatalog } from "./runner/drivers/claude/probe.mjs";
 import { createRecoveryRpc, hostRecoveryDir, normalizeQuotaRecovery, quotaRecoveryEnv, storedQuotaRecovery } from "./quota-recovery.mjs";
 import { createRuntimeTimersHost, createRuntimeTimersRpc } from "./runtime-timers-host.mjs";
@@ -410,6 +411,7 @@ function settingsFrom(input, previous = {}) {
       ? normalizeAllowlist(input?.respondToAllowlist, previous.respondToAllowlist ?? [])
       : [];
   const runner = normalizeRunner(input?.runner, respondTo, previous.runner ?? "host");
+  if (isCustomRuntime(runtime) && runner !== "host") throw new Error(`${runtimeListTitle(runtime)} is a custom runtime: it runs only on the host runner, not in the Docker sandbox`);
   // Only host-native Hermes agents use host Hermes profiles; sandboxed Hermes uses its own container home.
   const kept = runtime === previous.runtime ? previous.profile : "";
   let profile =
@@ -473,6 +475,9 @@ async function writeRuntimeEnv(pubkey, m) {
     // The Hermes profile: hermes-acp and its gateway session use this home.
     HERMES_HOME: profile ? hermesHome(profile) : undefined,
     BUZZ_HOST_HERMES_PROFILE: profile || undefined,
+    // Custom runtimes (`buzz-host runtimes`) are the owner's: opt-in, so only the owner's own host agents run one
+    // (the runner treats a runtime.env without this line as "none").
+    BUZZ_HOST_CUSTOM_RUNTIMES: (await customRuntimesFor(m)) ? "1" : undefined,
     // Quota recovery: auto-resume always explicit (1/0), backup lines only when set.
     ...quotaRecoveryEnv(sandboxed ? { ...storedQuotaRecovery(m.quotaRecovery), backupProfile: "" } : m.quotaRecovery),
     BUZZ_ACP_SYSTEM_PROMPT_FILE: m.hasInstructions
@@ -624,7 +629,7 @@ function probeSpecFor(runtime, profile = "", env = process.env) {
     return command ? { kind: "claude", command, env: { ...env, PATH: agentPath(env) } } : { kind: "unavailable", reason: "Claude Code isn't installed on this host" };
   }
   const spec = resolveTarget(formatTarget(runtime, profile), { env });
-  if (!spec.available || !spec.command) return { kind: "unavailable", reason: spec.reason || `${RUNTIME_TITLES[runtime]} isn't installed on this host` };
+  if (!spec.available || !spec.command) return { kind: "unavailable", reason: spec.reason || `${runtimeListTitle(runtime) || runtime} isn't installed on this host` };
   return { command: spec.command, args: spec.args ?? [], env: targetEnv(env, spec.env) };
 }
 
@@ -658,14 +663,27 @@ async function runtimeCatalog(runtime, profile = "", configured = "", { wait = t
 }
 
 const RUNTIME_IDS = new Set(Object.keys(RUNTIME_TITLES));
+/** Built-in runtime ids plus the owner's enabled custom ones (`custom:<slug>`): what an owner's host agent may name. */
+const ownerRuntimeIds = () => new Set(runtimeList().map((rt) => rt.id));
 
 /** The directory holding an agent's chat-settings.json (a sandboxed agent's is in its container's). */
 const chatSettingsDir = (pubkey, sandboxed = false) =>
   sandboxed ? path.join(RUN_DIR, "sandbox", pubkey.slice(0, 16), "agent") : dir(pubkey);
 
-async function chatSettingsFor(pubkey, channelId, threadRootId, defaultRuntime, defaultProfile = "", sandboxed = false) {
+/**
+ * Whether an agent may use the owner's custom runtimes: the owner's own agents on the host runner only. Not a
+ * sandboxed agent, not one a guest token created, and not one the admin made for or gave to a guest (an owner
+ * pubkey bound to a guest token, as guestRuntimeLimit counts it). If the tokens can't be read, no.
+ */
+async function customRuntimesFor(m) {
+  if (!m || isSandboxed(m) || m.createdByTokenId) return false;
+  const tokens = await tokenStore.list().catch(() => null);
+  return Boolean(tokens) && guestRuntimeLimit(tokens, m) === null;
+}
+
+async function chatSettingsFor(pubkey, channelId, threadRootId, defaultRuntime, defaultProfile = "", sandboxed = false, withCustom = false) {
   const settings = await readJson(path.join(chatSettingsDir(pubkey, sandboxed), "chat-settings.json"), {});
-  return resolveChatSettings(settings, channelId, threadRootId, defaultRuntime, RUNTIME_IDS, defaultProfile);
+  return resolveChatSettings(settings, channelId, threadRootId, defaultRuntime, withCustom && !sandboxed ? ownerRuntimeIds() : RUNTIME_IDS, defaultProfile);
 }
 
 /** Build the composer catalog for one agent (Option A: separate runtime/profile
@@ -680,18 +698,21 @@ async function chatCatalog(
   configured,
   chat = null,
   requestedRuntime = "",
-  { allowedRuntimes = null, allowHermesProfiles = true } = {},
+  { allowedRuntimes = null, allowHermesProfiles = true, allowCustom = false } = {},
 ) {
   const allowedSet = allowedRuntimes ? new Set(allowedRuntimes) : null;
+  // The ids this agent may name: built-ins, plus the owner's custom runtimes for the owner's host agents.
+  const knownIds = allowCustom ? ownerRuntimeIds() : RUNTIME_IDS;
+  const titles = Object.fromEntries((allowCustom ? runtimeList() : runtimeList().filter((rt) => !rt.custom)).map((rt) => [rt.id, rt.title]));
   const ownTarget = formatTarget(ownRuntime, allowHermesProfiles ? ownProfile : "");
   const currentTarget = chat?.target || ownTarget;
-  let display = parseTarget(currentTarget, RUNTIME_IDS) ?? {
+  let display = parseTarget(currentTarget, knownIds) ?? {
     runtime: ownRuntime,
     profile: ownRuntime === "hermes" && allowHermesProfiles ? ownProfile : "",
     target: ownTarget,
   };
   if (requestedRuntime) {
-    const parsed = parseTarget(requestedRuntime, RUNTIME_IDS);
+    const parsed = parseTarget(requestedRuntime, knownIds);
     if (!parsed) throw new Error("Unknown runtime");
     if (allowedSet && !allowedSet.has(parsed.runtime)) {
       throw new Error(`Runtime "${parsed.runtime}" is not enabled for this guest token`);
@@ -705,7 +726,7 @@ async function chatCatalog(
 
   let pending = false;
   const runtimes = [];
-  for (const [id, title] of Object.entries(RUNTIME_TITLES)) {
+  for (const [id, title] of Object.entries(titles)) {
     if (allowedSet && !allowedSet.has(id)) continue;
     if (!(await runtimeInstalled(id))) continue;
     if (id === "hermes") {
@@ -746,7 +767,7 @@ async function chatCatalog(
   }
 
   // An agent left on a runtime hosts no longer run (Codex): named, so the picker shows what it is moving from.
-  const gone = !RUNTIME_IDS.has(display.runtime);
+  const gone = !knownIds.has(display.runtime);
   if (gone) runtimes.unshift({ id: display.runtime, label: runtimeTitle(display.runtime) });
 
   const activeConfigured = display.target === ownTarget ? configured : "";
@@ -1026,7 +1047,8 @@ const methods = {
     const allowedSet = isGuest ? new Set(session.limits?.allowedRuntimes ?? []) : null;
     const [allRuntimes, allRunners] = await Promise.all([
       Promise.all(
-        Object.entries(RUNTIME_TITLES).map(async ([id, title]) => {
+        // Guests never see the owner's custom runtimes (`custom: true`); they can't use them.
+        runtimeList().filter((rt) => !isGuest || !rt.custom).map(async ({ id, title, custom, icon }) => {
           // `native`: whether the native runner drives it here.
           const native = nativeRuntimeStatus(id);
           return {
@@ -1034,6 +1056,7 @@ const methods = {
             title,
             available: await runtimeInstalled(id),
             native: { available: native.available, ...(native.reason ? { reason: native.reason } : {}) },
+            ...(custom ? { custom: true, ...(icon ? { icon } : {}) } : {}),
           };
         }),
       ),
@@ -1249,6 +1272,21 @@ const methods = {
     return {};
   },
 
+  // The owner's custom runtimes (`buzz-host runtimes`): names, titles, commands and the *names*
+  // of their env vars and secrets; never a value. Admin only, and read-only: no RPC adds or
+  // changes a runtime's command.
+  async "runtimes.list"(config, _params, session) {
+    if (session?.role !== "admin") throw new Error('Method "runtimes.list" is not permitted for guest accounts');
+    const defs = readDefinitions();
+    return {
+      runtimes: Object.entries(defs.runtimes).map(([slug, def]) => {
+        const status = resolveCustom(slug);
+        return { ...customRuntimeView(slug, def), available: status.available === true, ...(status.available ? {} : { reason: status.reason }) };
+      }),
+      ...(defs.error ? { error: defs.error } : {}),
+    };
+  },
+
   async "settings.get"(config, { pubkey }, session) {
     const m = await ownedMeta(pubkey, session);
     return {
@@ -1271,15 +1309,23 @@ const methods = {
 
   async "settings.set"(
     config,
-    { pubkey, runtime, model, effort, profile, concurrency, runner, respondTo, respondToAllowlist, quotaRecovery },
+    { pubkey, runtime, model, effort, profile, concurrency, runner, respondTo, respondToAllowlist, quotaRecovery, customRuntimes },
     session,
   ) {
     const m = await ownedMeta(pubkey, session);
+    // An app from before custom runtimes can't list the agent's custom runtime in its
+    // dropdown, so its save never moves the agent off one: it says why instead.
+    if (isCustomRuntime(m.runtime) && typeof runtime === "string" && runtime !== m.runtime && customRuntimes !== true) {
+      throw new Error(`This agent runs on ${runtimeListTitle(m.runtime) || m.runtime}, a custom runtime this version of Buzz can't show. Update Buzz to change its runtime here, or use /runtime in a chat.`);
+    }
     const updated = enforceGuestSettings(
       session,
       settingsFrom({ runtime, model, effort, profile, concurrency, runner, respondTo, respondToAllowlist, quotaRecovery }, m),
     );
     const next = { ...m, ...updated };
+    if (isCustomRuntime(next.runtime) && next.runtime !== m.runtime && !(await customRuntimesFor(next))) {
+      throw new Error(`${runtimeListTitle(next.runtime) || next.runtime} is a custom runtime: only the host owner's own agents on the host runner can use it`);
+    }
     // The retired per-agent switch (owner decision 2026-12-12) is not kept.
     delete next.allowRuntimeSchedulers;
     assertSandboxRestrictions(next);
@@ -1459,13 +1505,15 @@ const methods = {
     const m = await ownedMeta(pubkey, session);
     const { runtime, profile } = runtimeOf(m);
     const sandboxed = isSandboxed(m);
-    const chat = channelId
-      ? await chatSettingsFor(pubkey, channelId, threadRootId, runtime, profile, sandboxed)
-      : null;
     const isGuest = session?.role === "guest";
+    const withCustom = !isGuest && (await customRuntimesFor(m));
+    const chat = channelId
+      ? await chatSettingsFor(pubkey, channelId, threadRootId, runtime, profile, sandboxed, withCustom)
+      : null;
     return chatCatalog(runtime, profile, m.model || "", chat, requestedRuntime || "", {
       allowedRuntimes: isGuest ? session.limits?.allowedRuntimes : null,
       allowHermesProfiles: !isGuest && !sandboxed,
+      allowCustom: withCustom,
     });
   },
 
@@ -1494,23 +1542,27 @@ const methods = {
       throw new Error("Nothing to set: give runtime, model or effort");
     const sandboxed = isSandboxed(m);
     const isGuest = session?.role === "guest";
+    const withCustom = !isGuest && (await customRuntimesFor(m));
     if (picked.runtime && picked.runtime.toLowerCase() !== "default") {
-      const parsed = parseTarget(picked.runtime, RUNTIME_IDS);
-      if (!parsed) throw new Error(runtimeProblem(picked.runtime.toLowerCase()));
+      const parsed = parseTarget(picked.runtime, withCustom ? ownerRuntimeIds() : RUNTIME_IDS);
+      if (!parsed) {
+        if (isCustomRuntime(picked.runtime) && !withCustom) throw new Error("Custom runtimes are only for the host owner's own agents on the host runner");
+        throw new Error(runtimeProblem(picked.runtime.toLowerCase()));
+      }
       if (isGuest && !(session.limits?.allowedRuntimes ?? []).includes(parsed.runtime))
         throw new Error(`Runtime "${parsed.runtime}" is not enabled for this guest token`);
       if (parsed.profile) {
         if (isGuest || sandboxed) throw new Error("Host Hermes profiles are not available for guest agents");
         await checkProfile(parsed.profile);
       }
-      if (!(await runtimeInstalled(parsed.runtime))) throw new Error(`${RUNTIME_TITLES[parsed.runtime]} isn't installed on this server`);
+      if (!(await runtimeInstalled(parsed.runtime))) throw new Error(`${runtimeListTitle(parsed.runtime) || parsed.runtime} isn't installed on this server`);
     }
     const { runtime: own, profile } = runtimeOf(m);
     const key = threadRootId ? `${channelId}_${threadRootId}` : channelId;
     await setChatPick(chatSettingsDir(pubkey, sandboxed), key, picked, {
       defaultTarget: formatTarget(own, profile),
     });
-    return { chat: await chatSettingsFor(pubkey, channelId, threadRootId, own, profile, sandboxed) };
+    return { chat: await chatSettingsFor(pubkey, channelId, threadRootId, own, profile, sandboxed, withCustom) };
   },
 
   // Buzz's session controls for one conversation (channel + thread root).
@@ -1525,7 +1577,7 @@ const methods = {
         5_000,
         { state: "unavailable" },
       ).catch(() => ({ state: "unavailable" })),
-      chatSettingsFor(pubkey, channelId, threadRootId, runtime, profile, isSandboxed(m)),
+      chatSettingsFor(pubkey, channelId, threadRootId, runtime, profile, isSandboxed(m), session?.role !== "guest" && (await customRuntimesFor(m))),
     ]);
     return { state: reply.state ?? "unavailable", chat };
   },
@@ -2088,6 +2140,7 @@ const delegateExecutor = createDelegateExecutor({
   config: () => config,
   tokenStore,
   catalog: (runtime) => runtimeCatalog(runtime),
+  customRuntimes: () => runtimeList().filter((rt) => rt.custom),
   ensureHermes: (profile) => ensureSessionEnv(profile || ""),
 });
 await delegateExecutor.start();
@@ -2171,6 +2224,8 @@ orchestrator = createOrchestrator({
   links: linkManager,
   sidebarWorkspaces,
   catalog: (runtime) => runtimeCatalog(runtime),
+  customRuntimes: () => runtimeList().filter((rt) => rt.custom),
+  customRuntimesFor: (m) => customRuntimesFor(m),
   ensureHermes: (profile) => ensureSessionEnv(profile || ""),
   // A guest's sandboxed agent runs only the runtimes its guest token allows,
   // including agents the admin made for or gave to that guest (see guestRuntimeLimit).
@@ -2342,6 +2397,24 @@ for (const m of allAgentMetas) {
     console.log(`agent ${name.slice(0, 8)}: now has the buzz MCP server (memory)`);
   } catch (error) {
     console.error(`agent ${name.slice(0, 8)}: buzz MCP server not set up: ${error.message}`);
+  }
+}
+// Custom runtimes are opt-in per agent (BUZZ_HOST_CUSTOM_RUNTIMES=1, the owner's own host agents only): an
+// agent whose runtime.env says otherwise (set up before custom runtimes, or since given to a guest) gets it
+// rewritten. A running one restarts only to lose them; gaining them waits for its next restart.
+for (const m of allAgentMetas) {
+  // A runtime hosts don't run any more (Codex) is left as it is, as above.
+  if (!m?.activated || isSandboxed(m) || !(isSupportedRuntime(m.runtime) || isCustomRuntime(m.runtime))) continue;
+  const env = await fs.readFile(path.join(dir(m.pubkey), "runtime.env"), "utf8").catch(() => null);
+  if (env === null) continue;
+  const want = await customRuntimesFor(m);
+  if (env.includes("BUZZ_HOST_CUSTOM_RUNTIMES='1'") === want && !env.includes("BUZZ_HOST_NO_CUSTOM_RUNTIMES")) continue;
+  try {
+    await writeRuntimeEnv(m.pubkey, m);
+    if (!want && (await active(m.pubkey)) === "active") await services.restart(m.pubkey);
+    console.log(`agent ${m.pubkey.slice(0, 8)}: custom runtimes ${want ? "allowed from its next restart" : "off"}`);
+  } catch (error) {
+    console.error(`agent ${m.pubkey.slice(0, 8)}: custom runtime setting not written: ${error.message}`);
   }
 }
 // Agents whose wrapper still starts the Node buzz-mcp.mjs switch to the C

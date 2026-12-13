@@ -7,6 +7,7 @@ import path from "node:path";
 import { parseListenerConfig } from "../server/auth.mjs";
 import { runtimeProblem } from "../server/runner/drivers/registry.mjs";
 import { readClaudeToken } from "../server/runner/claude-token.mjs";
+import { readDefinitions, resolveCustom } from "../server/runner/drivers/custom-runtimes.mjs";
 import { resolvePublicUrl } from "../server/tokens-cli.mjs";
 import { listenerPorts, parseArgs, printJson } from "./host.mjs";
 
@@ -175,7 +176,7 @@ export async function runChecks(host) {
 
   // --- agents on a runtime hosts don't run (Codex, since 2026-12)
   for (const agent of await host.agents().catch(() => [])) {
-    const problem = agent.runtime ? runtimeProblem(agent.runtime) : "";
+    const problem = agent.runtime ? runtimeProblem(agent.runtime, { ...env, HOME: host.home }) : "";
     if (problem) add("agent-runtime", "warn", `${agent.name}: ${problem}`, "change its runtime in the app (Settings → Agents)");
   }
 
@@ -201,6 +202,23 @@ export async function runChecks(host) {
     if (signedIn === true) add(`runtime-${spec.id}`, "ok", `${spec.id}: installed and signed in${viaEnv ? ` (${viaEnv})` : ""}`);
     else if (signedIn === false) add(`runtime-${spec.id}`, "warn", `${spec.id}: installed, but no sign-in found`, spec.loginHint);
     else add(`runtime-${spec.id}`, "ok", `${spec.id}: installed (sign-in not checkable on ${host.platform})`);
+  }
+  // --- custom runtimes (`buzz-host runtimes`): installed and usable; sign-in needs `runtimes test` (it starts the CLI)
+  const customEnv = { ...env, HOME: host.home };
+  const defs = readDefinitions(customEnv);
+  if (defs.error) add("custom-runtimes", "fail", `custom runtimes are off: ${defs.error}`, "fix the file's permissions (chmod 600, folder 700)");
+  for (const [slug, reason] of Object.entries(defs.invalid)) add(`runtime-custom:${slug}`, "fail", `custom:${slug}: invalid definition (${reason})`, `redefine it with \`buzz-host runtimes add ${slug} --replace -- …\``);
+  for (const [slug, def] of Object.entries(defs.runtimes)) {
+    const id = `runtime-custom:${slug}`;
+    if (!def.enabled) {
+      add(id, "info", `custom:${slug} (${def.title}): disabled`, `\`buzz-host runtimes enable ${slug}\``);
+      continue;
+    }
+    const status = resolveCustom(slug, { env: customEnv });
+    if (status.available) {
+      anyRuntime = true;
+      add(id, "ok", `custom:${slug} (${def.title}): installed (check its sign-in with \`buzz-host runtimes test ${slug}\`)`);
+    } else add(id, "warn", `custom:${slug} (${def.title}): ${status.reason}`, def.signInHint || `see \`buzz-host runtimes show ${slug}\``);
   }
   if (!anyRuntime) add("runtimes", "warn", "no agent runtime is installed, so agents can't answer", "install one (see the runtime-* lines)");
 
