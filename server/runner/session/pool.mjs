@@ -35,6 +35,10 @@ export function lostWakeupPrompt(fire = {}) {
 }
 /** A turn waiting for memory: how often to look again, when its chat is told, and when it starts anyway (one a minute). */
 export const MEMORY_WAIT = Object.freeze({ pollMs: 3_000, noticeMs: 30_000, maxMs: 5 * 60_000, spacingMs: 60_000, settleMs: 20_000 });
+/** Buzz treats typing as fresh for 8 s: re-send well inside that. */
+export const TYPING_HEARTBEAT_MS = 5_000;
+/** Buzz treats a telemetry frame as fresh for 30 s. */
+export const LIVENESS_HEARTBEAT_MS = 15_000;
 /**
  * Claude's own timers (runtime-timers.mjs): an idle session whose next timer is
  * within `keepAliveMs` keeps its process; otherwise it is released and reopened
@@ -43,7 +47,7 @@ export const MEMORY_WAIT = Object.freeze({ pollMs: 3_000, noticeMs: 30_000, maxM
 export const RUNTIME_TIMER_POLICY = Object.freeze({ keepAliveMs: 10 * 60_000, reopenLeadMs: 60_000 });
 
 export class SessionPool {
-  constructor({ maxConcurrent = 4, idlePoolSleepMs = 0, agentDir = "", agentPubkey = "", ownerPubkey = "", driverFactory, promptBuilder, activity, usagePublisher, relay, freshDir = "", notifyHost = async () => {}, replyFallback = async () => false, settingsProvider = async () => ({}), sessionOptions = async () => ({}), workspace = async () => ({}), targetOf = null, onOpenFailed = null, onPicksApplied = null, classifyLimit = null, onToolEvent = null, memoryCheck = null, memoryWait = {}, onMemoryWait = null, runtimeTimers = null, timerPolicy = {}, onAutonomousTurn = null, onLostWakeup = null, timerGuard = null, setTimer = null, clock = Date.now, log = console } = {}) {
+  constructor({ maxConcurrent = 4, idlePoolSleepMs = 0, agentDir = "", agentPubkey = "", ownerPubkey = "", driverFactory, promptBuilder, activity, usagePublisher, relay, freshDir = "", notifyHost = async () => {}, replyFallback = async () => false, settingsProvider = async () => ({}), sessionOptions = async () => ({}), workspace = async () => ({}), targetOf = null, onOpenFailed = null, onPicksApplied = null, classifyLimit = null, onToolEvent = null, memoryCheck = null, memoryWait = {}, onMemoryWait = null, runtimeTimers = null, timerPolicy = {}, onAutonomousTurn = null, onLostWakeup = null, timerGuard = null, setTimer = null, typingHeartbeatMs = TYPING_HEARTBEAT_MS, livenessHeartbeatMs = LIVENESS_HEARTBEAT_MS, clock = Date.now, log = console } = {}) {
     this.maxConcurrent = Math.max(1, Math.min(16, Number(maxConcurrent) || 4));
     this.idlePoolSleepMs = Math.max(0, Number(idlePoolSleepMs) || 0);
     this.agentDir = agentDir;
@@ -90,6 +94,8 @@ export class SessionPool {
     this.liveSessions = new Set();
     /** sessionId → { reopen, wakeup } alarm handles. */
     this.alarms = new Map();
+    this.typingHeartbeatMs = typingHeartbeatMs;
+    this.livenessHeartbeatMs = livenessHeartbeatMs;
     this.clock = clock;
     this.log = log;
     this.scopes = new Map();
@@ -417,6 +423,7 @@ export class SessionPool {
     let result = { stopReason: "error" };
     let error = null;
     let session;
+    let stopHeartbeat = () => {};
     try {
       // A `fresh/<key>` marker is consumed only here, when a turn really starts:
       // ignored or still-queued messages must leave it in place.
@@ -462,7 +469,7 @@ export class SessionPool {
       }
       const active = { turnId, driver: state.driver, session, wake: options.wake === true, compacting: false, route: options.route ?? "", startedAt: startedAtMs };
       state.active = active;
-      void this.bestEffort("typing", () => this.relay?.publishTyping?.(scope?.channelId));
+      stopHeartbeat = this.startTurnHeartbeat(scope?.channelId, context);
       await this.bestEffort("host turn start", () => this.notifyHost("_acp_turn_start", { channel: scope?.channelId, root: scope?.root, runtime: state.runtime, model: state.model, effort: state.effort, turnId, startedAt }));
       const triggers = {
         triggeringEventIds: (Array.isArray(batch?.events) ? batch.events : []).map((event) => event?.id),
@@ -514,6 +521,8 @@ export class SessionPool {
       result = options.adopt
         ? { ...(await options.adopt.attach({ onEvent: emit, shouldYield: options.shouldYield })), sessionId: options.adopt.sessionId }
         : await state.driver.prompt(session, [text], { turnId, steerOf: options.steerOf, signal: options.signal, onEvent: emit, onResumeMiss, shouldYield: options.shouldYield });
+      // The model is done: the chat stops showing it as working (the reply fallback may still post).
+      stopHeartbeat();
       let stopReason = normalizeStopReason(result);
       result = { ...result, stopReason };
       if (this.stopping && stopReason !== "end_turn") {
@@ -595,12 +604,44 @@ export class SessionPool {
       await this.bestEffort("host turn done", () => this.notifyHost("_acp_turn_done", { channel: scope?.channelId, root: scope?.root, runtime: state.runtime, turnId, stopReason: "error", error: cause.message }));
       return { stopReason: "error", error: cause.message, turnId, ...(cause?.openFailed ? { openFailed: true } : {}) };
     } finally {
+      stopHeartbeat();
       if (state.active?.turnId === turnId) state.active = null;
       state.lastUsed = this.clock();
       const finishError = error ? error.message : (result.stopReason === "error" ? (result.error ?? "turn error") : undefined);
       await this.bestEffort("activity finish", () => this.activity?.finish?.({ turnId, channelId: scope?.channelId, sessionId: state.sessionId, startedAt, ...(finishError ? { error: finishError } : {}) }));
       this.releaseSlot();
     }
+  }
+
+  /**
+   * Keep Buzz showing the agent as working for as long as its turn runs. Buzz
+   * counts a typing event (kind 20002) as working for only 8 s and a telemetry
+   * frame for 30 s, so one of each at turn start goes stale during a long tool
+   * call. Typing is re-sent every `typingHeartbeatMs` (in the turn's channel;
+   * the relay client drops it under noTyping) and a `turn_liveness` frame every
+   * `livenessHeartbeatMs`. One timer per turn; the returned stop is idempotent.
+   */
+  startTurnHeartbeat(channelId, context) {
+    const typing = () => { void this.bestEffort("typing", () => this.relay?.publishTyping?.(channelId)); };
+    const liveness = () => { void this.bestEffort("activity liveness", () => this.activity?.liveness?.(context)); };
+    typing();
+    const every = Number(this.typingHeartbeatMs);
+    if (!(every > 0)) return () => {};
+    const livenessTicks = Number(this.livenessHeartbeatMs) > 0 ? Math.max(1, Math.round(this.livenessHeartbeatMs / every)) : 0;
+    let ticks = 0;
+    let stopped = false;
+    const handle = setInterval(() => {
+      if (stopped) return;
+      ticks++;
+      typing();
+      if (livenessTicks && ticks % livenessTicks === 0) liveness();
+    }, every);
+    handle.unref?.();
+    return () => {
+      if (stopped) return;
+      stopped = true;
+      clearInterval(handle);
+    };
   }
 
   /** Conversations with a turn running or waiting for a slot. */
