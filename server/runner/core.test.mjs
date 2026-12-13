@@ -30,7 +30,7 @@ function event(overrides = {}) {
 test("runner config defaults to the thread policy", () => {
   const config = loadConfig({ HOME: "/home/test" });
   assert.equal(config.sessionPolicy, "thread");
-  assert.equal(config.concurrency, 4);
+  assert.equal(config.concurrency, 2);
 });
 
 test("semantic sections escape untrusted delimiters in bodies", () => {

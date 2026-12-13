@@ -18,7 +18,7 @@ function integer(value, fallback, min, max) {
 }
 
 export function loadConfig(env = process.env) {
-  const concurrency = integer(env.BUZZ_RUNNER_CONCURRENCY ?? env.BUZZ_ACP_AGENTS, 4, 1, 16);
+  const concurrency = integer(env.BUZZ_RUNNER_CONCURRENCY ?? env.BUZZ_ACP_AGENTS, 2, 1, 16);
   const agentDir = env.BUZZ_HOST_AGENT_DIR || "";
   const wakeDir = env.BUZZ_ACP_WAKE_DIR || (agentDir ? `${agentDir}/wake` : "");
   const freshDir = env.BUZZ_ACP_FRESH_SESSION_DIR || (agentDir ? `${agentDir}/fresh` : "");
