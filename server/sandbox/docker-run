@@ -33,6 +33,8 @@ pids_limit="${BUZZ_SANDBOX_PIDS_LIMIT:-256}"
 cname="buzz-agent-${prefix}"
 network="${BUZZ_SANDBOX_NETWORK:-buzz-sandbox}"
 firewall_unit="buzz-sandbox-firewall.service"
+relay_unit="buzz-sandbox-relay.socket"
+sandbox_gateway="172.30.0.1"
 
 [[ -f "$agent_dir/sandbox.env" ]] || { echo "sandbox.env missing (re-activate or restart buzz-host)" >&2; exit 78; }
 [[ -S "$sandbox_run/proxy.sock" ]] || { echo "sandbox proxy socket missing ($sandbox_run/proxy.sock); is buzz-host running?" >&2; exit 75; }
@@ -126,6 +128,22 @@ if [[ -f "$agent_dir/sandbox-hosts" ]]; then
       echo "ignoring bad sandbox-hosts line: $host $ip" >&2
     fi
   done < "$agent_dir/sandbox-hosts"
+fi
+
+# Local relay path: while the relay forwarder is active, the relay's name points
+# at it (the bridge gateway; buzz-sandbox.nft allows only its port 443). TLS,
+# the name and the sign-in are unchanged. Without the forwarder, the agent uses
+# the relay's public name as before.
+if [[ -s "$agent_dir/sandbox-relay-host" ]] && systemctl is-active --quiet "$relay_unit"; then
+  relay_host="$(head -n1 "$agent_dir/sandbox-relay-host")"
+  gateway="$(docker network inspect -f '{{range .IPAM.Config}}{{.Gateway}} {{end}}' "$network" 2>/dev/null || true)"
+  if ! [[ "$relay_host" =~ ^[a-z0-9-]+(\.[a-z0-9-]+)+$ ]]; then
+    echo "ignoring bad sandbox-relay-host: $relay_host" >&2
+  elif [[ " $gateway " != *" $sandbox_gateway "* ]]; then
+    echo "docker network $network gateway is '$gateway', not $sandbox_gateway; using the relay's public name" >&2
+  else
+    args+=(--add-host "$relay_host:$sandbox_gateway")
+  fi
 fi
 
 args+=("$image" node /opt/buzz-host/sandbox/container-entry.mjs)

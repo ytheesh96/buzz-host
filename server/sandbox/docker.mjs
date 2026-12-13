@@ -13,7 +13,10 @@
 //   - Egress: own bridge network (buzzsbx0, no inter-container traffic) behind a
 //     root nftables table (firewall/) that drops traffic to this host, RFC1918,
 //     the tailnet (100.64/10), link-local and multicast; docker-run refuses to
-//     start while that unit is inactive
+//     start while that unit is inactive. One exception: the relay forwarder on
+//     172.30.0.1:443 (buzz-sandbox-relay.socket). While it is active, docker-run
+//     maps the agent's relay name to it, so the agent reaches the relay on this
+//     host (same TLS, same name, same sign-in) instead of through a public name
 //   - Zero host API keys / OAuth credentials in the container: all LLM traffic
 //     flows through 127.0.0.1:18461 -> /run/buzz-sandbox/proxy.sock -> host proxy
 
@@ -35,6 +38,12 @@ export const DEFAULT_DOCKER_PIDS_LIMIT = 256;
 export const SANDBOX_NETWORK = "buzz-sandbox";
 export const SANDBOX_BRIDGE = "buzzsbx0";
 export const SANDBOX_FIREWALL_UNIT = "buzz-sandbox-firewall.service";
+/** Bridge gateway (this host, as seen from a container). firewall/buzz-sandbox.nft
+ *  allows exactly SANDBOX_GATEWAY:SANDBOX_RELAY_PORT from the bridge, where
+ *  SANDBOX_RELAY_UNIT forwards to the relay's TLS front door. */
+export const SANDBOX_GATEWAY = "172.30.0.1";
+export const SANDBOX_RELAY_PORT = 443;
+export const SANDBOX_RELAY_UNIT = "buzz-sandbox-relay.socket";
 /** Google endpoints Antigravity calls directly (not through --cloud_code_endpoint). The
  *  container only holds a placeholder token, so they answer 401, and agy then tries a
  *  Google token refresh that can't succeed and fails every later request. Pointing them at
@@ -326,6 +335,11 @@ export async function writeSandboxEnv({
 
   // `docker run --add-host` entries for docker-run (one "host ip" per line).
   await writePrivate(path.join(agentDir, "sandbox-hosts"), sandboxHostLines(meta.runtime, useGeminiApiKey));
+  // The relay's name, for the local relay forwarder (docker-run maps it to
+  // SANDBOX_GATEWAY only while SANDBOX_RELAY_UNIT is active). Empty when the
+  // relay isn't a plain wss://<name> on port 443.
+  const relayHost = sandboxRelayHost(meta.community);
+  await writePrivate(path.join(agentDir, "sandbox-relay-host"), relayHost ? `${relayHost}\n` : "");
 
   return envFile;
 }
@@ -334,6 +348,22 @@ export async function writeSandboxEnv({
  *  closed port (see AGY_BLOCKED_HOSTS); nothing for other runtimes or the API-key mode. */
 export function sandboxHosts(runtime, useGeminiApiKey = false) {
   return runtime === "antigravity" && !useGeminiApiKey ? AGY_BLOCKED_HOSTS.map((host) => [host, "127.0.0.1"]) : [];
+}
+
+/** The relay hostname a container may reach through the local relay forwarder:
+ *  only a wss:// URL on the default port with a DNS name (the forwarder carries
+ *  TLS on 443; an IP literal or another port keeps using the network). */
+export function sandboxRelayHost(community) {
+  let url;
+  try {
+    url = new URL(String(community || ""));
+  } catch {
+    return "";
+  }
+  if (url.protocol !== "wss:" || (url.port && url.port !== String(SANDBOX_RELAY_PORT))) return "";
+  const host = url.hostname.toLowerCase();
+  if (!/^[a-z0-9-]+(\.[a-z0-9-]+)+$/.test(host) || /^[0-9.]+$/.test(host)) return "";
+  return host;
 }
 
 function sandboxHostLines(runtime, useGeminiApiKey) {
@@ -351,6 +381,8 @@ export function buildDockerArgs({
   agyBinaryPath = "",
   hasInstructions = false,
   hosts = [],
+  // The relay's name when the local relay forwarder is active (see sandboxRelayHost).
+  relayHost = "",
   image = DEFAULT_DOCKER_IMAGE,
   network = SANDBOX_NETWORK,
   memory = DEFAULT_DOCKER_MEMORY,
@@ -417,6 +449,9 @@ export function buildDockerArgs({
   }
   for (const [host, ip] of hosts) {
     args.push("--add-host", `${host}:${ip}`);
+  }
+  if (relayHost) {
+    args.push("--add-host", `${relayHost}:${SANDBOX_GATEWAY}`);
   }
 
   args.push(image, "node", "/opt/buzz-host/sandbox/container-entry.mjs");

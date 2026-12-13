@@ -27,11 +27,15 @@ import {
   AGY_BLOCKED_HOSTS,
   SANDBOX_BRIDGE,
   SANDBOX_FIREWALL_UNIT,
+  SANDBOX_GATEWAY,
   SANDBOX_NETWORK,
+  SANDBOX_RELAY_PORT,
+  SANDBOX_RELAY_UNIT,
   buildDockerArgs,
   containerName,
   prepareSandboxHome,
   sandboxHosts,
+  sandboxRelayHost,
   writeSandboxEnv,
 } from "./docker.mjs";
 
@@ -679,6 +683,21 @@ test("Docker sandbox config and args harden container and never leak host secret
   assert.ok(args.includes(`${path.join(agentDir, "instructions.md")}:/run/buzz-sandbox/instructions.md:ro`));
   assert.ok(args.includes("/opt/host-agy:/opt/antigravity/agy:ro"));
   assert.ok(!args.includes("--add-host"));
+  // The relay's name is recorded for the local relay forwarder.
+  assert.equal(await fs.readFile(path.join(agentDir, "sandbox-relay-host"), "utf8"), "buzz.example.ts.net\n");
+  const relayArgs = buildDockerArgs({
+    pubkey: PUBKEY_A,
+    agentDir,
+    workspaceDir: path.join(tmp, "work", PUBKEY_A),
+    sandboxRunDir,
+    controlDir: path.join(tmp, "run", `${PUBKEY_A.slice(0, 16)}.d`),
+    libDir: "/opt/host-lib",
+    relayHost: "buzz.example.ts.net",
+  });
+  assert.equal(relayArgs[relayArgs.indexOf("--add-host") + 1], `buzz.example.ts.net:${SANDBOX_GATEWAY}`);
+  assert.ok(relayArgs.indexOf("--add-host") < relayArgs.indexOf("buzz-host-sandbox:latest"));
+  // DNS stays on the public resolvers (Docker's embedded DNS can't reach the host through the filter).
+  assert.equal(relayArgs.filter((a) => a === "--dns").length, 2);
 
   // Antigravity: its direct Google calls are pointed at a closed port.
   await writeSandboxEnv({
@@ -704,6 +723,25 @@ test("Docker sandbox config and args harden container and never leak host secret
   });
   assert.ok(agyArgs.includes("www.googleapis.com:127.0.0.1"));
   assert.ok(agyArgs.indexOf("--add-host") < agyArgs.indexOf("buzz-host-sandbox:latest"));
+});
+
+test("sandboxRelayHost: only a wss:// DNS name on port 443 goes through the local forwarder", () => {
+  assert.equal(sandboxRelayHost("wss://relay.example.ts.net"), "relay.example.ts.net");
+  assert.equal(sandboxRelayHost("wss://Relay.Example.ts.net/"), "relay.example.ts.net");
+  assert.equal(sandboxRelayHost("wss://relay.example.ts.net:443"), "relay.example.ts.net");
+  for (const other of [
+    "",
+    undefined,
+    "not a url",
+    "ws://relay.example.ts.net",
+    "https://relay.example.ts.net",
+    "wss://relay.example.ts.net:8443",
+    "wss://203.0.113.7",
+    "wss://[2001:db8::1]",
+    "wss://localhost",
+  ]) {
+    assert.equal(sandboxRelayHost(other), "", String(other));
+  }
 });
 
 test("prepareSandboxHome skips the Antigravity OAuth token file in Gemini API key mode", async (t) => {
@@ -775,7 +813,7 @@ test("egress filter: nft table, systemd unit and docker-run agree on the bridge 
   // Every rule is scoped to the sandbox bridge, which docker-run creates by name.
   const ifRules = nft.split("\n").filter((l) => /^\s*iifname /.test(l));
   assert.ok(ifRules.length >= 3);
-  for (const rule of ifRules) assert.match(rule, new RegExp(`iifname "${SANDBOX_BRIDGE}"`));
+  for (const rule of ifRules) assert.match(rule, new RegExp(`iifname (!= )?"${SANDBOX_BRIDGE}"`));
   assert.match(dockerRun, new RegExp(`com\\.docker\\.network\\.bridge\\.name=${SANDBOX_BRIDGE}`));
   assert.match(dockerRun, /enable_icc=false/);
   assert.match(dockerRun, /--network "\$network"/);
@@ -793,6 +831,79 @@ test("egress filter: nft table, systemd unit and docker-run agree on the bridge 
   assert.match(dockerRun, /systemctl is-active --quiet "\$firewall_unit"/);
   assert.match(unit, /ExecStart=\/usr\/bin\/nft -f \/etc\/buzz-host\/buzz-sandbox\.nft/);
   assert.match(unit, /Before=docker\.service/);
+});
+
+test("egress filter: the only opening is the relay forwarder on the bridge gateway, port 443", async (t) => {
+  const here = path.dirname(new URL(import.meta.url).pathname);
+  const nft = await fs.readFile(path.join(here, "firewall", "buzz-sandbox.nft"), "utf8");
+  const socket = await fs.readFile(path.join(here, "firewall", "buzz-sandbox-relay.socket"), "utf8");
+  const service = await fs.readFile(path.join(here, "firewall", "buzz-sandbox-relay.service"), "utf8");
+  const rules = nft
+    .split("\n")
+    .map((l) => l.replace(/#.*/, "").trim())
+    .filter((l) => /^(iifname|ip |meta |tcp |udp )/.test(l));
+
+  // Exactly one accept in the whole table: TCP 443 to the gateway, from the bridge.
+  const accepts = rules.filter((r) => /\baccept\b/.test(r));
+  assert.deepEqual(accepts, [`iifname "${SANDBOX_BRIDGE}" ip daddr ${SANDBOX_GATEWAY} tcp dport ${SANDBOX_RELAY_PORT} counter accept`]);
+  // Base chains stay policy accept for other traffic, so default-deny for the
+  // bridge comes from the catch-all drops, which must follow the accept.
+  const input = nft.slice(nft.indexOf("chain input"), nft.indexOf("chain forward"));
+  const inputRules = input.split("\n").map((l) => l.replace(/#.*/, "").trim()).filter((l) => l.startsWith("iifname"));
+  assert.deepEqual(inputRules, [
+    `iifname "${SANDBOX_BRIDGE}" ip daddr ${SANDBOX_GATEWAY} tcp dport ${SANDBOX_RELAY_PORT} counter accept`,
+    `iifname "${SANDBOX_BRIDGE}" counter drop`,
+    `iifname != "${SANDBOX_BRIDGE}" ip daddr ${SANDBOX_GATEWAY} tcp dport ${SANDBOX_RELAY_PORT} counter drop`,
+  ]);
+  // The forward chain (LAN, tailnet, IPv6, other containers) has no exception.
+  const forward = nft.slice(nft.indexOf("chain forward"));
+  assert.ok(!/\baccept\b/.test(forward.replace(/policy accept;/, "").replace(/#.*$/gm, "")));
+
+  // The forwarder listens on that same address and port, only for the sandbox subnet.
+  assert.match(socket, new RegExp(`^ListenStream=${SANDBOX_GATEWAY.replaceAll(".", "\\.")}:${SANDBOX_RELAY_PORT}$`, "m"));
+  assert.match(socket, /^FreeBind=yes$/m);
+  assert.match(socket, /^IPAddressDeny=any$/m);
+  assert.match(socket, /^IPAddressAllow=172\.30\.0\.0\/24$/m);
+  assert.match(socket, /^Requires=buzz-sandbox-firewall\.service$/m);
+  assert.equal(path.basename(SANDBOX_RELAY_UNIT), "buzz-sandbox-relay.socket");
+  // A byte pipe (no TLS termination), unprivileged, and its own egress limited too.
+  assert.match(service, /^ExecStart=\/usr\/lib\/systemd\/systemd-socket-proxyd .*\$\{BUZZ_SANDBOX_RELAY_UPSTREAM\}$/m);
+  assert.match(service, /^DynamicUser=yes$/m);
+  assert.match(service, /^CapabilityBoundingSet=$/m);
+  assert.match(service, /^IPAddressDeny=any$/m);
+
+  // Syntax check with nft itself when an unprivileged network namespace is available.
+  const check = await promisify(execFile)("unshare", ["-rn", "nft", "-c", "-f", path.join(here, "firewall", "buzz-sandbox.nft")]).then(
+    () => "ok",
+    (error) => (/nft: (Error|.*syntax)/i.test(String(error.stderr)) ? String(error.stderr) : null),
+  );
+  if (check === null) t.diagnostic("skipped nft -c (no unshare/nft here)");
+  else assert.equal(check, "ok");
+});
+
+test("install-relay-forwarder.sh refuses bad upstreams before touching the system", async () => {
+  const here = path.dirname(new URL(import.meta.url).pathname);
+  const script = await fs.readFile(path.join(here, "install-relay-forwarder.sh"), "utf8");
+  assert.match(script, /\[\[ \$EUID -eq 0 \]\]/);
+  // Unit names and the forwarder rule it checks for match the shipped files.
+  assert.match(script, /socket=buzz-sandbox-relay\.socket/);
+  assert.match(script, /service=buzz-sandbox-relay\.service/);
+  assert.match(script, new RegExp(`ip daddr ${SANDBOX_GATEWAY.replaceAll(".", "\\.")} tcp dport ${SANDBOX_RELAY_PORT}`));
+  // The upstream address check, run without root: extract it and try a few values.
+  const start = script.indexOf('upstream="${1:-}"');
+  const end = script.indexOf("systemctl is-active --quiet buzz-sandbox-firewall.service");
+  const snippet = `set -euo pipefail\n${script.slice(start, end)}\necho "$ip $port"\n`;
+  const tryUpstream = (value) =>
+    promisify(execFile)("bash", ["-c", snippet, "x", value]).then(
+      ({ stdout }) => stdout.trim(),
+      () => null,
+    );
+  assert.equal(await tryUpstream("100.64.0.5:443"), "100.64.0.5 443");
+  assert.equal(await tryUpstream("127.0.0.1:8443"), "127.0.0.1 8443");
+  assert.equal(await tryUpstream("[::1]:443"), "::1 443");
+  for (const bad of ["", "relay.example.ts.net:443", "127.0.0.1", "127.0.0.1:0", "127.0.0.1:70000", "172.30.0.1:443", "1.2.3.4:443 -x"]) {
+    assert.equal(await tryUpstream(bad), null, bad);
+  }
 });
 
 test("agentWorkspaceDir: only a guest's owner-only sandboxed agents share ~/buzz-sandboxes/<tokenId>", () => {
@@ -972,6 +1083,65 @@ test("docker-run adds the sandbox-hosts overrides and skips malformed lines", as
   const added = args.flatMap((a, i) => (a === "--add-host" ? [args[i + 1]] : []));
   assert.deepEqual(added, ["www.googleapis.com:127.0.0.1"]);
   assert.ok(args.indexOf("--add-host") < args.indexOf("buzz-host-sandbox:latest"));
+});
+
+test("docker-run maps the relay name to the forwarder only while it is active", async (t) => {
+  const tmp = await makeTempDir("buzz-docker-run-relay-");
+  t.after(() => fs.rm(tmp, { recursive: true, force: true }));
+  const here = path.dirname(new URL(import.meta.url).pathname);
+  const stubs = path.join(tmp, "stubs");
+  await fs.mkdir(stubs);
+  const argsLog = path.join(tmp, "docker-args");
+  // systemctl: the firewall is always active; the relay socket only when RELAY_ACTIVE=1.
+  await fs.writeFile(
+    path.join(stubs, "systemctl"),
+    `#!/bin/sh\ncase "$*" in\n  *${SANDBOX_RELAY_UNIT}*) [ "$RELAY_ACTIVE" = 1 ] ;;\n  *) exit 0 ;;\nesac\n`,
+    { mode: 0o755 },
+  );
+  await fs.writeFile(
+    path.join(stubs, "docker"),
+    `#!/bin/sh\ncase "$1" in\n  network) case "$4" in *Gateway*) echo "$GATEWAY " ;; *) echo buzzsbx0 ;; esac; exit 0 ;;\n  run) printf '%s\\n' "$@" > '${argsLog}' ;;\nesac\nexit 0\n`,
+    { mode: 0o755 },
+  );
+  const agentDir = path.join(tmp, ".local/share/buzz-host/agents", PUBKEY_A);
+  const sockDir = path.join(tmp, "run/buzz-host/sandbox", PUBKEY_A.slice(0, 16));
+  await fs.mkdir(agentDir, { recursive: true });
+  await fs.mkdir(sockDir, { recursive: true });
+  await fs.writeFile(path.join(agentDir, "sandbox.env"), "X=1\n");
+  const sock = (await import("node:net")).createServer();
+  await new Promise((resolve) => sock.listen(path.join(sockDir, "proxy.sock"), resolve));
+  t.after(() => sock.close());
+
+  const added = async ({ relayActive, gateway = SANDBOX_GATEWAY, relayHost = "relay.example.ts.net\n" }) => {
+    await fs.writeFile(path.join(agentDir, "sandbox-relay-host"), relayHost);
+    await fs.rm(argsLog, { force: true });
+    const { stderr } = await promisify(execFile)("bash", [path.join(here, "docker-run"), PUBKEY_A], {
+      env: {
+        PATH: `${stubs}:${process.env.PATH}`,
+        HOME: tmp,
+        XDG_RUNTIME_DIR: path.join(tmp, "run"),
+        RELAY_ACTIVE: relayActive ? "1" : "0",
+        GATEWAY: gateway,
+      },
+    });
+    const args = (await fs.readFile(argsLog, "utf8")).trim().split("\n");
+    return { hosts: args.flatMap((a, i) => (a === "--add-host" ? [args[i + 1]] : [])), stderr, args };
+  };
+
+  const on = await added({ relayActive: true });
+  assert.deepEqual(on.hosts, [`relay.example.ts.net:${SANDBOX_GATEWAY}`]);
+  assert.ok(on.args.indexOf("--add-host") < on.args.indexOf("buzz-host-sandbox:latest"));
+  // Forwarder not running: public name, as before (dual-stack with Funnel).
+  assert.deepEqual((await added({ relayActive: false })).hosts, []);
+  // A network with another gateway would point the name at an unfiltered address.
+  const wrongGw = await added({ relayActive: true, gateway: "172.31.0.1" });
+  assert.deepEqual(wrongGw.hosts, []);
+  assert.match(wrongGw.stderr, /using the relay's public name/);
+  // Nothing recorded (relay not a wss:// name on 443), or junk in the file.
+  assert.deepEqual((await added({ relayActive: true, relayHost: "" })).hosts, []);
+  const junk = await added({ relayActive: true, relayHost: "evil host;rm -rf\n" });
+  assert.deepEqual(junk.hosts, []);
+  assert.match(junk.stderr, /ignoring bad sandbox-relay-host/);
 });
 
 test("Claude credentials: API key > CLAUDE_CODE_OAUTH_TOKEN env > stored setup-token > interactive login", async (t) => {

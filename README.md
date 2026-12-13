@@ -176,10 +176,28 @@ What it can and can't do:
   nftables table (`server/sandbox/firewall/`) drops everything from that bridge
   to this host and to RFC1918, the tailnet (100.64/10), link-local, loopback,
   multicast and IPv6. Public internet still works, including the relay through
-  its Funnel name. Install it once with `sudo server/sandbox/install-firewall.sh`
+  its public (Funnel) name. Install it once with `sudo server/sandbox/install-firewall.sh`
   (`--remove` to uninstall). `docker-run` refuses to start a sandboxed agent
   while `buzz-sandbox-firewall.service` is inactive, and the Docker runner reports
   itself unavailable.
+- Optional: sandboxed agents can reach the relay on this host, so they don't
+  need its public name (for example once Funnel is off). The filter has exactly
+  one allow rule: TCP 443 to the bridge gateway `172.30.0.1`, from the bridge
+  only. `buzz-sandbox-relay.socket` listens there and pipes the bytes, unchanged,
+  to the relay's TLS front door on this host (Tailscale Serve on the tailnet IP,
+  or a loopback reverse proxy with the relay's certificate). While that socket is
+  active, `docker-run` adds `--add-host <relay-name>:172.30.0.1` for the agent's
+  relay (only a `wss://<name>` on port 443). The agent still dials
+  `wss://<relay-name>`, checks the real certificate and signs in for that URL, so
+  nothing changes for the relay. Containers keep `--dns 1.1.1.1/8.8.8.8`
+  (Docker's embedded DNS can't reach the host through the filter); `--add-host`
+  works next to it. The forwarder itself runs unprivileged (`DynamicUser`), and
+  systemd limits it to the sandbox subnet on one side and the upstream address
+  on the other. Install with
+  `sudo server/sandbox/install-relay-forwarder.sh <upstream-ip>:<port>` (after
+  `install-firewall.sh` from the same checkout), then restart sandboxed agents.
+  `--remove` undoes it; containers started after that use the public name
+  again. Without the forwarder nothing changes.
 - A sandboxed agent can have a desktop too. It runs in a second container per
   agent (`buzz-desktop-<pubkey16>`, `server/sandbox/desktop-sidecar.mjs`) with the
   same hardening and network, about 2 GB RAM, Xvnc + Xfce + Chromium +
