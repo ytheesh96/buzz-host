@@ -9,7 +9,7 @@ import { createSchedulerDenials } from "./scheduler-denials.mjs";
 import { gitEnv, loadIdentity } from "./identity.mjs";
 import { RelayClient } from "./relay/client.mjs";
 import { ChannelDirectory } from "./relay/channels.mjs";
-import { classify, hostsSoloChat, isOrchNudge, KIND_EDIT, MENTION_KINDS, turnRoute } from "./intake/admission.mjs";
+import { choiceReaction, choiceTurnEvent, classify, hostsSoloChat, isOrchNudge, KIND_EDIT, KIND_REACTION, MENTION_KINDS, turnRoute } from "./intake/admission.mjs";
 import { createSiblingResolver } from "./intake/siblings.mjs";
 import { createAgentGuard } from "./intake/agent-guard.mjs";
 import { scopeFor, threadRoot } from "./intake/scope.mjs";
@@ -49,6 +49,8 @@ export const EXIT_CONFIG = 78;
 /** Any other startup failure (relay outage, auth hiccup): systemd restarts it. */
 export const EXIT_TRANSIENT = 1;
 const CONTEXT_QUERY_TIMEOUT_MS = 5_000;
+/** How long a pick waits to read the message it picks from. */
+const CHOICE_OFFER_TIMEOUT_MS = 5_000;
 /** Waits before re-asking for the agent's channels when startup's kind:39002 query fails. */
 export const STARTUP_MEMBERSHIP_RETRY_DELAYS_MS = Object.freeze([2_000, 5_000, 10_000]);
 
@@ -651,10 +653,38 @@ export async function createRunner(options = {}) {
     },
   });
 
-  async function handleEvent(event, eventContext = {}) {
-    const channelId = eventContext.channelId || event.tags?.find((tag) => tag?.[0] === "h")?.[1] || eventContext.channelInfo?.id;
+  /**
+   * A reaction becomes a turn only as a tap on one of this agent's options (choiceReaction):
+   * routed to the offer's conversation, which needs the offer itself. A pick of a message that
+   * isn't this agent's, or of an option it doesn't offer, is dropped; one whose offer can't be
+   * read still goes through, routed by the reaction alone.
+   */
+  async function choiceTurn(event, channelInfo) {
+    const choice = choiceReaction(event, identity.agentPubkey);
+    if (!choice) return { reason: "reaction" };
+    const agent = String(identity.agentPubkey ?? "").toLowerCase();
+    if (String(event.pubkey ?? "").toLowerCase() === agent) return { reason: "self" };
+    let offer = null;
+    try {
+      offer = (await relay?.query?.({ ids: [choice.messageId], limit: 1 }, CHOICE_OFFER_TIMEOUT_MS))?.[0] ?? null;
+    } catch {
+      offer = null;
+    }
+    if (offer && String(offer.pubkey ?? "").toLowerCase() !== agent) return { reason: "choice-not-ours" };
+    if (offer && !(offer.tags ?? []).some((tag) => tag?.[0] === "option" && tag[1] === choice.optionId)) return { reason: "choice-not-offered" };
+    return { event: choiceTurnEvent(event, choice, offer, channelInfo) };
+  }
+
+  async function handleEvent(incoming, eventContext = {}) {
+    const channelId = eventContext.channelId || incoming.tags?.find((tag) => tag?.[0] === "h")?.[1] || eventContext.channelInfo?.id;
     if (!channelId) return { type: "ignore", reason: "missing-channel" };
     const channelInfo = eventContext.channelInfo ?? channelDirectory.channelInfo(channelId) ?? {};
+    let event = incoming;
+    if (Number(incoming?.kind) === KIND_REACTION) {
+      const turn = await choiceTurn(incoming, channelInfo);
+      if (!turn.event) return { type: "ignore", reason: turn.reason };
+      event = turn.event;
+    }
     const scope = await scopeFor(event, { sessionPolicy: config.sessionPolicy, channelInfo, channelId });
     const qState = handlers.scopes.get(scope.key);
     // A wake still waiting behind another turn must not keep messages out of that turn.
@@ -665,7 +695,7 @@ export async function createRunner(options = {}) {
     // in the channel is counted, addressed to us or not.
     const { senderIsOwnerSibling, agentGuardVerdict } = await inChannelOrder(channelId, async () => {
       const owner = String(identity.ownerPubkey ?? "").toLowerCase();
-      const isChat = MENTION_KINDS.includes(Number(event.kind));
+      const isChat = MENTION_KINDS.includes(Number(event.kind)) || Boolean(event.choice);
       const sibling = isChat && sender !== owner && sender !== String(identity.agentPubkey ?? "").toLowerCase() && await isOwnerSibling(sender);
       const verdict = sibling ? agentGuard.check(event, { channelId, agentPubkey: identity.agentPubkey }) : undefined;
       if (isChat) agentGuard.observe(event, { channelId, role: sender === owner ? "owner" : "agent" });

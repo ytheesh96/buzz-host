@@ -37,6 +37,8 @@ function createFakeRelay({ memberships = [CHANNEL], hScoped = false, failMembers
   const queries = [];
   const authEvents = [];
   const subs = new Map();
+  // A REQ's further filters (NIP-01: an event matching any filter is sent).
+  const extraFilters = new Map();
   // Events the relay already holds: a new subscription's REQ replays the ones its filter matches.
   const stored = [];
   const reqs = [];
@@ -66,7 +68,7 @@ function createFakeRelay({ memberships = [CHANNEL], hScoped = false, failMembers
         authEvents.push(a);
         this.emit("message", { data: JSON.stringify(["OK", a.id, true, ""]) });
       } else if (type === "REQ") {
-        if (a.startsWith("q-")) queries.push(b); else { subs.set(a, b); reqs.push({ id: a, filter: b }); }
+        if (a.startsWith("q-")) queries.push(b); else { subs.set(a, b); extraFilters.set(a, frame.slice(3)); reqs.push({ id: a, filter: b, extra: frame.slice(3) }); }
         if (!a.startsWith("q-")) {
           for (const event of stored.filter((e) => matches(b, e))) this.emit("message", { data: JSON.stringify(["EVENT", a, event]) });
         }
@@ -80,6 +82,8 @@ function createFakeRelay({ memberships = [CHANNEL], hScoped = false, failMembers
           }
           this.emit("message", { data: JSON.stringify(["EOSE", a]) });
         } else if (a.startsWith("q-")) {
+          // A read by id finds what the relay holds.
+          for (const event of b?.ids ? stored.filter((e) => b.ids.includes(e.id)) : []) this.emit("message", { data: JSON.stringify(["EVENT", a, event]) });
           this.emit("message", { data: JSON.stringify(["EOSE", a]) });
         }
       } else if (type === "CLOSE") {
@@ -113,21 +117,28 @@ function createFakeRelay({ memberships = [CHANNEL], hScoped = false, failMembers
   }
 
   function deliver(event) {
-    for (const [subId, filter] of subs.entries()) {
+    for (const [subId, first] of subs.entries()) {
       if (subId.startsWith("q-")) continue;
-      if (filter.kinds?.length && !filter.kinds.includes(event.kind)) continue;
-      if (hScoped && !NOTICE_KINDS.includes(event.kind) && event.tags?.some((t) => t[0] === "h") && !filter["#h"]?.length) continue;
-      if (filter["#h"]?.length) {
-        const h = event.tags?.find((t) => t[0] === "h")?.[1];
-        if (!filter["#h"].includes(h)) continue;
+      for (const filter of [first, ...(extraFilters.get(subId) ?? [])]) {
+        if (!delivers(filter, event)) continue;
+        activeSocket?.emit("message", { data: JSON.stringify(["EVENT", subId, event]) });
+        return;
       }
-      if (filter["#p"]?.length) {
-        const hasP = event.tags?.some((t) => t[0] === "p" && filter["#p"].includes(t[1]));
-        if (!hasP) continue;
-      }
-      activeSocket?.emit("message", { data: JSON.stringify(["EVENT", subId, event]) });
-      return;
     }
+  }
+
+  function delivers(filter, event) {
+    if (filter.kinds?.length && !filter.kinds.includes(event.kind)) return false;
+    if (hScoped && !NOTICE_KINDS.includes(event.kind) && event.tags?.some((t) => t[0] === "h") && !filter["#h"]?.length) return false;
+    if (filter["#h"]?.length) {
+      const h = event.tags?.find((t) => t[0] === "h")?.[1];
+      if (!filter["#h"].includes(h)) return false;
+    }
+    if (filter["#p"]?.length) {
+      const hasP = event.tags?.some((t) => t[0] === "p" && filter["#p"].includes(t[1]));
+      if (!hasP) return false;
+    }
+    return true;
   }
 
   return { WebSocketImpl: FakeWebSocket, published, authEvents, subs, queries, reqs, stored, deliver, closeChannelSubs };
@@ -965,4 +976,80 @@ test("end-to-end: Claude's own CronCreate is mirrored to buzz-host, and its fire
   assert.ok(await wait(() => fallbacks.length === 2));
   assert.deepEqual(fallbacks[1].batch.timerFire, { source: "schedule_wakeup", tool: "CronCreate", id: timer.id, prompt: "CRON-ONCE" });
   assert.ok(await wait(() => hostEvents.filter((e) => e.name === "_runtime_timers").at(-1).args.timers.length === 0), "the fired one-shot leaves the list");
+});
+
+test("end-to-end: a tap on the agent's option (a kind:7 choice reaction) wakes it in the offer's conversation; other reactions don't", async (t) => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "runner-choice-"));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  // hScoped: like the real relay, a channel's events reach only REQs filtered by that channel.
+  const fakeRelay = createFakeRelay({ memberships: [CHANNEL], hScoped: true });
+  const driver = createMockDriver({ script: [{ text: "Shipping." }, { text: "unexpected" }] });
+  const hostEvents = [];
+  const runner = await createRunner({
+    env: {
+      HOME: dir,
+      BUZZ_HOST_HARNESS: "native",
+      BUZZ_HOST_AGENT: AGENT_PK,
+      BUZZ_ACP_AGENT_OWNER: OWNER_PK,
+      BUZZ_PRIVATE_KEY: AGENT_SK,
+      BUZZ_AUTH_TAG: JSON.stringify(["auth", OWNER_PK, "", "0".repeat(128)]),
+      BUZZ_RELAY_URL: "wss://relay.local",
+      BUZZ_HOST_AGENT_DIR: dir,
+      BUZZ_HOST_CONTROL_DIR: path.join(dir, "ctl.d"),
+      BUZZ_ACP_WAKE_DIR: path.join(dir, "wake"),
+      BUZZ_ACP_FRESH_SESSION_DIR: path.join(dir, "fresh"),
+      BUZZ_ACP_BATCH_WINDOW_MS: "15",
+      BUZZ_ACP_NO_PRESENCE: "true",
+      BUZZ_ACP_MCP_COMMAND: "/opt/buzz/mcp/buzz",
+    },
+    WebSocketImpl: fakeRelay.WebSocketImpl,
+    driverFactory: async () => driver,
+    notifyHost: async (name, args) => { hostEvents.push({ name, args }); },
+    replyFallback: async () => true,
+    batchWindowMs: 15,
+    log: { warn() {}, error() {}, log() {} },
+  });
+  t.after(() => runner.stop());
+  await runner.start();
+  // A Solo chat: one top-level conversation.
+  fakeRelay.deliver(signEvent(OWNER_SK, { kind: 39000, tags: [["d", CHANNEL], ["name", "Test Solo"], ["t", "buzz.solo"]], content: "" }));
+
+  // The channel's REQ also asks for reactions p-tagged to the agent there, and only those.
+  const channelReq = fakeRelay.reqs.find(({ filter }) => filter["#h"]?.includes(CHANNEL));
+  assert.ok(channelReq, "expected a channel subscription");
+  assert.equal(channelReq.filter.kinds.includes(7), false);
+  assert.deepEqual(channelReq.extra.map(({ since: _, ...filter }) => filter), [{ kinds: [7], "#h": [CHANNEL], "#p": [AGENT_PK] }]);
+
+  const offer = signEvent(AGENT_SK, {
+    kind: 9,
+    tags: [["h", CHANNEL], ["p", OWNER_PK], ["option", "ship", "Ship it"], ["option", "hold", "/new"]],
+    content: "Ready to ship?",
+  });
+  fakeRelay.stored.push(offer);
+  const react = (sk, content, tags) => signEvent(sk, { kind: 7, content, tags: [["e", offer.id], ["p", AGENT_PK], ["h", CHANNEL], ...tags] });
+
+  // Ordinary reactions, a stranger's pick, and a pick of an option not offered start nothing.
+  fakeRelay.deliver(react(OWNER_SK, "👍", []));
+  fakeRelay.deliver(react(STRANGER_SK, "Ship it", [["choice", "ship"]]));
+  fakeRelay.deliver(react(OWNER_SK, "Later", [["choice", "later"]]));
+  await new Promise((r) => setTimeout(r, 150));
+  assert.equal(driver.calls.filter((c) => c.method === "prompt").length, 0);
+
+  // The owner's tap: a label that looks like a command is only a pick.
+  const pick = react(OWNER_SK, "/new", [["choice", "hold"]]);
+  fakeRelay.deliver(pick);
+  for (let i = 0; i < 100 && !hostEvents.some((e) => e.name === "_acp_turn_done"); i++) await new Promise((r) => setTimeout(r, 20));
+  const prompts = driver.calls.filter((c) => c.method === "prompt");
+  assert.equal(prompts.length, 1);
+  const blocks = prompts[0].blocks;
+  const text = typeof blocks === "string" ? blocks : Array.isArray(blocks) ? blocks.map((block) => (typeof block === "string" ? block : block.text ?? "")).join("\n") : String(blocks);
+  assert.match(text, new RegExp(`Event ID: ${pick.id}`));
+  assert.match(text, /Kind: 7/);
+  assert.match(text, new RegExp(`Content: Chose "/new" \\(option hold\\) on your message ${offer.id}`));
+  // The reaction's own signed tags, not its route.
+  assert.ok(text.includes(`Tags: ${JSON.stringify(pick.tags)}`));
+  // A top-level offer in a Solo chat: the pick is answered at the top level.
+  assert.doesNotMatch(text, /Thread root:/);
+  assert.equal(text.includes(`--reply-to ${offer.id}`), false);
+  assert.equal(driver.calls.some((c) => c.method === "close"), false);
 });

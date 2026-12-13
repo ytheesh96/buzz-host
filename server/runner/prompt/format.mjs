@@ -51,7 +51,8 @@ function eventBlock(event, channel, promptTag = "message") {
   const channelId = channel?.id ?? event.tags?.find((tag) => tag?.[0] === "h")?.[1] ?? "unknown";
   const channelDisplay = channel?.name ? `${channel.name} (#${channelId})` : channelId;
   const timestamp = formatTimestamp(event.created_at);
-  const tags = JSON.stringify(event.tags ?? []);
+  // A pick (admission.mjs choiceTurnEvent) shows the reaction's own signed tags, not its route.
+  const tags = JSON.stringify(event.reactionTags ?? event.tags ?? []);
   const lines = [
     `Event ID: ${event.id ?? ""}`,
     `Channel: ${channelDisplay}`,

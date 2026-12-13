@@ -187,12 +187,15 @@ test("kinds: subscriptions match buzz-acp mention kinds; kind:7 is ignored and k
   for (const sub of client.subscriptions.values()) {
     assert.ok(!sub.filter.kinds.includes(7), "never subscribe to reactions");
     assert.ok(sub.filter.kinds.includes(40007) && sub.filter.kinds.includes(40003));
+    // Only reactions p-tagged to the agent in the channel: the picks of its options.
+    for (const extra of sub.extraFilters ?? []) assert.deepEqual(extra, { kinds: [7], "#h": [CHANNEL], "#p": [AGENT_PK] });
   }
 
   const { runner, done } = await makeRunner(t, { script: [{ text: "reminded" }, { text: "edited" }] });
   const reaction = await runner.handleEvent(chat(OWNER_SK, { kind: 7, content: "+" }), { channelId: SOLO, channelInfo: SOLO_INFO });
   assert.equal(reaction.type, "ignore");
-  assert.equal(reaction.reason, "kind");
+  // A reaction without a choice tag is no pick (admission.mjs choiceReaction).
+  assert.equal(reaction.reason, "reaction");
   const reminder = await runner.handleEvent(chat(OWNER_SK, { kind: 40007, content: "reminder: ship" }), { channelId: SOLO, channelInfo: SOLO_INFO });
   assert.equal(reminder.type, "answer");
   assert.ok(await until(() => done.length === 1));
@@ -435,7 +438,9 @@ test("relay CLOSED: a per-channel access denial drops that channel subscription 
 
   // refreshSubscription re-sends a live REQ under the same id; unknown ids are refused.
   assert.equal(client.refreshSubscription(other), true);
-  assert.deepEqual(sockets[0].sent.at(-1), ["REQ", other, client.subscriptions.get(other).filter]);
+  const resent = client.subscriptions.get(other);
+  // A channel REQ carries a second filter for option picks, resumed from the same since.
+  assert.deepEqual(sockets[0].sent.at(-1), ["REQ", other, resent.filter, { ...resent.extraFilters[0], since: resent.filter.since }]);
   assert.equal(client.refreshSubscription(archived), false);
 
   // A reconnect does not replay the dropped subscription.

@@ -7,7 +7,8 @@ const RECONNECT_MAX_MS = 60_000;
 const AUTH_WAIT_MS = 5_000;
 const PRESENCE_INTERVAL_MS = 60_000;
 const GENERATION_SIZE = 2_000;
-// Same kinds buzz-acp subscribes to by default; never reactions (kind:7).
+// Same kinds buzz-acp subscribes to by default; never reactions (kind:7), except
+// option picks (subscribeChannel).
 const CHAT_KINDS = [...MENTION_KINDS];
 /** Clock-skew slack when resuming a subscription from its newest seen event. */
 const RESUME_SLACK_SECS = 5;
@@ -241,8 +242,14 @@ export class RelayClient {
   addSubscription(id, entry) {
     const sub = { ...entry, origSince: entry.filter.since, maxSeen: 0 };
     this.subscriptions.set(id, sub);
-    if (this.ready) this.send(["REQ", id, sub.filter]);
+    if (this.ready) this.send(this.reqFrame(id, sub.filter, sub));
     return id;
+  }
+
+  /** A REQ for `sub`: its filter, then any `extraFilters`, which resume from the same since. */
+  reqFrame(id, filter, sub) {
+    const extra = (sub.extraFilters ?? []).map((item) => (filter.since === undefined ? item : { ...item, since: filter.since }));
+    return ["REQ", id, filter, ...extra];
   }
 
   send(frame) {
@@ -254,7 +261,11 @@ export class RelayClient {
     const id = `ch-${channelId.slice(0, 8)}-${randomUUID().slice(0, 8)}`;
     const start = since ?? Math.max(this.replayFloor || 0, Math.floor(Date.now() / 1000) - 5);
     const filter = { kinds: CHAT_KINDS, "#h": [channelId], since: start };
-    return this.addSubscription(id, { channelId, filter });
+    // Taps on this agent's tap-to-choose options are kind:7 reactions p-tagged to it. The relay
+    // sends an h-tagged event only to a REQ filtered by its channel, so they ride along here; the
+    // intake drops any that isn't a pick (admission.mjs choiceReaction).
+    const picks = { kinds: [7], "#h": [channelId], "#p": [this.pubkey] };
+    return this.addSubscription(id, { channelId, filter, extraFilters: [picks] });
   }
 
   subscribeDirectMessages(since = undefined) {
@@ -296,7 +307,7 @@ export class RelayClient {
     // Every REQ goes out again now; a pending rate-limit retry would only repeat it.
     for (const { timer } of this.rateLimitRetries.values()) clearTimeout(timer);
     this.rateLimitRetries.clear();
-    for (const [id, sub] of this.subscriptions) this.send(["REQ", id, this.resumeFilter(sub)]);
+    for (const [id, sub] of this.subscriptions) this.send(this.reqFrame(id, this.resumeFilter(sub), sub));
   }
 
   /**
@@ -307,7 +318,7 @@ export class RelayClient {
   refreshSubscription(id) {
     const sub = this.subscriptions.get(id);
     if (!sub) return false;
-    if (this.ready) this.send(["REQ", id, this.resumeFilter(sub)]);
+    if (this.ready) this.send(this.reqFrame(id, this.resumeFilter(sub), sub));
     return true;
   }
 
