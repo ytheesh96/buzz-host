@@ -478,11 +478,20 @@ test("one-shot timers and event watches, added and updated, survive a restart an
   assert.deepEqual((await tool("watch_show", { id: "worker-chat" })).object.kinds, [9]);
 
   advance(421);
-  await again.tick();
+  // start() runs a tick of its own, and a tick while one runs returns at once:
+  // tick until the wake is written.
+  for (let i = 0; i < 100 && !(await s.wakes()).length; i++) {
+    await again.tick();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
   const wake = await s.takeWake();
   assert.match(wake.prompt, /Prompt: Check the deploy\./);
   assert.match(wake.prompt, /spent: true/);
   await s.finish(wake.id);
-  await again.tick();
-  assert.ok(!(await tool("watch_list", {})).watches.some((w) => w.id === "once"), "removed after its one wake succeeded");
+  const remaining = async () => (await tool("watch_list", {})).watches.map((w) => w.id);
+  for (let i = 0; i < 100 && (await remaining()).includes("once"); i++) {
+    await again.tick();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  assert.ok(!(await remaining()).includes("once"), "removed after its one wake succeeded");
 });
