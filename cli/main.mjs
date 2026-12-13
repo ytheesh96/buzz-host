@@ -5,6 +5,7 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { runClaudeToken } from "./claude-token.mjs";
+import { runDesktop } from "./desktop.mjs";
 import { runDoctor } from "./doctor.mjs";
 import { createHost, stdio, UsageError } from "./host.mjs";
 import { runDown, runRestart, runStatus } from "./lifecycle.mjs";
@@ -55,6 +56,7 @@ export const COMMANDS = {
   runtimes: managed("Custom runtimes (any ACP CLI): add | list | show | rm | enable | disable | secret | test", runRuntimesCommand),
   logs: managed("Show buzz-host's log, or one agent's", runLogs),
   "claude-token": managed("Store the long-lived `claude setup-token` sign-in for Claude agents: set | clear | status", runClaudeToken),
+  desktop: managed("Agent desktops: install-driver (cua-driver for this CPU, checksum-pinned)", runDesktop),
   doctor: managed("Check runtimes, sign-ins, ports, linger and install state", runDoctor),
   version: {
     summary: "Print this bundle's version",

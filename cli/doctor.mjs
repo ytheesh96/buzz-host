@@ -8,6 +8,16 @@ import { parseListenerConfig } from "../server/auth.mjs";
 import { runtimeProblem } from "../server/runner/drivers/registry.mjs";
 import { readClaudeToken } from "../server/runner/claude-token.mjs";
 import { readDefinitions, resolveCustom } from "../server/runner/drivers/custom-runtimes.mjs";
+import {
+  BROWSERS,
+  CUA_VERSION,
+  cuaRelease,
+  defaultCuaDriver,
+  DESKTOP_PROGRAMS,
+  installHint,
+  missingDesktopPrograms,
+  packageManager,
+} from "../server/desktop/requirements.mjs";
 import { resolvePublicUrl } from "../server/tokens-cli.mjs";
 import { listenerPorts, parseArgs, printJson } from "./host.mjs";
 
@@ -15,7 +25,7 @@ export const DOCTOR_USAGE = `Usage: buzz-host doctor [--json]
 
 Check this machine: user service manager, linger, installed files, config,
 buzz-host and its ports, iroh, agent runtimes (installed + signed in),
-Docker and tokens. Read-only; fixes are printed, never applied.
+Docker, agent desktops (Linux) and tokens. Read-only; fixes are printed, never applied.
 Exits 1 when a check fails, 0 otherwise (warnings don't fail it).
 
 Options:
@@ -226,6 +236,9 @@ export async function runChecks(host) {
   const docker = await onPath(fs, "docker", env);
   add("docker", "info", docker ? "docker is on PATH (sandboxed agents available)" : "docker is not on PATH (only host agents; sandboxed agents need it)");
 
+  // --- agent desktops (Linux): warn only when an agent has one turned on
+  if (host.platform === "linux") await desktopChecks(host, add);
+
   // --- tokens
   try {
     const tokens = JSON.parse(await fs.readFile(paths.tokens, "utf8")).tokens ?? [];
@@ -236,6 +249,31 @@ export async function runChecks(host) {
     else add("tokens", "warn", `can't read ${paths.tokens} (${error.message})`);
   }
   return checks;
+}
+
+/** Xvnc, Xfce, a browser and cua-driver for this CPU, with the one command that installs what's missing. */
+async function desktopChecks(host, add) {
+  const { fs, env } = host;
+  const users = (await host.agents().catch(() => [])).filter((a) => a.desktop);
+  const level = users.length ? "warn" : "info";
+  const who = users.length ? `${users.map((a) => a.name).join(", ")} ${users.length === 1 ? "has" : "have"} a desktop, but ` : "";
+  const found = new Set();
+  for (const name of [...DESKTOP_PROGRAMS.map((p) => p.cmd), ...BROWSERS, "pacman", "apt-get"])
+    if (await onPath(fs, name, env)) found.add(name);
+  const which = (name) => found.has(name);
+  const missing = missingDesktopPrograms(which);
+  if (missing.length)
+    add("desktop-packages", level, `${who}agent desktops need ${missing.map((p) => p.cmd).join(", ")}, which ${missing.length === 1 ? "is" : "are"} not on PATH`,
+      installHint(packageManager(which), missing));
+  else add("desktop-packages", "ok", "agent desktop programs are installed (Xvnc, Xfce, a browser, bwrap)");
+
+  const driver = env.BUZZHOST_CUA_DRIVER || defaultCuaDriver(host.home, host.arch);
+  if (!cuaRelease(host.arch) && !env.BUZZHOST_CUA_DRIVER)
+    add("desktop-driver", level, `${who}cua-driver ${CUA_VERSION} has no Linux build for this CPU (${host.arch})`);
+  else if (await exists(fs, driver)) add("desktop-driver", "ok", `cua-driver is installed (${driver})`);
+  else
+    add("desktop-driver", level, `${who}cua-driver is not installed (${driver})`,
+      env.BUZZHOST_CUA_DRIVER ? "install it at BUZZHOST_CUA_DRIVER, or unset it" : "run `buzz-host desktop install-driver`");
 }
 
 export async function runDoctor(argv, host, io) {
