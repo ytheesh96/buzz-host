@@ -70,12 +70,13 @@ export function validateWakeRequest(request, filename = "") {
 }
 
 export class WakeScanner {
-  constructor({ wakeDir, runWake, intervalMs = SCAN_INTERVAL_MS, unwatchedMs = UNWATCHED_INTERVAL_MS, watch = watchDir, log = console } = {}) {
+  constructor({ wakeDir, runWake, isStopping = null, intervalMs = SCAN_INTERVAL_MS, unwatchedMs = UNWATCHED_INTERVAL_MS, watch = watchDir, log = console } = {}) {
     this.wakeDir = wakeDir;
     this.resultsDir = path.join(wakeDir, "results");
     this.acceptedDir = path.join(wakeDir, "accepted");
     this.lastPrune = 0;
     this.runWake = runWake;
+    this.isStopping = isStopping;
     this.intervalMs = intervalMs;
     this.log = log;
     this.unwatchedMs = unwatchedMs;
@@ -144,7 +145,8 @@ export class WakeScanner {
    * queued, which is the orchestrator's ack: it then writes no wake file.
    */
   async submit(request) {
-    if (this.closed) return { error: "wakes are stopping" };
+    // Refused while stopping: orch writes the file, and the next runner reads it.
+    if (this.closed || this.isStopping?.()) return { error: "wakes are stopping" };
     const validation = validateWakeRequest(request);
     if (!validation.valid) return { error: validation.errors.join("; ") };
     const id = validation.id;

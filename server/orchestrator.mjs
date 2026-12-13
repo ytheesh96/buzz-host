@@ -1454,9 +1454,10 @@ export function createOrchestrator({
         wakeId: task.wakeId,
         channelId,
         prompt: buildWakePrompt(promptText, isFollowUp),
-        // The worker runs it on these, whatever its chat settings say by then.
-        model: task.model || "",
-        effort: task.effort || "",
+        // Asked for in orch_delegate: the worker runs it on these, whatever its chat
+        // settings say by then. Not what it reported running on (task.model).
+        model: task.requestedModel || "",
+        effort: task.requestedEffort || "",
       });
       // Only a wake file can sit unread; a socket wake was acked as queued.
       pendingWakePath = wake?.path || "";
@@ -3021,6 +3022,10 @@ export function createOrchestrator({
       runtime,
       model: typeof args.model === "string" ? args.model.trim() : "",
       effort: typeof args.effort === "string" ? args.effort.trim() : "",
+      // What orch_delegate was asked for. `model`/`effort` above also take what the
+      // worker reports running on; only these go out with its wakes.
+      requestedModel: typeof args.model === "string" ? args.model.trim() : "",
+      requestedEffort: typeof args.effort === "string" ? args.effort.trim() : "",
       label: labelRaw || defaultLabel(prompt),
       prompt,
       context,

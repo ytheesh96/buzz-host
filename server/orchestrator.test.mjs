@@ -446,7 +446,31 @@ test("socket wake: a worker runner that acks gets the task with its model and ef
     assert.equal((await listWakes(h.dataDir, GIRAFFE)).length, 0, "no wake file");
     await new Promise((r) => setTimeout(r, 120));
     assert.equal(h.relay.posted.filter((m) => m.channelId === t1.workerChannelId && m.mentionPubkey).length, 0, "acked: no mention");
+
+    // A follow-up carries what was asked for, not what the worker reported running on
+    // (a failover or the owner's /model in the worker chat must not get pinned).
+    await h.call("_acp_turn_start", { channel: t1.workerChannelId, runtime: "claude", model: "backup-model", effort: "low" }, GIRAFFE);
+    await h.call("orch_steer", { taskId: t1.taskId, prompt: "step 2", chat: CHAT });
+    h.relay.deliver(t1.workerChannelId, GIRAFFE, "answer 1");
+    await h.call("_acp_turn_done", { channel: t1.workerChannelId, stopReason: "end_turn" }, GIRAFFE);
+    await new Promise((r) => setTimeout(r, 30));
+    const followUp = got.filter((r) => r.op === "wake")[1];
+    assert.match(followUp.request.prompt, /<delegated-worker-followup[\s\S]*step 2/);
+    assert.equal(followUp.request.model, "claude-fast");
+    assert.equal(followUp.request.effort, "high");
     await h.call("orch_cancel", { taskId: t1.taskId, chat: CHAT });
+
+    // Nothing asked for: none sent, even after the worker reports one.
+    const t0 = await h.call("orch_delegate", { runtime: "claude", agent: "Giraffe", prompt: "plain", chat: CHAT, cwd: h.workDir });
+    await h.call("_acp_turn_start", { channel: t0.workerChannelId, runtime: "claude", model: "seen-model", effort: "max" }, GIRAFFE);
+    await h.call("orch_steer", { taskId: t0.taskId, prompt: "more", chat: CHAT });
+    h.relay.deliver(t0.workerChannelId, GIRAFFE, "done");
+    await h.call("_acp_turn_done", { channel: t0.workerChannelId, stopReason: "end_turn" }, GIRAFFE);
+    await new Promise((r) => setTimeout(r, 30));
+    const plain = got.filter((r) => r.op === "wake" && r.request.channel === t0.workerChannelId);
+    assert.equal(plain.length, 2);
+    for (const w of plain) assert.deepEqual([w.request.model, w.request.effort], [undefined, undefined]);
+    await h.call("orch_cancel", { taskId: t0.taskId, chat: CHAT });
 
     // A runner from before the op: the wake file, and the mention fallback still applies.
     reply = () => ({ error: "unknown op" });

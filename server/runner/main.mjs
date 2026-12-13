@@ -622,6 +622,7 @@ export async function createRunner(options = {}) {
   const wakeScanner = options.wakes === false || !config.wakeDir ? null : new WakeScanner({
     wakeDir: config.wakeDir,
     log: options.log ?? console,
+    isStopping: () => pool.stopping === true,
     runWake: async (request, metadata) => {
       const scope = request.channel
         ? { kind: request.root ? "thread" : "channel", channelId: request.channel, root: request.root, key: metadata.scope }

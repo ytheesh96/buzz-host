@@ -157,3 +157,20 @@ test("submit refuses an invalid request, and any wake once stopping", async (t) 
   assert.deepEqual(await s.submit({ id: "w", channel: CHANNEL, prompt: "x" }), { error: "wakes are stopping" });
   assert.deepEqual(h.ran, []);
 });
+
+test("a runner that is shutting down refuses socket wakes, so the file waits for the next one", async (t) => {
+  const h = await setup(t);
+  let stopping = false;
+  const s = new WakeScanner({ wakeDir: h.wakeDir, isStopping: () => stopping, runWake: async (r) => void h.ran.push(r), log: { error() {} } });
+  t.after(() => s.stop());
+  await h.serve(s);
+  stopping = true;
+  const wake = await h.deliver({ wakeId: "w-late", log: { warn() {} } });
+  assert.equal(wake.via, "file");
+  assert.deepEqual(await h.wakeFiles(), ["w-late.json"]);
+  assert.deepEqual(h.ran, []);
+  // The marker was not taken: the next runner runs the file.
+  const next = h.scanner();
+  await next.scanOnce();
+  await until(() => h.ran.length === 1, "the next runner ran it");
+});
