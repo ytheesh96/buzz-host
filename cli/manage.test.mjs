@@ -68,6 +68,11 @@ async function setup(t, { platform = "linux", config = { port: 8457, guestPort: 
         if (s === "active") return { stdout: "active\n" };
         throw Object.assign(new Error(s), { stdout: `${s}\n`, code: 3 });
       }
+      if (sub === "is-enabled") {
+        const s = state.enabled?.[unit] ?? "enabled";
+        if (s === "enabled") return { stdout: "enabled\n" };
+        throw Object.assign(new Error(s), { stdout: `${s}\n`, code: 1 });
+      }
       if (sub === "stop") state.units[unit] = "inactive";
       if (sub === "restart" || sub === "start") state.units[unit] = "active";
       return { stdout: "" };
@@ -561,6 +566,60 @@ test("doctor on a healthy machine: all ok, exit 0", async (t) => {
   assert.equal(c["agent-runtime"], undefined);
   assert.equal(c["public-url"].status, "info");
   assert.ok(!("hint" in c.linger));
+});
+
+test("doctor: version, daily updates, last check and last update; never a failure", async (t) => {
+  const { host, io, state } = await setup(t, { units: { "buzz-host.service": "active" } });
+  await installFake(host, { runtimes: [".local/bin/claude", ".claude/.credentials.json"] });
+  const share = path.join(host.home, ".local/share/buzz-host");
+  const updateIds = ["version", "auto-update", "update-check", "last-update"];
+  const doctor = async () => {
+    io.lines.length = 0;
+    const code = await runDoctor(["--json"], host, io);
+    const c = byId(io.json());
+    for (const id of updateIds) assert.notEqual(c[id]?.status, "fail", id);
+    return { code, c };
+  };
+
+  // A git deploy: points at the migration.
+  await fs.writeFile(path.join(host.paths.lib, ".git-deploy"), "git 0123abc\n");
+  let { code, c } = await doctor();
+  assert.equal(code, 0);
+  assert.equal(c.version.status, "info");
+  assert.match(c.version.message, /git checkout \(git 0123abc\)/);
+  assert.match(c.version.hint, /--migrate-from-git/);
+  assert.equal(c["auto-update"], undefined);
+  await fs.rm(path.join(host.paths.lib, ".git-deploy"));
+
+  // A release install, 1.1.0 out, last checked 5 days ago, last update rolled back.
+  const v = path.join(share, "runtime/1.0.0");
+  await fs.mkdir(v, { recursive: true });
+  for (const [f, text] of [["VERSION", "1.0.0"], ["BUNDLE_ID", "1.0.0 linux-x64 a"], ["TARGET", "linux-x64"]]) await fs.writeFile(path.join(v, f), `${text}\n`);
+  await fs.symlink("1.0.0", path.join(share, "runtime/current"));
+  await fs.writeFile(path.join(host.paths.lib, ".bundle-id"), "1.0.0 linux-x64 a\n");
+  await fs.mkdir(path.join(share, "update"), { recursive: true });
+  const checkedAt = new Date(Date.now() - 5 * 24 * 3600_000).toISOString();
+  await fs.writeFile(path.join(share, "update/check.json"), JSON.stringify({ checkedAt, channel: "stable", current: "1.0.0", latest: { version: "1.1.0", hasBundle: true } }));
+  await fs.writeFile(path.join(share, "update/status.json"), JSON.stringify({ state: "rolled-back", failedVersion: "1.1.0", error: "doctor: server: down" }));
+  ({ code, c } = await doctor());
+  assert.equal(code, 0);
+  assert.match(c.version.message, /^buzz-host 1\.0\.0 \(release install\); 1\.1\.0 is available$/);
+  assert.equal(c["auto-update"].status, "ok");
+  assert.equal(c["update-check"].status, "warn");
+  assert.match(c["update-check"].message, /last release check 5 days ago/);
+  assert.equal(c["last-update"].status, "warn");
+  assert.match(c["last-update"].message, /rolled back \(1\.1\.0\): doctor: server: down/);
+
+  // Timer missing while auto-update is on: warn. autoUpdate off: info, and a stale check is fine.
+  state.enabled = { "buzz-host-update.timer": "not-found" };
+  ({ c } = await doctor());
+  assert.equal(c["auto-update"].status, "warn");
+  assert.match(c["auto-update"].hint, /--enable-auto/);
+  await fs.writeFile(host.paths.config, JSON.stringify({ port: 8457, guestPort: 8467, publicGuestUrl: "", autoUpdate: false }));
+  ({ c } = await doctor());
+  assert.equal(c["auto-update"].status, "info");
+  assert.match(c["auto-update"].message, /off/);
+  assert.equal(c["update-check"].status, "info");
 });
 
 test("doctor: warns about an agent still on Codex", async (t) => {

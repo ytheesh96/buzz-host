@@ -10,9 +10,18 @@
 //   4. Run the new bundle's `buzz-host up --json`: reinstall the files, restart
 //      buzz-host and wait for /health. If that fails, point current back at the
 //      previous version and run its `up --force` (rollback).
-//   5. Restart each running agent when it has no turn in progress
+//   5. Run the new bundle's `buzz-host doctor --json`. A check that fails now
+//      but didn't fail before the update (same doctor, run before the swap)
+//      rolls back the same way. Failures the host already had don't count.
+//   6. Restart each running agent when it has no turn in progress
 //      (server/agent-restart.mjs), so it runs the new runner code.
-//   6. Keep the new and the previous version in runtime/, drop older ones.
+//   7. Keep the new and the previous version in runtime/, drop older ones.
+//
+// `--rollback` points runtime/current back at the kept previous version (and
+// marks the one it left as failed, so the daily job doesn't reinstall it).
+// `--enable-auto` / `--disable-auto` set config autoUpdate and (re)write the
+// daily timer. `--migrate-from-git` converts a git checkout + auto-deploy host
+// to this release install (cli/migrate.mjs).
 //
 // `--json` prints one object on stdout (README "buzz-host update --json").
 // `--scheduled` is what buzz-host-update.timer / com.buzz-host.update runs: it
@@ -41,6 +50,7 @@ import {
   writeJson,
 } from "../server/host-update.mjs";
 import { createHost, UsageError } from "./host.mjs";
+import { ensureUpdater } from "./up.mjs";
 
 const defaultRun = promisify(execFile);
 const UP_TIMEOUT_MS = 30 * 60 * 1000;
@@ -69,11 +79,20 @@ Options:
   --agent-wait <min>   Give up on an agent still mid-turn after this long (default 360)
   --no-service         Install files only; don't restart anything (tests, containers)
   --no-adapters        Passed to \`up\`; only releases up to v0.1.5 use it
+  --no-doctor          Don't run \`buzz-host doctor\` after the restart (no rollback on its failures)
   --scheduled          Run as the daily updater job (see README "Updates")
+
+Other actions (one at a time):
+  --rollback           Go back to the previous installed version (kept in runtime/)
+  --enable-auto        Turn the daily update on (config autoUpdate: true) and install its timer
+  --disable-auto       Turn the daily update off (config autoUpdate: false)
+  --migrate-from-git   Convert a git checkout + auto-deploy host to this release install.
+                       Backs up the old install and prints how to undo it (README "Migrating")
   -h, --help`;
 
 export function parseUpdateArgs(argv) {
   const opts = { check: false, json: false, agents: true, service: true, adapters: true, scheduled: false };
+  const modes = [];
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     const value = () => {
@@ -88,6 +107,11 @@ export function parseUpdateArgs(argv) {
       case "--no-service": opts.service = false; break;
       case "--no-adapters": opts.adapters = false; break;
       case "--scheduled": opts.scheduled = true; break;
+      case "--no-doctor": opts.doctor = false; break;
+      case "--rollback": modes.push(arg); opts.action = "rollback"; break;
+      case "--enable-auto": modes.push(arg); opts.action = "enable-auto"; break;
+      case "--disable-auto": modes.push(arg); opts.action = "disable-auto"; break;
+      case "--migrate-from-git": modes.push(arg); opts.action = "migrate"; break;
       case "--channel": {
         const c = value();
         if (c !== "stable" && c !== "prerelease") throw new UsageError("--channel must be stable or prerelease");
@@ -111,6 +135,10 @@ export function parseUpdateArgs(argv) {
     }
   }
   if (opts.check && opts.scheduled) throw new UsageError("--check and --scheduled don't go together");
+  if (modes.length > 1) throw new UsageError(`${modes.join(" and ")} don't go together`);
+  if (opts.action && opts.scheduled) throw new UsageError(`${modes[0]} and --scheduled don't go together`);
+  if (opts.action && opts.action !== "migrate" && (opts.check || opts.tag || opts.channel))
+    throw new UsageError(`${modes[0]} takes no --check, --version or --channel`);
   return opts;
 }
 
@@ -178,11 +206,11 @@ const defaultSleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 const sha256File = async (fs, file) => createHash("sha256").update(await fs.readFile(file)).digest("hex");
 
-async function exists(fs, file) {
+export async function exists(fs, file) {
   return fs.lstat(file).then(() => true, () => false);
 }
 
-async function readText(fs, file) {
+export async function readText(fs, file) {
   return (await fs.readFile(file, "utf8").catch(() => null))?.trim() ?? null;
 }
 
@@ -197,14 +225,14 @@ async function download(fetchImpl, url, file, fs) {
 }
 
 /** Point `link` at `target` atomically (rename over the old link). */
-async function swapLink(fs, link, target) {
+export async function swapLink(fs, link, target) {
   const tmp = `${path.dirname(link)}/.${path.basename(link)}.${randomBytes(4).toString("hex")}.tmp`;
   await fs.symlink(target, tmp);
   await fs.rename(tmp, link);
 }
 
 /** Take the update lock, or say who holds it. */
-async function acquireLock(paths, fs) {
+export async function acquireLock(paths, fs) {
   await fs.mkdir(paths.state, { recursive: true, mode: 0o700 });
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
@@ -297,65 +325,34 @@ export async function update(opts = {}, deps = {}) {
   const work = path.join(paths.runtime, `.update.${randomBytes(4).toString("hex")}`);
   try {
     await setStatus({});
-    // ---- download + verify ----
-    await fs.mkdir(work, { recursive: true });
-    log(`downloading buzz-host ${latest} (${release.asset.name})`);
-    const tarball = path.join(work, release.asset.name);
-    await retry("SHA256SUMS download", () => download(fetchImpl, release.sums, path.join(work, "SHA256SUMS"), fs));
-    await retry(`${release.asset.name} download`, () => download(fetchImpl, release.asset.url, tarball, fs));
-    const sums = await fs.readFile(path.join(work, "SHA256SUMS"), "utf8");
-    const want = sums.split("\n").map((l) => l.trim().split(/\s+/)).find(([, f]) => f === release.asset.name || f === `*${release.asset.name}`)?.[0];
-    if (!want) throw new Error(`SHA256SUMS lists no ${release.asset.name}`);
-    const got = await sha256File(fs, tarball);
-    if (got !== want) throw new Error(`checksum mismatch for ${release.asset.name}: expected ${want}, got ${got}`);
-    log(`checksum ok (${got})`);
-
-    // ---- unpack into runtime/<version> ----
-    await setStatus({ state: "installing" });
-    const x = path.join(work, "x");
-    await fs.mkdir(x);
-    await run("tar", ["-xzf", tarball, "-C", x], { timeout: 300_000 });
-    const tops = await fs.readdir(x);
-    if (tops.length !== 1) throw new Error("unexpected bundle layout (want one top-level directory)");
-    const src = path.join(x, tops[0]);
-    const version = await readText(fs, path.join(src, "VERSION"));
-    if (!version || !(await exists(fs, path.join(src, "bin/buzz-host")))) throw new Error("not a buzz-host bundle (no VERSION or bin/buzz-host)");
-    if (version !== latest) throw new Error(`bundle says version ${version}, release is ${latest}`);
-    if (/[/]|^\./.test(version)) throw new Error(`bad bundle version '${version}'`);
-    const bundleTarget = await readText(fs, path.join(src, "TARGET"));
-    if (bundleTarget !== target) throw new Error(`bundle is for ${bundleTarget}, this machine is ${target}`);
-    const dest = path.join(paths.runtime, version);
-    const newId = await readText(fs, path.join(src, "BUNDLE_ID"));
-    if ((await exists(fs, dest)) && (await readText(fs, path.join(dest, "BUNDLE_ID"))) === newId) log(`${version} is already unpacked`);
-    else {
-      if (await exists(fs, dest)) await fs.rename(dest, path.join(work, "old"));
-      await fs.rename(src, dest);
-    }
+    const { version, dest } = await fetchBundle({ release, target, latest, paths, work, fs, run, fetchImpl, retry, log, onInstalling: () => setStatus({ state: "installing" }) });
+    // The new bundle's doctor, before anything changes: failures the host already has.
+    const doctorOn = opts.doctor !== false;
+    const baseline = doctorOn ? await runDoctorJson(dest, { run, env }) : null;
     const previous = await fs.readlink(paths.current);
     await swapLink(fs, paths.current, version);
     log(`runtime/current -> ${version} (was ${previous})`);
 
-    // ---- up (restart + health), rollback on failure ----
+    // ---- up (restart + health), then doctor; rollback on either failure ----
     await setStatus({ state: "restarting" });
-    const upArgs = ["up", "--json", ...(opts.service === false ? ["--no-service"] : []), ...(opts.adapters === false ? ["--no-adapters"] : [])];
-    const runUp = (dir, extra = []) =>
-      run(path.join(dir, "bin/buzz-host"), [...upArgs, ...extra], { env, timeout: UP_TIMEOUT_MS, maxBuffer: 16 << 20 });
+    const upArgs = upArgsFor(opts);
+    let why = null;
     try {
-      const { stdout, stderr } = await runUp(dest);
-      for (const line of String(stderr).split("\n")) if (line.trim()) log(line);
-      JSON.parse(String(stdout).trim().split("\n").pop());
+      await runUp({ run, env, log, dir: dest, args: upArgs });
     } catch (error) {
-      const why = `${String(error.stderr ?? "").trim().split("\n").pop() || error.message}`;
+      why = upError(error);
       log(`buzz-host ${version} did not come up (${why}); rolling back to ${previous}`);
+    }
+    if (!why && doctorOn) {
+      const fresh = await doctorGate(dest, baseline, { run, env, log, sleep: deps.sleep ?? defaultSleep, retryMs: deps.doctorRetryMs });
+      if (fresh.length) {
+        why = `doctor: ${fresh.map((c) => `${c.id}: ${c.message}`).join("; ")}`;
+        log(`buzz-host ${version} is up but \`buzz-host doctor\` fails (${why}); rolling back to ${previous}`);
+      } else log(`doctor ok${baseline?.fails?.length ? ` (failing before too: ${baseline.fails.map((c) => c.id).join(", ")})` : ""}`);
+    }
+    if (why) {
       await setStatus({ state: "rolling-back", error: why });
-      await swapLink(fs, paths.current, previous);
-      let rollbackError = null;
-      try {
-        await runUp(path.resolve(paths.runtime, previous), ["--force"]);
-      } catch (e) {
-        rollbackError = String(e.stderr ?? "").trim().split("\n").pop() || e.message;
-        log(`rollback to ${previous} failed too: ${rollbackError}`);
-      }
+      const rollbackError = await restoreVersion({ fs, run, env, log, paths, previous, upArgs });
       if (path.resolve(paths.runtime, previous) !== dest) await fs.rm(dest, { recursive: true, force: true });
       await setStatus({
         state: rollbackError ? "failed" : "rolled-back",
@@ -375,29 +372,16 @@ export async function update(opts = {}, deps = {}) {
       const full = path.join(paths.runtime, name);
       if ((await fs.lstat(full)).isDirectory()) await fs.rm(full, { recursive: true, force: true });
     }
-    await fs.mkdir(paths.binDir, { recursive: true });
-    const binLink = path.join(paths.binDir, "buzz-host");
-    if (!(await exists(fs, binLink))) await fs.symlink(path.join(paths.current, "bin/buzz-host"), binLink);
+    await ensureBinLink(fs, paths);
     log(`buzz-host ${version} is running`);
 
     // ---- agents ----
     let agents = [];
     if (opts.agents !== false && opts.service !== false) {
       await setStatus({ state: "restarting-agents" });
-      const host = deps.host ?? createHost({ home, env, platform, fs, run, fetchImpl });
-      const list = (await host.agents()).filter((a) => a.activated);
-      agents = await restartAgentsWhenIdle({
-        agents: list,
-        services: host.services,
-        runDir: host.runDir,
-        ...(deps.probe ? { probe: deps.probe } : {}),
-        ...(deps.sleep ? { sleep: deps.sleep } : {}),
-        ...(opts.agentWaitMs !== undefined ? { maxWaitMs: opts.agentWaitMs } : {}),
-        log,
-        onProgress: ({ pending }) => setStatus({ pendingAgents: pending.map((a) => a.name) }).catch(() => {}),
-      });
+      agents = await restartAgents({ opts, deps, home, env, platform, fs, run, fetchImpl, log, setStatus });
     }
-    await setStatus({ state: "done", error: undefined, failedVersion: undefined, pendingAgents: undefined, finishedAt: new Date(now()).toISOString() });
+    await setStatus({ state: "done", error: undefined, failedVersion: undefined, pendingAgents: undefined, previous, finishedAt: new Date(now()).toISOString() });
     return { code: 0, result: { ...result, action: "updated", version, previous, agents } };
   } catch (error) {
     await setStatus({ state: "failed", error: describeError(error), finishedAt: new Date(now()).toISOString() }).catch(() => {});
@@ -406,6 +390,243 @@ export async function update(opts = {}, deps = {}) {
     await fs.rm(work, { recursive: true, force: true }).catch(() => {});
     await unlock();
   }
+}
+
+// ---------- pieces shared by update, --rollback and --migrate-from-git ----------
+
+/** `up` arguments for this update's options. */
+export const upArgsFor = (opts) => ["up", "--json", ...(opts.service === false ? ["--no-service"] : []), ...(opts.adapters === false ? ["--no-adapters"] : [])];
+
+/** Run <dir>/bin/buzz-host up …; throws when it fails or prints no JSON. */
+export async function runUp({ run, env, log, dir, args }) {
+  const { stdout, stderr } = await run(path.join(dir, "bin/buzz-host"), args, { env, timeout: UP_TIMEOUT_MS, maxBuffer: 16 << 20 });
+  for (const line of String(stderr).split("\n")) if (line.trim()) log(line);
+  return JSON.parse(String(stdout).trim().split("\n").pop());
+}
+
+export const upError = (error) => `${String(error.stderr ?? "").trim().split("\n").pop() || error.message}`;
+
+/** Point current back at `previous` and reinstall it (`up --force`). Returns an error string, or null when it worked. */
+export async function restoreVersion({ fs, run, env, log, paths, previous, upArgs }) {
+  await swapLink(fs, paths.current, previous);
+  try {
+    await runUp({ run, env, log, dir: path.resolve(paths.runtime, previous), args: [...upArgs, "--force"] });
+    return null;
+  } catch (e) {
+    const rollbackError = upError(e);
+    log(`rollback to ${previous} failed too: ${rollbackError}`);
+    return rollbackError;
+  }
+}
+
+/**
+ * `buzz-host doctor --json` from bundle `dir`: {ran: true, fails: [{id, message}]}
+ * or {ran: false, error} when it didn't run or printed no report (older bundles).
+ * doctor exits 1 when a check fails; its report is on stdout either way.
+ */
+export async function runDoctorJson(dir, { run, env }) {
+  let stdout;
+  try {
+    ({ stdout } = await run(path.join(dir, "bin/buzz-host"), ["doctor", "--json"], { env, timeout: 120_000, maxBuffer: 16 << 20 }));
+  } catch (error) {
+    stdout = error.stdout;
+    if (stdout === undefined || stdout === null) return { ran: false, error: error.message };
+  }
+  try {
+    const report = JSON.parse(String(stdout));
+    if (!Array.isArray(report?.checks)) throw new Error("no checks");
+    return { ran: true, fails: report.checks.filter((c) => c?.status === "fail").map((c) => ({ id: String(c.id), message: String(c.message ?? "") })) };
+  } catch (error) {
+    return { ran: false, error: `doctor printed no report (${error.message})` };
+  }
+}
+
+/**
+ * The doctor failures `after` adds to `baseline` (same check id failing before
+ * doesn't count). A doctor that couldn't run afterwards is itself a failure;
+ * without a baseline every failure counts.
+ */
+export function newDoctorFailures(baseline, after) {
+  if (!after?.ran) return [{ id: "doctor", message: after?.error ?? "did not run" }];
+  const before = new Set(baseline?.ran ? baseline.fails.map((c) => c.id) : []);
+  return after.fails.filter((c) => !before.has(c.id));
+}
+
+/**
+ * Doctor after a restart: the failures that are new since `baseline`. A check
+ * that is only slow to come up (a listener a moment behind /health) gets one
+ * more chance after `retryMs`.
+ */
+export async function doctorGate(dir, baseline, { run, env, log = () => {}, sleep = defaultSleep, retryMs = 5_000 }) {
+  let fresh = newDoctorFailures(baseline, await runDoctorJson(dir, { run, env }));
+  if (fresh.length) {
+    log(`doctor: ${fresh.map((c) => c.id).join(", ")} failing; checking again in ${Math.round(retryMs / 1000)}s`);
+    await sleep(retryMs);
+    fresh = newDoctorFailures(baseline, await runDoctorJson(dir, { run, env }));
+  }
+  return fresh;
+}
+
+/** ~/.local/bin/buzz-host -> runtime/current/bin/buzz-host, unless something is there already. */
+export async function ensureBinLink(fs, paths, { replace = false } = {}) {
+  await fs.mkdir(paths.binDir, { recursive: true });
+  const binLink = path.join(paths.binDir, "buzz-host");
+  const want = path.join(paths.current, "bin/buzz-host");
+  if (await exists(fs, binLink)) {
+    if (!replace || (await fs.readlink(binLink).catch(() => null)) === want) return;
+    await swapLink(fs, binLink, want);
+    return;
+  }
+  await fs.symlink(want, binLink);
+}
+
+/** Restart each activated agent once it is idle (server/agent-restart.mjs). */
+export async function restartAgents({ opts, deps, home, env, platform, fs, run, fetchImpl, log, setStatus }) {
+  const host = deps.host ?? createHost({ home, env, platform, fs, run, fetchImpl });
+  const list = (await host.agents()).filter((a) => a.activated);
+  return restartAgentsWhenIdle({
+    agents: list,
+    services: host.services,
+    runDir: host.runDir,
+    ...(deps.probe ? { probe: deps.probe } : {}),
+    ...(deps.sleep ? { sleep: deps.sleep } : {}),
+    ...(opts.agentWaitMs !== undefined ? { maxWaitMs: opts.agentWaitMs } : {}),
+    log,
+    onProgress: ({ pending }) => setStatus({ pendingAgents: pending.map((a) => a.name) }).catch(() => {}),
+  });
+}
+
+/**
+ * Download `release`'s bundle for `target` and SHA256SUMS into `work`, refuse
+ * it unless the checksum matches, check it is that version for this target,
+ * and unpack it into runtime/<version>. runtime/current is not touched.
+ */
+export async function fetchBundle({ release, target, latest, paths, work, fs, run, fetchImpl, retry = (_w, fn) => fn(), log, onInstalling }) {
+  await fs.mkdir(work, { recursive: true });
+  log(`downloading buzz-host ${latest} (${release.asset.name})`);
+  const tarball = path.join(work, release.asset.name);
+  await retry("SHA256SUMS download", () => download(fetchImpl, release.sums, path.join(work, "SHA256SUMS"), fs));
+  await retry(`${release.asset.name} download`, () => download(fetchImpl, release.asset.url, tarball, fs));
+  const sums = await fs.readFile(path.join(work, "SHA256SUMS"), "utf8");
+  const want = sums.split("\n").map((l) => l.trim().split(/\s+/)).find(([, f]) => f === release.asset.name || f === `*${release.asset.name}`)?.[0];
+  if (!want) throw new Error(`SHA256SUMS lists no ${release.asset.name}`);
+  const got = await sha256File(fs, tarball);
+  if (got !== want) throw new Error(`checksum mismatch for ${release.asset.name}: expected ${want}, got ${got}`);
+  log(`checksum ok (${got})`);
+
+  await onInstalling?.();
+  const x = path.join(work, "x");
+  await fs.mkdir(x);
+  await run("tar", ["-xzf", tarball, "-C", x], { timeout: 300_000 });
+  const tops = await fs.readdir(x);
+  if (tops.length !== 1) throw new Error("unexpected bundle layout (want one top-level directory)");
+  const src = path.join(x, tops[0]);
+  const version = await readText(fs, path.join(src, "VERSION"));
+  if (!version || !(await exists(fs, path.join(src, "bin/buzz-host")))) throw new Error("not a buzz-host bundle (no VERSION or bin/buzz-host)");
+  if (version !== latest) throw new Error(`bundle says version ${version}, release is ${latest}`);
+  if (/[/]|^\./.test(version)) throw new Error(`bad bundle version '${version}'`);
+  const bundleTarget = await readText(fs, path.join(src, "TARGET"));
+  if (bundleTarget !== target) throw new Error(`bundle is for ${bundleTarget}, this machine is ${target}`);
+  const dest = path.join(paths.runtime, version);
+  const newId = await readText(fs, path.join(src, "BUNDLE_ID"));
+  if ((await exists(fs, dest)) && (await readText(fs, path.join(dest, "BUNDLE_ID"))) === newId) log(`${version} is already unpacked`);
+  else {
+    if (await exists(fs, dest)) await fs.rename(dest, path.join(work, "old"));
+    await fs.rename(src, dest);
+  }
+  return { version, dest, bundleId: newId };
+}
+
+/** The version `--rollback` goes back to: the one the last update replaced, else the newest other kept version. */
+export async function previousVersion(paths, installed, { fs = nodeFs } = {}) {
+  const kept = [];
+  for (const name of await fs.readdir(paths.runtime).catch(() => [])) {
+    if (name.startsWith(".") || name === "current" || name === installed.version) continue;
+    const full = path.join(paths.runtime, name);
+    const st = await fs.lstat(full).catch(() => null);
+    if (st?.isDirectory() && (await readText(fs, path.join(full, "VERSION"))) === name && (await exists(fs, path.join(full, "bin/buzz-host")))) kept.push(name);
+  }
+  const status = await readStatus(paths, { fs });
+  if (status?.previous && kept.includes(status.previous)) return status.previous;
+  kept.sort((a, b) => compareVersions(b, a));
+  return kept[0] ?? null;
+}
+
+/**
+ * `buzz-host update --rollback`: point runtime/current at the previous kept
+ * version, reinstall it (`up --force`) and restart agents once idle. The
+ * version it leaves is marked failed, so the daily job won't reinstall it
+ * (a plain `buzz-host update` still does).
+ */
+export async function rollback(opts = {}, deps = {}) {
+  const { home = os.homedir(), env = process.env, platform = process.platform, fs = nodeFs, run = defaultRun, fetchImpl = fetch, log = (line) => process.stderr.write(`${line}\n`), now = Date.now } = deps;
+  const paths = deps.paths ?? updatePaths(home, env);
+  const installed = await installedState(paths, { fs });
+  const base = { action: "failed", installed: installed.version };
+  // A host converted with --migrate-from-git goes back to git with the backup's restore.sh.
+  const backup = await readText(fs, path.join(paths.state, "migrated-from-git"));
+  const gitHint = backup ? `; to go back to the git deploy run: sh ${path.join(backup, "restore.sh")}` : "";
+  if (!installed.managed) return { code: 1, result: { ...base, error: `can't roll back this host: ${installed.reason}` } };
+  const previous = await previousVersion(paths, installed, { fs });
+  if (!previous) return { code: 1, result: { ...base, error: `no previous version is kept in ${paths.runtime}${gitHint}` } };
+  const unlock = await acquireLock(paths, fs);
+  const from = installed.version;
+  const upArgs = upArgsFor(opts);
+  const setStatus = (patch) => readStatus(paths, { fs }).then((s) => writeJson(fs, paths.status, { ...(s ?? {}), ...patch }));
+  try {
+    await writeJson(fs, paths.status, { state: "rolling-back", from, to: previous, startedAt: new Date(now()).toISOString(), requestedBy: "rollback" });
+    log(`rolling back buzz-host ${from} -> ${previous}`);
+    const error = await restoreVersion({ fs, run, env, log, paths, previous, upArgs });
+    if (error) {
+      // The old version didn't come up: go forward again.
+      log(`putting ${from} back`);
+      const againError = await restoreVersion({ fs, run, env, log, paths, previous: from, upArgs });
+      await setStatus({ state: "failed", error: `rollback to ${previous} failed: ${error}`, ...(againError ? { rollbackError: againError } : {}), finishedAt: new Date(now()).toISOString() });
+      return { code: 1, result: { ...base, version: againError ? previous : from, error: `${previous} did not come up (${error}); ${againError ? `and ${from} failed too: ${againError}` : `kept ${from}`}` } };
+    }
+    let agents = [];
+    if (opts.agents !== false && opts.service !== false) agents = await restartAgents({ opts, deps, home, env, platform, fs, run, fetchImpl, log, setStatus });
+    await setStatus({ state: "rolled-back", error: undefined, failedVersion: from, previous: from, pendingAgents: undefined, finishedAt: new Date(now()).toISOString() });
+    return { code: 0, result: { action: "rolled-back", requested: true, installed: previous, version: previous, previous: from, agents } };
+  } finally {
+    await unlock();
+  }
+}
+
+/**
+ * `--enable-auto` / `--disable-auto`: save autoUpdate in config.json and, on a
+ * release install, (re)write the updater timer the way `up` does. buzz-host
+ * itself doesn't restart.
+ */
+export async function setAutoUpdate(on, opts = {}, deps = {}) {
+  const { home = os.homedir(), env = process.env, platform = process.platform, uid = process.getuid?.(), fs = nodeFs, run = defaultRun, log = (line) => process.stderr.write(`${line}\n`) } = deps;
+  const paths = deps.paths ?? updatePaths(home, env);
+  const text = await readText(fs, paths.config);
+  if (text === null) return { code: 1, result: { action: "failed", error: `${paths.config} is missing: install buzz-host first` } };
+  const config = JSON.parse(text);
+  const was = config.autoUpdate !== false;
+  if (on) delete config.autoUpdate;
+  else config.autoUpdate = false;
+  if (was !== on) {
+    await writeJson(fs, paths.config, config);
+    log(`set autoUpdate ${on} in ${paths.config}`);
+  }
+  const installed = await installedState(paths, { fs });
+  let timer = "not installed";
+  if (installed.managed) {
+    const root = await fs.realpath(paths.current);
+    const r = await ensureUpdater({ root, bundle: { bundleId: installed.bundleId }, platform, home, env, uid, fs, run, config, service: opts.service, log });
+    timer = r.state;
+  }
+  return {
+    code: 0,
+    result: {
+      action: on ? "auto-on" : "auto-off",
+      autoUpdate: on,
+      timer,
+      ...(installed.managed ? {} : { reason: `no daily timer here: ${installed.reason}` }),
+    },
+  };
 }
 
 export function formatUpdate(result) {
@@ -427,7 +648,27 @@ export function formatUpdate(result) {
       for (const a of result.agents ?? []) lines.push(`  agent ${a.name}: ${a.result}`);
       break;
     case "rolled-back":
-      lines.push(`update to ${result.latest} failed (${result.error}); rolled back to ${result.version}`);
+      if (result.requested) {
+        lines.push(`rolled back buzz-host ${result.previous} -> ${result.version}`);
+        lines.push(`The daily update skips ${result.previous} now; \`buzz-host update\` installs it again.`);
+        for (const a of result.agents ?? []) lines.push(`  agent ${a.name}: ${a.result}`);
+      } else lines.push(`update to ${result.latest} failed (${result.error}); rolled back to ${result.version}`);
+      break;
+    case "auto-on":
+    case "auto-off":
+      lines.push(`daily updates: ${result.autoUpdate ? "on" : "off"}${result.timer === "on" || result.timer === "off" ? "" : ` (${result.reason ?? `timer ${result.timer}`})`}`);
+      if (!result.autoUpdate) lines.push("`buzz-host update` and the app's Update button still install updates.");
+      break;
+    case "migrated":
+      lines.push(`migrated this host from the git deploy to release ${result.version}`);
+      lines.push(`daily updates: ${result.autoUpdate ? "on" : "off"}`);
+      lines.push(`backup of the git install: ${result.backup}`);
+      lines.push(`to undo: sh ${result.backup}/restore.sh  (README "Migrating from a git checkout")`);
+      for (const a of result.agents ?? []) lines.push(`  agent ${a.name}: ${a.result}`);
+      break;
+    case "migrate-plan":
+      lines.push("--migrate-from-git --check: nothing changed. It would:");
+      for (const step of result.steps) lines.push(`  - ${step}`);
       break;
     default:
       lines.push(`update failed: ${result.error}`);
@@ -444,7 +685,10 @@ export async function runUpdate(argv, deps = {}) {
   }
   let outcome;
   try {
-    outcome = await update(opts, deps);
+    if (opts.action === "rollback") outcome = await rollback(opts, deps);
+    else if (opts.action === "enable-auto" || opts.action === "disable-auto") outcome = await setAutoUpdate(opts.action === "enable-auto", opts, deps);
+    else if (opts.action === "migrate") outcome = await (await import("./migrate.mjs")).migrateFromGit(opts, deps);
+    else outcome = await update(opts, deps);
   } catch (error) {
     outcome = { code: 1, result: { action: "failed", error: describeError(error) } };
   }

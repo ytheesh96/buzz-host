@@ -25,7 +25,7 @@ export const DEFAULT_API = "https://api.github.com";
 export const CHECK_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 export const TARGETS = new Set(["linux-x64", "linux-arm64", "darwin-arm64"]);
 /** status.json states while an update is running. */
-export const ACTIVE_STATES = new Set(["checking", "downloading", "installing", "restarting", "rolling-back", "restarting-agents"]);
+export const ACTIVE_STATES = new Set(["checking", "downloading", "installing", "restarting", "rolling-back", "restarting-agents", "migrating"]);
 export const UPDATE_UNIT = "buzz-host-update.service";
 export const UPDATE_TIMER = "buzz-host-update.timer";
 export const UPDATE_LABEL = "com.buzz-host.update";

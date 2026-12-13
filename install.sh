@@ -16,7 +16,14 @@
 #   --sha256 <hex>      Expected checksum of --bundle
 #   --repo <owner/name> GitHub repo (default ytheesh96/buzz-host)
 #   --base-url <url>    Download from <url>/<asset> instead of GitHub
-#   --up [args…]        Run `buzz-host up [args…]` afterwards (all later args go to it)
+#   --up [args…]        Run `buzz-host up [args…]` afterwards (all later args go to it):
+#                       starts buzz-host and installs the daily update timer
+#                       (systemd user timer / launchd job; `--no-auto-update` skips it)
+#
+# A machine that deploys buzz-host from a git checkout (deploy.sh + auto-deploy)
+# is refused: its next auto-deploy would overwrite the release. Convert it with
+# `buzz-host update --migrate-from-git` (README), or set
+# BUZZ_HOST_INSTALL_OVER_GIT=1 to install anyway.
 #
 # Private repos: set GH_TOKEN (or GITHUB_TOKEN) to a token that can read the
 # repo, or have an authenticated `gh` on PATH.
@@ -43,7 +50,7 @@ while [ $# -gt 0 ]; do
     --repo) [ $# -ge 2 ] || die "--repo needs a value"; REPO="$2"; shift 2 ;;
     --base-url) [ $# -ge 2 ] || die "--base-url needs a value"; BASE_URL="${2%/}"; shift 2 ;;
     --up) RUN_UP=1; shift; break ;;
-    -h|--help) sed -n '2,25p' "$0" 2>/dev/null | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,30p' "$0" 2>/dev/null | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) die "unknown option $1 (see --help)" ;;
   esac
 done
@@ -64,6 +71,10 @@ case "$TARGET" in
   *) die "no bundle for $TARGET (available: linux-x64, linux-arm64, darwin-arm64)" ;;
 esac
 ASSET="buzz-host-$TARGET.tar.gz"
+
+if [ "${BUZZ_HOST_INSTALL_OVER_GIT:-0}" != 1 ] && { [ -f "$HOME/.local/lib/buzz-host/.git-deploy" ] || [ -f "$HOME/.config/systemd/user/buzz-host-deploy.timer" ]; }; then
+  die "this machine deploys buzz-host from a git checkout (auto-deploy would overwrite a release install). Convert it with \`buzz-host update --migrate-from-git\` from the checkout (README \"Migrating from a git checkout\"), or set BUZZ_HOST_INSTALL_OVER_GIT=1"
+fi
 
 if command -v sha256sum >/dev/null 2>&1; then
   sha256_of() { sha256sum "$1" | awk '{print $1}'; }

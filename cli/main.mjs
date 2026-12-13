@@ -44,7 +44,7 @@ export const COMMANDS = {
     },
   },
   update: {
-    summary: "Install the latest release, restart buzz-host, then each agent once idle (--check, --json)",
+    summary: "Install the latest release (doctor-checked, auto-rollback), then restart agents once idle; --check, --rollback, --enable-auto/--disable-auto, --migrate-from-git",
     run: (argv) => runUpdate(argv),
   },
   down: managed("Stop buzz-host and its agents (or one agent)", runDown),
