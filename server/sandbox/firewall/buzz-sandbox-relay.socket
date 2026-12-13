@@ -1,0 +1,29 @@
+[Unit]
+Description=buzz-host sandbox relay forwarder (listens on the sandbox bridge gateway)
+Documentation=https://github.com/ytheesh96/buzz-host
+# Sandboxed agents reach the relay here instead of through its public name.
+# docker-run gives each container "--add-host <relay-name>:172.30.0.1" only
+# while this socket is active, so stopping it sends agents back to the public
+# name. buzz-sandbox.nft allows exactly this address and port from buzzsbx0,
+# and only while this socket is active (see ExecStartPre/ExecStopPost).
+Requires=buzz-sandbox-firewall.service
+After=buzz-sandbox-firewall.service
+
+[Socket]
+# The firewall's port 443 opening exists only while this socket is active:
+# open it on start, close it on stop (and if start fails part-way). A firewall
+# reload or reinstall empties the chain again; buzz-sandbox-firewall.service
+# puts the accept back only if this socket is active then.
+ExecStartPre=/usr/bin/nft 'flush chain inet buzz_sandbox relay_forwarder; add rule inet buzz_sandbox relay_forwarder counter accept'
+ExecStopPost=-/usr/bin/nft flush chain inet buzz_sandbox relay_forwarder
+ListenStream=172.30.0.1:443
+# The bridge (and so the address) only exists once Docker has created the
+# buzz-sandbox network; bind anyway so the socket survives reboots and
+# network re-creation.
+FreeBind=yes
+# Second guard next to the nft rule: only the sandbox subnet may connect.
+IPAddressDeny=any
+IPAddressAllow=172.30.0.0/24
+
+[Install]
+WantedBy=sockets.target

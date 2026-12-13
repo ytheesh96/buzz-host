@@ -1,8 +1,13 @@
 #!/usr/sbin/nft -f
 # Egress filter for buzz-host sandboxed agents (Docker network "buzz-sandbox",
 # bridge buzzsbx0). Containers keep public internet access (model proxy runs
-# over a unix socket; the relay is reached through its public Funnel name) but
-# cannot reach this host, the LAN, the tailnet, or each other.
+# over a unix socket) but cannot reach this host, the LAN, the tailnet, or each
+# other. The one possible exception is the relay forwarder on the bridge
+# gateway, 172.30.0.1:443 (buzz-sandbox-relay.socket, install-relay-forwarder.sh):
+# with it, agents reach the relay on this host instead of through a public name.
+# This file alone opens nothing: chain relay_forwarder starts empty, and only
+# buzz-sandbox-relay.socket adds its accept (on start) and flushes it (on stop).
+# Re-loading this file (install-firewall.sh, a reboot) empties it again.
 #
 # Lives in its own table so Docker's own iptables/nftables rules never touch
 # it. A drop in any base chain is final, so ordering against Docker's chains
@@ -30,11 +35,27 @@ table inet buzz_sandbox {
 		}
 	}
 
+	# Filled only while buzz-sandbox-relay.socket is active (its ExecStartPre
+	# adds "counter accept", its ExecStopPost flushes it). Empty, it returns to
+	# chain input, whose next rule drops the packet.
+	chain relay_forwarder {
+	}
+
 	# Anything addressed to this host itself (any of its IPs: LAN, tailnet,
 	# bridge gateways) arrives on input, not forward.
 	chain input {
 		type filter hook input priority filter - 10; policy accept;
+		# The relay forwarder: TCP 443 on the bridge gateway only, and only
+		# while the forwarder is running (see chain relay_forwarder). It passes
+		# bytes to the relay's TLS front door, so the agent still checks the
+		# relay's certificate and signs in as before. Nothing else on this
+		# host is reachable from the bridge.
+		iifname "buzzsbx0" ip daddr 172.30.0.1 tcp dport 443 jump relay_forwarder
 		iifname "buzzsbx0" counter drop
+		# The forwarder is for the sandbox bridge only: drop the same address
+		# and port arriving on any other interface (e.g. a LAN host that
+		# routes 172.30.0.0/24 to this machine).
+		iifname != "buzzsbx0" ip daddr 172.30.0.1 tcp dport 443 counter drop
 	}
 
 	chain forward {

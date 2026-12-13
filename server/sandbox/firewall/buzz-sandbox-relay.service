@@ -1,0 +1,33 @@
+[Unit]
+Description=buzz-host sandbox relay forwarder (byte pipe to the relay's TLS front door)
+Documentation=https://github.com/ytheesh96/buzz-host
+Requires=buzz-sandbox-relay.socket
+After=buzz-sandbox-relay.socket
+
+[Service]
+# A plain TCP byte pipe: TLS stays end to end between the agent and the
+# relay's front door, so the agent checks the real certificate and the relay
+# sees the same Host and sign-in as over the public name. The upstream
+# address comes from the drop-in install-relay-forwarder.sh writes
+# (BUZZ_SANDBOX_RELAY_UPSTREAM, plus an IPAddressAllow for it).
+ExecStart=/usr/lib/systemd/systemd-socket-proxyd --connections-max=128 ${BUZZ_SANDBOX_RELAY_UPSTREAM}
+DynamicUser=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallFilter=@system-service
+# The proxy may only talk to the upstream (and accept from the sandbox
+# subnet). The drop-in adds IPAddressAllow=<upstream address>.
+IPAddressDeny=any
+IPAddressAllow=172.30.0.0/24
