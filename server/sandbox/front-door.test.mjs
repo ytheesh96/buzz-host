@@ -459,7 +459,7 @@ test("through Caddy: the check script notices forged headers that are not delete
   assert.equal(check.stdout.split("\n").filter((l) => l.startsWith("FAIL")).length, 1, check.stdout);
 });
 
-test("installer without --port: keeps the installed port on a re-run, else the first free one from 18449", async (t) => {
+test("installer without --port: keeps the installed port on a re-run while it is running or free, else the first free one from 18449", async (t) => {
   const script = await fs.readFile(installer, "utf8");
   const start = script.indexOf("# The port must be free on any address");
   const end = script.indexOf('listeners="$(ss -Hltn "( sport = :$port )"');
@@ -481,7 +481,7 @@ test("installer without --port: keeps the installed port on a re-run, else the f
       "bash",
       [
         "-c",
-        `set -euo pipefail\nunit=buzz-relay-front-door.service\nconf_dir=${confDir}\ndefault_port=18449\nrelay_port=${relayPort}\n` +
+        `set -euo pipefail\nhere=/opt/buzz-host/server/sandbox\nunit=buzz-relay-front-door.service\nconf_dir=${confDir}\ndefault_port=18449\nrelay_port=${relayPort}\n` +
           `port="${portArg}" port_auto=${portArg ? 0 : 1}\n${block}\necho "port=$port"`,
       ],
       { env: { ...process.env, PATH: `${tmp}:${process.env.PATH}`, BUSY: "", ACTIVE: "", ...env } },
@@ -503,12 +503,29 @@ test("installer without --port: keeps the installed port on a re-run, else the f
   await fs.writeFile(path.join(confDir, "Caddyfile"), cfg);
   r = await pick({ ACTIVE: "1", BUSY: "8450" });
   assert.match(r.stdout, /^port=8450$/m);
-  // Installed but not running: a fresh pick.
+  assert.equal(r.stderr, "");
+  // Installed but failed (not running) with its port free: still keeps it, silently.
+  r = await pick({});
+  assert.match(r.stdout, /^port=8450$/m);
+  assert.equal(r.stderr, "");
+  // Installed, not running, and something else took its port: a fresh pick, with
+  // the exact forwarder re-run to point it at the new port.
+  const moved = /warning: the front door moves from port 8450 to (\d+)\. The sandbox relay forwarder still points at 127\.0\.0\.1:8450[^\n]*\n  sudo \/opt\/buzz-host\/server\/sandbox\/install-relay-forwarder\.sh 127\.0\.0\.1:\1\n/;
   r = await pick({ BUSY: "8450" });
   assert.match(r.stdout, /^port=18449$/m);
-  // An explicit --port is left alone here (the free check after this block decides).
+  assert.match(r.stderr, moved);
+  // An explicit --port is left alone here (the free check after this block decides),
+  // but moving off the installed port gets the same reminder.
   r = await pick({}, { portArg: "9443" });
   assert.equal(r.stdout, "port=9443\n");
+  assert.match(r.stderr, moved);
+  r = await pick({}, { portArg: "8450" });
+  assert.equal(r.stdout, "port=8450\n");
+  assert.equal(r.stderr, "");
+  // Without an installed front door there is nothing to move.
+  await fs.rm(path.join(confDir, "Caddyfile"));
+  r = await pick({}, { portArg: "9443" });
+  assert.equal(r.stderr, "");
 });
 
 test("installer: warns before the tailscaled restart that an SSH session over Tailscale drops", async () => {

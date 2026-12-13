@@ -225,7 +225,7 @@ What it can and can't do:
     by default drops the forwarder's packets in its own chains too, whatever
     `inet buzz_sandbox` accepts; with ufw active the installer adds
     `ufw allow in on buzzsbx0 to 172.30.0.1 port 443 proto tcp comment buzz-sandbox-relay`
-    (and `--remove` deletes it). That is safe: `inet buzz_sandbox` still drops
+    (and `--remove` deletes it, only with that comment). That is safe: `inet buzz_sandbox` still drops
     this traffic unless the forwarder socket is active. For firewalld or other
     drop policies it prints the rule to add. Test from a throwaway container
     (`docker run --rm --network buzz-sandbox --add-host <relay-name>:172.30.0.1 curlimages/curl -sS -m 8 https://<relay-name>/ -H 'Accept: application/nostr+json'`

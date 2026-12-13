@@ -11,7 +11,10 @@ The front door is a small Caddy server, run as its own system service:
 - It listens on `127.0.0.1:<port>` only. Without `--port`, the installer takes
   the first free port from 18449 up (checked on every address, since another
   service may hold the same port on the tailnet IP) and prints it; a re-run
-  keeps the installed one. Nothing outside this machine can reach it, and only
+  keeps the installed one while it is running or its port is free. If the port
+  changes anyway, the installer says so and prints the
+  `install-relay-forwarder.sh 127.0.0.1:<new port>` re-run the forwarder needs.
+  Nothing outside this machine can reach it, and only
   the forwarder sends it traffic.
 - It serves the relay's real certificate for `<relay-name>` (the relay's
   `*.ts.net` name), fetched from tailscaled, so agents dialing
@@ -137,8 +140,10 @@ nftables a drop in any chain is final, whatever another table accepted. The
 containers then time out reaching the relay, and sandboxed agents restart
 with "relay websocket error".
 
-So when ufw is active, `install-relay-forwarder.sh` adds exactly this rule,
-and `--remove` deletes it:
+So when ufw is active, `install-relay-forwarder.sh` adds exactly this rule
+(before it starts the forwarder socket), and `--remove` deletes it, but only
+while it carries the `buzz-sandbox-relay` comment: the same rule added by hand
+without that comment is left alone:
 
 ```sh
 ufw allow in on buzzsbx0 to 172.30.0.1 port 443 proto tcp comment buzz-sandbox-relay

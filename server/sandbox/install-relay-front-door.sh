@@ -7,8 +7,9 @@
 #
 # <relay-name>  the relay's *.ts.net name (what agents dial as wss://<relay-name>)
 # --port        the front door's port on 127.0.0.1; must be free. Without it: the
-#               installed front door's port on a re-run, else the first free one
-#               of 18449-18468 (printed)
+#               installed front door's port on a re-run (while it is running or
+#               free), else the first free one of 18449-18468 (printed). If the
+#               port changes, re-run install-relay-forwarder.sh with the new one
 # --relay       the relay itself, plain HTTP on loopback (default 127.0.0.1:3000)
 #
 # What it sets up: Caddy as its own unit (buzz-relay-front-door.service, its
@@ -171,9 +172,10 @@ fi
 # The port must be free on any address, unless it's this front door already.
 own_port="$(grep -s -oE '^https://[^ ]+:[0-9]+ \{' "$conf_dir/Caddyfile" | grep -oE ':[0-9]+ ' | tr -dc 0-9 || true)"
 if (( port_auto )); then
-  # A re-run keeps the installed port (the forwarder points at it); a first
+  # A re-run keeps the installed port (the forwarder points at it) while the
+  # front door holds it or it is free, even if the unit has failed; a first
   # install takes the first free port of the range, on any address.
-  if [[ -n "$own_port" ]] && systemctl is-active --quiet "$unit"; then
+  if [[ -n "$own_port" ]] && { systemctl is-active --quiet "$unit" || ! ss -Hltn "( sport = :$own_port )" 2>/dev/null | grep -q .; }; then
     port=$own_port
   else
     port=""
@@ -184,6 +186,13 @@ if (( port_auto )); then
     [[ -n "$port" ]] || { echo "ports $default_port-$((default_port + 19)) are all in use; pick one with --port" >&2; exit 1; }
   fi
   echo "using port $port for the front door (pass --port to choose another)"
+fi
+# The forwarder still points at the old port until it is re-run.
+port_moved=0
+if [[ -n "$own_port" && "$own_port" != "$port" ]]; then
+  port_moved=1
+  echo "warning: the front door moves from port $own_port to $port. The sandbox relay forwarder still points at 127.0.0.1:$own_port: once this finishes, re-run" >&2
+  echo "  sudo $here/install-relay-forwarder.sh 127.0.0.1:$port" >&2
 fi
 listeners="$(ss -Hltn "( sport = :$port )" 2>/dev/null || true)"
 if [[ -n "$listeners" ]]; then
@@ -251,4 +260,9 @@ if ! { tr '\0' '\n' < "/proc/$ts_pid/environ"; } 2>/dev/null | grep -qx "TS_PERM
   changed "restarted tailscaled"
 fi
 echo "done. Check it with: $here/check-relay-front-door.sh $relay_name --port $port"
-echo "then point the forwarder at it: sudo $here/install-relay-forwarder.sh 127.0.0.1:$port"
+if (( port_moved )); then
+  echo "the port changed from $own_port to $port: re-run the forwarder now, or sandboxed agents can't reach the relay:"
+  echo "  sudo $here/install-relay-forwarder.sh 127.0.0.1:$port"
+else
+  echo "then point the forwarder at it: sudo $here/install-relay-forwarder.sh 127.0.0.1:$port"
+fi

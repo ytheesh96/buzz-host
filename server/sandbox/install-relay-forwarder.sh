@@ -24,6 +24,8 @@
 # packets in its own chains, and a drop in any nftables/iptables chain is
 # final. With ufw active, this installer adds (and --remove deletes) exactly
 #   ufw allow in on buzzsbx0 to 172.30.0.1 port 443 proto tcp comment buzz-sandbox-relay
+# --remove only deletes that rule while it carries that comment: the same rule
+# added by hand without it (or with another comment) is left alone.
 # For firewalld or another INPUT drop policy it prints the rule to add instead.
 set -euo pipefail
 [[ $EUID -eq 0 ]] || { echo "run with sudo" >&2; exit 1; }
@@ -45,9 +47,17 @@ ufw_active() {
   local out; out="$(LC_ALL=C ufw status 2>/dev/null)" || return 1
   [[ "$out" == "Status: active"* ]]
 }
-ufw_has_rule() {
-  local out; out="$(LC_ALL=C ufw show added 2>/dev/null)" || return 1
-  grep -qF "ufw allow ${ufw_rule[*]}" <<<"$out"
+# "ours" if the rule is there with our comment, "other" if it is there without
+# it (added by hand; ufw matches rules regardless of comment), else nothing.
+ufw_rule_state() {
+  local out line state=""; out="$(LC_ALL=C ufw show added 2>/dev/null)" || return 1
+  while IFS= read -r line; do
+    case "$line" in
+      "ufw allow ${ufw_rule[*]} comment '$ufw_comment'") echo ours; return 0 ;;
+      "ufw allow ${ufw_rule[*]}" | "ufw allow ${ufw_rule[*]} comment "*) state=other ;;
+    esac
+  done <<<"$out"
+  echo "$state"
 }
 # Base chains on the input hook, outside our table, that drop by default
 # (ufw and plain iptables-nft both show up here): "<family> <table> <chain>".
@@ -65,8 +75,11 @@ input_drop_chains() {
 # Adds the ufw rule, or says what to add by hand. Fails only if ufw refuses.
 open_host_firewall() {
   if ufw_active; then
-    if ufw_has_rule; then
+    local state; state="$(ufw_rule_state)" || state=""
+    if [[ "$state" == ours ]]; then
       echo "ufw: the rule for the forwarder is already there"
+    elif [[ "$state" == other ]]; then
+      echo "ufw: 'ufw allow ${ufw_rule[*]}' is already there without comment $ufw_comment, so it isn't this installer's: kept as is, and --remove won't delete it"
     else
       ufw allow "${ufw_rule[@]}" comment "$ufw_comment" >/dev/null || {
         echo "ufw refused: ufw allow ${ufw_rule[*]} comment $ufw_comment" >&2; return 1; }
@@ -89,10 +102,11 @@ open_host_firewall() {
   return 0
 }
 # Deletes the ufw rule whether or not ufw is active (ufw keeps its rules while
-# disabled). ufw matches it with or without the comment.
+# disabled), but only if it carries our comment: ufw would delete the same rule
+# added by hand too, since it matches rules regardless of comment.
 close_host_firewall() {
   command -v ufw >/dev/null || return 0
-  ufw_has_rule || return 0
+  [[ "$(ufw_rule_state || true)" == ours ]] || return 0
   ufw delete allow "${ufw_rule[@]}" >/dev/null || { echo "ufw would not delete: ufw allow ${ufw_rule[*]}" >&2; return 1; }
   echo "ufw: deleted 'ufw allow ${ufw_rule[*]}'"
 }
@@ -136,6 +150,8 @@ if [[ "$family" == 4 && "$ip" != 127.* ]] || [[ "$family" == 6 && "$ip" != "::1"
   echo "the upstream must be a loopback address (127.0.0.1:<port> or [::1]:<port>): a TLS front door on this host that serves the relay only. Tailscale Serve and other tailnet or LAN addresses are refused" >&2
   exit 1
 fi
+# The long spelling of ::1 as ::1, the way ss prints it (for the listener check).
+[[ "$family" == 6 ]] && ip="::1"
 if [[ "$family" == 6 ]]; then upstream="[$ip]:$port"; else upstream="$ip:$port"; fi
 
 systemctl is-active --quiet buzz-sandbox-firewall.service || {
@@ -172,11 +188,15 @@ IPAddressAllow=$ip
 CONF
 chmod 644 "$dropin_dir/upstream.conf"
 systemctl daemon-reload
+# The host firewall opens before the socket starts: docker-run points restarted
+# agents at the forwarder as soon as the socket is active, so an active socket
+# behind a closed host firewall would time them out. If ufw refuses, set -e
+# ends the script here with the socket as it was.
+open_host_firewall
 systemctl enable "$socket"
 systemctl restart "$socket"
 systemctl try-restart "$service" || true
 systemctl is-active --quiet "$socket"
-open_host_firewall
 echo "installed $socket -> $upstream"
 echo "Test it from a throwaway container before restarting agents (want the relay's NIP-11 JSON, not a timeout):"
 echo "  docker run --rm --network buzz-sandbox --add-host <relay-name>:172.30.0.1 curlimages/curl -sS -m 8 https://<relay-name>/ -H 'Accept: application/nostr+json'"
