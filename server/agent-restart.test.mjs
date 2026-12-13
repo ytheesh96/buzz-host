@@ -7,7 +7,7 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { restartAgentsWhenIdle } from "./agent-restart.mjs";
+import { createIdleRestarter, restartAgentsWhenIdle } from "./agent-restart.mjs";
 import { agentBusy } from "./control.mjs";
 import { EventQueue } from "./runner/intake/queue.mjs";
 import { createControlHandler } from "./runner/session/control.mjs";
@@ -176,4 +176,91 @@ test("restartAgentsWhenIdle: old runners are not restarted, a turn that never en
   assert.deepEqual(services.restarts, []);
   assert.ok(logs.some((l) => /buzz-host restart old/.test(l)));
   assert.ok(logs.some((l) => /forever: still busy after 3 min/.test(l)));
+});
+
+// ---------- createIdleRestarter (settings / instructions saves) ----------
+
+/** Fake services + a scripted probe; `clock` advances only through `sleep`. */
+function idleRig({ status = "active", states = [] } = {}) {
+  const restarts = [];
+  let clock = 0;
+  const queue = [...states];
+  let gate = null;
+  const rig = {
+    restarts,
+    probes: 0,
+    services: {
+      status: async () => status,
+      restart: async (pubkey) => {
+        restarts.push(pubkey);
+        if (gate) await gate;
+      },
+    },
+    probe: async () => {
+      rig.probes++;
+      return { state: queue.length > 1 ? queue.shift() : (queue[0] ?? "idle") };
+    },
+    now: () => clock,
+    sleep: async (ms) => {
+      clock += ms;
+      await new Promise((r) => setImmediate(r));
+    },
+    hold() {
+      let open;
+      gate = new Promise((r) => (open = r));
+      return () => {
+        gate = null;
+        open();
+      };
+    },
+  };
+  return rig;
+}
+
+test("idle restarter: an idle or stopped agent restarts at once", async () => {
+  for (const [status, states] of [["active", ["idle"]], ["inactive", []], ["active", ["unsupported"]], ["active", ["stopped"]]]) {
+    const rig = idleRig({ status, states });
+    const r = createIdleRestarter({ services: rig.services, probe: rig.probe, now: rig.now, sleep: rig.sleep });
+    assert.equal(await r.request(PK), "now", `${status}/${states}`);
+    assert.deepEqual(rig.restarts, [PK]);
+  }
+});
+
+test("idle restarter: a busy agent restarts once its turn ends, and saves meanwhile share that restart", async () => {
+  const rig = idleRig({ states: ["busy", "busy", "busy", "idle"] });
+  const r = createIdleRestarter({ services: rig.services, probe: rig.probe, now: rig.now, sleep: rig.sleep, pollMs: 1000 });
+  assert.equal(await r.request(PK), "when-idle");
+  assert.equal(await r.request(PK), "when-idle", "a second save while waiting");
+  assert.deepEqual(rig.restarts, [], "not mid-turn");
+  await r.pending(PK);
+  assert.deepEqual(rig.restarts, [PK], "one restart covers both saves");
+  assert.equal(r.pending(PK), null);
+});
+
+test("idle restarter: a save during the restart itself gets one more", async () => {
+  const rig = idleRig({ states: ["busy", "idle"] });
+  const r = createIdleRestarter({ services: rig.services, probe: rig.probe, now: rig.now, sleep: rig.sleep, pollMs: 1000 });
+  const open = rig.hold();
+  assert.equal(await r.request(PK), "when-idle");
+  while (!rig.restarts.length) await new Promise((r2) => setImmediate(r2));
+  assert.equal(await r.request(PK), "when-idle"); // runtime.env may have been read already
+  open();
+  await r.pending(PK);
+  assert.deepEqual(rig.restarts, [PK, PK]);
+});
+
+test("idle restarter: a save still applies when the runner never answers or never goes idle", async () => {
+  const silent = idleRig({ states: ["unknown"] });
+  const r1 = createIdleRestarter({ services: silent.services, probe: silent.probe, now: silent.now, sleep: silent.sleep, pollMs: 10_000, unknownGraceMs: 60_000 });
+  assert.equal(await r1.request(PK), "when-idle");
+  await r1.pending(PK);
+  assert.deepEqual(silent.restarts, [PK]);
+  assert.ok(silent.now() >= 60_000 && silent.now() < 120_000, `gave up after the grace: ${silent.now()}`);
+
+  const stuck = idleRig({ states: ["busy"] });
+  const r2 = createIdleRestarter({ services: stuck.services, probe: stuck.probe, now: stuck.now, sleep: stuck.sleep, pollMs: 60_000, maxWaitMs: 600_000 });
+  assert.equal(await r2.request(PK), "when-idle");
+  await r2.pending(PK);
+  assert.deepEqual(stuck.restarts, [PK]);
+  assert.ok(stuck.now() >= 600_000, "waited the maximum first");
 });
