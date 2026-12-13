@@ -6,7 +6,9 @@
 #        server/sandbox/install-relay-front-door.sh --print-config <relay-name> [...]   # no root, changes nothing
 #
 # <relay-name>  the relay's *.ts.net name (what agents dial as wss://<relay-name>)
-# --port        the front door's port on 127.0.0.1 (default 8449); must be free
+# --port        the front door's port on 127.0.0.1; must be free. Without it: the
+#               installed front door's port on a re-run, else the first free one
+#               of 18449-18468 (printed)
 # --relay       the relay itself, plain HTTP on loopback (default 127.0.0.1:3000)
 #
 # What it sets up: Caddy as its own unit (buzz-relay-front-door.service, its
@@ -28,6 +30,7 @@ ts_dropin_dir=/etc/systemd/system/tailscaled.service.d
 ts_dropin="$ts_dropin_dir/50-buzz-relay-front-door.conf"
 ts_default=/etc/default/tailscaled
 caddy_bin=/usr/bin/caddy
+default_port=18449
 
 usage() {
   echo "usage: $0 <relay-name> [--port <port>] [--relay <ip>:<port>] | --remove | --print-config <relay-name> [...]" >&2
@@ -63,7 +66,7 @@ if [[ "${1:-}" == "--print-config" ]]; then print_only=1; shift; fi
 relay_name="${1:-}"
 [[ -n "$relay_name" && "$relay_name" != -* ]] || usage
 shift
-port=8449 relay=127.0.0.1:3000
+port="" relay=127.0.0.1:3000
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --port) [[ $# -ge 2 ]] || usage; port="$2"; shift 2 ;;
@@ -80,6 +83,9 @@ if ! [[ "$relay_name" =~ ^($label\.)+ts\.net$ ]] || (( ${#relay_name} > 253 )); 
   echo "<relay-name> must be the relay's *.ts.net name (e.g. relay.example.ts.net), without wss:// or a port" >&2
   exit 1
 fi
+# No --port: 18449 for --print-config; an install picks a free one below.
+port_auto=0
+[[ -z "$port" ]] && { port_auto=1; port=$default_port; }
 # Ports in base 10, so a leading zero ("08449") isn't read as octal.
 if ! [[ "$port" =~ ^[0-9]{1,5}$ ]] || (( 10#$port < 1024 || 10#$port > 65535 )); then
   echo "--port must be 1024-65535 (the front door runs without privileges)" >&2
@@ -101,7 +107,7 @@ if [[ -z "$relay_ip" ]] || (( relay_port < 1 || relay_port > 65535 )); then
   echo "--relay must be the relay on this host's loopback (127.0.0.1:<port> or [::1]:<port>), plain HTTP" >&2
   exit 1
 fi
-if (( relay_port == port )); then
+if (( relay_port == port && ! port_auto )); then
   echo "--relay and --port can't be the same port" >&2
   exit 1
 fi
@@ -163,9 +169,24 @@ if [[ -n "$current_permit" && "$current_permit" != "$user" && "$current_permit" 
 fi
 
 # The port must be free on any address, unless it's this front door already.
+own_port="$(grep -s -oE '^https://[^ ]+:[0-9]+ \{' "$conf_dir/Caddyfile" | grep -oE ':[0-9]+ ' | tr -dc 0-9 || true)"
+if (( port_auto )); then
+  # A re-run keeps the installed port (the forwarder points at it); a first
+  # install takes the first free port of the range, on any address.
+  if [[ -n "$own_port" ]] && systemctl is-active --quiet "$unit"; then
+    port=$own_port
+  else
+    port=""
+    for (( candidate = default_port; candidate < default_port + 20; candidate++ )); do
+      (( candidate == relay_port )) && continue
+      ss -Hltn "( sport = :$candidate )" 2>/dev/null | grep -q . || { port=$candidate; break; }
+    done
+    [[ -n "$port" ]] || { echo "ports $default_port-$((default_port + 19)) are all in use; pick one with --port" >&2; exit 1; }
+  fi
+  echo "using port $port for the front door (pass --port to choose another)"
+fi
 listeners="$(ss -Hltn "( sport = :$port )" 2>/dev/null || true)"
 if [[ -n "$listeners" ]]; then
-  own_port="$(grep -s -oE '^https://[^ ]+:[0-9]+ \{' "$conf_dir/Caddyfile" | grep -oE ':[0-9]+ ' | tr -dc 0-9 || true)"
   if ! { systemctl is-active --quiet "$unit" && [[ "$own_port" == "$port" ]]; }; then
     echo "port $port is already in use:" >&2
     echo "$listeners" >&2
@@ -225,6 +246,7 @@ systemctl is-active --quiet "$unit" || { echo "$unit failed to start; see: journ
 # Tailscale SSH session dropping for a moment can't cut this script short.
 if ! { tr '\0' '\n' < "/proc/$ts_pid/environ"; } 2>/dev/null | grep -qx "TS_PERMIT_CERT_UID=$user"; then
   echo "restarting tailscaled so it lets $user fetch the certificate: Tailscale (and Funnel) drop for a few seconds and come back by themselves"
+  echo "(an SSH session over Tailscale drops with it: reconnect and carry on with the steps below)"
   systemctl restart --no-block tailscaled.service
   changed "restarted tailscaled"
 fi

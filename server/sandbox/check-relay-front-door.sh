@@ -2,8 +2,14 @@
 # One-shot check of the relay front door (no root, changes nothing):
 #   server/sandbox/check-relay-front-door.sh <relay-name> [--port <port>]
 #
-# Talks to 127.0.0.1:<port> as <relay-name> (curl --resolve), so it tests the
-# front door itself, not the public name. Checks that:
+# --port defaults to the installed front door's port (from
+# /etc/buzz-relay-front-door/Caddyfile), else 18449.
+#
+# Talks to 127.0.0.1:<port> as https://<relay-name>/ (curl --connect-to), so it
+# tests the front door itself, not the public name, and sends the same bare
+# Host header as agent traffic through the forwarder (a multi-tenant relay
+# picks the community by Host, so "<relay-name>:<port>" would not match).
+# Checks that:
 #   - it listens on loopback only
 #   - the certificate is valid for <relay-name> (curl's normal verification)
 #   - the relay answers its NIP-11 document there
@@ -16,13 +22,15 @@ set -uo pipefail
 relay_name="${1:-}"
 [[ -n "$relay_name" && "$relay_name" != -* ]] || { echo "usage: $0 <relay-name> [--port <port>]" >&2; exit 1; }
 shift
-port=8449
+port=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --port) [[ $# -ge 2 ]] || { echo "--port needs a value" >&2; exit 1; }; port="$2"; shift 2 ;;
     *) echo "usage: $0 <relay-name> [--port <port>]" >&2; exit 1 ;;
   esac
 done
+[[ -n "$port" ]] || port="$(grep -s -oE '^https://[^ ]+:[0-9]+ \{' /etc/buzz-relay-front-door/Caddyfile | grep -oE ':[0-9]+ ' | tr -dc 0-9 || true)"
+[[ -n "$port" ]] || port=18449
 relay_name="${relay_name,,}"
 [[ "$relay_name" =~ ^[a-z0-9.-]+$ ]] || { echo "<relay-name> must be a DNS name (no wss://, no port)" >&2; exit 1; }
 [[ "$port" =~ ^[0-9]{1,5}$ ]] || { echo "--port must be a number" >&2; exit 1; }
@@ -31,8 +39,8 @@ port=$((10#$port))
 failed=0
 ok() { echo "ok    $*"; }
 bad() { echo "FAIL  $*"; failed=1; }
-base="https://$relay_name:$port"
-req() { curl -sS --max-time 10 --resolve "$relay_name:$port:127.0.0.1" "$@"; }
+base="https://$relay_name"
+req() { curl -sS --max-time 10 --connect-to "$relay_name:443:127.0.0.1:$port" "$@"; }
 
 listeners="$(ss -Hltn "( sport = :$port )" 2>/dev/null | awk '{print $4}')"
 if [[ -z "$listeners" ]]; then

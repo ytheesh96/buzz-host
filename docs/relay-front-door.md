@@ -8,8 +8,11 @@ sets that front door up.
 
 The front door is a small Caddy server, run as its own system service:
 
-- It listens on `127.0.0.1:<port>` only (default 8449). Nothing outside this
-  machine can reach it, and only the forwarder sends it traffic.
+- It listens on `127.0.0.1:<port>` only. Without `--port`, the installer takes
+  the first free port from 18449 up (checked on every address, since another
+  service may hold the same port on the tailnet IP) and prints it; a re-run
+  keeps the installed one. Nothing outside this machine can reach it, and only
+  the forwarder sends it traffic.
 - It serves the relay's real certificate for `<relay-name>` (the relay's
   `*.ts.net` name), fetched from tailscaled, so agents dialing
   `wss://<relay-name>` see a valid certificate and sign in exactly as they do
@@ -82,24 +85,42 @@ your password; nothing else is needed.
    `caddy.service` off; the front door has its own service.
 1. **Install the front door:**
    `sudo server/sandbox/install-relay-front-door.sh <relay-name>`
-   It checks that the port is free and that tailscaled can issue a certificate
-   for `<relay-name>`, then prints each thing it changed. Options:
-   `--port <port>` (default 8449), `--relay 127.0.0.1:<port>` (default
-   `127.0.0.1:3000`). Running it again with the same options changes nothing.
+   It checks that tailscaled can issue a certificate for `<relay-name>`, picks
+   a free port (or takes `--port <port>`, which must be free), then prints the
+   port and each thing it changed. Other option: `--relay 127.0.0.1:<port>`
+   (default `127.0.0.1:3000`). Running it again changes nothing.
+   **Run it from a local terminal, or under `tmux`/`nohup` if you are on SSH:**
+   its last step restarts tailscaled, which drops an SSH session that runs
+   over Tailscale (Tailscale SSH or plain SSH to the tailnet address). The
+   installer has finished its work by then; reconnect and carry on with step 2.
 2. **Check it** (no sudo): `server/sandbox/check-relay-front-door.sh <relay-name>`
-   (add `--port <port>` if you changed it). It connects to `127.0.0.1` as
-   `<relay-name>` and checks that the port is loopback only, the certificate
-   is valid, the relay answers its NIP-11 document, `/pair` and `/_buzz-host`
-   are 404, and forged `Tailscale-User-Login` / `Tailscale_User_Login` headers
-   are deleted. If tailscaled was just restarted, wait a few seconds
-   first.
+   (it reads the installed port; `--port <port>` overrides it). It connects to
+   `127.0.0.1:<port>` but asks for `https://<relay-name>/` (curl
+   `--connect-to`), so the Host header is the bare name, exactly as agent
+   traffic sends it; a multi-tenant relay picks its community by that name. It
+   checks that the port is loopback only, the certificate is valid, the relay
+   answers its NIP-11 document, `/pair` and `/_buzz-host` are 404, and forged
+   `Tailscale-User-Login` / `Tailscale_User_Login` headers are deleted. If
+   tailscaled was just restarted, wait a few seconds first.
 3. **Install (or refresh) the sandbox egress filter:**
    `sudo server/sandbox/install-firewall.sh`
 4. **Point the forwarder at the front door:**
-   `sudo server/sandbox/install-relay-forwarder.sh 127.0.0.1:8449`
-   (use your port if you changed it).
-5. **Restart sandboxed agents**, so their new containers use the local path.
-6. **Verify:**
+   `sudo server/sandbox/install-relay-forwarder.sh 127.0.0.1:<port>`
+   with the port step 1 printed. It refuses an address nothing listens on. If
+   ufw is active it also adds one rule (see "Host firewall" below); for
+   firewalld or another firewall that drops incoming traffic by default it
+   prints the rule to add instead.
+5. **Test from a throwaway container** before touching the agents:
+   ```sh
+   docker run --rm --network buzz-sandbox --add-host <relay-name>:172.30.0.1 \
+     curlimages/curl -sS -m 8 https://<relay-name>/ -H 'Accept: application/nostr+json'
+   ```
+   It should print the relay's NIP-11 JSON. A timeout means something still
+   drops the traffic (a host firewall, see below); `no community is configured
+   for this host` or a certificate error means the front door, not the path to
+   it (run step 2 again).
+6. **Restart sandboxed agents**, so their new containers use the local path.
+7. **Verify:**
    - `docker exec <agent-container> getent hosts <relay-name>` shows
      `172.30.0.1`.
    - The agent connects and answers as usual.
@@ -107,9 +128,37 @@ your password; nothing else is needed.
      rule's counter going up.
    - `journalctl -u buzz-relay-front-door` shows no certificate errors.
 
+## Host firewall (ufw and others)
+
+The sandbox filter (`inet buzz_sandbox`) opens 172.30.0.1:443 by accepting it
+in its own chain. A host firewall such as ufw keeps its own chains, and with
+an INPUT policy of drop (ufw's default) it drops the same packets there: in
+nftables a drop in any chain is final, whatever another table accepted. The
+containers then time out reaching the relay, and sandboxed agents restart
+with "relay websocket error".
+
+So when ufw is active, `install-relay-forwarder.sh` adds exactly this rule,
+and `--remove` deletes it:
+
+```sh
+ufw allow in on buzzsbx0 to 172.30.0.1 port 443 proto tcp comment buzz-sandbox-relay
+```
+
+That is safe to leave in place: it only lets TCP 443 to the bridge gateway in
+from the sandbox bridge, and `inet buzz_sandbox` still drops that traffic
+unless `buzz-sandbox-relay.socket` is active (its `relay_forwarder` chain is
+empty otherwise). The ufw rule adds no opening of its own; it stops ufw from
+closing the one the forwarder controls.
+
+For firewalld, or any other firewall whose input chain drops by default (plain
+iptables or nftables), the installer changes nothing and prints a warning with
+the equivalent rule (allow TCP to 172.30.0.1:443 arriving on `buzzsbx0`). Add
+it the way that firewall keeps its rules, then run the container test (step 5).
+
 ## Undo
 
-1. `sudo server/sandbox/install-relay-forwarder.sh --remove`
+1. `sudo server/sandbox/install-relay-forwarder.sh --remove` (also deletes
+   the ufw rule, if it added one)
 2. Restart sandboxed agents (they go back to the public name).
 3. `sudo server/sandbox/install-relay-front-door.sh --remove`
 

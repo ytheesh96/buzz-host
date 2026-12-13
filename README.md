@@ -209,7 +209,7 @@ What it can and can't do:
     agent's requests, and anything behind Serve that trusts that header would
     treat the agent as the owner. `sudo server/sandbox/install-relay-front-door.sh <relay-name>`
     sets one up for a `*.ts.net` relay name: Caddy as its own service on
-    `127.0.0.1:8449`, with the tailnet certificate from tailscaled, relay only
+    a free loopback port (printed), with the tailnet certificate from tailscaled, relay only
     (`/pair` and `/_buzz-host` are 404), `Tailscale-*` and `Tailscale_*` headers removed.
     `server/sandbox/check-relay-front-door.sh <relay-name>` checks it. Steps,
     undo and the one-time tailscaled setting: `docs/relay-front-door.md`.
@@ -220,8 +220,16 @@ What it can and can't do:
     attempts would briefly lock out the others. A relay-only front door, as
     above, keeps buzz-host's listeners off this path.
   - Install with `sudo server/sandbox/install-relay-forwarder.sh 127.0.0.1:<port>`
-    (after `install-firewall.sh` from the same checkout), then restart
-    sandboxed agents. `--remove` undoes it and closes port 443 again;
+    (after `install-firewall.sh` from the same checkout). It refuses an
+    address nothing listens on. A host firewall that drops incoming traffic
+    by default drops the forwarder's packets in its own chains too, whatever
+    `inet buzz_sandbox` accepts; with ufw active the installer adds
+    `ufw allow in on buzzsbx0 to 172.30.0.1 port 443 proto tcp comment buzz-sandbox-relay`
+    (and `--remove` deletes it). That is safe: `inet buzz_sandbox` still drops
+    this traffic unless the forwarder socket is active. For firewalld or other
+    drop policies it prints the rule to add. Test from a throwaway container
+    (`docker run --rm --network buzz-sandbox --add-host <relay-name>:172.30.0.1 curlimages/curl -sS -m 8 https://<relay-name>/ -H 'Accept: application/nostr+json'`
+    should print the relay's NIP-11 JSON), then restart sandboxed agents. `--remove` undoes it and closes port 443 again;
     containers started after that use the public name again. Without the
     forwarder nothing changes.
 - A sandboxed agent can have a desktop too. It runs in a second container per
