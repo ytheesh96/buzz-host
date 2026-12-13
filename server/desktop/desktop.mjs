@@ -27,6 +27,7 @@ import { spawn, execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { readLease, publicView } from "./lease.mjs";
 import * as sidecar from "../sandbox/desktop-sidecar.mjs";
+import { withFileLock } from "../file-lock.mjs";
 import { defaultCuaDriver, installHint, missingDesktopPrograms, packageManager } from "./requirements.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -143,6 +144,21 @@ async function withAllocLock(fn) {
   } finally {
     fs.rmSync(lock, { recursive: true, force: true });
   }
+}
+
+/** Run `fn` holding this agent's desktop lock (<desktopDir>/lifecycle.lock).
+ *  start() and stop() take it, and they run in more than one process: buzz-host
+ *  (desktop.start/stop/view, the idle sweep) and the agent's MCP process
+ *  (computer.mjs starts the desktop on a tool call). Without it, a stop that is
+ *  waiting on the Xfce clients could delete the pid files of a desktop or
+ *  cua-driver started meanwhile, leaving it running with no record. A holder
+ *  that died leaves a lock with a dead pid, which the next caller reaps. */
+export function withDesktopLock(pubkey, fn, { timeoutMs = 150_000 } = {}) {
+  const dir = desktopDir(pubkey);
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  // staleMs only applies to a live holder: longer than any start (a sidecar
+  // can take 60 s plus the driver) or stop (about 20 s).
+  return withFileLock(path.join(dir, "lifecycle"), fn, { timeoutMs, staleMs: 300_000 });
 }
 
 function pickDisplay(dir) {
@@ -412,13 +428,16 @@ async function startDriver(pubkey) {
  *  `workspaceDir` (sandboxed only): the agent's workspace on this host,
  *  mounted at the sidecar's /workspace; a running sidecar with another (or
  *  no) workspace mount is restarted with this one. */
-export async function start(pubkey, { waitMs = 20_000, sandboxed = false, workspaceDir } = {}) {
+export function start(pubkey, opts = {}) {
+  return withDesktopLock(pubkey, () => startLocked(pubkey, opts));
+}
+async function startLocked(pubkey, { waitMs = 20_000, sandboxed = false, workspaceDir } = {}) {
   const dir = desktopDir(pubkey);
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   fs.mkdirSync(socketDir(pubkey), { recursive: true, mode: 0o700 });
   // A desktop left from the other kind of runner (the owner switched it) goes first.
   if (sidecar.isSidecar(dir) !== sandboxed && (status(pubkey).running || recordedPid(path.join(dir, "launcher.pid"))))
-    await stop(pubkey);
+    await stopLocked(pubkey);
   if (sandboxed) return sandboxStart(pubkey, dir, { waitMs: Math.max(waitMs, 60_000), workspaceDir });
   sidecar.clearMarker(dir);
   if (!status(pubkey).running) {
@@ -633,12 +652,33 @@ async function settle(pids, ms, group = false) {
 /** Stop the agent's cua-driver and desktop (Xvnc, Xfce, its browser), in order:
  *  the browser (it aborts if the session bus goes first), cua-driver and what
  *  it launched, the Xfce clients, the panel, and only then the bus and Xvnc. */
-export async function stop(pubkey) {
+export function stop(pubkey) {
+  return withDesktopLock(pubkey, () => stopLocked(pubkey));
+}
+
+/** After a stop: remove the launcher's pid, env and RFB socket only if
+ *  launcher.pid still holds what the stop read (`before.launcher`), and
+ *  cua.pid and its socket only if cua.pid does (`before.driver`). A file that
+ *  changed belongs to a desktop or driver started since, which must keep its
+ *  record. (Exported for tests.) */
+export function clearStopped(pubkey, before) {
   const dir = desktopDir(pubkey);
+  const same = (file, raw) => (read(path.join(dir, file)) ?? null) === raw;
+  if (same("launcher.pid", before.launcher)) {
+    for (const f of [path.join(dir, "launcher.pid"), path.join(dir, "env"), rfbSock(pubkey)]) fs.rmSync(f, { force: true });
+  }
+  if (same("cua.pid", before.driver)) {
+    for (const f of [path.join(dir, "cua.pid"), cuaSock(pubkey)]) fs.rmSync(f, { force: true });
+  }
+}
+
+async function stopLocked(pubkey) {
+  const dir = desktopDir(pubkey);
+  const before = { launcher: read(path.join(dir, "launcher.pid")), driver: read(path.join(dir, "cua.pid")) };
   if (sidecar.isSidecar(dir)) {
     await sidecar.remove(pubkey);
-    for (const f of ["launcher.pid", "cua.pid", "env", WORKSPACE_FILE]) fs.rmSync(path.join(dir, f), { force: true });
-    for (const f of [rfbSock(pubkey), cuaSock(pubkey)]) fs.rmSync(f, { force: true });
+    clearStopped(pubkey, before);
+    fs.rmSync(path.join(dir, WORKSPACE_FILE), { force: true });
     return status(pubkey);
   }
   const launcher = recordedPid(path.join(dir, "launcher.pid"));
@@ -668,8 +708,7 @@ export async function stop(pubkey) {
     signal(rest, "SIGTERM");
     await settle(rest, 3000);
   }
-  for (const f of ["launcher.pid", "cua.pid", "env"]) fs.rmSync(path.join(dir, f), { force: true });
-  for (const f of [rfbSock(pubkey), cuaSock(pubkey)]) fs.rmSync(f, { force: true });
+  clearStopped(pubkey, before);
   return status(pubkey);
 }
 

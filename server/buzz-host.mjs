@@ -1613,13 +1613,16 @@ const methods = {
       assertSandboxRestrictions(next);
     }
     await saveMeta(pubkey, next);
-    if (!next.desktop) {
-      desktopLastActivity.delete(pubkey);
-      if (DESKTOP_SUPPORTED) await desktop.stop(pubkey);
-    }
+    // Restart the runner first: turning the desktop off must take the computer
+    // tools away before the desktop goes, or a tool call in between would
+    // start it again.
     if (m.activated && next.desktop !== (m.desktop === true)) {
       await writeRuntimeEnv(pubkey, next);
       await services.restart(pubkey);
+    }
+    if (!next.desktop) {
+      desktopLastActivity.delete(pubkey);
+      if (DESKTOP_SUPPORTED) await desktop.stop(pubkey);
     }
     return { enabled: next.desktop, ...desktopView(pubkey) };
   },
