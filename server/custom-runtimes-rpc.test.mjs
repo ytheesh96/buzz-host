@@ -14,12 +14,15 @@ import { fileURLToPath } from "node:url";
 import { schnorr, sha256, bytesToHex, hexToBytes } from "./noble.mjs";
 import { createTokenStore } from "./auth.mjs";
 import { readChatSettings } from "./runner/session/chat-settings.mjs";
+import { cleanup, stopChild } from "./testing/child-cleanup.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const FAKE = path.join(HERE, "runner", "drivers", "acp", "testing", "fake-acp.mjs");
 const CHANNEL = "11111111-2222-4333-8444-555555555555";
 const SECRET = "sk-rpc-test-secret-value-987654";
 const tmpdir = (prefix) => fs.mkdtemp(path.join(os.tmpdir(), prefix));
+// Every RPC answers in milliseconds; a stuck one fails the test naming it instead of waiting out the test timeout.
+const CALL_TIMEOUT_MS = 15_000;
 
 function keypair() {
   const secret = bytesToHex(randomBytes(32));
@@ -88,6 +91,7 @@ async function connect(port, headers = {}) {
     req.on("upgrade", (_res, s, h) => resolve({ socket: s, head: h }));
     req.on("response", (res) => reject(new Error(`upgrade refused (${res.statusCode})`)));
     req.on("error", reject);
+    req.setTimeout(CALL_TIMEOUT_MS, () => req.destroy(new Error(`WebSocket upgrade on port ${port} timed out`)));
     req.end();
   });
   const waiting = new Map();
@@ -116,6 +120,7 @@ async function connect(port, headers = {}) {
       const pending = waiting.get(message.id);
       if (!pending) continue;
       waiting.delete(message.id);
+      clearTimeout(pending.timer);
       if (message.error) pending.reject(new Error(message.error));
       else pending.resolve(message.result);
     }
@@ -125,22 +130,30 @@ async function connect(port, headers = {}) {
     call(method, params = {}) {
       const id = next++;
       return new Promise((resolve, reject) => {
-        waiting.set(id, { resolve, reject });
+        const timer = setTimeout(() => {
+          waiting.delete(id);
+          reject(new Error(`${method} got no answer within ${CALL_TIMEOUT_MS} ms`));
+        }, CALL_TIMEOUT_MS);
+        waiting.set(id, { resolve, reject, timer });
         socket.write(frame(Buffer.from(JSON.stringify({ id, method, params }))));
       });
     },
-    close: () => socket.destroy(),
+    close() {
+      for (const pending of waiting.values()) clearTimeout(pending.timer);
+      waiting.clear();
+      socket.destroy();
+    },
   };
 }
 
-test("buzz-host: custom runtimes are listed for the owner only, picked only for owner host agents, never leak secrets", { timeout: 120_000 }, async (t) => {
+test("buzz-host: custom runtimes are listed for the owner only, picked only for owner host agents, never leak secrets", { timeout: 60_000 }, async (t) => {
+  // Runs last-added-first: close the sockets, stop buzz-host, then delete its HOME.
+  const defer = cleanup(t);
   const home = await tmpdir("custom-rt-home-");
+  defer(() => fs.rm(home, { recursive: true, force: true, maxRetries: 3 }));
   const run = await tmpdir("custom-rt-run-");
+  defer(() => fs.rm(run, { recursive: true, force: true, maxRetries: 3 }));
   await fs.chmod(run, 0o700);
-  t.after(async () => {
-    await fs.rm(home, { recursive: true, force: true });
-    await fs.rm(run, { recursive: true, force: true });
-  });
   const port = await freePort();
   const guestPort = await freePort();
   const cfg = path.join(home, ".config/buzz-host");
@@ -175,23 +188,19 @@ test("buzz-host: custom runtimes are listed for the owner only, picked only for 
   const child = spawn(process.execPath, [path.join(HERE, "buzz-host.mjs")], {
     env: { PATH: process.env.PATH, HOME: home, XDG_RUNTIME_DIR: run, TMPDIR: process.env.TMPDIR ?? "/tmp", FAKE_ACP_SCRIPT: JSON.stringify(script) },
     stdio: ["ignore", "pipe", "pipe"],
+    detached: true,
   });
+  defer(() => stopChild(child));
   let output = "";
   child.stdout.on("data", (d) => (output += d));
   child.stderr.on("data", (d) => (output += d));
-  const exited = new Promise((resolve) => child.on("exit", resolve));
-  t.after(async () => {
-    if (child.exitCode === null) {
-      child.kill("SIGKILL");
-      await exited;
-    }
-  });
   await until(() => output.includes(`guest listening on 127.0.0.1:${guestPort}`) || child.exitCode !== null, { what: "buzz-host to listen" });
   assert.equal(child.exitCode, null, output);
 
   const admin = await connect(port, { "Tailscale-User-Login": "owner@example.com" });
+  defer(() => admin.close());
   const asFriend = await connect(guestPort);
-  t.after(() => [admin, asFriend].forEach((c) => c.close()));
+  defer(() => asFriend.close());
   await asFriend.call("auth", { token: friendToken });
   const answers = [];
   const call = async (who, method, params) => {

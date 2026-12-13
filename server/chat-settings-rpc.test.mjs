@@ -17,6 +17,7 @@ import { forComposer } from "./catalog.mjs";
 import { readChatSettings } from "./runner/session/chat-settings.mjs";
 import { runCommand } from "./runner/session/commands.mjs";
 import { dropInheritedPicks, setChatPick } from "./runner/session/runtimes.mjs";
+import { cleanup, stopChild } from "./testing/child-cleanup.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const CHANNEL = "11111111-2222-4333-8444-555555555555";
@@ -304,13 +305,13 @@ async function connect(port, headers = {}) {
 }
 
 test("buzz-host chat.settings.set: owners only, writes the agent's chat settings, session.state reads them back", { timeout: 90_000 }, async (t) => {
+  // Runs last-added-first: close the sockets, stop buzz-host, then delete its HOME.
+  const defer = cleanup(t);
   const home = await tmpdir("chat-pick-home-");
+  defer(() => fs.rm(home, { recursive: true, force: true, maxRetries: 3 }));
   const run = await tmpdir("chat-pick-run-");
+  defer(() => fs.rm(run, { recursive: true, force: true, maxRetries: 3 }));
   await fs.chmod(run, 0o700);
-  t.after(async () => {
-    await fs.rm(home, { recursive: true, force: true });
-    await fs.rm(run, { recursive: true, force: true });
-  });
   const port = await freePort();
   const guestPort = await freePort();
   await fs.mkdir(path.join(home, ".config/buzz-host"), { recursive: true });
@@ -332,17 +333,12 @@ test("buzz-host chat.settings.set: owners only, writes the agent's chat settings
   const child = spawn(process.execPath, [path.join(HERE, "buzz-host.mjs")], {
     env: { PATH: process.env.PATH, HOME: home, XDG_RUNTIME_DIR: run, TMPDIR: process.env.TMPDIR ?? "/tmp" },
     stdio: ["ignore", "pipe", "pipe"],
+    detached: true,
   });
+  defer(() => stopChild(child));
   let output = "";
   child.stdout.on("data", (d) => (output += d));
   child.stderr.on("data", (d) => (output += d));
-  const exited = new Promise((resolve) => child.on("exit", resolve));
-  t.after(async () => {
-    if (child.exitCode === null) {
-      child.kill("SIGKILL");
-      await exited;
-    }
-  });
   await until(() => output.includes(`guest listening on 127.0.0.1:${guestPort}`) || child.exitCode !== null, {
     what: "buzz-host to listen",
   });
@@ -351,7 +347,7 @@ test("buzz-host chat.settings.set: owners only, writes the agent's chat settings
   const admin = await connect(port, { "Tailscale-User-Login": "owner@example.com" });
   const asFriend = await connect(guestPort);
   const asStranger = await connect(guestPort);
-  t.after(() => [admin, asFriend, asStranger].forEach((c) => c.close()));
+  defer(() => [admin, asFriend, asStranger].forEach((c) => c.close()));
   await asFriend.call("auth", { token: friendToken });
   await asStranger.call("auth", { token: strangerToken });
 

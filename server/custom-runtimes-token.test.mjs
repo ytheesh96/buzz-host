@@ -11,6 +11,7 @@ import { createServer, request as httpRequest } from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { cleanup, stopChild } from "./testing/child-cleanup.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const pk = (n) => n.toString(16).padStart(64, "0");
@@ -96,8 +97,10 @@ async function connect(port) {
 }
 
 test("tokens.create bound to an owner turns custom runtimes off for that owner's agents at once", { timeout: 60_000 }, async (t) => {
+  // Runs last-added-first: close the socket, stop buzz-host, then delete its HOME.
+  const defer = cleanup(t);
   const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "custom-rt-token-"));
-  t.after(() => fs.rm(tmp, { recursive: true, force: true }));
+  defer(() => fs.rm(tmp, { recursive: true, force: true, maxRetries: 3 }));
   const home = path.join(tmp, "home");
   const run = path.join(tmp, "run");
   const bin = path.join(tmp, "bin");
@@ -130,17 +133,12 @@ test("tokens.create bound to an owner turns custom runtimes off for that owner's
   const child = spawn(process.execPath, [path.join(HERE, "buzz-host.mjs")], {
     env: { PATH: `${bin}:${process.env.PATH}`, HOME: home, XDG_RUNTIME_DIR: run, TMPDIR: tmp },
     stdio: ["ignore", "pipe", "pipe"],
+    detached: true,
   });
+  defer(() => stopChild(child));
   let output = "";
   child.stdout.on("data", (d) => (output += d));
   child.stderr.on("data", (d) => (output += d));
-  const exited = new Promise((resolve) => child.on("exit", resolve));
-  t.after(async () => {
-    if (child.exitCode === null) {
-      child.kill("SIGKILL");
-      await exited;
-    }
-  });
   const deadline = Date.now() + 20_000;
   while (!output.includes(`admin listening on 127.0.0.1:${port}`) && child.exitCode === null && Date.now() < deadline)
     await new Promise((resolve) => setTimeout(resolve, 50));
@@ -151,7 +149,7 @@ test("tokens.create bound to an owner turns custom runtimes off for that owner's
   await fs.writeFile(calls, "");
 
   const admin = await connect(port);
-  t.after(() => admin.close());
+  defer(() => admin.close());
   await admin.call("tokens.create", { label: "friend", ownerPubkey: pk(8), allowedRuntimes: ["claude"] });
   assert.doesNotMatch(await env(forFriend), /CUSTOM_RUNTIMES='1'/);
   // …and it is a guest's agent for the timer caps too.
