@@ -78,6 +78,8 @@ export function createHost(deps = {}) {
     fs = nodeFs,
     run = promisify(execFile),
     fetchImpl = fetch,
+    // System-wide install locations doctor checks besides HOME and PATH (tests pass their own).
+    systemBinDirs = ["/usr/local/bin", "/usr/bin", "/opt/homebrew/bin"],
   } = deps;
   if (platform !== "linux" && platform !== "darwin")
     throw new Error(`buzz-host does not support ${platform} hosts (only linux and darwin)`);
@@ -103,6 +105,7 @@ export function createHost(deps = {}) {
     fs,
     run,
     fetchImpl,
+    systemBinDirs,
     paths,
     services,
     runDir: runDir({ platform, env, uid }),
