@@ -8,7 +8,8 @@ use std::{
 use buzz_host_iroh::{
     decode_endpoint_addr, encode_endpoint_addr, load_or_create_key, parse_args, parse_command,
     parse_connect_args, parse_listen, parse_target, relay_mode_from, write_addr_file, AddrRecord,
-    Bridge, BridgeConfig, Command, Dialer, DialerConfig, ALPN, DEFAULT_MAX_STREAMS,
+    Bridge, BridgeConfig, Command, Dialer, DialerConfig, ALLOW_RECHECK_INTERVAL, ALPN,
+    DEFAULT_MAX_STREAMS,
 };
 use iroh::{endpoint::presets, Endpoint, RelayMode, SecretKey};
 use tokio::{
@@ -258,6 +259,9 @@ async fn bridge_proxies_bi_stream_to_loopback_tcp_and_cleans_up_addr_file() {
         relay_mode: RelayMode::Disabled,
         max_streams: 4,
         addr_file: addr_file.clone(),
+        alpn: ALPN.to_vec(),
+        allow_file: None,
+        allow_recheck: ALLOW_RECHECK_INTERVAL,
     })
     .await
     .expect("bind bridge");
@@ -353,6 +357,9 @@ async fn bridge_enforces_max_streams_cap() {
         relay_mode: RelayMode::Disabled,
         max_streams: 1,
         addr_file: addr_file.clone(),
+        alpn: ALPN.to_vec(),
+        allow_file: None,
+        allow_recheck: ALLOW_RECHECK_INTERVAL,
     })
     .await
     .expect("bind bridge");
@@ -480,6 +487,9 @@ async fn dialer_forwards_loopback_tcp_through_bridge_and_enforces_pinned_node_id
         relay_mode: RelayMode::Disabled,
         max_streams: 8,
         addr_file: addr_file.clone(),
+        alpn: ALPN.to_vec(),
+        allow_file: None,
+        allow_recheck: ALLOW_RECHECK_INTERVAL,
     })
     .await
     .expect("bind bridge");
@@ -505,6 +515,7 @@ async fn dialer_forwards_loopback_tcp_through_bridge_and_enforces_pinned_node_id
         listen: "127.0.0.1:0".parse().unwrap(),
         relay_mode: RelayMode::Disabled,
         max_streams: 4,
+        alpn: ALPN.to_vec(),
     })
     .await;
     assert!(mismatch.is_err(), "mismatched pinned node id must fail");
@@ -517,6 +528,7 @@ async fn dialer_forwards_loopback_tcp_through_bridge_and_enforces_pinned_node_id
         listen: "127.0.0.1:0".parse().unwrap(),
         relay_mode: RelayMode::Disabled,
         max_streams: 4,
+        alpn: ALPN.to_vec(),
     })
     .await
     .expect("bind dialer");

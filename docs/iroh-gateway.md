@@ -1,0 +1,98 @@
+# iroh gateway (optional, off by default)
+
+`buzz-host-iroh gateway` gives people a private way to reach the relay over
+iroh instead of a public entrance (such as Tailscale Funnel). It's a separate
+process from buzz-host, with its own key and its own systemd user unit. Nothing
+installs or starts it for you.
+
+## What it does
+
+The gateway is an iroh endpoint that accepts encrypted QUIC connections and
+pipes every stream, byte for byte, to one loopback TCP address: the relay's
+**TLS front door** on this machine (something that serves the relay's real
+certificate and routes `/`, `/pair` and `/_buzz-host` the way the public name
+does). It doesn't decrypt or rewrite anything:
+
+- The client still opens TLS to `<relay-name>`, checks the real certificate,
+  sends `Host: <relay-name>` and signs in (NIP-42 / NIP-98 / Blossom) for
+  `wss://<relay-name>`. The relay can't tell the difference, so accounts,
+  messages, media URLs and invites keep working.
+- Only the first hop changes: instead of looking the name up in public DNS, the
+  client sends the same bytes into an iroh connection to the gateway's node id.
+
+## Security design
+
+- **Own key, own node id.** The gateway's key (`iroh-gateway.key`, mode 0600)
+  is separate from buzz-host's `iroh.key`, so it can be rotated or revoked on its
+  own, and a gateway node id is never a buzz-host machine link.
+- **Loopback target only.** `--target` must be `127.0.0.1:<port>` or
+  `[::1]:<port>`. The gateway can't become a proxy to other hosts.
+- **No public discovery.** Like buzz-host's bridge, it publishes nothing to
+  DNS or pkarr. Its address is written to `gateway-addr.json` (in
+  `$XDG_RUNTIME_DIR/buzz-host-gateway/`, mode 0700) for invites to carry.
+  iroh relays (n0's by default, `BUZZ_MESH_IROH_RELAYS` to change) only forward
+  encrypted QUIC. They see node ids, IP addresses, timing and volume, never
+  content.
+- **Optional allowlist** (`--allow-file <path>`): one node id per line, `#`
+  comments allowed. iroh's handshake proves the peer's node id; any peer not in
+  the file is closed (code 3, `not allowed`) before a single byte reaches the
+  front door. The file is re-read on every new connection, before every new
+  stream, and every 5 seconds while a connection is open, so adding or
+  removing a friend's device needs no restart: a removed device's open
+  connection, and every stream on it (a chat that's already connected
+  included), is closed within about 5 seconds. A missing, unreadable or invalid
+  file (one bad line is enough) admits **nobody**. Refused node ids are logged,
+  so you can copy a friend's id from `journalctl --user -u
+  buzz-host-iroh-gateway` and add it. Without `--allow-file`, anyone who has the
+  gateway's address can reach the front door. That's the same exposure as a
+  public name, and the relay still requires sign-in and membership.
+- **Optional separate ALPN** (`--alpn buzz-gateway/tls/1`): accept only this
+  ALPN instead of `buzz-host/ws/1`. That keeps gateway traffic distinct from
+  buzz-host machine links. Clients must then dial with the same ALPN
+  (`buzz-host-iroh connect --alpn buzz-gateway/tls/1`). The default stays
+  `buzz-host/ws/1`, because that's what existing dialers speak.
+- **Resource bounds.** `--max-streams` (default 128) caps both concurrent
+  connections and concurrent streams. The unit runs with `NoNewPrivileges`,
+  `PrivateTmp` and `UMask=0077`.
+
+## Why a separate unit
+
+buzz-host restarts on every deploy. The gateway carries people's live chat
+connections, so it must not restart with it. `server/buzz-host-iroh-gateway.service`
+isn't part of the unit lists that `install.sh`, `deploy.sh` and auto-deploy
+copy or restart. A deploy replaces the `buzz-host-iroh` file on disk, and the
+running gateway keeps its old copy until you restart it, at a time you choose.
+
+## Turning it on
+
+1. Have a loopback TLS front door for `<relay-name>`, on `127.0.0.1:<port>`.
+   That's out of scope here.
+2. Config:
+   ```sh
+   install -d -m 700 ~/.config/buzz-host/gateway
+   install -m 600 server/iroh-gateway.env.example ~/.config/buzz-host/gateway/gateway.env
+   $EDITOR ~/.config/buzz-host/gateway/gateway.env   # BUZZ_GATEWAY_TARGET, optional BUZZ_GATEWAY_ARGS
+   ```
+   For the allowlist: create `~/.config/buzz-host/gateway/allow` (mode 600) and
+   add `--allow-file /home/<you>/.config/buzz-host/gateway/allow` to
+   `BUZZ_GATEWAY_ARGS`, with your real home directory written out: the env file
+   expands neither `%h` nor `~` nor `$HOME`.
+3. Unit:
+   ```sh
+   install -m 644 server/buzz-host-iroh-gateway.service ~/.config/systemd/user/
+   systemctl --user daemon-reload
+   systemctl --user enable --now buzz-host-iroh-gateway
+   journalctl --user -u buzz-host-iroh-gateway   # "endpoint <node id> (...) -> 127.0.0.1:<port>"
+   cat "$XDG_RUNTIME_DIR/buzz-host-gateway/gateway-addr.json"
+   ```
+   The key is created on first start in `~/.config/buzz-host/gateway/iroh-gateway.key`.
+4. Check from a machine off your network:
+   ```sh
+   buzz-host-iroh connect --addr <endpointAddr> --node-id <nodeId> [--alpn buzz-gateway/tls/1]
+   # prints {"listen":"127.0.0.1:<p>",...}
+   curl --connect-to <relay-name>:443:127.0.0.1:<p> https://<relay-name>/
+   ```
+   You should get the relay's NIP-11 document with a valid certificate.
+
+Turning it off: `systemctl --user disable --now buzz-host-iroh-gateway`. It
+doesn't touch buzz-host or the public name.
