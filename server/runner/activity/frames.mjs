@@ -249,6 +249,10 @@ export function createActivityPublisher({ privateKey, agentPubkey, ownerPubkey, 
       if (!payload.triggeringEventIds) return null;
       return publish("turn_steered", payload, context);
     },
+    /** The turn is still running (a long tool call sends no other frame). */
+    async liveness(context = {}) {
+      return publish("turn_liveness", {}, context);
+    },
     async promptWrite(prompt, context = {}, requestId = randomUUID()) {
       turnRequests.set(context.turnId, requestId);
       return publish("acp_write", { id: requestId, method: "session/prompt", params: { prompt: [{ type: "text", text: prompt }] } }, context);
