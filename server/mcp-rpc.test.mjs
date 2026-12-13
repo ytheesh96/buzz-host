@@ -15,6 +15,7 @@ import { schnorr, sha256, bytesToHex, hexToBytes } from "./noble.mjs";
 import { createTokenStore, DELEGATE_ALLOWED_METHODS, ADMIN_ONLY_METHODS } from "./auth.mjs";
 import { envName } from "./connectors/mcp-list.mjs";
 import { MCP_METHODS } from "./connectors/mcp-rpc.mjs";
+import { cleanup, stopChild } from "./testing/child-cleanup.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const tmpdir = (prefix) => fs.mkdtemp(path.join(os.tmpdir(), prefix));
@@ -146,13 +147,13 @@ test("mcp.* RPCs are never delegate-allowed, and guests reach them only through 
 });
 
 test("buzz-host mcp.*: owner-only per agent; guests only for their sandboxed agents and never inherited; values never returned", { timeout: 90_000 }, async (t) => {
+  // Runs last-added-first: close the sockets, stop buzz-host, then delete its HOME.
+  const defer = cleanup(t);
   const home = await tmpdir("mcp-rpc-home-");
+  defer(() => fs.rm(home, { recursive: true, force: true, maxRetries: 3 }));
   const run = await tmpdir("mcp-rpc-run-");
+  defer(() => fs.rm(run, { recursive: true, force: true, maxRetries: 3 }));
   await fs.chmod(run, 0o700);
-  t.after(async () => {
-    await fs.rm(home, { recursive: true, force: true });
-    await fs.rm(run, { recursive: true, force: true });
-  });
   const port = await freePort();
   const guestPort = await freePort();
   await fs.mkdir(path.join(home, ".config/buzz-host"), { recursive: true });
@@ -177,17 +178,12 @@ test("buzz-host mcp.*: owner-only per agent; guests only for their sandboxed age
   const child = spawn(process.execPath, [path.join(HERE, "buzz-host.mjs")], {
     env: { PATH: process.env.PATH, HOME: home, XDG_RUNTIME_DIR: run, TMPDIR: process.env.TMPDIR ?? "/tmp" },
     stdio: ["ignore", "pipe", "pipe"],
+    detached: true,
   });
+  defer(() => stopChild(child));
   let output = "";
   child.stdout.on("data", (d) => (output += d));
   child.stderr.on("data", (d) => (output += d));
-  const exited = new Promise((resolve) => child.on("exit", resolve));
-  t.after(async () => {
-    if (child.exitCode === null) {
-      child.kill("SIGKILL");
-      await exited;
-    }
-  });
   await until(() => output.includes(`guest listening on 127.0.0.1:${guestPort}`) || child.exitCode !== null, { what: "buzz-host to listen" });
   assert.equal(child.exitCode, null, output);
 
@@ -197,7 +193,7 @@ test("buzz-host mcp.*: owner-only per agent; guests only for their sandboxed age
   const asTrusted = await connect(guestPort);
   const asStranger = await connect(guestPort);
   const asDelegate = await connect(guestPort);
-  t.after(() => [admin, asAdminToken, asFriend, asTrusted, asStranger, asDelegate].forEach((c) => c.close()));
+  defer(() => [admin, asAdminToken, asFriend, asTrusted, asStranger, asDelegate].forEach((c) => c.close()));
   await asAdminToken.call("auth", { token: adminToken });
   await asFriend.call("auth", { token: friendToken });
   await asTrusted.call("auth", { token: trustedToken });

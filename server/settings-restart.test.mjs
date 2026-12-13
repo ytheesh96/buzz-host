@@ -11,6 +11,7 @@ import { createServer, request as httpRequest } from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { cleanup, stopChild } from "./testing/child-cleanup.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const pk = (n) => n.toString(16).padStart(64, "0");
@@ -97,8 +98,10 @@ async function connect(port) {
 
 test("instructions.set and settings.set on a busy agent restart it after its turn", { timeout: 60_000 }, async (t) => {
   // Short: the runner's control socket lives under it (Unix socket paths are capped).
+  // Runs last-added-first: close the socket, stop buzz-host, then delete its HOME.
+  const defer = cleanup(t);
   const tmp = await fs.mkdtemp(path.join("/tmp", "bh-sr-"));
-  t.after(() => fs.rm(tmp, { recursive: true, force: true }));
+  defer(() => fs.rm(tmp, { recursive: true, force: true, maxRetries: 3 }));
   const home = path.join(tmp, "home");
   const run = path.join(tmp, "run");
   const bin = path.join(tmp, "bin");
@@ -134,22 +137,17 @@ test("instructions.set and settings.set on a busy agent restart it after its tur
     socket.once("data", () => socket.end(`${JSON.stringify({ busy, turns: busy ? 1 : 0, wakes: 0 })}\n`));
   });
   await new Promise((resolve) => server.listen(path.join(sockDir, "w0.sock"), resolve));
-  t.after(() => server.close());
+  defer(() => server.close());
 
   const child = spawn(process.execPath, [path.join(HERE, "buzz-host.mjs")], {
     env: { PATH: `${bin}:${process.env.PATH}`, HOME: home, XDG_RUNTIME_DIR: run, TMPDIR: tmp, BUZZHOST_IDLE_POLL_MS: "100" },
     stdio: ["ignore", "pipe", "pipe"],
+    detached: true,
   });
+  defer(() => stopChild(child));
   let output = "";
   child.stdout.on("data", (d) => (output += d));
   child.stderr.on("data", (d) => (output += d));
-  const exited = new Promise((resolve) => child.on("exit", resolve));
-  t.after(async () => {
-    if (child.exitCode === null) {
-      child.kill("SIGKILL");
-      await exited;
-    }
-  });
   const deadline = Date.now() + 20_000;
   while (!output.includes(`admin listening on 127.0.0.1:${port}`) && child.exitCode === null && Date.now() < deadline)
     await new Promise((resolve) => setTimeout(resolve, 50));
@@ -158,7 +156,7 @@ test("instructions.set and settings.set on a busy agent restart it after its tur
   const restarts = async () => (await fs.readFile(calls, "utf8")).split("\n").filter((l) => l.includes(pubkey)).length;
 
   const admin = await connect(port);
-  t.after(() => admin.close());
+  defer(() => admin.close());
   assert.deepEqual(await admin.call("instructions.set", { pubkey, instructions: "Be brief." }), { restart: "when-idle" });
   const saved = await admin.call("settings.set", { pubkey, effort: "high" });
   assert.equal(saved.restart, "when-idle");
