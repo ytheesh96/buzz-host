@@ -1040,7 +1040,7 @@ test("sandboxed orchestrator: only its owner's sandboxed agents, sandbox runtime
     const QUESTION = "a1".repeat(32);
     const PICK = "b1".repeat(32);
     relay.storeOnly(PICK_CHANNEL, COWBOY, "A or B?", { id: QUESTION });
-    relay.storeOnly(PICK_CHANNEL, GUEST, "🅰️", { id: PICK, kind: 7, tags: [["h", PICK_CHANNEL], ["e", "c1".repeat(32)], ["e", QUESTION], ["choice", "a"]] });
+    relay.storeOnly(PICK_CHANNEL, GUEST, "🅰️", { id: PICK, kind: 7, tags: [["h", PICK_CHANNEL], ["e", "c1".repeat(32)], ["e", QUESTION], ["p", COWBOY], ["choice", "a"]] });
     const setAuthors = async (entry) => {
       const authors = JSON.parse(await fs.readFile(path.join(sandboxState(COWBOY), "turn-authors.json"), "utf8"));
       authors[PICK_CHANNEL] = { author: GUEST, at: Date.now(), ...entry };
@@ -1073,6 +1073,26 @@ test("sandboxed orchestrator: only its owner's sandboxed agents, sandbox runtime
     await assert.rejects(pastOwnerCheck, /prompt is required/);
     await setAuthors({});
     await assert.rejects(pastOwnerCheck, /no matching owner message on the relay/);
+    // Only an option pick counts as a reaction proof: an ordinary owner reaction (a 👍 on any
+    // message) is refused, with or without eventId.
+    const THUMBS = "f1".repeat(32);
+    relay.storeOnly(PICK_CHANNEL, GUEST, "👍", { id: THUMBS, kind: 7, tags: [["h", PICK_CHANNEL], ["e", QUESTION], ["p", COWBOY]] });
+    await setAuthors({ eventId: QUESTION, proof: THUMBS });
+    await assert.rejects(pastOwnerCheck, /no matching owner message on the relay/, "a plain reaction is not a pick");
+    await setAuthors({ proof: THUMBS });
+    await assert.rejects(pastOwnerCheck, /no matching owner message on the relay/, "a wake can't keep a plain reaction as proof");
+    // A pick with an empty option id isn't a pick either.
+    const EMPTY_PICK = "f2".repeat(32);
+    relay.storeOnly(PICK_CHANNEL, GUEST, "🅰️", { id: EMPTY_PICK, kind: 7, tags: [["h", PICK_CHANNEL], ["e", QUESTION], ["p", COWBOY], ["choice", ""]] });
+    await setAuthors({ proof: EMPTY_PICK });
+    await assert.rejects(pastOwnerCheck, /no matching owner message on the relay/);
+    // The owner's pick of another agent's option (its p tag names that agent) is refused.
+    const FOREIGN_PICK = "f3".repeat(32);
+    relay.storeOnly(PICK_CHANNEL, GUEST, "🅰️", { id: FOREIGN_PICK, kind: 7, tags: [["h", PICK_CHANNEL], ["e", QUESTION], ["p", HORSE], ["choice", "a"]] });
+    await setAuthors({ eventId: QUESTION, proof: FOREIGN_PICK });
+    await assert.rejects(pastOwnerCheck, /no matching owner message on the relay/, "a pick for another agent");
+    await setAuthors({ proof: FOREIGN_PICK });
+    await assert.rejects(pastOwnerCheck, /no matching owner message on the relay/, "a wake keeping another agent's pick");
 
     // A symlink the worker planted where the host writes its chat settings is replaced, never read through.
     const secret = path.join(tmp, "host-secret.json");

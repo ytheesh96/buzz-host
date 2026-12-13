@@ -27,6 +27,7 @@ import { assertNoSymlinkBelow, readJsonObjectSafe } from "./file-lock.mjs";
 import { createWorkerWatch } from "./worker-watch.mjs";
 import { CODEX_UNSUPPORTED, runtimeProblem } from "./runner/drivers/registry.mjs";
 import { pruneExpiredChatSettingsInPlace, updateChatSettings } from "./runner/session/chat-settings.mjs";
+import { choiceReaction } from "./runner/intake/admission.mjs";
 
 export const RUNTIMES = {
   claude: { title: "Claude Code" },
@@ -1155,13 +1156,13 @@ export function createOrchestrator({
     };
   }
 
-  /** The sandboxed agent's claimed origin must be a recent owner message in that channel (checked on the relay). */
   /**
    * A sandboxed agent's turn-authors.json is its own, so its claim is checked on the relay: `proofId`
    * must be a recent owner event in this channel. That is the owner's message itself, or the owner's
-   * reaction (kind 7) that started the turn, whose target (NIP-25, last `e` tag) must then be
-   * `originEventId`, the message the reaction is on. A wake keeps the last turn's proof with no
-   * `originEventId`.
+   * pick of one of this agent's options (kind 7, the only reaction that starts a turn: a `choice`
+   * tag and a `p` tag naming this agent, see choiceReaction), whose target (NIP-25, last `e` tag)
+   * must then be `originEventId`, the message the pick is on. A wake keeps the last turn's proof
+   * with no `originEventId`; a kind-7 proof must still be such a pick.
    */
   async function requireOwnerOrigin(pubkey, owner, channelId, proofId, originEventId) {
     const refuse = () => {
@@ -1176,9 +1177,10 @@ export function createOrchestrator({
     if (!hit) refuse();
     const kind = Number(hit.kind ?? 9);
     if (kind !== 9 && kind !== 7) refuse();
-    if (kind === 7 && originEventId) {
-      const target = (hit.tags ?? []).filter((tag) => tag?.[0] === "e" && HEX64.test(String(tag?.[1] ?? ""))).at(-1)?.[1];
-      if (String(target ?? "").toLowerCase() !== originEventId) refuse();
+    if (kind === 7) {
+      const choice = choiceReaction(hit, pubkey);
+      if (!choice) refuse();
+      if (originEventId && choice.messageId !== originEventId) refuse();
     }
     if (kind === 9 && originEventId && proofId !== originEventId) refuse();
   }
