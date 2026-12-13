@@ -44,6 +44,11 @@ const HISTORY_LIMIT = 100;
 /** A wake whose file was taken but has no result after this long is lost. */
 const LOST_AFTER_S = 6 * 3600;
 const HEX64 = /^[0-9a-f]{64}$/;
+// A wake request names at most this many observed events (startWake; a catch-up batch is at most CATCH_UP_BATCH).
+const MAX_OBSERVED = 64;
+/** NIP-25: a reaction's target is its last `e` tag. */
+const reactionTargetOf = (event) =>
+  ((event.tags ?? []).filter((tag) => tag?.[0] === "e" && /^[0-9a-f]{64}$/i.test(String(tag?.[1] ?? ""))).at(-1)?.[1] ?? "").toLowerCase();
 const seconds = () => Math.floor(Date.now() / 1000);
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -361,8 +366,9 @@ export function createAttention({ dataDir, runDir, log = console, extra }) {
     return true;
   }
 
-  /** Writes the wake request for the runner and records it as in flight. */
-  async function startWake(pubkey, state, wake, prompt) {
+  /** Writes the wake request for the runner and records it as in flight. `observed` (a watch's
+   * events, observedOf) tells the runner who started the turn (turn-authors.json). */
+  async function startWake(pubkey, state, wake, prompt, observed = []) {
     const id = `att-${Date.now().toString(36)}-${randomBytes(3).toString("hex")}`;
     const wakeDir = path.join(agentDir(pubkey), "wake");
     await fs.mkdir(path.join(wakeDir, "results"), { recursive: true, mode: 0o700 });
@@ -371,6 +377,7 @@ export function createAttention({ dataDir, runDir, log = console, extra }) {
       prompt,
       ...(wake.channel ? { channel: wake.channel } : {}),
       ...(wake.channel && wake.root ? { root: wake.root } : {}),
+      ...(wake.channel && observed.length ? { observed } : {}),
     };
     const tmp = path.join(wakeDir, `.${id}.tmp`);
     await fs.writeFile(tmp, JSON.stringify(request), { mode: 0o600 });
@@ -449,11 +456,33 @@ export function createAttention({ dataDir, runDir, log = console, extra }) {
             text: String(job.events.at(-1)?.content ?? "").slice(0, 280),
           },
           finishPrompt(text, watch.channel, pubkey),
+          observedOf(job.events),
         );
         record = woke(record, job.slug, job.events.map(entryOf), seconds());
       }
       return record;
     });
+  }
+
+  /** A watch wake's events as the runner records who started the turn: the newest one of each
+   * author (a reaction with its target, NIP-25), oldest first. With one owner, any two authors
+   * include someone else, so the cap never makes a mixed batch look like the owner's alone. */
+  function observedOf(events) {
+    const newest = new Map();
+    for (const event of events ?? []) {
+      if (!HEX64.test(String(event?.id ?? "")) || !HEX64.test(String(event?.pubkey ?? ""))) continue;
+      const author = event.pubkey.toLowerCase();
+      const seen = newest.get(author);
+      if (!seen || (event.created_at ?? 0) >= (seen.created_at ?? 0)) newest.set(author, event);
+    }
+    return [...newest.values()]
+      .sort((a, b) => (a.created_at ?? 0) - (b.created_at ?? 0))
+      .slice(-MAX_OBSERVED)
+      .map((event) => {
+        const kind = Number.isInteger(event.kind) ? event.kind : 9;
+        const target = kind === 7 ? reactionTargetOf(event) : "";
+        return { id: event.id.toLowerCase(), pubkey: event.pubkey.toLowerCase(), kind, ...(target ? { target } : {}) };
+      });
   }
 
   /** Buzz's per-watch history (AgentRecord.attentionHistory), as Buzz keeps it

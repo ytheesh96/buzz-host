@@ -176,6 +176,47 @@ test("event watches wake on matching messages, never on the agent's own or on me
   assert.equal(paused.interests[0].paused, true);
 });
 
+test("a conversation watch's wake names the events it observed (who started the turn); a timer's doesn't", async (t) => {
+  const s = await setup();
+  t.after(() => s.attention.stop());
+  await s.attention.setEnabled(AGENT, true);
+  await s.tool("interest_set", { id: "picks", instructions: "Act on the owner's pick.", expected_state: ABSENT });
+  await s.tool("watch_add", {
+    interest: "picks",
+    id: "reactions",
+    type: "event",
+    since: "now",
+    channels: [CHANNEL],
+    kinds: [7],
+    channel: CHANNEL,
+    expected_state: ABSENT,
+  });
+  const QUESTION = "c".repeat(64);
+  const PICK = "e".repeat(64);
+  await s.attention.watchEvent(AGENT, {
+    id: PICK,
+    pubkey: OWNER,
+    kind: 7,
+    created_at: Math.floor(Date.now() / 1000) + 1,
+    content: "A",
+    tags: [["h", CHANNEL], ["e", "d".repeat(64)], ["e", QUESTION], ["choice", "a"]],
+    sig: "f".repeat(128),
+  });
+  const wake = await s.takeWake();
+  assert.equal(wake.channel, CHANNEL);
+  // NIP-25: the target is the last e tag, the question the owner picked on.
+  assert.deepEqual(wake.observed, [{ id: PICK, pubkey: OWNER, kind: 7, target: QUESTION }]);
+  await s.finish(wake.id);
+
+  await s.tool("watch_add", { interest: "picks", id: "nudge", type: "timer", prompt: "x", interval_secs: 60, channel: CHANNEL, expected_state: ABSENT });
+  await s.attention.tick(); // collects the watch wake's result
+  advance(61);
+  await s.attention.tick();
+  const timer = await s.takeWake();
+  assert.equal(timer.channel, CHANNEL);
+  assert.equal(timer.observed, undefined, "a timer observed nothing");
+});
+
 test("the buzz MCP server lists Buzz's tools and calls the service", async (t) => {
   const s = await setup();
   t.after(() => s.attention.stop());

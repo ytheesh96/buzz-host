@@ -650,9 +650,9 @@ function createRelayTransport({ dataDir, log = console }) {
       return { eventId: ev.id, createdAt: ev.created_at };
     },
 
-    async getMessages({ pubkey, channelId, authorPubkey, since }) {
+    async getMessages({ pubkey, channelId, authorPubkey, since, kinds = [9] }) {
       const filter = {
-        kinds: [9],
+        kinds,
         "#h": [channelId],
         authors: [authorPubkey],
         ...(Number.isFinite(since) ? { since: Math.max(0, Math.floor(since)) } : {}),
@@ -1156,17 +1156,31 @@ export function createOrchestrator({
   }
 
   /** The sandboxed agent's claimed origin must be a recent owner message in that channel (checked on the relay). */
-  async function requireOwnerOrigin(pubkey, owner, channelId, originEventId) {
+  /**
+   * A sandboxed agent's turn-authors.json is its own, so its claim is checked on the relay: `proofId`
+   * must be a recent owner event in this channel. That is the owner's message itself, or the owner's
+   * reaction (kind 7) that started the turn, whose target (NIP-25, last `e` tag) must then be
+   * `originEventId`, the message the reaction is on. A wake keeps the last turn's proof with no
+   * `originEventId`.
+   */
+  async function requireOwnerOrigin(pubkey, owner, channelId, proofId, originEventId) {
     const refuse = () => {
       throw new Error("Orchestration is only allowed in owner-initiated chats (no matching owner message on the relay).");
     };
-    if (!originEventId || !UUID_RE.test(channelId)) refuse();
+    if (!proofId || !UUID_RE.test(channelId)) refuse();
     const since = Math.floor(Date.now() / 1000) - SANDBOX_ORIGIN_MAX_AGE_SECS;
-    const events = await relay.getMessages({ pubkey, channelId, authorPubkey: owner, since }).catch(() => []);
+    const events = await relay.getMessages({ pubkey, channelId, authorPubkey: owner, since, kinds: [9, 7] }).catch(() => []);
     const hit = (events ?? []).find(
-      (ev) => ev?.id === originEventId && String(ev.pubkey ?? "").toLowerCase() === owner && (ev.created_at || 0) >= since,
+      (ev) => ev?.id === proofId && String(ev.pubkey ?? "").toLowerCase() === owner && (ev.created_at || 0) >= since,
     );
     if (!hit) refuse();
+    const kind = Number(hit.kind ?? 9);
+    if (kind !== 9 && kind !== 7) refuse();
+    if (kind === 7 && originEventId) {
+      const target = (hit.tags ?? []).filter((tag) => tag?.[0] === "e" && HEX64.test(String(tag?.[1] ?? ""))).at(-1)?.[1];
+      if (String(target ?? "").toLowerCase() !== originEventId) refuse();
+    }
+    if (kind === 9 && originEventId && proofId !== originEventId) refuse();
   }
 
   /** Throws unless a sandboxed worker may run `runtime` (Docker adapters, within its guest token). */
@@ -1205,8 +1219,11 @@ export function createOrchestrator({
     if (!entry || typeof entry !== "object" || String(entry.author ?? "").toLowerCase() !== owner) {
       throw new Error("Orchestration is only allowed in owner-initiated chats.");
     }
+    // `eventId` is where the turn started on the timeline (none for a timer or other wake); `proof`
+    // is the event that shows it was the owner's, when that is another one (their reaction to it).
     const originEventId = HEX64.test(String(entry.eventId ?? "")) ? String(entry.eventId).toLowerCase() : "";
-    if (isSandboxed(meta)) await requireOwnerOrigin(pubkey, owner, channelId, originEventId);
+    const proofId = HEX64.test(String(entry.proof ?? "")) ? String(entry.proof).toLowerCase() : originEventId;
+    if (isSandboxed(meta)) await requireOwnerOrigin(pubkey, owner, channelId, proofId, originEventId);
     return { meta, owner, originEventId };
   }
 

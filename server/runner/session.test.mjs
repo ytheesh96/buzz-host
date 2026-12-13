@@ -29,6 +29,7 @@ import { createMockDriver } from "./drivers/mock/driver.mjs";
 import { NO_REPLY_SENTINEL, REPLY_FALLBACK_NOTE, REPLY_LIMIT, addressesAgent, createReplyFallback, isSilenceNote, splitNoReply } from "./session/fallback.mjs";
 import { CANVAS_TTL_MS, createWorkspaceProvider, localPath } from "./session/workspace.mjs";
 import { proxyControl } from "../control.mjs";
+import { choiceReaction, choiceTurnEvent } from "./intake/admission.mjs";
 
 const AGENT = "a".repeat(64);
 const OWNER = "b".repeat(64);
@@ -318,6 +319,14 @@ test("wake scanner: attention & orch files, 64KB cap, independent serialization,
   assert.equal(validateWakeRequest({ id: "ok-2", prompt: "   " }).valid, false);
   assert.equal(validateWakeRequest({ id: "ok-3", root: ROOT, prompt: "hi" }).valid, false);
   assert.equal(validateWakeRequest({ id: "ok-4", prompt: "x".repeat(65 * 1024) }).valid, false);
+  // A watch wake's observed events (who started the turn): well-formed, in a chat, capped.
+  const seen = { id: "1".repeat(64), pubkey: "2".repeat(64), kind: 7, target: "3".repeat(64) };
+  assert.equal(validateWakeRequest({ id: "ok-5", prompt: "hi", channel: CHANNEL, observed: [seen] }).valid, true);
+  assert.equal(validateWakeRequest({ id: "ok-6", prompt: "hi", observed: [seen] }).valid, false, "needs a channel");
+  assert.equal(validateWakeRequest({ id: "ok-7", prompt: "hi", channel: CHANNEL, observed: [] }).valid, false);
+  assert.equal(validateWakeRequest({ id: "ok-8", prompt: "hi", channel: CHANNEL, observed: [{ ...seen, content: "x" }] }).valid, false);
+  assert.equal(validateWakeRequest({ id: "ok-9", prompt: "hi", channel: CHANNEL, observed: [{ ...seen, pubkey: "nope" }] }).valid, false);
+  assert.equal(validateWakeRequest({ id: "ok-10", prompt: "hi", channel: CHANNEL, observed: Array(65).fill(seen) }).valid, false);
 
   const runningIndependent = [];
   let maxIndependent = 0;
@@ -516,6 +525,90 @@ test("turn author: recorded before the prompt runs, so the owner-chat check pass
   await pool.runTurn({ kind: "thread", channelId: CHANNEL, root: ROOT, key }, { prompt: "hi", events: [ev] });
   assert.equal(seen?.[key]?.author, OWNER);
   assert.equal(seen?.[key]?.eventId, ev.id);
+});
+
+test("turn origin: a reaction records the message it is on; a wake drops the stale message but keeps who; another author refuses", async (t) => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "runner-turn-origin-"));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const key = `${CHANNEL}_${ROOT}`;
+  const read = async () => JSON.parse(await fs.readFile(path.join(dir, "turn-authors.json"), "utf8"))[key];
+  const record = (events, wake = null) => recordTurnAuthor(dir, key, events, AGENT, 1_000, OWNER, wake);
+  const MSG = "1".repeat(64);
+  const QUESTION = "2".repeat(64);
+  const PICK = "3".repeat(64);
+  const OTHER_MSG = "4".repeat(64);
+
+  // No record yet: a wake has nothing to keep.
+  await record([], { observed: [] });
+  assert.equal(await read().catch(() => undefined), undefined);
+
+  // A message: it is both where the turn started and its proof.
+  await record([{ id: MSG, pubkey: OWNER, kind: 9, tags: [] }]);
+  assert.deepEqual(await read(), { author: OWNER, eventId: MSG, at: 1_000 });
+
+  // An option pick (the choice wake): the question it is on, the reaction as proof.
+  const reaction = { id: PICK, pubkey: OWNER, kind: 7, content: "A", created_at: 1, tags: [["h", CHANNEL], ["p", AGENT], ["e", ROOT], ["e", QUESTION], ["choice", "a"]] };
+  const choice = choiceReaction(reaction, AGENT);
+  await record([choiceTurnEvent(reaction, choice, null, {})]);
+  assert.deepEqual(await read(), { author: OWNER, eventId: QUESTION, proof: PICK, at: 1_000 });
+  // Even when the turn event lost its route tags, the signed tags name the target.
+  await record([{ id: PICK, pubkey: OWNER, kind: 7, tags: [["h", CHANNEL]], reactionTags: reaction.tags }]);
+  assert.deepEqual(await read(), { author: OWNER, eventId: QUESTION, proof: PICK, at: 1_000 });
+
+  // A timer or orchestrator-result wake: still the owner's chat, but no message started it.
+  await record([], { observed: [] });
+  assert.deepEqual(await read(), { author: OWNER, proof: PICK, at: 1_000 });
+  await record([{ id: MSG, pubkey: OWNER, kind: 9 }]);
+  await record([], { observed: [] });
+  assert.deepEqual(await read(), { author: OWNER, proof: MSG, at: 1_000 });
+  // A second wake keeps the same proof.
+  await record([], {});
+  assert.deepEqual(await read(), { author: OWNER, proof: MSG, at: 1_000 });
+  // A turn with no events that isn't a wake leaves the record alone.
+  await record([]);
+  assert.deepEqual(await read(), { author: OWNER, proof: MSG, at: 1_000 });
+
+  // An Attention watch that observed the owner's reaction: as the pick.
+  await record([], { observed: [{ id: PICK, pubkey: OWNER, kind: 7, target: QUESTION }] });
+  assert.deepEqual(await read(), { author: OWNER, eventId: QUESTION, proof: PICK, at: 1_000 });
+  // ... and the owner's message.
+  await record([], { observed: [{ id: MSG, pubkey: OWNER, kind: 9 }] });
+  assert.deepEqual(await read(), { author: OWNER, eventId: MSG, at: 1_000 });
+
+  // Another author anywhere in the batch, or among a watch's events: not owner-initiated.
+  await record([{ id: MSG, pubkey: OWNER, kind: 9 }, { id: OTHER_MSG, pubkey: STRANGER, kind: 9 }, { id: "5".repeat(64), pubkey: OWNER, kind: 9 }]);
+  assert.equal((await read()).author, STRANGER);
+  await record([], { observed: [{ id: OTHER_MSG, pubkey: STRANGER, kind: 9 }, { id: PICK, pubkey: OWNER, kind: 7, target: QUESTION }] });
+  assert.equal((await read()).author, STRANGER);
+  // A later wake keeps it that way.
+  await record([], { observed: [] });
+  assert.equal((await read()).author, STRANGER);
+  assert.equal((await read()).eventId, undefined);
+  // The agent's own events never count.
+  await record([{ id: MSG, pubkey: OWNER, kind: 9 }, { id: "6".repeat(64), pubkey: AGENT, kind: 9 }]);
+  assert.deepEqual(await read(), { author: OWNER, eventId: MSG, at: 1_000 });
+});
+
+test("turn origin: the pool records a wake turn, with the events its watch observed", async (t) => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "runner-turn-origin-pool-"));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const pool = new SessionPool({ agentDir: dir, agentPubkey: AGENT, ownerPubkey: OWNER, driverFactory: async () => createMockDriver() });
+  t.after(() => pool.close());
+  const key = `${CHANNEL}_${ROOT}`;
+  const scope = { kind: "thread", channelId: CHANNEL, root: ROOT, key };
+  const read = async () => JSON.parse(await fs.readFile(path.join(dir, "turn-authors.json"), "utf8"))[key];
+  const MSG = "d".repeat(64);
+  await pool.runTurn(scope, { prompt: "hi", events: [{ id: MSG, pubkey: OWNER, kind: 9, tags: [] }] });
+  assert.equal((await read()).eventId, MSG);
+  // A timer / result wake: no events, no observed ones.
+  await pool.runTurn(scope, { events: [], wake: { id: "w1", prompt: "timer" }, wakePrompt: "timer" }, { wake: true });
+  assert.equal((await read()).eventId, undefined);
+  assert.equal((await read()).author, OWNER);
+  // A watch wake on the owner's reaction.
+  const observed = [{ id: "9".repeat(64), pubkey: OWNER, kind: 7, target: "8".repeat(64) }];
+  await pool.runTurn(scope, { events: [], wake: { id: "w2", prompt: "watch", observed }, wakePrompt: "watch" }, { wake: true });
+  assert.equal((await read()).eventId, "8".repeat(64));
+  assert.equal((await read()).proof, "9".repeat(64));
 });
 
 test("shutdown: close() stops queued turns from opening new driver sessions", async (t) => {

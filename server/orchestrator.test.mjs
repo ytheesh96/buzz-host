@@ -15,6 +15,7 @@ import path from "node:path";
 import { createOrchestrator, MAX_DEPTH, MAX_LIVE, ORCHESTRATOR_TOOLS, runtimeRefusal } from "./orchestrator.mjs";
 import { serveControl } from "./runner/session/control.mjs";
 import { SessionPool } from "./runner/session/pool.mjs";
+import { recordTurnAuthor } from "./runner/session/chat-settings.mjs";
 import { createMockDriver } from "./runner/drivers/mock/driver.mjs";
 
 const OWNER = "1".repeat(64);
@@ -48,8 +49,8 @@ function makeFakeRelay() {
       for (const fn of watches.get(channelId) ?? []) fn(ev);
       return ev;
     },
-    storeOnly(channelId, authorPubkey, content, { id = nextId(), createdAt = Math.floor(Date.now() / 1000), tags = [] } = {}) {
-      const ev = { id, pubkey: authorPubkey, created_at: createdAt, content, tags };
+    storeOnly(channelId, authorPubkey, content, { id = nextId(), createdAt = Math.floor(Date.now() / 1000), tags = [], kind } = {}) {
+      const ev = { id, pubkey: authorPubkey, created_at: createdAt, content, tags, ...(kind !== undefined ? { kind } : {}) };
       let list = messagesByChannel.get(channelId);
       if (!list) messagesByChannel.set(channelId, (list = []));
       list.push(ev);
@@ -73,10 +74,11 @@ function makeFakeRelay() {
       posted.push({ ...req, eventId, createdAt, tags });
       return { eventId, createdAt };
     },
-    async getMessages({ channelId, authorPubkey, since }) {
+    async getMessages({ channelId, authorPubkey, since, kinds = [9] }) {
       const list = messagesByChannel.get(channelId) ?? [];
       return list.filter(
         (e) =>
+          kinds.includes(e.kind ?? 9) &&
           (!authorPubkey || e.pubkey === authorPubkey) &&
           (!Number.isFinite(since) || (e.created_at || 0) >= since),
       );
@@ -525,6 +527,40 @@ test("worker brief: optional context section, parent backlink in visible message
         }),
       /prompt \+ context exceed 60 KiB limit/,
     );
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test("task origin: a reaction turn starts at the message it is on, a wake turn at none, a mixed turn is refused", async () => {
+  const h = await setupHarness();
+  const file = path.join(h.dataDir, CONDUCTOR, "turn-authors.json");
+  const QUESTION = "5".repeat(64);
+  const PICK = "6".repeat(64);
+  const delegate = (label) => h.call("orch_delegate", { runtime: "claude", agent: "Giraffe", prompt: `task ${label}`, label, chat: CHAT, cwd: h.workDir });
+  const briefOf = (t) => h.relay.posted.find((p) => p.channelId === t.workerChannelId)?.content ?? "";
+  try {
+    // The owner's option pick on the agent's question: the line goes under the question, the backlink too.
+    await recordTurnAuthor(file, CHAT, [{ id: PICK, pubkey: OWNER, kind: 7, tags: [["h", CHANNEL]], reactionTags: [["e", ROOT], ["e", QUESTION], ["choice", "a"]], choice: { optionId: "a", messageId: QUESTION, label: "A" } }], CONDUCTOR, Date.now(), OWNER);
+    const picked = await delegate("picked");
+    assert.equal(picked.originEventId, QUESTION);
+    assert.match(briefOf(picked), new RegExp(`Delegated from: buzz://message\\?channel=${CHANNEL}&id=${QUESTION}$`));
+    // A timer or result wake after it: still the owner's chat, but no origin message (the app uses createdAt).
+    await recordTurnAuthor(file, CHAT, [], CONDUCTOR, Date.now(), OWNER, { observed: [] });
+    const woke = await delegate("woke");
+    assert.equal(woke.originEventId, "");
+    assert.doesNotMatch(briefOf(woke), /Delegated from/);
+    // A watch wake on the owner's reaction: as the pick.
+    await recordTurnAuthor(file, CHAT, [], CONDUCTOR, Date.now(), OWNER, { observed: [{ id: PICK, pubkey: OWNER, kind: 7, target: QUESTION }] });
+    assert.equal((await delegate("watched")).originEventId, QUESTION);
+    // Another author with the owner (a batch, or a watch's catch-up): not owner-initiated.
+    await recordTurnAuthor(file, CHAT, [{ id: ORIGIN, pubkey: OWNER, kind: 9 }, { id: PICK, pubkey: OTHER, kind: 7, tags: [["e", QUESTION]] }], CONDUCTOR, Date.now(), OWNER);
+    await assert.rejects(() => delegate("mixed"), /only allowed in owner-initiated chats/);
+    await recordTurnAuthor(file, CHAT, [], CONDUCTOR, Date.now(), OWNER, { observed: [{ id: ORIGIN, pubkey: OWNER, kind: 9 }, { id: PICK, pubkey: OTHER, kind: 9 }] });
+    await assert.rejects(() => delegate("mixed-watch"), /only allowed in owner-initiated chats/);
+    // ...and a wake after that keeps it refused.
+    await recordTurnAuthor(file, CHAT, [], CONDUCTOR, Date.now(), OWNER, { observed: [] });
+    await assert.rejects(() => delegate("mixed-then-timer"), /only allowed in owner-initiated chats/);
   } finally {
     await h.cleanup();
   }
@@ -997,6 +1033,46 @@ test("sandboxed orchestrator: only its owner's sandboxed agents, sandbox runtime
       () => call("orch_delegate", { runtime: "claude", agent: "Horse", prompt: "hi", chat: FAKE_CHANNEL }),
       /no matching owner message on the relay/,
     );
+
+    // A turn started by the owner's reaction (an option pick) records the message it is on as
+    // `eventId` (the agent's own) and the reaction as `proof`: the reaction is what the relay checks.
+    const PICK_CHANNEL = "323e4567-e89b-42d3-a456-426614174000";
+    const QUESTION = "a1".repeat(32);
+    const PICK = "b1".repeat(32);
+    relay.storeOnly(PICK_CHANNEL, COWBOY, "A or B?", { id: QUESTION });
+    relay.storeOnly(PICK_CHANNEL, GUEST, "🅰️", { id: PICK, kind: 7, tags: [["h", PICK_CHANNEL], ["e", "c1".repeat(32)], ["e", QUESTION], ["choice", "a"]] });
+    const setAuthors = async (entry) => {
+      const authors = JSON.parse(await fs.readFile(path.join(sandboxState(COWBOY), "turn-authors.json"), "utf8"));
+      authors[PICK_CHANNEL] = { author: GUEST, at: Date.now(), ...entry };
+      await fs.writeFile(path.join(sandboxState(COWBOY), "turn-authors.json"), JSON.stringify(authors));
+    };
+    // "prompt is required" comes right after the owner check: it passed.
+    const pastOwnerCheck = () => call("orch_delegate", { runtime: "claude", agent: "Horse", prompt: "", chat: PICK_CHANNEL });
+    await setAuthors({ eventId: QUESTION, proof: PICK });
+    await assert.rejects(pastOwnerCheck, /prompt is required/, "the owner's reaction on the agent's question proves the origin");
+    // The reaction must be on the recorded message (NIP-25: its last e tag).
+    await setAuthors({ eventId: "c1".repeat(32), proof: PICK });
+    await assert.rejects(pastOwnerCheck, /no matching owner message on the relay/);
+    // The agent's own message alone proves nothing.
+    await setAuthors({ eventId: QUESTION });
+    await assert.rejects(pastOwnerCheck, /no matching owner message on the relay/);
+    // Someone else's reaction doesn't count.
+    const OTHER_PICK = "d1".repeat(32);
+    relay.storeOnly(PICK_CHANNEL, OTHER, "🅰️", { id: OTHER_PICK, kind: 7, tags: [["h", PICK_CHANNEL], ["e", QUESTION]] });
+    await setAuthors({ eventId: QUESTION, proof: OTHER_PICK });
+    await assert.rejects(pastOwnerCheck, /no matching owner message on the relay/);
+    // An owner message as proof must be the recorded message itself.
+    const OWNER_MSG = "e1".repeat(32);
+    relay.storeOnly(PICK_CHANNEL, GUEST, "earlier", { id: OWNER_MSG });
+    await setAuthors({ eventId: QUESTION, proof: OWNER_MSG });
+    await assert.rejects(pastOwnerCheck, /no matching owner message on the relay/);
+    // A wake (timer, result) keeps the last turn's proof with no eventId: same check as before.
+    await setAuthors({ proof: OWNER_MSG });
+    await assert.rejects(pastOwnerCheck, /prompt is required/);
+    await setAuthors({ proof: PICK });
+    await assert.rejects(pastOwnerCheck, /prompt is required/);
+    await setAuthors({});
+    await assert.rejects(pastOwnerCheck, /no matching owner message on the relay/);
 
     // A symlink the worker planted where the host writes its chat settings is replaced, never read through.
     const secret = path.join(tmp, "host-secret.json");
