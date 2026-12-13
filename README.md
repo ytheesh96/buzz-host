@@ -181,23 +181,46 @@ What it can and can't do:
   while `buzz-sandbox-firewall.service` is inactive, and the Docker runner reports
   itself unavailable.
 - Optional: sandboxed agents can reach the relay on this host, so they don't
-  need its public name (for example once Funnel is off). The filter has exactly
-  one allow rule: TCP 443 to the bridge gateway `172.30.0.1`, from the bridge
-  only. `buzz-sandbox-relay.socket` listens there and pipes the bytes, unchanged,
-  to the relay's TLS front door on this host (Tailscale Serve on the tailnet IP,
-  or a loopback reverse proxy with the relay's certificate). While that socket is
-  active, `docker-run` adds `--add-host <relay-name>:172.30.0.1` for the agent's
-  relay (only a `wss://<name>` on port 443). The agent still dials
-  `wss://<relay-name>`, checks the real certificate and signs in for that URL, so
-  nothing changes for the relay. Containers keep `--dns 1.1.1.1/8.8.8.8`
-  (Docker's embedded DNS can't reach the host through the filter); `--add-host`
-  works next to it. The forwarder itself runs unprivileged (`DynamicUser`), and
-  systemd limits it to the sandbox subnet on one side and the upstream address
-  on the other. Install with
-  `sudo server/sandbox/install-relay-forwarder.sh <upstream-ip>:<port>` (after
-  `install-firewall.sh` from the same checkout), then restart sandboxed agents.
-  `--remove` undoes it; containers started after that use the public name
-  again. Without the forwarder nothing changes.
+  need its public name (for example once Funnel is off). The filter's only
+  possible opening is TCP 443 to the bridge gateway `172.30.0.1`, from the
+  bridge only, and it exists only while `buzz-sandbox-relay.socket` is active:
+  the socket adds that accept when it starts and removes it when it stops.
+  Re-running `install-firewall.sh` or a reboot loads the filter with port 443
+  closed, and it reopens only if the socket is active. So without the
+  forwarder (never installed, or `--remove`), nothing on this host's port 443
+  is reachable from a container, even a service listening on `0.0.0.0:443`.
+  The socket pipes the bytes, unchanged, to the relay's TLS front door, which
+  must be on this host's loopback. While the socket is active, `docker-run`
+  adds `--add-host <relay-name>:172.30.0.1` for the agent's relay (only a
+  `wss://<name>` on port 443). The agent still dials `wss://<relay-name>`,
+  checks the real certificate and signs in for that URL, so nothing changes
+  for the relay. Containers keep `--dns 1.1.1.1/8.8.8.8` (Docker's embedded DNS
+  can't reach the host through the filter); `--add-host` works next to it. The
+  forwarder itself runs unprivileged (`DynamicUser`), and systemd limits it to
+  the sandbox subnet on one side and the upstream address on the other.
+  - The front door must be a reverse proxy on `127.0.0.1:<port>` (or
+    `[::1]:<port>`) with the relay's certificate, that routes to the relay only
+    (not to buzz-host's own listeners or other services), does not forward to
+    Tailscale Serve, and strips any incoming `Tailscale-*` headers. The
+    installer refuses any other address, Tailscale Serve on the tailnet IP
+    included: the forwarder reaches Serve from this host's own tailnet address,
+    so Serve would add the owner's `Tailscale-User-Login` to every sandboxed
+    agent's requests, and anything behind Serve that trusts that header would
+    treat the agent as the owner. For a `*.ts.net` relay name, Caddy can serve
+    the tailnet certificate itself (tailscaled must let Caddy's user fetch
+    certificates, e.g. `TS_PERMIT_CERT_UID=caddy`); for example
+    `https://<relay-name>:<port> { bind 127.0.0.1; request_header -Tailscale-User-Login; request_header -Tailscale-User-Name; request_header -Tailscale-User-Profile-Pic; reverse_proxy 127.0.0.1:<relay-port> }`.
+  - Behind the forwarder every sandboxed agent arrives from the same address
+    (this host's loopback), so anything the front door reaches that limits by
+    client address (buzz-host's guest sign-in limit and pairing lockout key on
+    it) sees one client for all of them: one misbehaving agent's failed
+    attempts would briefly lock out the others. A relay-only front door, as
+    above, keeps buzz-host's listeners off this path.
+  - Install with `sudo server/sandbox/install-relay-forwarder.sh 127.0.0.1:<port>`
+    (after `install-firewall.sh` from the same checkout), then restart
+    sandboxed agents. `--remove` undoes it and closes port 443 again;
+    containers started after that use the public name again. Without the
+    forwarder nothing changes.
 - A sandboxed agent can have a desktop too. It runs in a second container per
   agent (`buzz-desktop-<pubkey16>`, `server/sandbox/desktop-sidecar.mjs`) with the
   same hardening and network, about 2 GB RAM, Xvnc + Xfce + Chromium +

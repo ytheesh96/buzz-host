@@ -833,31 +833,40 @@ test("egress filter: nft table, systemd unit and docker-run agree on the bridge 
   assert.match(unit, /Before=docker\.service/);
 });
 
-test("egress filter: the only opening is the relay forwarder on the bridge gateway, port 443", async (t) => {
+test("egress filter: the only opening is the relay forwarder on the bridge gateway, port 443, while it runs", async (t) => {
   const here = path.dirname(new URL(import.meta.url).pathname);
   const nft = await fs.readFile(path.join(here, "firewall", "buzz-sandbox.nft"), "utf8");
   const socket = await fs.readFile(path.join(here, "firewall", "buzz-sandbox-relay.socket"), "utf8");
   const service = await fs.readFile(path.join(here, "firewall", "buzz-sandbox-relay.service"), "utf8");
-  const rules = nft
-    .split("\n")
-    .map((l) => l.replace(/#.*/, "").trim())
-    .filter((l) => /^(iifname|ip |meta |tcp |udp )/.test(l));
+  const firewallUnit = await fs.readFile(path.join(here, "firewall", SANDBOX_FIREWALL_UNIT), "utf8");
+  const code = nft.replace(/#.*$/gm, "");
 
-  // Exactly one accept in the whole table: TCP 443 to the gateway, from the bridge.
-  const accepts = rules.filter((r) => /\baccept\b/.test(r));
-  assert.deepEqual(accepts, [`iifname "${SANDBOX_BRIDGE}" ip daddr ${SANDBOX_GATEWAY} tcp dport ${SANDBOX_RELAY_PORT} counter accept`]);
+  // The file itself accepts nothing: the forwarder's opening is an empty chain
+  // that only the relay socket fills.
+  assert.ok(!/\baccept\b/.test(code.replace(/policy accept;/g, "")), "buzz-sandbox.nft must not accept anything itself");
+  assert.match(code, /chain relay_forwarder \{\s*\}/);
   // Base chains stay policy accept for other traffic, so default-deny for the
-  // bridge comes from the catch-all drops, which must follow the accept.
-  const input = nft.slice(nft.indexOf("chain input"), nft.indexOf("chain forward"));
-  const inputRules = input.split("\n").map((l) => l.replace(/#.*/, "").trim()).filter((l) => l.startsWith("iifname"));
+  // bridge comes from the catch-all drops, which must follow the jump.
+  const input = code.slice(code.indexOf("chain input"), code.indexOf("chain forward"));
+  const inputRules = input.split("\n").map((l) => l.trim()).filter((l) => l.startsWith("iifname"));
   assert.deepEqual(inputRules, [
-    `iifname "${SANDBOX_BRIDGE}" ip daddr ${SANDBOX_GATEWAY} tcp dport ${SANDBOX_RELAY_PORT} counter accept`,
+    `iifname "${SANDBOX_BRIDGE}" ip daddr ${SANDBOX_GATEWAY} tcp dport ${SANDBOX_RELAY_PORT} jump relay_forwarder`,
     `iifname "${SANDBOX_BRIDGE}" counter drop`,
     `iifname != "${SANDBOX_BRIDGE}" ip daddr ${SANDBOX_GATEWAY} tcp dport ${SANDBOX_RELAY_PORT} counter drop`,
   ]);
+  assert.equal(code.match(/jump relay_forwarder/g).length, 1);
   // The forward chain (LAN, tailnet, IPv6, other containers) has no exception.
-  const forward = nft.slice(nft.indexOf("chain forward"));
-  assert.ok(!/\baccept\b/.test(forward.replace(/policy accept;/, "").replace(/#.*$/gm, "")));
+  const forward = code.slice(code.indexOf("chain forward"));
+  assert.ok(!/\baccept\b/.test(forward.replace(/policy accept;/, "")));
+
+  // The socket opens the chain on start and flushes it on stop; the firewall
+  // unit only puts the accept back while the socket is active.
+  const open = "'flush chain inet buzz_sandbox relay_forwarder; add rule inet buzz_sandbox relay_forwarder counter accept'";
+  assert.deepEqual(socket.match(/^ExecStartPre=.*$/gm), [`ExecStartPre=/usr/bin/nft ${open}`]);
+  assert.deepEqual(socket.match(/^ExecStopPost=.*$/gm), ["ExecStopPost=-/usr/bin/nft flush chain inet buzz_sandbox relay_forwarder"]);
+  const reopen = `/bin/sh -c '! systemctl -q is-active ${SANDBOX_RELAY_UNIT} || /usr/bin/nft "${open.slice(1, -1)}"'`;
+  assert.deepEqual(firewallUnit.match(/^ExecStartPost=.*$/gm), [`ExecStartPost=${reopen}`]);
+  assert.deepEqual(firewallUnit.match(/^ExecReload=.*$/gm), ["ExecReload=/usr/bin/nft -f /etc/buzz-host/buzz-sandbox.nft", `ExecReload=${reopen}`]);
 
   // The forwarder listens on that same address and port, only for the sandbox subnet.
   assert.match(socket, new RegExp(`^ListenStream=${SANDBOX_GATEWAY.replaceAll(".", "\\.")}:${SANDBOX_RELAY_PORT}$`, "m"));
@@ -881,6 +890,64 @@ test("egress filter: the only opening is the relay forwarder on the bridge gatew
   else assert.equal(check, "ok");
 });
 
+test("egress filter: port 443 opens with the forwarder and closes on re-install without it and on --remove (nft in a user namespace)", async (t) => {
+  const here = path.dirname(new URL(import.meta.url).pathname);
+  const nftFile = path.join(here, "firewall", "buzz-sandbox.nft");
+  const socket = await fs.readFile(path.join(here, "firewall", "buzz-sandbox-relay.socket"), "utf8");
+  const firewallUnit = await fs.readFile(path.join(here, "firewall", SANDBOX_FIREWALL_UNIT), "utf8");
+  const installer = await fs.readFile(path.join(here, "install-relay-forwarder.sh"), "utf8");
+  // Run the units' own commands (systemd word splitting is plain shell quoting here).
+  const cmd = (unit, key) => unit.match(new RegExp(`^${key}=(.*)$`, "m"))[1].replace(/^-/, "");
+  const startSocket = cmd(socket, "ExecStartPre");
+  const stopSocket = cmd(socket, "ExecStopPost");
+  const firewallPost = cmd(firewallUnit, "ExecStartPost");
+  const removeFlush = installer.match(/^\s*(nft flush chain inet buzz_sandbox relay_forwarder) 2>\/dev\/null \|\| true$/m)[1];
+  const tmp = await makeTempDir("buzz-nft-relay-");
+  t.after(() => fs.rm(tmp, { recursive: true, force: true }));
+  // `systemctl -q is-active <socket>` answers from a flag file the script flips.
+  await fs.writeFile(
+    path.join(tmp, "systemctl"),
+    `#!/bin/bash\n[[ "$1 $2" == "-q is-active" && "$3" == "${SANDBOX_RELAY_UNIT}" && -e "${tmp}/socket-active" ]]\n`,
+    { mode: 0o755 },
+  );
+  const state = (label) => `printf '%s ' ${label}; nft list chain inet buzz_sandbox relay_forwarder | grep -c 'accept' || true`;
+  const script = [
+    "set -e",
+    `export PATH="${tmp}:$PATH"`,
+    `install_firewall() { nft -f "${nftFile}"; ${firewallPost.replaceAll("/usr/bin/nft", "nft")}; }`,
+    "install_firewall",
+    state("fresh"),
+    // install-relay-forwarder.sh: socket starts.
+    `touch "${tmp}/socket-active"; ${startSocket.replaceAll("/usr/bin/nft", "nft")}`,
+    state("installed"),
+    // install-firewall.sh re-run with the forwarder still active: the accept comes back once.
+    "install_firewall",
+    state("rerun-with-forwarder"),
+    // --remove: the socket stops (ExecStopPost) and the installer flushes too.
+    `rm "${tmp}/socket-active"; ${stopSocket.replaceAll("/usr/bin/nft", "nft")}; ${removeFlush}`,
+    state("removed"),
+    // install-firewall.sh re-run without the forwarder: nothing is re-opened.
+    `touch "${tmp}/socket-active"; ${startSocket.replaceAll("/usr/bin/nft", "nft")}; rm "${tmp}/socket-active"`,
+    "install_firewall",
+    state("rerun-without-forwarder"),
+  ].join("\n");
+  const run = await promisify(execFile)("unshare", ["-rn", "bash", "-c", script]).then(
+    ({ stdout }) => stdout,
+    (error) => ({ error }),
+  );
+  if (typeof run !== "string") {
+    t.diagnostic(`skipped (no unprivileged nft here: ${String(run.error.stderr || run.error.message).trim().split("\n")[0]})`);
+    return;
+  }
+  assert.deepEqual(run.trim().split("\n"), [
+    "fresh 0",
+    "installed 1",
+    "rerun-with-forwarder 1",
+    "removed 0",
+    "rerun-without-forwarder 0",
+  ]);
+});
+
 test("install-relay-forwarder.sh refuses bad upstreams before touching the system", async () => {
   const here = path.dirname(new URL(import.meta.url).pathname);
   const script = await fs.readFile(path.join(here, "install-relay-forwarder.sh"), "utf8");
@@ -888,20 +955,42 @@ test("install-relay-forwarder.sh refuses bad upstreams before touching the syste
   // Unit names and the forwarder rule it checks for match the shipped files.
   assert.match(script, /socket=buzz-sandbox-relay\.socket/);
   assert.match(script, /service=buzz-sandbox-relay\.service/);
-  assert.match(script, new RegExp(`ip daddr ${SANDBOX_GATEWAY.replaceAll(".", "\\.")} tcp dport ${SANDBOX_RELAY_PORT}`));
+  assert.match(script, new RegExp(`ip daddr ${SANDBOX_GATEWAY.replaceAll(".", "\\.")} tcp dport ${SANDBOX_RELAY_PORT} jump relay_forwarder`));
   // The upstream address check, run without root: extract it and try a few values.
   const start = script.indexOf('upstream="${1:-}"');
   const end = script.indexOf("systemctl is-active --quiet buzz-sandbox-firewall.service");
-  const snippet = `set -euo pipefail\n${script.slice(start, end)}\necho "$ip $port"\n`;
+  const snippet = `set -euo pipefail\n${script.slice(start, end)}\necho "$ip $port $upstream"\n`;
   const tryUpstream = (value) =>
     promisify(execFile)("bash", ["-c", snippet, "x", value]).then(
       ({ stdout }) => stdout.trim(),
       () => null,
     );
-  assert.equal(await tryUpstream("100.64.0.5:443"), "100.64.0.5 443");
-  assert.equal(await tryUpstream("127.0.0.1:8443"), "127.0.0.1 8443");
-  assert.equal(await tryUpstream("[::1]:443"), "::1 443");
-  for (const bad of ["", "relay.example.ts.net:443", "127.0.0.1", "127.0.0.1:0", "127.0.0.1:70000", "172.30.0.1:443", "1.2.3.4:443 -x"]) {
+  // Loopback only, normalised to base 10 (a leading zero is not octal).
+  assert.equal(await tryUpstream("127.0.0.1:8443"), "127.0.0.1 8443 127.0.0.1:8443");
+  assert.equal(await tryUpstream("127.0.0.1:0443"), "127.0.0.1 443 127.0.0.1:443");
+  assert.equal(await tryUpstream("127.0.0.1:010"), "127.0.0.1 10 127.0.0.1:10");
+  assert.equal(await tryUpstream("127.000.0.010:8443"), "127.0.0.10 8443 127.0.0.10:8443");
+  assert.equal(await tryUpstream("[::1]:443"), "::1 443 [::1]:443");
+  assert.equal(await tryUpstream("[::1]:08"), "::1 8 [::1]:8");
+  for (const bad of [
+    "",
+    "relay.example.ts.net:443",
+    "127.0.0.1",
+    "127.0.0.1:0",
+    "127.0.0.1:00000",
+    "127.0.0.1:70000",
+    "127.0.0.1:65536",
+    "127.0.0.256:443",
+    "172.30.0.1:443",
+    "1.2.3.4:443 -x",
+    // Tailscale Serve on the tailnet IP would stamp the owner's identity headers.
+    "100.64.0.5:443",
+    "100.100.100.100:443",
+    "[fd7a:115c:a1e0::1]:443",
+    "192.168.1.10:443",
+    "0.0.0.0:443",
+    "[::]:443",
+  ]) {
     assert.equal(await tryUpstream(bad), null, bad);
   }
 });
