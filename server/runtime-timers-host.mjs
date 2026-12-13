@@ -41,15 +41,24 @@ export function cleanTimer(timer) {
   };
 }
 
-export function createRuntimeTimersHost({ clock = Date.now } = {}) {
+export function createRuntimeTimersHost({ clock = Date.now, onChange = () => {} } = {}) {
   /** pubkey → { timers, at } */
   const latest = new Map();
+  const changed = (pubkey) => {
+    try {
+      onChange(pubkey);
+    } catch {
+      // A listener's failure is not the runner's.
+    }
+  };
   return {
     handles: (name) => name === RUNTIME_TIMERS_NOTICE,
     async call(pubkey, _name, args) {
       if (typeof pubkey !== "string" || !HEX64.test(pubkey)) throw new Error("Invalid agent pubkey");
       const timers = (Array.isArray(args?.timers) ? args.timers : []).slice(0, MAX_TIMERS).map(cleanTimer).filter(Boolean);
+      const before = latest.get(pubkey);
       latest.set(pubkey, { timers, at: clock() });
+      if (!before || JSON.stringify(before.timers) !== JSON.stringify(timers)) changed(pubkey);
       return { ok: true, count: timers.length };
     },
     /** The agent's waiting list as last reported ([] when it never reported). */
@@ -67,7 +76,10 @@ export function createRuntimeTimersHost({ clock = Date.now } = {}) {
     forget(pubkey, { scopeKey, sessionId, id }) {
       const entry = latest.get(pubkey);
       if (!entry) return;
-      entry.timers = entry.timers.filter((timer) => !(timer.scopeKey === scopeKey && timer.sessionId === sessionId && timer.id === id));
+      const kept = entry.timers.filter((timer) => !(timer.scopeKey === scopeKey && timer.sessionId === sessionId && timer.id === id));
+      if (kept.length === entry.timers.length) return;
+      entry.timers = kept;
+      changed(pubkey);
     },
   };
 }

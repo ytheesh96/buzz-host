@@ -231,6 +231,20 @@ function systemdBackend({ run }) {
       await systemctl("stop", unit(pubkey));
     },
     status: (pubkey) => isActive(unit(pubkey)),
+    /** Every agent's state in one systemctl call: pubkey → "active" | "inactive" | … */
+    async statusMany(pubkeys) {
+      const list = [...pubkeys];
+      if (!list.length) return new Map();
+      let stdout;
+      try {
+        ({ stdout } = await systemctl("is-active", ...list.map(unit)));
+      } catch (error) {
+        // is-active exits non-zero when any unit isn't active; its output still lists each.
+        stdout = error.stdout ?? "";
+      }
+      const lines = String(stdout).trim().split("\n");
+      return new Map(list.map((pubkey, i) => [pubkey, lines[i]?.trim() || "unknown"]));
+    },
     logs: (pubkey, lines = 80) => journal(unit(pubkey), lines),
     server: {
       unit: SERVER_UNIT,

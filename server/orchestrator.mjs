@@ -736,6 +736,8 @@ export function createOrchestrator({
   customRuntimesFor = (meta) => !isSandboxed(meta) && !meta?.createdByTokenId,
   log = console,
   limits = {},
+  // Called with the orchestrator's pubkey after its tasks are saved (server push, host-events.mjs).
+  onChange = () => {},
 } = {}) {
   if (!dataDir) throw new Error("createOrchestrator: dataDir is required");
 
@@ -1044,6 +1046,11 @@ export function createOrchestrator({
       }
       const payload = { version: 1, tasks: kept };
       await writePrivateAtomic(agentFile(pubkey), payload);
+      try {
+        onChange(pubkey);
+      } catch {
+        // A listener's failure does not fail the save.
+      }
     });
     const safe = next.catch((e) => log.error?.(`orchestrator: persist ${pubkey.slice(0, 8)} failed: ${e.message}`));
     saveChains.set(pubkey, safe);
