@@ -26,6 +26,7 @@ conf_dir=/etc/buzz-relay-front-door
 state_dir=/var/lib/buzz-relay-front-door
 ts_dropin_dir=/etc/systemd/system/tailscaled.service.d
 ts_dropin="$ts_dropin_dir/50-buzz-relay-front-door.conf"
+ts_default=/etc/default/tailscaled
 caddy_bin=/usr/bin/caddy
 
 usage() {
@@ -127,15 +128,37 @@ fi
 
 # TS_PERMIT_CERT_UID holds one user. Don't take it over from something else.
 # Look where it can be set, and at what the running tailscaled actually has.
-current_permit=""
 ts_pid="$(systemctl show tailscaled.service -p MainPID --value)"
-for env in $(systemctl show tailscaled.service -p Environment --value) \
-           $(grep -hs '^[[:space:]]*TS_PERMIT_CERT_UID=' /etc/default/tailscaled | tr -d '"'"'"' ') \
-           $(tr '\0' '\n' < "/proc/$ts_pid/environ" 2>/dev/null | grep '^TS_PERMIT_CERT_UID=' || true); do
+# (|| true on each: under set -e a source with no match would end the list early.)
+mapfile -t permit_envs < <(
+  systemctl show tailscaled.service -p Environment --value | tr ' ' '\n' || true
+  grep -hs '^[[:space:]]*TS_PERMIT_CERT_UID=' "$ts_default" | tr -d "\"' \t" || true
+  # The braces put 2>/dev/null around the < too, so a missing /proc entry is silent.
+  { tr '\0' '\n' < "/proc/$ts_pid/environ"; } 2>/dev/null | grep '^TS_PERMIT_CERT_UID=' || true
+)
+current_permit=""
+for env in "${permit_envs[@]}"; do
   [[ "$env" == TS_PERMIT_CERT_UID=* ]] && current_permit="${env#TS_PERMIT_CERT_UID=}"
 done
 if [[ -n "$current_permit" && "$current_permit" != "$user" && "$current_permit" != "$(id -u "$user" 2>/dev/null)" ]]; then
-  echo "tailscaled already lets '$current_permit' fetch certificates (TS_PERMIT_CERT_UID); it holds only one user, so this installer won't replace it" >&2
+  # Name the files that set it, so the owner knows exactly what to edit.
+  read -ra ts_unit_files <<<"$(systemctl show tailscaled.service -p FragmentPath -p DropInPaths --value | tr '\n' ' ')"
+  mapfile -t permit_files < <(grep -ls 'TS_PERMIT_CERT_UID' "${ts_unit_files[@]}" "$ts_default" 2>/dev/null || true)
+  {
+    echo "tailscaled already lets '$current_permit' fetch certificates (TS_PERMIT_CERT_UID=$current_permit)."
+    echo "It holds only one user, so this installer won't replace it. Nothing was changed."
+    if (( ${#permit_files[@]} )); then
+      echo "It is set in: ${permit_files[*]}"
+      echo "If nothing needs '$current_permit' to fetch Tailscale certificates any more (for example a"
+      echo "Caddy set up from an older buzz-host README), delete the TS_PERMIT_CERT_UID line there"
+      echo "(or the whole file, if that line is all it holds), then run:"
+    else
+      echo "No config file sets it any more; only the running tailscaled still has it. Run:"
+    fi
+    echo "  sudo systemctl daemon-reload && sudo systemctl restart tailscaled"
+    echo "(Tailscale and Funnel drop for a few seconds) and run this installer again."
+    echo "If something still needs '$current_permit', leave it as it is and don't install the front door."
+  } >&2
   exit 1
 fi
 
@@ -200,7 +223,7 @@ systemctl is-active --quiet "$unit" || { echo "$unit failed to start; see: journ
 # tailscaled reads TS_PERMIT_CERT_UID when it starts. Restart it only if the
 # running process doesn't have it yet; done last and without waiting, so a
 # Tailscale SSH session dropping for a moment can't cut this script short.
-if ! tr '\0' '\n' < "/proc/$ts_pid/environ" 2>/dev/null | grep -qx "TS_PERMIT_CERT_UID=$user"; then
+if ! { tr '\0' '\n' < "/proc/$ts_pid/environ"; } 2>/dev/null | grep -qx "TS_PERMIT_CERT_UID=$user"; then
   echo "restarting tailscaled so it lets $user fetch the certificate: Tailscale (and Funnel) drop for a few seconds and come back by themselves"
   systemctl restart --no-block tailscaled.service
   changed "restarted tailscaled"

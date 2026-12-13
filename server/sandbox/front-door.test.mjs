@@ -32,7 +32,7 @@ const directives = (caddyfile) =>
     .map((l) => l.trim())
     .filter((l) => l && !l.startsWith("#"));
 
-test("front door config: loopback only, tailscaled certificate, relay only, Tailscale-* stripped", async () => {
+test("front door config: loopback only, tailscaled certificate, relay only, Tailscale-*/Tailscale_* stripped", async () => {
   const { code, stdout } = await printConfig(NAME);
   assert.equal(code, 0);
   assert.doesNotMatch(stdout, /@[A-Z_]+@/, "every placeholder is filled");
@@ -53,9 +53,19 @@ test("front door config: loopback only, tailscaled certificate, relay only, Tail
   const matcher = lines.indexOf("@buzzHost path /pair /pair/* /_buzz-host /_buzz-host/*");
   const respond = lines.indexOf("respond @buzzHost 404");
   assert.ok(matcher >= 0 && respond > matcher && respond < lines.indexOf("reverse_proxy 127.0.0.1:3000 {"));
-  // Incoming Tailscale-* headers are deleted, twice over; no header is ever added or set.
-  assert.ok(lines.includes("request_header -Tailscale-*"));
-  assert.ok(lines.includes("header_up -Tailscale-*"));
+  // Incoming Tailscale-* and Tailscale_* headers are deleted, twice over; no header is ever added or set.
+  for (const sep of ["-", "_"]) {
+    assert.ok(lines.includes(`request_header -Tailscale${sep}*`), sep);
+    assert.ok(lines.includes(`header_up -Tailscale${sep}*`), sep);
+  }
+  // The header check (for check-relay-front-door.sh) is answered by Caddy itself, before the proxy.
+  const check = lines.indexOf("@headerCheck path /_relay-front-door/header-check");
+  const checkRespond = lines.findIndex((l) => l.startsWith("respond @headerCheck "));
+  assert.ok(check >= 0 && checkRespond > check && checkRespond < lines.indexOf("reverse_proxy 127.0.0.1:3000 {"));
+  assert.equal(
+    lines[checkRespond],
+    'respond @headerCheck "forged identity headers left: [{http.request.header.Tailscale-User-Login}{http.request.header.Tailscale_User_Login}]" 200',
+  );
   for (const l of lines.filter((l) => /^(request_header|header_up|header)\b/.test(l))) {
     assert.match(l, /^(request_header|header_up) -/, `only deletions: ${l}`);
   }
@@ -154,7 +164,81 @@ test("installer re-runs: finds its own port in the installed config, restarts Ca
   // A re-run with nothing changed doesn't restart Caddy (that would drop every agent connection).
   assert.match(script, /if \(\( restart \)\) \|\| ! systemctl is-active --quiet "\$unit"; then\n\s+systemctl restart "\$unit"/);
   // The current TS_PERMIT_CERT_UID is also read from the running tailscaled.
-  assert.match(script, /\/proc\/\$ts_pid\/environ" 2>\/dev\/null \| grep '\^TS_PERMIT_CERT_UID='/);
+  assert.match(script, /\{ tr '\\0' '\\n' < "\/proc\/\$ts_pid\/environ"; \} 2>\/dev\/null \| grep '\^TS_PERMIT_CERT_UID='/);
+  // No unquoted $(...) is word-split into a loop any more.
+  assert.doesNotMatch(script, /\bfor \w+ in \$\(/);
+});
+
+test("installer: an existing TS_PERMIT_CERT_UID holder is refused with the exact way to clear it", async (t) => {
+  const script = await fs.readFile(installer, "utf8");
+  const start = script.indexOf("# TS_PERMIT_CERT_UID holds one user.");
+  const end = script.indexOf("# The port must be free");
+  assert.ok(start > 0 && end > start);
+  const block = script.slice(start, end);
+  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "front-door-permit-"));
+  t.after(() => fs.rm(tmp, { recursive: true, force: true }));
+  // A stand-in systemctl: tailscaled's MainPID, Environment= and unit files come from the test.
+  await fs.writeFile(
+    path.join(tmp, "systemctl"),
+    `#!/bin/bash
+case "$*" in
+  "show tailscaled.service -p MainPID --value") echo "$STUB_PID" ;;
+  "show tailscaled.service -p Environment --value") echo "$STUB_ENV" ;;
+  "show tailscaled.service -p FragmentPath -p DropInPaths --value") printf '%s\\n%s\\n' "$STUB_FRAGMENT" "$STUB_DROPINS" ;;
+  *) echo "unexpected systemctl $*" >&2; exit 9 ;;
+esac
+`,
+    { mode: 0o755 },
+  );
+  const fragment = path.join(tmp, "tailscaled.service");
+  const dropin = path.join(tmp, "override.conf");
+  const defaults = path.join(tmp, "default-tailscaled");
+  await fs.writeFile(fragment, "[Service]\nExecStart=/usr/bin/tailscaled\n");
+  await fs.writeFile(defaults, "PORT=41641\nFLAGS=\n");
+  const detect = (env) =>
+    run("bash", ["-c", `set -euo pipefail\nuser=buzz-relay-front-door\nts_default=${defaults}\n${block}\necho clear`], {
+      env: { ...process.env, PATH: `${tmp}:${process.env.PATH}`, STUB_PID: "0", STUB_ENV: "", STUB_FRAGMENT: fragment, STUB_DROPINS: "", ...env },
+    });
+
+  // Nothing set: carries on, and a missing /proc entry (MainPID 0) prints nothing.
+  let r = await detect({});
+  assert.equal(r.code, 0, r.stderr);
+  assert.equal(r.stdout, "clear\n");
+  assert.equal(r.stderr, "");
+  // Already this front door's user: carries on.
+  r = await detect({ STUB_ENV: "FOO=1 TS_PERMIT_CERT_UID=buzz-relay-front-door" });
+  assert.equal(r.code, 0, r.stderr);
+
+  // Set to caddy in a drop-in (the older README's setup): refused, naming the file and the commands.
+  await fs.writeFile(dropin, "[Service]\nEnvironment=TS_PERMIT_CERT_UID=caddy\n");
+  r = await detect({ STUB_ENV: "FOO=1 TS_PERMIT_CERT_UID=caddy", STUB_DROPINS: dropin });
+  assert.equal(r.code, 1);
+  assert.equal(r.stdout, "");
+  assert.match(r.stderr, /already lets 'caddy' fetch certificates \(TS_PERMIT_CERT_UID=caddy\)/);
+  assert.match(r.stderr, /won't replace it\. Nothing was changed\./);
+  assert.ok(r.stderr.includes(`It is set in: ${dropin}\n`), r.stderr);
+  assert.match(r.stderr, /delete the TS_PERMIT_CERT_UID line there/);
+  assert.match(r.stderr, /^  sudo systemctl daemon-reload && sudo systemctl restart tailscaled$/m);
+  assert.match(r.stderr, /run this installer again/);
+  assert.match(r.stderr, /If something still needs 'caddy', leave it/);
+
+  // Set (quoted) in /etc/default/tailscaled: that file is named.
+  await fs.writeFile(defaults, 'PORT=41641\nTS_PERMIT_CERT_UID="caddy"\n');
+  r = await detect({});
+  assert.equal(r.code, 1);
+  assert.ok(r.stderr.includes(`It is set in: ${defaults}\n`), r.stderr);
+  await fs.writeFile(defaults, "PORT=41641\n");
+
+  // Only the running tailscaled still has it (its config was already cleaned up): just restart it.
+  const child = spawn("sleep", ["30"], { env: { ...process.env, TS_PERMIT_CERT_UID: "caddy" }, stdio: "ignore" });
+  t.after(() => child.kill("SIGKILL"));
+  await new Promise((resolve) => child.once("spawn", resolve));
+  r = await detect({ STUB_PID: String(child.pid) });
+  assert.equal(r.code, 1);
+  assert.match(r.stderr, /already lets 'caddy'/);
+  assert.match(r.stderr, /only the running tailscaled still has it/);
+  assert.doesNotMatch(r.stderr, /It is set in/);
+  assert.match(r.stderr, /sudo systemctl daemon-reload && sudo systemctl restart tailscaled/);
 });
 
 test("front door unit: its own user, no capabilities, loopback-only networking, hardened", async () => {
@@ -213,30 +297,12 @@ const freePort = () =>
     });
   });
 
-test("through Caddy: relay paths reach the relay with Tailscale-* removed; buzz-host paths are 404", async (t) => {
-  const caddy = await findCaddy();
-  if (!caddy) {
-    t.skip("no caddy binary (set CADDY=/path/to/caddy to run this)");
-    return;
-  }
+// Runs the generated config in Caddy with a stand-in CA and certificate for the
+// relay name (no tailscaled here), waits for it to answer, and returns its
+// temp dir (ca.crt is the CA to trust) and a GET helper.
+async function standInCaddy(t, caddy, config, port) {
   const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "front-door-"));
   t.after(() => fs.rm(tmp, { recursive: true, force: true }));
-  // A stand-in relay that records what reaches it.
-  const seen = [];
-  const relay = http.createServer((req, res) => {
-    seen.push({ url: req.url, headers: req.headers });
-    if (req.headers.accept === "application/nostr+json") {
-      res.writeHead(200, { "content-type": "application/nostr+json" });
-      res.end('{"name":"stand-in relay"}');
-    } else res.end("relay");
-  });
-  await new Promise((r) => relay.listen(0, "127.0.0.1", r));
-  t.after(() => relay.close());
-  const relayPort = relay.address().port;
-  const port = await freePort();
-
-  const { stdout } = await printConfig(NAME, "--port", String(port), "--relay", `127.0.0.1:${relayPort}`);
-  // A stand-in CA and certificate for the relay name (no tailscaled here).
   const openssl = (args) => promisify(execFile)("openssl", args, { cwd: tmp });
   await openssl(["req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-days", "1",
     "-subj", "/CN=stand-in CA", "-keyout", "ca.key", "-out", "ca.crt"]);
@@ -247,7 +313,7 @@ test("through Caddy: relay paths reach the relay with Tailscale-* removed; buzz-
     "-extfile", "ext", "-out", "relay.crt"]);
   // Swap only the certificate source and the storage dir. auto_https off: this
   // Caddy never manages certificates, so it can't try ACME from a test run.
-  const swapped = stdout
+  const swapped = config
     .replace(/tls \{[^}]*get_certificate tailscale\s*\}/, `tls ${tmp}/relay.crt ${tmp}/relay.key`)
     .replace("auto_https disable_redirects", "auto_https off")
     .replace("storage file_system /var/lib/buzz-relay-front-door/caddy", `storage file_system ${tmp}/caddy`);
@@ -275,13 +341,39 @@ test("through Caddy: relay paths reach the relay with Tailscale-* removed; buzz-
       req.on("error", reject);
       req.end();
     });
-  // Wait for Caddy to listen and issue its stand-in certificate.
+  // Wait for Caddy to listen and serve its stand-in certificate.
   let first;
   for (let i = 0; i < 100 && !first; i++) {
     first = await get("/").catch(() => null);
     if (!first) await new Promise((r) => setTimeout(r, 100));
   }
   assert.ok(first, `caddy did not come up:\n${log}`);
+  return { tmp, get };
+}
+
+
+test("through Caddy: relay paths reach the relay with Tailscale-*/Tailscale_* removed; buzz-host paths are 404", async (t) => {
+  const caddy = await findCaddy();
+  if (!caddy) {
+    t.skip("no caddy binary (set CADDY=/path/to/caddy to run this)");
+    return;
+  }
+  // A stand-in relay that records what reaches it.
+  const seen = [];
+  const relay = http.createServer((req, res) => {
+    seen.push({ url: req.url, headers: req.headers });
+    if (req.headers.accept === "application/nostr+json") {
+      res.writeHead(200, { "content-type": "application/nostr+json" });
+      res.end('{"name":"stand-in relay"}');
+    } else res.end("relay");
+  });
+  await new Promise((r) => relay.listen(0, "127.0.0.1", r));
+  t.after(() => relay.close());
+  const relayPort = relay.address().port;
+  const port = await freePort();
+
+  const { stdout } = await printConfig(NAME, "--port", String(port), "--relay", `127.0.0.1:${relayPort}`);
+  const { tmp, get } = await standInCaddy(t, caddy, stdout, port);
 
   seen.length = 0;
   const forged = {
@@ -290,12 +382,14 @@ test("through Caddy: relay paths reach the relay with Tailscale-* removed; buzz-
     "Tailscale-User-Profile-Pic": "https://example.com/p.png",
     "Tailscale-Headers-Info": "x",
     "tailscale-app-capabilities": "{}",
+    Tailscale_User_Login: "owner@example.com",
+    tailscale_user_name: "Owner",
   };
   const nip11 = await get("/", { accept: "application/nostr+json", ...forged });
   assert.equal(nip11.status, 200);
   assert.equal(nip11.body, '{"name":"stand-in relay"}');
   assert.equal(seen.length, 1);
-  for (const h of Object.keys(seen[0].headers)) assert.doesNotMatch(h, /^tailscale-/i, `${h} reached the relay`);
+  for (const h of Object.keys(seen[0].headers)) assert.doesNotMatch(h, /^tailscale[-_]/i, `${h} reached the relay`);
   assert.equal(seen[0].headers.host, `${NAME}:${port}`, "the relay sees the relay name as Host");
 
   // Names that only look like the blocked prefixes still reach the relay.
@@ -308,6 +402,13 @@ test("through Caddy: relay paths reach the relay with Tailscale-* removed; buzz-
   }
   assert.equal(seen.length, 0, `buzz-host paths reached the relay: ${JSON.stringify(seen.map((s) => s.url))}`);
 
+  // The header check answers itself, after the deletions, and never reaches the relay.
+  seen.length = 0;
+  const headerCheck = await get("/_relay-front-door/header-check", forged);
+  assert.equal(headerCheck.status, 200);
+  assert.equal(headerCheck.body, "forged identity headers left: []");
+  assert.equal(seen.length, 0, "the header check reached the relay");
+
   // The one-shot check passes against it, given the stand-in CA.
   const ca = path.join(tmp, "ca.crt");
   const check = await run("bash", [checker, NAME, "--port", String(port)], { env: { ...process.env, CURL_CA_BUNDLE: ca } });
@@ -316,4 +417,32 @@ test("through Caddy: relay paths reach the relay with Tailscale-* removed; buzz-
   // ...and fails without it (the certificate is not trusted).
   const untrusted = await run("bash", [checker, NAME, "--port", String(port)], { env: { ...process.env, CURL_CA_BUNDLE: path.join(tmp, "none.pem") } });
   assert.notEqual(untrusted.code, 0);
+});
+
+test("through Caddy: the check script notices forged headers that are not deleted", async (t) => {
+  const caddy = await findCaddy();
+  if (!caddy) {
+    t.skip("no caddy binary (set CADDY=/path/to/caddy to run this)");
+    return;
+  }
+  // The same front door with the request_header deletions taken out: the check
+  // must fail, so a pass above means the headers really were deleted.
+  const relay = http.createServer((req, res) => {
+    if (req.headers.accept === "application/nostr+json") {
+      res.writeHead(200, { "content-type": "application/nostr+json" });
+      res.end('{"name":"stand-in relay"}');
+    } else res.end("relay");
+  });
+  await new Promise((r) => relay.listen(0, "127.0.0.1", r));
+  t.after(() => relay.close());
+  const port = await freePort();
+  const { stdout } = await printConfig(NAME, "--port", String(port), "--relay", `127.0.0.1:${relay.address().port}`);
+  const { tmp } = await standInCaddy(t, caddy, stdout.replace(/^\s*request_header -Tailscale[-_]\*\n/gm, ""), port);
+  const check = await run("bash", [checker, NAME, "--port", String(port)], { env: { ...process.env, CURL_CA_BUNDLE: path.join(tmp, "ca.crt") } });
+  assert.notEqual(check.code, 0, check.stdout);
+  // (Caddy 2.11.5 and later also drop every header with an underscore before
+  // any handler runs, so only the dash spelling may come back here.)
+  assert.match(check.stdout, /FAIL  forged identity headers get through: forged identity headers left: \[(forged@example\.com){1,2}\]/);
+  // Everything else still passes; only the header check fails.
+  assert.equal(check.stdout.split("\n").filter((l) => l.startsWith("FAIL")).length, 1, check.stdout);
 });

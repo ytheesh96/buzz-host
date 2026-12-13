@@ -27,8 +27,15 @@ https://@RELAY_NAME@:@PORT@ {
 		# (needs TS_PERMIT_CERT_UID=@SERVICE_USER@ on tailscaled).
 		get_certificate tailscale
 	}
-	# Nobody may claim a Tailscale identity through this door.
+	# Nobody may claim a Tailscale identity through this door. Both spellings:
+	# some servers read Tailscale_User_Login as Tailscale-User-Login.
 	request_header -Tailscale-*
+	request_header -Tailscale_*
+	# For check-relay-front-door.sh: echoes the two forged identity headers it
+	# sends, as they look after the deletions above (empty when stripped).
+	# Answered here; never reaches the relay.
+	@headerCheck path /_relay-front-door/header-check
+	respond @headerCheck "forged identity headers left: [{http.request.header.Tailscale-User-Login}{http.request.header.Tailscale_User_Login}]" 200
 	# buzz-host's own listeners are not behind this door, even though the
 	# public name routes these paths to them.
 	@buzzHost path /pair /pair/* /_buzz-host /_buzz-host/*
@@ -36,5 +43,6 @@ https://@RELAY_NAME@:@PORT@ {
 	# Everything else goes to the relay, and only the relay.
 	reverse_proxy @RELAY_UPSTREAM@ {
 		header_up -Tailscale-*
+		header_up -Tailscale_*
 	}
 }

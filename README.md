@@ -202,7 +202,7 @@ What it can and can't do:
   - The front door must be a reverse proxy on `127.0.0.1:<port>` (or
     `[::1]:<port>`) with the relay's certificate, that routes to the relay only
     (not to buzz-host's own listeners or other services), does not forward to
-    Tailscale Serve, and strips any incoming `Tailscale-*` headers. The
+    Tailscale Serve, and strips any incoming `Tailscale-*` and `Tailscale_*` headers. The
     installer refuses any other address, Tailscale Serve on the tailnet IP
     included: the forwarder reaches Serve from this host's own tailnet address,
     so Serve would add the owner's `Tailscale-User-Login` to every sandboxed
@@ -210,7 +210,7 @@ What it can and can't do:
     treat the agent as the owner. `sudo server/sandbox/install-relay-front-door.sh <relay-name>`
     sets one up for a `*.ts.net` relay name: Caddy as its own service on
     `127.0.0.1:8449`, with the tailnet certificate from tailscaled, relay only
-    (`/pair` and `/_buzz-host` are 404), `Tailscale-*` headers removed.
+    (`/pair` and `/_buzz-host` are 404), `Tailscale-*` and `Tailscale_*` headers removed.
     `server/sandbox/check-relay-front-door.sh <relay-name>` checks it. Steps,
     undo and the one-time tailscaled setting: `docs/relay-front-door.md`.
   - Behind the forwarder every sandboxed agent arrives from the same address

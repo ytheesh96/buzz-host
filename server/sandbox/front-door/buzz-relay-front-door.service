@@ -50,6 +50,14 @@ SystemCallErrorNumber=EPERM
 # talks to the relay on this host. The certificate comes from tailscaled over
 # its unix socket, which these rules don't cover. No ACME or other outbound
 # traffic is possible.
+# Limit: these rules match addresses, not ports, so the process could open a
+# connection to any port on loopback, not only the relay's. systemd has no
+# unit option that filters outgoing connections by port (SocketBindAllow=
+# limits the ports a service binds/listens on, not the ones it connects to),
+# and doing it in nftables would make this installer manage firewall rules.
+# Caddy's config only proxies to the relay and has no admin API, so reaching
+# another port would take code execution inside this process. See
+# docs/relay-front-door.md.
 IPAddressDeny=any
 IPAddressAllow=localhost
 

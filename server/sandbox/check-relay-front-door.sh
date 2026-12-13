@@ -8,6 +8,9 @@
 #   - the certificate is valid for <relay-name> (curl's normal verification)
 #   - the relay answers its NIP-11 document there
 #   - /pair and /_buzz-host (buzz-host's own listeners) are 404
+#   - forged Tailscale-User-Login / Tailscale_User_Login headers are deleted
+#     (the front door's own /_relay-front-door/header-check echoes what is left
+#     of them after its deletions, the same request headers the relay would get)
 # Exits non-zero if any check fails.
 set -uo pipefail
 relay_name="${1:-}"
@@ -61,6 +64,16 @@ for path in /pair /pair/ /pair/x /_buzz-host /_buzz-host/ /_buzz-host/x; do
   code="$(req -o /dev/null -w '%{http_code}' "$base$path" 2>/dev/null)"
   if [[ "$code" == 404 ]]; then ok "$path is 404"; else bad "$path returned $code (want 404)"; fi
 done
+
+# A relay can't be asked which headers reached it, so the front door answers
+# this one path itself, after the same deletions every relay request gets.
+forged="$(req -H 'Tailscale-User-Login: forged@example.com' -H 'Tailscale_User_Login: forged@example.com' \
+  "$base/_relay-front-door/header-check" 2>/dev/null)"
+case "$forged" in
+  "forged identity headers left: []") ok "forged Tailscale-User-Login and Tailscale_User_Login headers are deleted" ;;
+  "forged identity headers left: "*) bad "forged identity headers get through: $forged" ;;
+  *) bad "no header check at $base/_relay-front-door/header-check (installed before it existed? re-run install-relay-front-door.sh) (got: ${forged:0:120})" ;;
+esac
 
 if (( failed )); then echo "front door check FAILED"; exit 1; fi
 echo "front door check passed"
