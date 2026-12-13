@@ -621,10 +621,18 @@ browser…, about 65), served through `desktop/computer.mjs`.
   Hyprland variables or agent keys: an inherited `WAYLAND_DISPLAY` makes cua-driver drive the real
   Hyprland cursor), and the driver runs in `bwrap` with a minimal `/dev`, because cua-driver ≥ 0.28
   injects X11 input through `/dev/uinput`, which the owner's session would also receive.
-- **Driver:** cua-driver 0.55 in `~/.local/share/buzz-host/tools/cua-driver-0.55.0-linux-x64/`
-  (`BUZZHOST_CUA_DRIVER` overrides). Its tool list is cached per version in the desktop folder, so
-  listing tools never starts a desktop. Needs `tigervnc`, `xfce4-panel`, `xfwm4`, `xfdesktop`,
-  `xfce4-settings`, `bubblewrap` and a Chromium on the server.
+- **Driver:** cua-driver 0.55 for the server's CPU in
+  `~/.local/share/buzz-host/tools/cua-driver-0.55.0-linux-<x64|arm64>/` (`BUZZHOST_CUA_DRIVER`
+  overrides). `buzz-host desktop install-driver` downloads the release tarball for this CPU and
+  installs it only if it matches the sha256 pinned in `desktop/requirements.mjs` (checked against
+  the release's cosign signatures). Its tool list is cached per version in the desktop folder, so
+  listing tools never starts a desktop.
+- **System packages:** TigerVNC, `xfce4-panel`, `xfwm4`, `xfdesktop`, `xfce4-settings`, the small
+  X tools the launcher calls (`xauth`, `xdpyinfo`, `xprop`, `setxkbmap`, `xsetroot`, `xset`),
+  `dbus`, `bubblewrap` and a Chromium. `buzz-host doctor` lists what's missing with the one
+  `pacman` or `apt-get` command that installs it (a warning once an agent has a desktop), and a
+  desktop start refuses with the same message instead of failing in `launcher.log`. On Arch:
+  `sudo pacman -S --needed tigervnc xorg-xauth xorg-xdpyinfo xorg-xprop xorg-setxkbmap xorg-xsetroot xorg-xset dbus xfce4-settings xfwm4 xfdesktop xfce4-panel bubblewrap chromium`.
 - **Watching and taking over:** a full-screen view with noVNC over `wss://…/desktop?ticket=…` (same Tailscale login and Origin checks;
   `desktop.view` issues a single-use 60 s ticket and the viewer id that connection takes over with).
   **Take over** (`desktop.lease`) makes the agent's computer tools refuse every call, screenshots
@@ -876,7 +884,8 @@ exits 2).
 | `logs [agent] [-n 80] [-f]` | buzz-host's log, or one agent's: `journalctl --user` on Linux, `~/Library/Logs/buzz-host` on macOS |
 | `claude-token set \| clear \| status` | Store or remove the long-lived `claude setup-token` sign-in for Claude agents (read from stdin; see [Claude sign-in that doesn't expire](#claude-sign-in-that-doesnt-expire-claude-setup-token)) |
 | `runtimes add \| list \| show \| rm \| enable \| disable \| secret \| test` | Custom runtimes: any CLI that speaks ACP over stdio (see [Custom runtimes](#custom-runtimes-bring-your-own-harness)) |
-| `doctor` | Read-only checks: user service manager and linger, installed files, config, buzz-host and its ports, iroh, runtimes installed and signed in (Claude, Hermes, Antigravity; custom runtimes installed and usable), agents still on Codex, Docker, tokens. Prints a fix for each problem; exit 1 if a check fails |
+| `desktop install-driver [--force]` | Install cua-driver for this CPU (linux x64 or arm64) for agent desktops; the download must match the pinned sha256 (see [Agent desktops](#agent-desktops)) |
+| `doctor` | Read-only checks: user service manager and linger, installed files, config, buzz-host and its ports, iroh, runtimes installed and signed in (Claude, Hermes, Antigravity; custom runtimes installed and usable), agents still on Codex, Docker, agent desktop packages and cua-driver (Linux), tokens. Prints a fix for each problem; exit 1 if a check fails |
 
 An `agent` is a name (case-insensitive) or a pubkey prefix of 4+ hex digits. `status --json` looks like:
 

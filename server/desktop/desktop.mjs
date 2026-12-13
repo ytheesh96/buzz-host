@@ -27,14 +27,14 @@ import { spawn, execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { readLease, publicView } from "./lease.mjs";
 import * as sidecar from "../sandbox/desktop-sidecar.mjs";
+import { defaultCuaDriver, installHint, missingDesktopPrograms, packageManager } from "./requirements.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 export const LAUNCHER = path.join(HERE, "launcher.sh");
 export const ROOT =
   process.env.BUZZHOST_DESKTOP_ROOT ?? path.join(os.homedir(), ".local/share/buzz-host/agents");
-export const CUA_DRIVER =
-  process.env.BUZZHOST_CUA_DRIVER ??
-  path.join(os.homedir(), ".local/share/buzz-host/tools/cua-driver-0.55.0-linux-x64/cua-driver");
+// The release for this CPU (linux-x64 or linux-arm64); `buzz-host desktop install-driver` puts it there.
+export const CUA_DRIVER = process.env.BUZZHOST_CUA_DRIVER ?? defaultCuaDriver(os.homedir(), process.arch);
 const GEOMETRY = process.env.BUZZHOST_DESKTOP_GEOMETRY ?? "1280x800";
 const DISPLAY_RANGE = [90, 189];
 // Only these reach the desktop: no agent keys, relay auth or provider tokens.
@@ -150,6 +150,31 @@ function pickDisplay(dir) {
   if (prev >= DISPLAY_RANGE[0] && prev <= DISPLAY_RANGE[1] && !displayInUse(prev)) return prev;
   for (let n = DISPLAY_RANGE[0]; n <= DISPLAY_RANGE[1]; n++) if (!displayInUse(n)) return n;
   throw new Error("desktop: no free X display number");
+}
+
+/** The executable `name` on `searchPath`, or null. */
+export function which(name, searchPath = process.env.PATH ?? "") {
+  for (const d of searchPath.split(":").filter(Boolean)) {
+    const file = path.join(d, name);
+    try {
+      fs.accessSync(file, fs.constants.X_OK);
+      if (fs.statSync(file).isFile()) return file;
+    } catch {}
+  }
+  return null;
+}
+
+/** Why a host desktop can't start here, or null: missing programs (with the
+ *  install command) or no cua-driver. Checked before launching, so the owner
+ *  sees what to install instead of a launcher log tail. */
+export function preflight({ searchPath = process.env.PATH ?? "", driver = CUA_DRIVER } = {}) {
+  const has = (name) => which(name, searchPath);
+  const missing = missingDesktopPrograms(has);
+  if (missing.length)
+    return `desktop: missing ${missing.map((p) => p.cmd).join(", ")} on this host; ${installHint(packageManager(has), missing)}`;
+  if (!fs.existsSync(driver))
+    return `desktop: cua-driver is not installed (${driver}); run \`buzz-host desktop install-driver\``;
+  return null;
 }
 
 function findBrowser() {
@@ -397,6 +422,8 @@ export async function start(pubkey, { waitMs = 20_000, sandboxed = false, worksp
   if (sandboxed) return sandboxStart(pubkey, dir, { waitMs: Math.max(waitMs, 60_000), workspaceDir });
   sidecar.clearMarker(dir);
   if (!status(pubkey).running) {
+    const problem = preflight();
+    if (problem) throw new Error(problem);
     await withAllocLock(async () => {
       if (status(pubkey).running) return;
       const num = pickDisplay(dir);

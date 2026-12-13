@@ -69,6 +69,7 @@ export function createHost(deps = {}) {
   const {
     root = defaultRoot,
     platform = process.platform,
+    arch = process.arch,
     env = process.env,
     home = os.homedir(),
     uid = process.getuid(),
@@ -93,6 +94,7 @@ export function createHost(deps = {}) {
   const host = {
     root,
     platform,
+    arch,
     env,
     home,
     uid,
@@ -130,6 +132,7 @@ export function createHost(deps = {}) {
             runtime: typeof meta.runtime === "string" ? meta.runtime : "",
             runner: typeof meta.runner === "string" ? meta.runner : "host",
             activated: meta.activated === true,
+            desktop: meta.desktop === true,
           });
         } catch {}
       }

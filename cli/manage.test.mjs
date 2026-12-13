@@ -132,7 +132,7 @@ test("parseArgs: flags, values, short options and mistakes", () => {
 });
 
 test("the command table lists every management subcommand", () => {
-  for (const name of ["up", "down", "restart", "status", "pair", "tokens", "links", "logs", "doctor", "claude-token", "version"]) {
+  for (const name of ["up", "down", "restart", "status", "pair", "tokens", "links", "logs", "desktop", "doctor", "claude-token", "version"]) {
     assert.ok(COMMANDS[name], name);
     assert.match(usage(), new RegExp(`^ {2}${name} {2}`, "m"));
   }
@@ -140,7 +140,7 @@ test("the command table lists every management subcommand", () => {
 
 test("every management subcommand has --help", async (t) => {
   const { host, io } = await setup(t);
-  for (const name of ["down", "restart", "status", "pair", "tokens", "links", "logs", "doctor", "claude-token"]) {
+  for (const name of ["down", "restart", "status", "pair", "tokens", "links", "logs", "desktop", "doctor", "claude-token"]) {
     io.lines.length = 0;
     assert.equal(await COMMANDS[name].run(["--help"], { host, io }), 0, name);
     assert.match(io.text(), new RegExp(`Usage: buzz-host ${name}`), name);
@@ -720,4 +720,60 @@ test("doctor: a stored claude-token counts as signed in, even without a login fi
   const c = byId(io.json())["runtime-claude"];
   assert.equal(c.status, "ok");
   assert.match(c.message, /signed in \(buzz-host claude-token\)/);
+});
+
+test("doctor: agent desktops: the pacman command for what's missing, then the per-arch cua-driver", async (t) => {
+  const { host, io, home, keys } = await setup(t, { units: { "buzz-host.service": "active" } });
+  await installFake(host, { runtimes: [".local/bin/claude", ".claude/.credentials.json"] });
+  const bin = path.join(home, "bin");
+  await fs.mkdir(bin, { recursive: true });
+  for (const b of ["pacman", "bwrap", "xauth", "xprop", "setxkbmap", "xsetroot", "dbus-run-session"])
+    await fs.writeFile(path.join(bin, b), "", { mode: 0o755 });
+
+  // No agent has a desktop: info only.
+  assert.equal(await runDoctor(["--json"], host, io), 0);
+  let c = byId(io.json());
+  assert.equal(c["desktop-packages"].status, "info");
+  assert.equal(c["desktop-driver"].status, "info");
+
+  // Alice turns hers on: warnings that name her, with the one command to run.
+  const meta = path.join(home, ".local/share/buzz-host/agents", keys[0].pubkey, "meta.json");
+  await fs.writeFile(meta, JSON.stringify({ ...JSON.parse(await fs.readFile(meta, "utf8")), desktop: true }));
+  io.lines.length = 0;
+  assert.equal(await runDoctor(["--json"], host, io), 0, "warnings don't fail doctor");
+  c = byId(io.json());
+  assert.equal(c["desktop-packages"].status, "warn");
+  assert.match(c["desktop-packages"].message, /^Alice has a desktop, but agent desktops need Xvnc, xdpyinfo, xset, xfsettingsd, xfwm4, xfdesktop, xfce4-panel, chromium, which are not on PATH$/);
+  assert.equal(c["desktop-packages"].hint, "run `sudo pacman -S --needed tigervnc xorg-xdpyinfo xorg-xset xfce4-settings xfwm4 xfdesktop xfce4-panel chromium`");
+  const arm = createHost({ ...host, arch: "arm64", run: host.run, fetchImpl: host.fetchImpl, services: host.services });
+  io.lines.length = 0;
+  await runDoctor(["--json"], arm, io);
+  c = byId(io.json());
+  assert.equal(c["desktop-driver"].status, "warn");
+  assert.match(c["desktop-driver"].message, /cua-driver is not installed \(.*\/tools\/cua-driver-0\.55\.0-linux-arm64\/cua-driver\)/);
+  assert.equal(c["desktop-driver"].hint, "run `buzz-host desktop install-driver`");
+
+  // Everything there: ok.
+  for (const b of ["Xvnc", "xdpyinfo", "xset", "xfsettingsd", "xfwm4", "xfdesktop", "xfce4-panel", "firefox"])
+    await fs.writeFile(path.join(bin, b), "", { mode: 0o755 });
+  const driver = path.join(home, ".local/share/buzz-host/tools/cua-driver-0.55.0-linux-arm64/cua-driver");
+  await fs.mkdir(path.dirname(driver), { recursive: true });
+  await fs.writeFile(driver, "", { mode: 0o755 });
+  io.lines.length = 0;
+  await runDoctor(["--json"], arm, io);
+  c = byId(io.json());
+  assert.equal(c["desktop-packages"].status, "ok");
+  assert.equal(c["desktop-driver"].status, "ok");
+
+  // A CPU cua-driver has no build for.
+  const ppc = createHost({ ...host, arch: "ppc64", run: host.run, fetchImpl: host.fetchImpl, services: host.services });
+  io.lines.length = 0;
+  await runDoctor(["--json"], ppc, io);
+  assert.match(byId(io.json())["desktop-driver"].message, /no Linux build for this CPU \(ppc64\)/);
+});
+
+test("doctor (launchd): no desktop checks on macOS", async (t) => {
+  const { host, io } = await setup(t, { platform: "darwin", units: { "com.buzz-host.server": "active" } });
+  await runDoctor(["--json"], host, io);
+  assert.equal(byId(io.json())["desktop-packages"], undefined);
 });
