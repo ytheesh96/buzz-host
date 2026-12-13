@@ -20,6 +20,7 @@ import os from "node:os";
 import path from "node:path";
 import { signEvent } from "./attention-relay.mjs";
 import { proxyControl } from "./control.mjs";
+import { deliverWake } from "./wake-delivery.mjs";
 import { buildDelegateAuthEvent } from "./delegate-executor.mjs";
 import { isSandboxed } from "./sandbox/index.mjs";
 import { assertNoSymlinkBelow, readJsonObjectSafe } from "./file-lock.mjs";
@@ -64,10 +65,12 @@ const MAX_TASK_TIMEOUT_MS = 2 * 3600_000;
 const DEFAULT_WAIT_MS = 120_000;
 const MAX_WAIT_MS = 600_000;
 const DEFAULT_CANCEL_GRACE_MS = 5_000;
-// A worker whose runner isn't reading its wake dir (stopped, restarting, or a
-// build that only reads it while its pool is up) never claims a wake file. If
-// another agent's wake file is still unclaimed after this long, orch takes it
-// back and mentions the worker instead, so it runs exactly once.
+// Wakes go over the worker runner's control socket and are acked once queued,
+// so they need no fallback. Only when no runner answered is a wake file written
+// (wake-delivery.mjs), and a runner that isn't reading its wake dir (stopped,
+// restarting, or a build that only reads it while its pool is up) never claims
+// it. If another agent's wake file is still unclaimed after this long, orch
+// takes it back and mentions the worker instead, so it runs exactly once.
 const DEFAULT_WAKE_NUDGE_MS = 15_000;
 
 /** The one mention that wakes a worker whose pool slept through its wake file. */
@@ -705,7 +708,7 @@ function createRelayTransport({ dataDir, log = console }) {
  * @param {(profile: string) => Promise<void>} [options.ensureHermes] prepares Hermes plugin
  * @param {object} [options.sidebarWorkspaces] files worker chats in the owner's sidebar
  * @param {object} [options.relay]   relay transport override (tests)
- * @param {(req: { workerPubkey: string, wakeId: string, channelId: string, prompt: string }) => Promise<{ id?: string, path?: string }>} [options.wakeWorker] override (tests)
+ * @param {(req: { workerPubkey: string, wakeId: string, channelId: string, root?: string, prompt: string, model?: string, effort?: string }) => Promise<{ id?: string, via?: string, path?: string }>} [options.wakeWorker] override (tests); `path` only for a wake file
  * @param {(workerPubkey: string, channelId: string) => Promise<object>} [options.cancelWorker] override (tests)
  * @param {(meta: object) => Promise<string[]|null>} [options.sandboxRuntimes]
  *   runtimes a sandboxed agent may run beyond SANDBOX_RUNTIMES (its guest
@@ -750,23 +753,10 @@ export function createOrchestrator({
   const soloTtlSecs = limits.soloTtlSecs ?? DEFAULT_SOLO_TTL_SECS;
 
   const relay = customRelay ?? createRelayTransport({ dataDir, log });
+  // Over the worker's control socket, else as a wake file (wake-delivery.mjs).
   const wakeWorker =
     customWakeWorker ??
-    (async ({ workerPubkey, wakeId, channelId, root, prompt }) => {
-      const wakeDir = path.join(dataDir, workerPubkey, "wake");
-      await fs.mkdir(path.join(wakeDir, "results"), { recursive: true, mode: 0o700 });
-      const cleanId = String(wakeId || "orch-wake")
-        .replace(/[^A-Za-z0-9._-]/g, "-")
-        .slice(0, 128);
-      const finalPath = path.join(wakeDir, `${cleanId}.json`);
-      const tmpPath = path.join(wakeDir, `.${cleanId}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`);
-      await fs.writeFile(tmpPath, `${JSON.stringify({ id: cleanId, channel: channelId, ...(root ? { root } : {}), prompt })}\n`, {
-        mode: 0o600,
-      });
-      await fs.chmod(tmpPath, 0o600);
-      await fs.rename(tmpPath, finalPath);
-      return { id: cleanId, path: finalPath };
-    });
+    ((wake) => deliverWake({ dataDir, runDir, log, ...wake, fallbackId: "orch-wake" }));
   const cancelWorker =
     customCancelWorker ??
     ((workerPubkey, channelId) =>
@@ -1464,7 +1454,11 @@ export function createOrchestrator({
         wakeId: task.wakeId,
         channelId,
         prompt: buildWakePrompt(promptText, isFollowUp),
+        // The worker runs it on these, whatever its chat settings say by then.
+        model: task.model || "",
+        effort: task.effort || "",
       });
+      // Only a wake file can sit unread; a socket wake was acked as queued.
       pendingWakePath = wake?.path || "";
       if (finished || cancelling || timedOut) clearPendingWake();
       else {

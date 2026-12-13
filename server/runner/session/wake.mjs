@@ -6,8 +6,14 @@ import { randomUUID } from "node:crypto";
 const ID_RE = /^[A-Za-z0-9._-]{1,128}$/;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const ROOT_RE = /^[0-9a-f]{64}$/;
-const ALLOWED_FIELDS = new Set(["id", "channel", "root", "prompt"]);
+const ALLOWED_FIELDS = new Set(["id", "channel", "root", "prompt", "model", "effort"]);
+// A model id, optionally `runtime:model` (picks.mjs splits it), and an effort level.
+const MODEL_RE = /^[A-Za-z0-9:._@/+[\]-]{1,200}$/;
+const EFFORT_RE = /^[a-z]{1,32}$/;
 const MAX_REQUEST_BYTES = 64 * 1024;
+// A wake id is run once: whichever of the control socket and the wake file takes
+// its `accepted/<id>` marker first runs it. Markers only need to outlive that race.
+const ACCEPTED_TTL_MS = 10 * 60_000;
 // The directory is watched, so a wake file starts right away. A watch can miss
 // events, so it is also read every SCAN_INTERVAL_MS, and every
 // UNWATCHED_INTERVAL_MS while it can't be watched (each read tries again).
@@ -56,6 +62,9 @@ export function validateWakeRequest(request, filename = "") {
   if (request.channel != null && !UUID_RE.test(String(request.channel))) errors.push("channel must be a UUID");
   if (request.root != null && !ROOT_RE.test(String(request.root))) errors.push("root must be 64 lowercase hex characters");
   if (request.root != null && request.channel == null) errors.push("root requires channel");
+  if (request.model != null && (typeof request.model !== "string" || !MODEL_RE.test(request.model))) errors.push("model must be a model id");
+  if (request.effort != null && (typeof request.effort !== "string" || !EFFORT_RE.test(request.effort))) errors.push("effort must be a lowercase word");
+  if ((request.model != null || request.effort != null) && request.channel == null) errors.push("model and effort need a channel");
   const safeId = isSafeId(rawId) ? rawId : basenameId(filename || "invalid.json");
   return { valid: errors.length === 0, id: safeId, errors };
 }
@@ -64,6 +73,8 @@ export class WakeScanner {
   constructor({ wakeDir, runWake, intervalMs = SCAN_INTERVAL_MS, unwatchedMs = UNWATCHED_INTERVAL_MS, watch = watchDir, log = console } = {}) {
     this.wakeDir = wakeDir;
     this.resultsDir = path.join(wakeDir, "results");
+    this.acceptedDir = path.join(wakeDir, "accepted");
+    this.lastPrune = 0;
     this.runWake = runWake;
     this.intervalMs = intervalMs;
     this.log = log;
@@ -99,6 +110,54 @@ export class WakeScanner {
     return (this.scanning ??= this.scanAll());
   }
 
+  /**
+   * Take wake `id` for this agent, once across the control socket, wake files
+   * and every runner process sharing this wake dir. False: it already ran here.
+   */
+  async markAccepted(id) {
+    try {
+      await fs.mkdir(this.acceptedDir, { recursive: true, mode: 0o700 });
+      const handle = await fs.open(path.join(this.acceptedDir, id), "wx", 0o600);
+      await handle.close();
+      return true;
+    } catch (error) {
+      if (error?.code === "EEXIST") return false;
+      // Can't record it: run it anyway rather than lose it.
+      this.log.error?.(`wake ${id}: couldn't record it as taken: ${error.message}`);
+      return true;
+    }
+  }
+
+  async pruneAccepted(now = Date.now()) {
+    if (now - this.lastPrune < ACCEPTED_TTL_MS / 2) return;
+    this.lastPrune = now;
+    const names = await fs.readdir(this.acceptedDir).catch(() => []);
+    for (const name of names) {
+      const file = path.join(this.acceptedDir, name);
+      const stat = await fs.stat(file).catch(() => null);
+      if (stat && now - stat.mtimeMs > ACCEPTED_TTL_MS) await fs.rm(file, { force: true }).catch(() => {});
+    }
+  }
+
+  /**
+   * A wake handed over the control socket (`{op: "wake"}`). Resolves once it is
+   * queued, which is the orchestrator's ack: it then writes no wake file.
+   */
+  async submit(request) {
+    if (this.closed) return { error: "wakes are stopping" };
+    const validation = validateWakeRequest(request);
+    if (!validation.valid) return { error: validation.errors.join("; ") };
+    const id = validation.id;
+    if (!(await this.markAccepted(id))) return { accepted: true, id, duplicate: true };
+    this.track(this.enqueueClaim(null, { request, id }));
+    return { accepted: true, id };
+  }
+
+  track(work) {
+    this.inFlight.add(work);
+    work.finally(() => this.inFlight.delete(work)).catch((error) => this.log.error?.(`wake scanner: ${error.message}`));
+  }
+
   async scanAll() {
     try {
       while (this.rescan && !this.closed) {
@@ -123,10 +182,15 @@ export class WakeScanner {
       catch (error) { if (error?.code === "ENOENT") continue; throw error; }
       const parsed = await this.readClaim(claim, name);
       if (!parsed) continue;
-      const work = this.enqueueClaim(claim, parsed);
-      this.inFlight.add(work);
-      work.finally(() => this.inFlight.delete(work)).catch((error) => this.log.error?.(`wake scanner: ${error.message}`));
+      if (!(await this.markAccepted(parsed.id))) {
+        // Already delivered over the control socket (the orchestrator wrote the
+        // file after an ack it didn't get): drop the copy.
+        await fs.rm(claim, { force: true });
+        continue;
+      }
+      this.track(this.enqueueClaim(claim, parsed));
     }
+    await this.pruneAccepted().catch(() => {});
   }
 
   async readClaim(claim, filename) {
@@ -165,7 +229,7 @@ export class WakeScanner {
         await this.writeResult({ id, turn_id: null, outcome: "error", detail: String(error?.message ?? error).slice(0, 2_000), finished_at: Math.floor(Date.now() / 1000) });
       } finally {
         if (scope) this.activeScopes.delete(scope);
-        await fs.rm(claim, { force: true });
+        if (claim) await fs.rm(claim, { force: true });
       }
     };
     if (!scope) {
@@ -240,4 +304,4 @@ export class WakeScanner {
 }
 
 export function createWakeScanner(options) { return new WakeScanner(options); }
-export { MAX_REQUEST_BYTES, SCAN_INTERVAL_MS };
+export { ACCEPTED_TTL_MS, MAX_REQUEST_BYTES, SCAN_INTERVAL_MS };

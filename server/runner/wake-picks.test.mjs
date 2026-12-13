@@ -121,6 +121,30 @@ test("a delegated task's first turn and its follow-ups run on the worker chat's 
   assert.deepEqual(turns(claude).at(-1), { model: "sonnet", effort: "low" });
 });
 
+test("a wake that names its model and effort runs on those, over the chat's own (orchestrator wakes)", async (t) => {
+  const claude = createMockDriver({ id: "claude" });
+  const worker = { runtime: "claude", model: "sonnet", effort: "low", noOrchestrate: true };
+  const { runner, wake, dir } = await setup(t, { settings: { [CHAT]: worker, [`${CHAT}_${ROOT}`]: { model: "haiku" } }, drivers: { claude } });
+  assert.equal((await wake({ channel: CHAT, model: "fable", effort: "high" })).outcome, "ok");
+  // Only effort named: the chat's model stays.
+  await wake({ channel: CHAT, effort: "max" });
+  // A thread wake: the request beats the thread's own setting too.
+  await wake({ channel: CHAT, root: ROOT, model: "opus" });
+  // Over the control socket, the same request.
+  const accepted = await runner.wakes.submit({ id: "w-socket", channel: CHAT, prompt: "do it", model: "fable", effort: "medium" });
+  assert.deepEqual(accepted, { accepted: true, id: "w-socket" });
+  const file = path.join(dir, "wake", "results", "w-socket.json");
+  assert.ok(await until(() => fs.stat(file).then(() => true, () => false)), "the socket wake finished");
+  assert.deepEqual(turns(claude), [
+    { model: "fable", effort: "high" },
+    { model: "sonnet", effort: "max" },
+    { model: "opus", effort: "low" },
+    { model: "fable", effort: "medium" },
+  ]);
+  // The chat's settings are not rewritten by a wake.
+  assert.deepEqual(JSON.parse(await fs.readFile(path.join(dir, "chat-settings.json"), "utf8"))[CHAT], worker);
+});
+
 test("a thread wake uses that thread's settings, and inherits its channel's otherwise", async (t) => {
   const claude = createMockDriver({ id: "claude" });
   const { wake } = await setup(t, {

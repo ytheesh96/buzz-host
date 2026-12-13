@@ -11,6 +11,7 @@ import path from "node:path";
 import { signEvent } from "./attention-relay.mjs";
 import { isTokenExpired, tokenRole } from "./auth.mjs";
 import { proxyControl } from "./control.mjs";
+import { deliverWake } from "./wake-delivery.mjs";
 import { createWorkerWatch } from "./worker-watch.mjs";
 import { assertNoSymlinkBelow } from "./file-lock.mjs";
 import { machineName as resolveMachineName, readRoutes, validAuthTag } from "./discovery.mjs";
@@ -28,8 +29,9 @@ const MAX_PROMPT_BYTES = 60 * 1024;
 const MAX_EVENTS_PER_TASK = 200;
 const RELAY_QUERY_TIMEOUT_MS = 15_000;
 const RELAY_AUTH_WAIT_MS = 5_000;
-// A worker agent on BUZZ_ACP_LAZY_POOL only reads wake files while its pool is
-// up, and a sleeping pool only wakes on a relay event. If a wake file is still
+// Wakes go over the worker runner's control socket (acked once queued); only
+// when no runner answers is a wake file written. A worker agent on
+// BUZZ_ACP_LAZY_POOL only reads wake files while its pool is up, and a sleeping pool only wakes on a relay event. If a wake file is still
 // unclaimed after this long, B claims it back and tells A (`wake_unclaimed`),
 // and A, which holds the delegator's key, mentions the worker in its chat.
 const DEFAULT_WAKE_NUDGE_MS = 15_000;
@@ -443,21 +445,10 @@ export function createDelegateExecutor({
     return path.join(root, "agent", "chat-settings.json");
   };
 
+  // Over the worker's control socket, else as a wake file (wake-delivery.mjs).
   const wakeWorker =
     customWakeWorker ??
-    (async ({ workerPubkey, wakeId, channelId, prompt }) => {
-      const wakeDir = path.join(dataDir, workerPubkey, "wake");
-      await fs.mkdir(path.join(wakeDir, "results"), { recursive: true, mode: 0o700 });
-      const cleanId = String(wakeId || "orch-delegate")
-        .replace(/[^A-Za-z0-9._-]/g, "-")
-        .slice(0, 128);
-      const finalPath = path.join(wakeDir, `${cleanId}.json`);
-      const tmpPath = path.join(wakeDir, `.${cleanId}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`);
-      await fs.writeFile(tmpPath, `${JSON.stringify({ id: cleanId, channel: channelId, prompt })}\n`, { mode: 0o600 });
-      await fs.chmod(tmpPath, 0o600);
-      await fs.rename(tmpPath, finalPath);
-      return { id: cleanId, path: finalPath };
-    });
+    ((wake) => deliverWake({ dataDir, runDir, log, ...wake, fallbackId: "orch-delegate" }));
 
   const cancelWorker =
     customCancelWorker ??
@@ -931,6 +922,8 @@ export function createDelegateExecutor({
         wakeId,
         channelId,
         prompt: buildWorkerWakePrompt({ channelId, runtime, label, workspace: resolvedWs, prompt, isFollowUp: false }),
+        model,
+        effort,
       });
       rec.pendingWakePath = wake?.path || "";
       scheduleWakeCheck(token.id, rec);
@@ -976,6 +969,8 @@ export function createDelegateExecutor({
         prompt,
         isFollowUp: true,
       }),
+      model: rec.model || "",
+      effort: rec.effort || "",
     });
     rec.pendingWakePath = wake?.path || "";
     scheduleWakeCheck(token.id, rec);

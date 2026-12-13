@@ -173,9 +173,11 @@ async function setupHarness({ orchestrate = true, limits = {}, realCancel = fals
     ensureHermes: async (profile) => {
       hermesEnsured.push(profile);
     },
+    // Control sockets (wakes, and cancel with realCancel) live here, never in the real run dir.
+    runDir: path.join(tmp, "run"),
     // realCancel: keep the default cancelWorker (proxyControl to the worker's control sockets under runDir).
     ...(realCancel
-      ? { runDir: path.join(tmp, "run") }
+      ? {}
       : {
           cancelWorker: async (workerPk, chId) => {
             cancelled.push({ workerPk, chId });
@@ -408,6 +410,54 @@ test("sleeping worker: unclaimed wake file is taken back and replaced by one men
     assert.equal(h.relay.posted.filter((m) => m.channelId === t4.workerChannelId && m.mentionPubkey).length, 0);
     assert.equal((await listWakes(h.dataDir, CONDUCTOR)).length, 1);
   } finally {
+    await h.cleanup();
+  }
+});
+
+test("socket wake: a worker runner that acks gets the task with its model and effort, no wake file, no mention", async () => {
+  const h = await setupHarness({ limits: { wakeNudgeMs: 40 } });
+  const net = await import("node:net");
+  const sockDir = path.join(h.tmp, "run", `${GIRAFFE.slice(0, 16)}.d`);
+  await fs.mkdir(sockDir, { recursive: true });
+  const got = [];
+  let reply = (request) => ({ accepted: true, id: request.request.id });
+  const server = net.createServer((socket) => {
+    socket.setEncoding("utf8");
+    let buf = "";
+    socket.on("data", (chunk) => {
+      buf += chunk;
+      if (!buf.includes("\n")) return;
+      const request = JSON.parse(buf.slice(0, buf.indexOf("\n")));
+      got.push(request);
+      socket.end(`${JSON.stringify(reply(request))}\n`);
+    });
+  });
+  await new Promise((resolve) => server.listen(path.join(sockDir, "4242.sock"), resolve));
+  try {
+    const t1 = await h.call("orch_delegate", {
+      runtime: "claude", agent: "Giraffe", prompt: "date -u", chat: CHAT, cwd: h.workDir, model: "claude-fast", effort: "high",
+    });
+    const wakes = got.filter((r) => r.op === "wake");
+    assert.equal(wakes.length, 1);
+    assert.equal(wakes[0].request.channel, t1.workerChannelId);
+    assert.equal(wakes[0].request.model, "claude-fast");
+    assert.equal(wakes[0].request.effort, "high");
+    assert.match(wakes[0].request.prompt, /<delegated-worker-task/);
+    assert.equal((await listWakes(h.dataDir, GIRAFFE)).length, 0, "no wake file");
+    await new Promise((r) => setTimeout(r, 120));
+    assert.equal(h.relay.posted.filter((m) => m.channelId === t1.workerChannelId && m.mentionPubkey).length, 0, "acked: no mention");
+    await h.call("orch_cancel", { taskId: t1.taskId, chat: CHAT });
+
+    // A runner from before the op: the wake file, and the mention fallback still applies.
+    reply = () => ({ error: "unknown op" });
+    const t2 = await h.call("orch_delegate", { runtime: "claude", agent: "Giraffe", prompt: "again", chat: CHAT, cwd: h.workDir, model: "claude-fast" });
+    const files = await listWakes(h.dataDir, GIRAFFE);
+    assert.equal(files.length, 1);
+    assert.equal(files[0].data.model, undefined, "old runners refuse unknown fields");
+    await new Promise((r) => setTimeout(r, 120));
+    assert.equal(h.relay.posted.filter((m) => m.channelId === t2.workerChannelId && m.mentionPubkey === GIRAFFE).length, 1);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
     await h.cleanup();
   }
 });

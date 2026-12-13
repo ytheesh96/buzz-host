@@ -596,13 +596,17 @@ export async function createRunner(options = {}) {
   if (relay && !options.relayClient) relay.onEvent = routeRelayEvent;
 
   /** A chat wake's model/effort: the chat's settings only. No message started it, so no tag can pick (or move) anything. */
-  async function wakePicks(scope) {
+  async function wakePicks(scope, wanted = {}) {
     try {
+      let settings = await settingsProvider(scope);
+      // A wake that names its model/effort (orchestrator) runs on those, over the chat's own.
+      const own = Object.fromEntries(["model", "effort"].filter((name) => wanted[name]).map((name) => [name, wanted[name]]));
+      if (Object.keys(own).length) settings = { ...settings, [scope.key]: { ...(settings?.[scope.key] ?? {}), ...own } };
       return await applyTurnPicks({
         events: [],
         agentPubkey: identity.agentPubkey,
         ownerPubkey: identity.ownerPubkey,
-        settings: await settingsProvider(scope),
+        settings,
         key: scope.key,
         channelKey: scope.channelId,
         sessionId: pool.scopes.get(scope.key)?.sessionId,
@@ -628,7 +632,8 @@ export async function createRunner(options = {}) {
         try {
           const batch = { events: [], wake: request, wakePrompt: request.prompt, scope, channelInfo: request.channel ? channelDirectory.channelInfo(request.channel) : {} };
           // A chat wake runs on the chat's (or thread's) own model and effort, as a message there does.
-          const pickResult = request.channel ? await wakePicks(scope) : null;
+          // The request's own model/effort win (the orchestrator sends them with the wake).
+          const pickResult = request.channel ? await wakePicks(scope, request) : null;
           const baseOptions = { wake: true, turnId: metadata.id, fresh: !request.channel, onHold: active.onHold, shouldYield: active.shouldYield, ...(pickResult ? { picks: pickResult } : {}) };
           // Quota recovery: a chat wake may run on the backup runtime; a heartbeat only feeds the hold ledger.
           const result = await runRecoverable({ scope, batch, kind: request.channel ? "wake" : "heartbeat", pickResult, baseOptions });
@@ -885,7 +890,7 @@ export async function createRunner(options = {}) {
 
   const control = options.control === false || (!config.controlDir && !config.controlSock)
     ? null
-    : await serveControl({ pool, recovery, controlDir: config.controlDir, sockPath: config.controlSock, freshDir: config.freshDir, drivers: options.driverInfo ?? {}, build: options.build ?? "native", busy: () => ({ keys: [...(pool.busyKeys?.() ?? []), ...handlers.busyKeys()], wakes: wakeScanner?.busyCount() ?? 0, wakeScopes: [...(wakeScanner?.activeScopes ?? [])] }) });
+    : await serveControl({ pool, recovery, controlDir: config.controlDir, sockPath: config.controlSock, freshDir: config.freshDir, drivers: options.driverInfo ?? {}, build: options.build ?? "native", wake: wakeScanner ? (request) => wakeScanner.submit(request) : null, busy: () => ({ keys: [...(pool.busyKeys?.() ?? []), ...handlers.busyKeys()], wakes: wakeScanner?.busyCount() ?? 0, wakeScopes: [...(wakeScanner?.activeScopes ?? [])] }) });
 
   const observerSubIds = [];
   return {
