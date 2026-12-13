@@ -46,7 +46,7 @@ for ((i = 0; i < ${#args[@]}; i++)); do
 done
 # `messages send --option <id>=<label>` offers tap-to-choose buttons in the
 # Buzz app. The upstream CLI can't add tags, so buzz-send-options.mjs
-# publishes that one message itself.
+# publishes that one message itself. Keep in step with sandbox/container-bin/buzz.
 for ((i = 0; i < ${#args[@]}; i++)); do
   if [[ "${args[i]}" == messages && "${args[i + 1]-}" == send ]]; then
     for ((j = i + 2; j < ${#args[@]}; j++)); do
