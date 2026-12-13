@@ -96,6 +96,7 @@ import {
   sandboxDesktopAllowed,
 } from "./auth.mjs";
 import { createServiceManager, ensurePrivateDir, runDir, runtimeBase } from "./service-manager.mjs";
+import { createIdleRestarter } from "./agent-restart.mjs";
 import { createIrohSupervisor } from "./iroh-supervisor.mjs";
 import { isCustomRuntime, isSupportedRuntime, nativeDriverMode, runtimeList, runtimeListTitle, RUNTIME_TITLES, runtimeProblem } from "./runner/drivers/registry.mjs";
 import { publicView as customRuntimeView, readDefinitions, resolveCustom } from "./runner/drivers/custom-runtimes.mjs";
@@ -140,6 +141,18 @@ function assertDesktopSupported() {
     throw new Error(`Agent desktops are not supported on ${process.platform === "darwin" ? "macOS" : process.platform} hosts`);
 }
 const services = createServiceManager();
+// Saving an agent's settings or instructions restarts it when its turns end,
+// not in the middle of one (BUZZHOST_IDLE_POLL_MS is for tests).
+let idleRestarter = null;
+const restartWhenIdle = (pubkey, name) => {
+  idleRestarter ??= createIdleRestarter({
+    services,
+    runDir: RUN_DIR,
+    ...(Number(process.env.BUZZHOST_IDLE_POLL_MS) > 0 ? { pollMs: Number(process.env.BUZZHOST_IDLE_POLL_MS) } : {}),
+    log: (line) => console.log(`settings restart: ${line}`),
+  });
+  return idleRestarter.request(pubkey, name);
+};
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 // What an agent saved without a setting of its own runs at (was 4), and what new ones start at.
 const DEFAULT_CONCURRENCY = 2;
@@ -1267,7 +1280,7 @@ const methods = {
     await saveMeta(pubkey, next);
     if (m.activated) {
       await writeRuntimeEnv(pubkey, next);
-      await services.restart(pubkey);
+      return { restart: await restartWhenIdle(pubkey, m.name) };
     }
     return {};
   },
@@ -1339,9 +1352,10 @@ const methods = {
     await dropInheritedPicks(chatSettingsDir(pubkey, sandboxed), targetOf(m), targetOf(next)).catch((error) =>
       console.error(`settings.set ${pubkey.slice(0, 8)}: chat picks: ${error.message}`),
     );
+    let restart;
     if (m.activated) {
       await writeRuntimeEnv(pubkey, next);
-      await services.restart(pubkey);
+      restart = await restartWhenIdle(pubkey, next.name);
       // A runner or respondTo change can move the agent's /workspace (e.g. a
       // guest's owner-only agent shared with others gets its own folder): a
       // running sidecar desktop restarts on the new mount.
@@ -1360,7 +1374,8 @@ const methods = {
         }
       }
     }
-    return { status: await active(pubkey) };
+    // restart: "now", or "when-idle" while a turn runs (the save applies when it ends).
+    return { status: await active(pubkey), ...(restart ? { restart } : {}) };
   },
 
   // Attention (the agent's Interests, watches and timers) for the plugin's tab.

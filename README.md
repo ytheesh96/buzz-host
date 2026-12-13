@@ -774,6 +774,10 @@ What the pieces do:
 `--check` only reports the installed and latest versions. It changes nothing except the cached
 check (`~/.local/share/buzz-host/update/check.json`). `--no-agents` skips step 5. The same
 idle-safe restart on its own is `buzz-host restart --when-idle [agent] [--max-wait <min>]`.
+Saving an agent's instructions or settings (`instructions.set`, `settings.set`) uses it too: an
+idle agent restarts at once (`restart: "now"` in the answer), and one mid-turn restarts when the turn
+ends (`restart: "when-idle"`; saves made while it waits share that restart). A runner that can't
+report turns, or doesn't answer for 2 minutes, restarts anyway, so a save always takes effect.
 
 **Daily updates.** In a release install, `up` installs `buzz-host-update.service` +
 `buzz-host-update.timer` (Linux: daily, randomized by up to 3 h, catches up after downtime) or
