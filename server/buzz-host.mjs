@@ -985,14 +985,16 @@ const mcpRpc = createMcpRpc({
 // waiting list), and the app's timers.list / timers.cancel over them.
 // Server push (host-events.mjs): what changed, for clients that subscribed on
 // their control socket. The watch below runs only while someone is subscribed.
-/** pubkey → meta as last seen, so a removed agent's event still reaches its guest. */
-const eventMetas = new Map();
+/** pubkey → meta as last seen (this watch and the one before), so a removed
+ * agent's event still reaches its guest. */
+let eventMetas = new Map();
+let eventMetasBefore = new Map();
 const AGENT_PRINT_FIELDS = ["name", "runtime", "model", "profile", "concurrency", "runner", "respondTo", "quotaRecovery",
   "owner", "community", "activated", "desktop", "orchestrate", "picture", "effort", "attentionEnabled"];
 const hostEvents = createHostEvents({
   async canSee(session, pubkey) {
     if (session?.role === "admin") return true;
-    const m = (await meta(pubkey).catch(() => undefined)) ?? eventMetas.get(pubkey);
+    const m = (await meta(pubkey).catch(() => undefined)) ?? eventMetas.get(pubkey) ?? eventMetasBefore.get(pubkey);
     return canAccessAgent(session, m);
   },
   sources: [
@@ -1002,8 +1004,9 @@ const hostEvents = createHostEvents({
       everyMs: 5_000,
       async read() {
         const out = new Map();
+        const seen = new Map();
         for (const m of await listAllMetas()) {
-          eventMetas.set(m.pubkey, m);
+          seen.set(m.pubkey, m);
           const dst = m.desktop === true ? desktop.status(m.pubkey) : null;
           out.set(
             m.pubkey,
@@ -1014,8 +1017,16 @@ const hostEvents = createHostEvents({
             ]),
           );
         }
+        eventMetasBefore = eventMetas;
+        eventMetas = seen;
         return out;
       },
+    },
+    {
+      // Queued wakes and watches catching up: Attention's in-memory counts.
+      topic: "attention",
+      everyMs: 5_000,
+      read: async () => attention.liveSignatures(),
     },
     {
       // Whether each agent runs: one systemctl call (crashes, idle restarts).

@@ -1099,6 +1099,15 @@ export function createAttention({ dataDir, runDir, log = console, extra }) {
         if ((await load(pubkey)).record.attentionEnabled) out.push(pubkey);
       return out;
     },
+    /** What the owner's view shows that lives only in memory (queued wakes,
+     * watches catching up), as one comparable string per agent with any
+     * (server push compares it, host-events.mjs). */
+    liveSignatures() {
+      const out = new Map();
+      for (const [pubkey, rt] of runtimes)
+        out.set(pubkey, JSON.stringify([rt.queue.map((job) => job.slug), [...rt.catching].sort()]));
+      return out;
+    },
     set onChange(fn) {
       onChange = fn;
     },
