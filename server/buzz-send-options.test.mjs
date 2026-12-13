@@ -87,24 +87,95 @@ test("a reply joins its target's thread at the root", () => {
   );
 });
 
-test("the host wrapper hands a send with --option to the helper, and others to the CLI", (t) => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bh-send-options-"));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+const CONTAINER_WRAPPER = path.join(path.dirname(HOST_WRAPPER), "..", "sandbox", "container-bin", "buzz");
+const HELPER = path.join(path.dirname(HOST_WRAPPER), "buzz-send-options.mjs");
+
+// Each wrapper, set up in a throwaway directory with a fake real CLI that
+// records its arguments. `creds` is the container's agent-creds.env.
+function hostSetup(dir, capture) {
   const bin = path.join(dir, ".local", "lib", "buzz-host", "bin");
   fs.mkdirSync(bin, { recursive: true });
+  fs.writeFileSync(path.join(bin, "buzz"), `#!/bin/bash\necho "$@" > "${capture}"\necho real-help\n`, { mode: 0o755 });
+  return HOST_WRAPPER;
+}
+
+function containerSetup(dir, capture, creds = "") {
+  fs.writeFileSync(path.join(dir, "real-buzz"), `#!/bin/bash\necho "$@" > "${capture}"\necho real-help\n`, {
+    mode: 0o755,
+  });
+  fs.writeFileSync(path.join(dir, "agent-creds.env"), creds);
+  const src = fs
+    .readFileSync(CONTAINER_WRAPPER, "utf8")
+    .replace("/opt/buzz-host/bin/buzz", path.join(dir, "real-buzz"))
+    .replace("/opt/buzz-host/agent-bin/buzz-send-options.mjs", HELPER)
+    .replaceAll("/run/buzz-sandbox/agent-creds.env", path.join(dir, "agent-creds.env"));
+  const wrapper = path.join(dir, "container-buzz");
+  fs.writeFileSync(wrapper, src, { mode: 0o755 });
+  return wrapper;
+}
+
+function wrapperRun(t, setup, creds) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bh-send-options-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const capture = path.join(dir, "capture");
-  fs.writeFileSync(path.join(bin, "buzz"), `#!/bin/bash\necho "$@" > "${capture}"\n`, { mode: 0o755 });
+  const wrapper = setup(dir, capture, creds);
   const run = (args) =>
-    spawnSync("bash", [HOST_WRAPPER, ...args], {
+    spawnSync("bash", [wrapper, ...args], {
       env: { PATH: `${path.dirname(process.execPath)}:/usr/bin:/bin`, HOME: dir },
       encoding: "utf8",
     });
-  // No agent key here, so the helper refuses before touching a relay.
-  const offered = run(["messages", "send", "--channel", "c", "--content", "x", "--option", "a=A"]);
-  assert.equal(offered.status, 1);
-  assert.match(offered.stderr, /"error":"user_error".*private key/);
-  assert.equal(fs.existsSync(capture), false);
-  const plain = run(["messages", "send", "--channel", "c", "--content", "x"]);
-  assert.equal(plain.status, 0);
-  assert.equal(fs.readFileSync(capture, "utf8").trim(), "messages send --channel c --content x");
+  const called = () => (fs.existsSync(capture) ? fs.readFileSync(capture, "utf8").trim() : null);
+  return { run, called };
+}
+
+test("the container wrapper points at the lib's helper and real CLI", () => {
+  const src = fs.readFileSync(CONTAINER_WRAPPER, "utf8");
+  // The sandbox mounts the buzz-host lib (this repo's server/) at /opt/buzz-host.
+  assert.match(src, /^real=\/opt\/buzz-host\/bin\/buzz$/m);
+  assert.match(src, /exec "\$node_bin" \/opt\/buzz-host\/agent-bin\/buzz-send-options\.mjs /);
+  assert.ok(fs.existsSync(HELPER));
+});
+
+test("both wrappers print the same --option docs", () => {
+  const docs = (file) => fs.readFileSync(file, "utf8").match(/<<'HELP'\n([\s\S]*?)\nHELP\n/)[1];
+  assert.equal(docs(CONTAINER_WRAPPER), docs(HOST_WRAPPER));
+});
+
+for (const [name, setup] of [
+  ["agent-bin", hostSetup],
+  ["container-bin", containerSetup],
+]) {
+  test(`${name}/buzz hands a send with --option to the helper, and others to the CLI`, (t) => {
+    const { run, called } = wrapperRun(t, setup);
+    // No agent key here, so the helper refuses before touching a relay.
+    for (const option of [["--option", "a=A"], ["--option=a=A"]]) {
+      const offered = run(["messages", "send", "--channel", "c", "--content", "x", ...option]);
+      assert.equal(offered.status, 1);
+      assert.match(offered.stderr, /"error":"user_error".*private key/);
+      assert.equal(called(), null);
+    }
+    const plain = run(["messages", "send", "--channel", "c", "--content", "x"]);
+    assert.equal(plain.status, 0);
+    assert.equal(called(), "messages send --channel c --content x");
+  });
+
+  test(`${name}/buzz send --help adds the --option docs to the CLI's`, (t) => {
+    const { run, called } = wrapperRun(t, setup);
+    const help = run(["messages", "send", "--help"]);
+    assert.equal(help.status, 0);
+    assert.match(help.stdout, /^real-help\n[\s\S]*Tap-to-choose options[\s\S]*--option-style <ID=STYLE>/);
+    assert.equal(called(), "messages send --help");
+    // Other commands' help is the CLI's alone.
+    assert.equal(run(["messages", "edit", "--help"]).stdout, "real-help\n");
+  });
+}
+
+test("container-bin/buzz gives the helper the agent's key from agent-creds.env", (t) => {
+  // Hermes' terminal strips BUZZ_*, so the key only reaches the helper
+  // through the creds file the wrapper sources.
+  const { run, called } = wrapperRun(t, containerSetup, `export BUZZ_PRIVATE_KEY='${A}'\n`);
+  const r = run(["messages", "send", "--channel", "c", "--content", "x", "--option", "a=A", "--file", "f.png"]);
+  assert.equal(r.status, 1);
+  assert.match(r.stderr, /"error":"user_error".*--file can't be combined/);
+  assert.equal(called(), null);
 });

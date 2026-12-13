@@ -3,6 +3,7 @@
 # from /run/buzz-sandbox/agent-creds.env so even stripped-env shells (like Hermes
 # terminal tool) post cleanly as this agent.
 set -euo pipefail
+real=/opt/buzz-host/bin/buzz
 if [[ -f /run/buzz-sandbox/agent-creds.env ]]; then
   # shellcheck source=/dev/null
   source /run/buzz-sandbox/agent-creds.env
@@ -35,4 +36,43 @@ for ((i = 0; i < ${#args[@]}; i++)); do
     break
   fi
 done
-exec /opt/buzz-host/bin/buzz "${args[@]}"
+# `messages send --option <id>=<label>` offers tap-to-choose buttons in the
+# Buzz app. The upstream CLI can't add tags, so agent-bin/buzz-send-options.mjs
+# (from the read-only buzz-host lib) publishes that one message itself, over
+# the same relay websocket the runner uses. Keep in step with agent-bin/buzz.
+for ((i = 0; i < ${#args[@]}; i++)); do
+  if [[ "${args[i]}" == messages && "${args[i + 1]-}" == send ]]; then
+    for ((j = i + 2; j < ${#args[@]}; j++)); do
+      if [[ "${args[j]}" == --help || "${args[j]}" == -h ]]; then
+        "$real" "${args[@]}"
+        cat <<'HELP'
+
+Tap-to-choose options (buzz-host; the Buzz app shows them as buttons):
+      --option <ID=LABEL>        Offer an option, up to 4, in order. ID: 1-32 letters, digits,
+                                 - or _; LABEL: at most 40 characters. The person the message
+                                 addresses (a mention, or the DM or Solo chat's person) taps one;
+                                 their reply is the label, tagged ["choice", ID, <message id>].
+      --option-style <ID=STYLE>  primary or danger
+  With --option, only --channel, --content, --reply-to, --mention and --relay are accepted.
+  Example: buzz messages send --channel <UUID> --content "Ready to ship?" \
+             --option "ship=Ship it" --option "hold=Hold" --option-style ship=primary
+HELP
+        exit 0
+      fi
+      if [[ "${args[j]}" == --option || "${args[j]}" == --option=* ]]; then
+        # The image's node (the one the runner runs on); the lib's bundled
+        # node is built for the host, which may not be this container's OS.
+        node_bin="$(command -v node || true)"
+        [[ -n "$node_bin" ]] || { [[ -x /opt/buzz-host/bin/node ]] && node_bin=/opt/buzz-host/bin/node; }
+        if [[ -z "$node_bin" ]]; then
+          echo '{"error":"other","message":"--option needs node, which was not found","retryable":false}' >&2
+          exit 4
+        fi
+        BUZZ_REAL_CLI="$real" exec "$node_bin" /opt/buzz-host/agent-bin/buzz-send-options.mjs "${args[@]:i+2}"
+      fi
+    done
+    break
+  fi
+  [[ "${args[i]}" == messages ]] && break
+done
+exec "$real" "${args[@]}"
