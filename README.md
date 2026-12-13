@@ -16,6 +16,30 @@ Buzz (laptop) ── plugins (Self-hosted Agents + companions) ── wss://omar
 Each agent runs on the native runner (`server/runner/`), which drives Claude,
 Hermes or Antigravity (see "Runtimes" below).
 
+## Install
+
+One way to install, on Linux (x64, arm64) and macOS (Apple silicon):
+
+```sh
+curl -fsSL https://github.com/ytheesh96/buzz-host/releases/latest/download/install.sh | sh -s -- --up
+```
+
+It installs the latest release for this user (no root), starts buzz-host and prints the URL and
+token to add the machine in Buzz. From then on the machine updates itself once a day: it checks
+each release's checksum, restarts agents only between turns, runs `buzz-host doctor` and rolls
+back on its own when the new version doesn't come up healthy. Details:
+[Install on a new machine](#install-on-a-new-machine-bundle), [Updates](#updates).
+
+- `buzz-host update` updates now; `buzz-host update --check` only looks.
+- `buzz-host update --rollback` goes back to the previous version.
+- `buzz-host update --disable-auto` / `--enable-auto` turns the daily update off / on.
+- `buzz-host doctor` shows the installed version, whether daily updates are on and when it last checked.
+
+A git checkout deployed with `deploy.sh` (and the auto-deploy timer) is the **developer setup**
+for working on buzz-host itself: see [Developer setup](#developer-setup-deploying-from-a-git-checkout).
+To turn such a machine into a normal install, see
+[Migrating from a git checkout](#migrating-from-a-git-checkout).
+
 ## Pieces
 
 | Path (repo) | Installed at (server) | Role |
@@ -330,7 +354,7 @@ buzz-host claude-token clear    # back to the interactive login
 ## Operating
 
 - Run and inspect it with the [`buzz-host` command](#the-buzz-host-command) (`status`, `logs`, `doctor`, `restart`…)
-- Deploy changes: `./deploy.sh`
+- Deploy changes from a checkout (developer setup): `./deploy.sh`
 - Call the API: `node tools/call.mjs list` / `logs '{"pubkey":"…"}'`
 - Remote files: `fs.list`, `fs.read`, `fs.write`, `fs.mkdir`, `fs.rename` and `fs.delete`
   back Buzz Desktop's remote folder picker, file preview and editor; `hello` reports
@@ -747,9 +771,11 @@ What the pieces do:
 - Host requirements: `bash`, systemd with a user manager (Linux) or a logged-in user
   (macOS), and the runtimes' own CLIs (`claude`, `hermes`, `agy`). Optional: a C compiler (otherwise the prebuilt MCP bridge is used),
   Docker (sandboxed agents) and Tailscale (Funnel/Serve URLs).
-- omarchy and m1 keep deploying from git (`deploy.sh`, auto-deploy). Without `BUZZ_HOST_NODE`,
+- Developer machines deploy from git (`deploy.sh`, auto-deploy). Without `BUZZ_HOST_NODE`,
   `deploy.sh` behaves exactly as before. A deploy from a checkout (no `BUNDLE_ID`) leaves
-  `~/.local/lib/buzz-host/.git-deploy`, so the release updater never touches that host.
+  `~/.local/lib/buzz-host/.git-deploy`, so the release updater never touches that host, and
+  install.sh refuses to install over it (`BUZZ_HOST_INSTALL_OVER_GIT=1` overrides that; the
+  [migration](#migrating-from-a-git-checkout) is the safe way).
 
 ### Updates
 
@@ -761,22 +787,34 @@ What the pieces do:
    `--version v0.2.0` installs that release, even an older one.
 2. If it is newer than `runtime/current`, downloads `buzz-host-<target>.tar.gz` and
    `SHA256SUMS`, checks the checksum and unpacks the bundle into `runtime/<version>`.
-3. Points `runtime/current` at it and runs the new bundle's `buzz-host up`. That reinstalls the
-   files, restarts buzz-host and waits for `/health`.
-4. If buzz-host doesn't come up healthy, it points `runtime/current` back at the previous
-   version, runs that version's `up --force` and removes the broken one (exit 1,
-   `"action":"rolled-back"`).
-5. Restarts each running agent unit (`buzz-agent@<pubkey>.service`, or its LaunchAgent) once
+   A checksum mismatch stops it there: nothing is installed.
+3. Runs the new bundle's `buzz-host doctor` once, before anything changes, to note which checks
+   already fail on this host.
+4. Points `runtime/current` at it and runs the new bundle's `buzz-host up`. That reinstalls the
+   files, restarts buzz-host and waits for `/health`. Then it runs `buzz-host doctor` again.
+5. If buzz-host doesn't come up healthy, or doctor now fails a check that didn't fail in step 3,
+   it points `runtime/current` back at the previous version, runs that version's `up --force`
+   and removes the broken one (exit 1, `"action":"rolled-back"`; `error` says why, e.g.
+   `doctor: server: …`). Checks that already failed before the update don't count, so a host
+   with an old problem still gets updates. `--no-doctor` skips the doctor check. This happens
+   before any agent restarts, so agents never run the broken version.
+6. Restarts each running agent unit (`buzz-agent@<pubkey>.service`, or its LaunchAgent) once
    the agent has no turn in progress, so agents run the new runner code without a turn being
    cut off. An idle agent restarts at once. A busy one restarts right after its last running or
    queued turn ends. Stopped agents stay stopped. "Busy" comes from the `busy` op on each
    worker's control socket. A runner too old to answer it is left
    running and listed as `unsupported`. One still busy after `--agent-wait` minutes (default
    360) is left running as `timeout`.
-6. Keeps the new version and the previous one in `runtime/`, and deletes older ones.
+7. Keeps the new version and the previous one in `runtime/`, and deletes older ones.
 
 `--check` only reports the installed and latest versions. It changes nothing except the cached
-check (`~/.local/share/buzz-host/update/check.json`). `--no-agents` skips step 5. The same
+check (`~/.local/share/buzz-host/update/check.json`). `--no-agents` skips step 6.
+
+**Rolling back by hand.** `buzz-host update --rollback` points `runtime/current` at the kept
+previous version, reinstalls it (`up --force`, which restarts buzz-host) and restarts each agent
+once idle. It marks the version it left as failed, so the daily update won't reinstall it; a
+plain `buzz-host update` (or a newer release) does. Run it again to go forward to the version
+you left. The same
 idle-safe restart on its own is `buzz-host restart --when-idle [agent] [--max-wait <min>]`.
 Saving an agent's instructions or settings (`instructions.set`, `settings.set`) uses it too: an
 idle agent restarts at once (`restart: "now"` in the answer), and one mid-turn restarts when the turn
@@ -791,17 +829,80 @@ the `com.buzz-host.update` LaunchAgent (macOS: daily at 04:xx). Both run
 - does nothing on a git-deployed host (`.git-deploy`, `buzz-host-deploy.timer`, or no
   `runtime/current` matching the installed files);
 - with `autoUpdate: false` (`up --no-auto-update`), only refreshes the cached check;
-- skips a version that already failed its health check here (`buzz-host update` retries it);
+- skips a version that already failed its health or doctor check here, or that you rolled
+  back from (`buzz-host update` retries it);
 - retries the release check and downloads on network errors (DNS, connection refused or
   unreachable, timeouts) for about 2 minutes (waits of 5, 10, 20, 30, 30, 30 s), since a missed
   timer fires the moment a laptop wakes, before Wi-Fi is back. HTTP errors, checksum mismatches
   and unknown tags fail at once, and a manual `buzz-host update` never retries.
 
-The schedule is on by default. Turn it off with `buzz-host up --no-auto-update` or
-`"autoUpdate": false` in config.json. Either way, `buzz-host update` and the app's Update button
-still work. State lives in `~/.local/share/buzz-host/update/`: `check.json` (last check),
+The schedule is on by default. Turn it off with `buzz-host update --disable-auto` (or
+`buzz-host up --no-auto-update`, or `"autoUpdate": false` in config.json) and back on with
+`buzz-host update --enable-auto`. `--disable-auto` / `--enable-auto` save the setting and
+enable or disable the timer (macOS: rewrite the LaunchAgent) without restarting buzz-host.
+Either way, `buzz-host update` and the app's Update button still work. `buzz-host doctor`
+shows the installed version, whether daily updates are on (and warns when the timer isn't
+enabled), when the last release check ran, and how the last update ended. State lives in `~/.local/share/buzz-host/update/`: `check.json` (last check),
 `status.json` (last or current update), `request.json` (an update the app asked for) and `lock`.
 Logs: `journalctl --user -u buzz-host-update` on Linux, `~/Library/Logs/buzz-host/update.log` on macOS.
+
+### Migrating from a git checkout
+
+A machine that runs buzz-host from a git checkout (`deploy.sh` plus the auto-deploy timer,
+`buzz-host-deploy.timer`) can be turned into a normal release install that updates itself. Nothing
+does this on its own: you run it once, on that machine, from a terminal (not from an agent's chat,
+since it restarts buzz-host). Linux only. From the checkout, on a `main` that has this command:
+
+```sh
+cd ~/Work/buzz-host && git pull
+bin/buzz-host update --migrate-from-git --check   # print the plan, change nothing
+bin/buzz-host update --migrate-from-git           # do it
+```
+
+(Inside an agent session it refuses and suggests
+`systemd-run --user --unit=buzz-host-migrate "$PWD/bin/buzz-host" update --migrate-from-git`, which
+runs it outside buzz-host; follow it with `journalctl --user -u buzz-host-migrate -f`.
+`--channel` and `--version` pick the release as for `update`.) What it does:
+
+1. Downloads the release bundle and `SHA256SUMS`, refuses a checksum mismatch and unpacks it
+   into `~/.local/share/buzz-host/runtime/<version>`. It runs the new doctor once as a baseline.
+   Nothing is changed before this point.
+2. Stops `buzz-host-deploy.timer` and waits for a deploy that is running to finish.
+3. Backs up the git install into `~/.local/share/buzz-host/migrate-backup-<time>/`:
+   `~/.local/lib/buzz-host` (whole), the systemd units (`buzz-host.service`,
+   `buzz-agent@.service`, `buzz-host-deploy.*`), `config.json`, the old `~/.local/bin/buzz-host`,
+   a `manifest.json` and **`restore.sh`**.
+4. Disables and removes `buzz-host-deploy.service`/`.timer` and `.git-deploy`. It points
+   `runtime/current` and `~/.local/bin/buzz-host` at the release and runs its `buzz-host up --force`.
+   That reinstalls the files, restarts buzz-host, waits for `/health` and installs the daily update
+   timer (`autoUpdate: false` in config keeps it off). Then it runs doctor again.
+5. If anything in step 4 fails (buzz-host doesn't come up, or doctor fails a new check), it runs
+   `restore.sh` right away and the git deploy is back as it was. Otherwise it restarts each agent
+   once idle.
+
+Config, tokens, agents (keys, instructions, memory, workspaces) and all other state stay where they
+are: the migration only changes how buzz-host's own files are installed. The auto-deploy's state
+(`~/.local/state/buzz-host-deploy`) and its clone (`~/.local/share/buzz-host-deploy/repo`) are left
+alone.
+
+**Undoing it.** Run the backup's `restore.sh` (the migration prints its path; it is also in
+`~/.local/share/buzz-host/update/migrated-from-git`):
+
+```sh
+sh ~/.local/share/buzz-host/migrate-backup-<time>/restore.sh
+buzz-host restart --when-idle     # optional: agents pick up the git runner once idle
+```
+
+It disables and removes the update timer, puts back `~/.local/lib/buzz-host`, the units and
+`~/.local/bin/buzz-host` from the backup, re-enables `buzz-host-deploy.timer` (if it was enabled)
+and restarts buzz-host. Without the backup, the developer setup's own commands do the same:
+
+```sh
+systemctl --user disable --now buzz-host-update.timer
+rm -f ~/.config/systemd/user/buzz-host-update.{service,timer}
+cd ~/Work/buzz-host && ./deploy.sh --local          # reinstall from git, writes .git-deploy
+./server/enable-auto-deploy.sh --seed              # auto-deploy on again
+```
 
 ### `buzz-host update --json` (stable contract)
 
@@ -817,7 +918,7 @@ back, 2 for a bad command line.
 
 | Field | Always | Meaning |
 |---|---|---|
-| `action` | yes | `check` (`--check`), `up-to-date`, `skipped` (`--scheduled` only, see `reason`), `updated`, `rolled-back` or `failed` |
+| `action` | yes | `check` (`--check`), `up-to-date`, `skipped` (`--scheduled` only, see `reason`), `updated`, `rolled-back` (`"requested":true` for `--rollback`) or `failed`. `--enable-auto` / `--disable-auto` print `auto-on` / `auto-off` (`autoUpdate`, `timer`); `--migrate-from-git` prints `migrated` (`version`, `backup`, `restore`), `migrate-plan` (with `--check`: `steps`) or `failed` (`restored: true` when restore.sh put the git deploy back) |
 | `installed` | yes | The version installed when the command started (`null` without a release install) |
 | `latest` | yes | The newest release on the channel (`null` when none is published or the lookup failed) |
 | `available` | yes | `latest` has a bundle for this machine and is newer (with `--version`: different) |
@@ -884,7 +985,10 @@ exits 2).
 | `down [agent] [--keep-agents]` | Stop buzz-host and all agents, or just one agent. Units stay installed: they start at the next login, `up` restarts buzz-host, `restart --agents` starts the agents |
 | `restart [agent] [--agents]` | Restart buzz-host and wait for `/health`; agents keep running unless `--agents`, or name one. Also starts a stopped unit |
 | `restart [agent] --when-idle [--max-wait <min>]` | Restart only agents (all running ones, or the named one), each once it has no turn in progress; buzz-host itself is left alone. Exit 1 if one timed out or failed |
-| `update [--check] [--channel prerelease] [--version vX.Y.Z] [--no-agents]` | Install the latest release, restart buzz-host (rolling back if it's unhealthy), then each agent once idle (see [Updates](#updates)) |
+| `update [--check] [--channel prerelease] [--version vX.Y.Z] [--no-agents] [--no-doctor]` | Install the latest release, restart buzz-host (rolling back if it's unhealthy or doctor finds a new failure), then each agent once idle (see [Updates](#updates)) |
+| `update --rollback` | Go back to the previous installed version |
+| `update --enable-auto \| --disable-auto` | Turn the daily update on / off |
+| `update --migrate-from-git [--check]` | Turn a git checkout + auto-deploy machine into a release install (see [Migrating from a git checkout](#migrating-from-a-git-checkout)) |
 | `pair [--new] [--label …] [--url wss://…] [--qr]` | URL, admin token, the 1-paste pairing URL and a `buzz://pair?url=…&name=…#token=…` link (`deepLink` in `--json`) that opens Buzz Desktop's Add machine form prefilled for you to confirm. Also the iroh node id, routes, discovery relays and the machine key / owner attestation state (PR #38). Prints the token `up` does (made if missing); `--new` mints a separate admin token for one device. `--qr` draws a QR code with `qrencode` when it's installed |
 | `tokens create \| create-admin \| list \| revoke` | The access-token commands, as in `buzz-host-tokens` |
 | `tokens auto-pair [status\|on\|off\|allow-host <pk>\|deny-host <pk>\|unblock <pk>]` | Whether the owner's other machines may pair with this one on their own (see [Linking your own machines automatically](#linking-your-own-machines-automatically)) |
@@ -893,7 +997,7 @@ exits 2).
 | `claude-token set \| clear \| status` | Store or remove the long-lived `claude setup-token` sign-in for Claude agents (read from stdin; see [Claude sign-in that doesn't expire](#claude-sign-in-that-doesnt-expire-claude-setup-token)) |
 | `runtimes add \| list \| show \| rm \| enable \| disable \| secret \| test` | Custom runtimes: any CLI that speaks ACP over stdio (see [Custom runtimes](#custom-runtimes-bring-your-own-harness)) |
 | `desktop install-driver [--force]` | Install cua-driver for this CPU (linux x64 or arm64) for agent desktops; the download must match the pinned sha256 (see [Agent desktops](#agent-desktops)) |
-| `doctor` | Read-only checks: user service manager and linger, installed files, config, buzz-host and its ports, iroh, runtimes installed and signed in (Claude, Hermes, Antigravity; custom runtimes installed and usable), agents still on Codex, Docker, agent desktop packages and cua-driver (Linux), tokens. Prints a fix for each problem; exit 1 if a check fails |
+| `doctor` | Read-only checks: user service manager and linger, installed files, config, buzz-host and its ports, iroh, runtimes installed and signed in (Claude, Hermes, Antigravity; custom runtimes installed and usable), agents still on Codex, Docker, agent desktop packages and cua-driver (Linux), tokens, and the installed version with daily updates on/off, the last release check and the last update (these never fail). Prints a fix for each problem; exit 1 if a check fails |
 
 An `agent` is a name (case-insensitive) or a pubkey prefix of 4+ hex digits. `status --json` looks like:
 
@@ -908,7 +1012,13 @@ An `agent` is a name (case-insensitive) or a pubkey prefix of 4+ hex digits. `st
 Tests: `node --test cli/` (`cli/manage.test.mjs` covers each subcommand on both platforms against a
 temporary HOME with fake `systemctl`/`launchctl`).
 
-## Deploying & Auto-deploy
+## Developer setup: deploying from a git checkout
+
+This is how buzz-host's own development machines run: from a git checkout, deployed with
+`deploy.sh`, and optionally redeployed on every merge to `main` by the auto-deploy timer. It is
+not the way to install buzz-host (use [install.sh](#install)); a machine set up this way never
+gets release updates. To move one to the release install, see
+[Migrating from a git checkout](#migrating-from-a-git-checkout).
 
 - **Manual deploy:** `./deploy.sh [host]` (default `omarchy`, over SSH) or `./deploy.sh --local` directly on the server (atomic temp-file + `mv` installs, preserving unmanaged binaries like `bin/buzz`).
 - **Pull-based auto-deploy on merge (`buzz-host-deploy.timer`):**

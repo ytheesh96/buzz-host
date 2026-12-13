@@ -33,6 +33,7 @@ import { randomBytes } from "node:crypto";
 import nodeFs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { hostTarget, installedState, latestRelease, UPDATE_TIMER, UPDATE_UNIT, updatePaths, writeJson } from "../server/host-update.mjs";
 import {
@@ -58,6 +59,7 @@ export const DEPLOY_SERVICE = "buzz-host-deploy.service";
 /** Units a git deploy installs; each one present is backed up and put back by restore.sh. */
 export const GIT_UNITS = ["buzz-host.service", "buzz-agent@.service", DEPLOY_SERVICE, DEPLOY_TIMER];
 const DEPLOY_WAIT_MS = 10 * 60 * 1000;
+const SELF = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../bin/buzz-host");
 
 /** A string as one single-quoted sh word. */
 export const shq = (s) => `'${String(s).replaceAll("'", `'\\''`)}'`;
@@ -156,7 +158,7 @@ export async function migrateFromGit(opts = {}, deps = {}) {
   if (!opts.check && (await insideBuzzHost(fs, cgroupFile)))
     return fail(
       "this runs inside buzz-host or one of its agents, and the migration restarts buzz-host. Run it from a terminal, or detached: " +
-        "systemd-run --user --unit=buzz-host-migrate buzz-host update --migrate-from-git (then journalctl --user -u buzz-host-migrate)",
+        `systemd-run --user --unit=buzz-host-migrate ${SELF} update --migrate-from-git (then journalctl --user -u buzz-host-migrate -f)`,
     );
   const target = hostTarget(platform, arch);
   if (!target) return fail(`no buzz-host bundle for ${platform}-${arch}`);

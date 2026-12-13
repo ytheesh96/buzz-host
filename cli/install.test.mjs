@@ -115,3 +115,18 @@ test("downloads from --base-url, checks SHA256SUMS, and hands --up arguments to 
   await fs.writeFile(path.join(v1.out, "SHA256SUMS"), `${"1".repeat(64)}  ${ASSET}\n`);
   await assert.rejects(install(home, ["--base-url", `file://${v1.out}`]), /checksum mismatch/);
 });
+
+test("refuses a machine that deploys from git (auto-deploy would overwrite it), unless told to", { skip: !["linux-x64", "linux-arm64", "darwin-arm64"].includes(TARGET) }, async (t) => {
+  const dir = await tmp(t);
+  const home = path.join(dir, "home");
+  const v1 = await makeTarball(dir, "1.0.0");
+  for (const marker of [".local/lib/buzz-host/.git-deploy", ".config/systemd/user/buzz-host-deploy.timer"]) {
+    await fs.rm(home, { recursive: true, force: true });
+    await fs.mkdir(path.dirname(path.join(home, marker)), { recursive: true });
+    await fs.writeFile(path.join(home, marker), "git 0123\n");
+    await assert.rejects(install(home, ["--bundle", v1.file]), (e) => /deploys buzz-host from a git checkout.*--migrate-from-git/.test(e.stderr));
+    await assert.rejects(fs.access(runtime(home)), "nothing installed");
+  }
+  await run("sh", [INSTALL, "--bundle", v1.file], { env: { HOME: home, PATH: "/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin", BUZZ_HOST_INSTALL_OVER_GIT: "1" } });
+  assert.equal(await fs.readlink(path.join(runtime(home), "current")), "1.0.0");
+});
