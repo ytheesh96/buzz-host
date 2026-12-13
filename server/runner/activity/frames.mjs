@@ -274,6 +274,36 @@ export function createActivityPublisher({ privateKey, agentPubkey, ownerPubkey, 
   };
 }
 
+/** Tool kinds whose input `description` is the model's own one-line summary of the
+ * step (Claude's Bash and Task/Agent). Other tools (e.g. MCP) may use a
+ * `description` argument for content, so theirs is never carried. */
+const DESCRIBED_KINDS = new Set(["execute", "think"]);
+export const TOOL_DESCRIPTION_MAX = 80;
+
+/**
+ * The tool's own plain-English description, for the app's compact "working"
+ * label: only the input's `description` field (never the command or other
+ * arguments), with control and bidi characters removed, whitespace collapsed,
+ * and capped at TOOL_DESCRIPTION_MAX characters. "" when there is none.
+ */
+export function toolDescription(kind, input) {
+  if (!DESCRIBED_KINDS.has(kind) || !input || typeof input !== "object") return "";
+  const raw = input.description;
+  if (typeof raw !== "string") return "";
+  const text = raw
+    .replace(/[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u2028-\u202e\u2060-\u206f\ufeff]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  const chars = [...text];
+  return chars.length > TOOL_DESCRIPTION_MAX ? `${chars.slice(0, TOOL_DESCRIPTION_MAX - 1).join("").trimEnd()}…` : text;
+}
+
+/** ACP `_meta` carrying a tool's description (`{ buzz: { description } }`), or {} when there is none. */
+export function toolDescriptionMeta(kind, input) {
+  const description = toolDescription(kind, input);
+  return description ? { _meta: { buzz: { description } } } : {};
+}
+
 export function buildAcpMessageUpdate(text) {
   return { sessionUpdate: "agent_message_chunk", content: { type: "text", text: String(text ?? "") } };
 }
