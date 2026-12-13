@@ -107,6 +107,8 @@ async function setup(t, { platform = "linux", config = { port: 8457, guestPort: 
     user: "tester",
     hostname: "box.local",
     env: { PATH: path.join(home, "bin"), HOME: home, XDG_RUNTIME_DIR: path.join(home, "run") },
+    // Never the real /usr/bin etc.: doctor must not see this machine's installed runtimes.
+    systemBinDirs: [path.join(home, "sys/bin")],
     run,
     fetchImpl,
   });
@@ -584,12 +586,26 @@ test("doctor: a stopped, half-installed machine fails with hints", async (t) => 
   assert.match(c.install.hint, /buzz-host up/);
   assert.equal(c.runtimes.status, "warn");
   assert.equal(c["port-token"], undefined, "no port check while buzz-host is down");
+  assert.equal(c["runtime-claude"].status, "info");
+  assert.match(c["runtime-claude"].message, /not installed/);
 
   io.lines.length = 0;
   await runDoctor([], host, io);
   assert.match(io.text(), /^\[warn\] lingering is off for tester/m);
   assert.match(io.text(), /^ {8}-> run `sudo loginctl enable-linger tester`/m);
   assert.match(io.text(), /\d+ failure\(s\)$/m);
+});
+
+test("doctor: finds a system-wide claude outside HOME and PATH", async (t) => {
+  const { host, io, home } = await setup(t, { units: { "buzz-host.service": "active" } });
+  await installFake(host, { runtimes: [".claude/.credentials.json"] });
+  await fs.mkdir(path.join(home, "sys/bin"), { recursive: true });
+  await fs.writeFile(path.join(home, "sys/bin/claude"), "#!/bin/sh\n", { mode: 0o755 });
+  assert.equal(await runDoctor(["--json"], host, io), 0);
+  const c = byId(io.json());
+  assert.equal(c["runtime-claude"].status, "ok");
+  assert.match(c["runtime-claude"].message, /signed in/);
+  assert.equal(c.runtimes, undefined);
 });
 
 test("doctor: sign-in, port and config problems", async (t) => {

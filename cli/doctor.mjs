@@ -64,9 +64,7 @@ function runtimeSpecs(host) {
       adapter: [
         path.join(h, ".local/bin/claude"),
         path.join(h, ".local/share/mise/shims/claude"),
-        "/usr/local/bin/claude",
-        "/usr/bin/claude",
-        "/opt/homebrew/bin/claude",
+        ...(host.systemBinDirs ?? []).map((dir) => path.join(dir, "claude")),
       ],
       installHint: "install Claude Code (the `claude` CLI) for this user",
       signedIn: mac ? null : [path.join(h, ".claude/.credentials.json")],
