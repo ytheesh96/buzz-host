@@ -173,20 +173,74 @@ export function gcSessionChatsInPlace(sessions, chatSettings = {}, now = Date.no
   return sessions;
 }
 
-export async function recordTurnAuthor(agentDirOrFile, key, events, agentPubkey, now = Date.now(), ownerPubkey = "") {
+const HEX64_RE = /^[0-9a-f]{64}$/i;
+const KIND_REACTION = 7;
+
+/** NIP-25: a reaction's target is its last `e` tag. A choice turn event keeps the signed tags in `reactionTags`. */
+function reactionTarget(event) {
+  // A choice turn's pick, or a watch wake's observed event (wake.mjs), which carries the target itself.
+  const picked = String(event?.choice?.messageId ?? event?.target ?? "");
+  if (HEX64_RE.test(picked)) return picked.toLowerCase();
+  const tags = Array.isArray(event?.reactionTags) ? event.reactionTags : event?.tags;
+  const target = (Array.isArray(tags) ? tags : []).filter((tag) => tag?.[0] === "e" && HEX64_RE.test(String(tag?.[1] ?? ""))).at(-1)?.[1];
+  return target ? target.toLowerCase() : "";
+}
+
+/**
+ * Where a turn started, for turn-authors.json: `eventId` is the timeline row the app draws the
+ * turn's delegation lines under (and links back to); `proof` is the signed event that shows who
+ * started it, when that is another event (a reaction to `eventId`). A message is both.
+ */
+function originOf(event) {
+  if (Number(event?.kind) === KIND_REACTION) {
+    const target = reactionTarget(event);
+    return { eventId: target, proof: String(event.id ?? "") };
+  }
+  return { eventId: String(event?.id ?? ""), proof: "" };
+}
+
+/**
+ * Records who started the turn in chat `key`, which orch_delegate (and owner Workspaces) read as
+ * "owner-initiated", and where it started.
+ *
+ * - Events in the batch: the newest non-agent author; anyone but the owner in the batch wins (not
+ *   owner-initiated). A reaction (an option pick) records the message it is on.
+ * - No events (a wake: timer, Attention, an orchestrator result): `wake.observed`, the events a
+ *   watch observed (attention.mjs), count as the batch, so an owner's reaction there records as above
+ *   and anyone else's event makes the turn not owner-initiated. With no origin the chat's author
+ *   is kept as it was (wakes never changed it) but its `eventId` is dropped: that message didn't
+ *   start this turn. The dropped id stays as `proof`, so a sandboxed agent's relay check is unchanged.
+ */
+export async function recordTurnAuthor(agentDirOrFile, key, events, agentPubkey, now = Date.now(), ownerPubkey = "", wake = null) {
   const file = agentDirOrFile.endsWith(".json") ? agentDirOrFile : path.join(agentDirOrFile, "turn-authors.json");
-  const authored = [...(events ?? [])].reverse().filter((event) =>
-    typeof event?.pubkey === "string" && event.pubkey.toLowerCase() !== String(agentPubkey).toLowerCase());
+  const agent = String(agentPubkey).toLowerCase();
+  const observed = !events?.length && Array.isArray(wake?.observed) && wake.observed.length ? wake.observed : events;
+  const authored = [...(observed ?? [])].reverse().filter((event) =>
+    typeof event?.pubkey === "string" && event.pubkey.toLowerCase() !== agent);
   // A turn with anyone but the owner in its batch (e.g. another agent's mention queued behind
   // an owner message) is not owner-initiated: record that author, so orch_delegate refuses it.
   const owner = String(ownerPubkey ?? "").toLowerCase();
   const last = (owner && authored.find((event) => event.pubkey.toLowerCase() !== owner)) || authored[0];
-  if (!last) return readJsonObject(file);
-  return updateJsonLocked(file, (records) => {
-    records[key] = { author: last.pubkey, eventId: last.id, at: now };
+  const save = (record) => updateJsonLocked(file, (records) => {
+    const next = record(records[key]);
+    if (!next) return records;
+    records[key] = next;
     const keys = Object.keys(records).sort((a, b) => Number(records[b]?.at ?? 0) - Number(records[a]?.at ?? 0));
     for (const stale of keys.slice(MAX_TURN_AUTHORS)) delete records[stale];
     return records;
+  });
+  const entry = (author, { eventId, proof }) => ({
+    author,
+    ...(eventId ? { eventId } : {}),
+    ...(proof && proof !== eventId ? { proof } : {}),
+    at: now,
+  });
+  if (last) return save(() => entry(last.pubkey, originOf(last)));
+  if (!wake) return readJsonObject(file);
+  return save((previous) => {
+    if (!previous || typeof previous !== "object" || typeof previous.author !== "string") return null;
+    const proof = previous.proof || previous.eventId || "";
+    return entry(previous.author, { eventId: "", proof });
   });
 }
 

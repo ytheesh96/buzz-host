@@ -465,8 +465,12 @@ export class SessionPool {
       }
       // Before the prompt, as acp-proxy does: buzz-host's owner-initiated chat
       // check (orch_delegate) reads this during the turn.
-      if (this.agentDir && Array.isArray(batch?.events) && batch.events.length) {
-        await recordTurnAuthor(this.agentDir, state.key, batch.events, this.agentPubkey, this.clock(), this.ownerPubkey);
+      // A wake (timer, Attention, orchestrator result) has no events: it moves the chat's origin
+      // off the last message, to the events a watch observed when the wake names them.
+      const events = Array.isArray(batch?.events) ? batch.events : [];
+      if (this.agentDir && (events.length || options.wake === true)) {
+        const wake = !events.length ? { observed: batch?.wake?.observed ?? [] } : null;
+        await recordTurnAuthor(this.agentDir, state.key, events, this.agentPubkey, this.clock(), this.ownerPubkey, wake);
       }
       const active = { turnId, driver: state.driver, session, wake: options.wake === true, compacting: false, route: options.route ?? "", startedAt: startedAtMs };
       state.active = active;

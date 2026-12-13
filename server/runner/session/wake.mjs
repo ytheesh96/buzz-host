@@ -6,7 +6,10 @@ import { randomUUID } from "node:crypto";
 const ID_RE = /^[A-Za-z0-9._-]{1,128}$/;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const ROOT_RE = /^[0-9a-f]{64}$/;
-const ALLOWED_FIELDS = new Set(["id", "channel", "root", "prompt", "model", "effort"]);
+const ALLOWED_FIELDS = new Set(["id", "channel", "root", "prompt", "model", "effort", "observed"]);
+const HEX64_RE = /^[0-9a-f]{64}$/;
+const OBSERVED_FIELDS = new Set(["id", "pubkey", "kind", "target"]);
+const MAX_OBSERVED = 64;
 // A model id, optionally `runtime:model` (picks.mjs splits it), and an effort level.
 const MODEL_RE = /^[A-Za-z0-9:._@/+[\]-]{1,200}$/;
 const EFFORT_RE = /^[a-z]{1,32}$/;
@@ -65,6 +68,19 @@ export function validateWakeRequest(request, filename = "") {
   if (request.model != null && (typeof request.model !== "string" || !MODEL_RE.test(request.model))) errors.push("model must be a model id");
   if (request.effort != null && (typeof request.effort !== "string" || !EFFORT_RE.test(request.effort))) errors.push("effort must be a lowercase word");
   if ((request.model != null || request.effort != null) && request.channel == null) errors.push("model and effort need a channel");
+  // The events an Attention watch observed (attention.mjs observedOf): who started the turn.
+  if (request.observed != null) {
+    const observed = request.observed;
+    const validEvent = (event) => event && typeof event === "object" && !Array.isArray(event)
+      && Object.keys(event).every((key) => OBSERVED_FIELDS.has(key))
+      && HEX64_RE.test(String(event.id ?? "")) && HEX64_RE.test(String(event.pubkey ?? ""))
+      && Number.isInteger(event.kind) && event.kind >= 0
+      && (event.target == null || HEX64_RE.test(String(event.target)));
+    if (!Array.isArray(observed) || !observed.length || observed.length > MAX_OBSERVED || !observed.every(validEvent)) {
+      errors.push(`observed must be 1-${MAX_OBSERVED} { id, pubkey, kind, target? } with 64-hex ids`);
+    }
+    if (request.channel == null) errors.push("observed needs a channel");
+  }
   const safeId = isSafeId(rawId) ? rawId : basenameId(filename || "invalid.json");
   return { valid: errors.length === 0, id: safeId, errors };
 }
