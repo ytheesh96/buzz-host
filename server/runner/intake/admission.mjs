@@ -8,6 +8,8 @@ export const KIND_REMINDER = 40007;
 export const KIND_WORKFLOW_APPROVAL = 46010;
 export const MENTION_KINDS = Object.freeze([9, KIND_EDIT, KIND_REMINDER, KIND_WORKFLOW_APPROVAL]);
 const CHAT_KINDS = new Set(MENTION_KINDS);
+export const KIND_REACTION = 7;
+const OPTION_ID = /^[A-Za-z0-9_-]{1,32}$/;
 /** Who may start a turn: the owner; + the owner's own agents; + listed people; + anyone. */
 export const RESPOND_TO_MODES = Object.freeze(["owner-only", "owner-agents", "allowlist", "anyone"]);
 const HEX64 = /^[0-9a-f]{64}$/i;
@@ -73,6 +75,44 @@ export function turnRoute(event, channelInfo = {}, context = {}) {
   return isDmChannel(channelInfo, context) || isSoloChannel(channelInfo) ? "conversation" : event.id;
 }
 
+/**
+ * A tap on one of the agent's tap-to-choose options (`buzz messages send --option`): a kind:7
+ * reaction to the offering message whose content is the label, with `["choice", "<option id>"]`
+ * and a `p` tag naming this agent. Null for anything else, ordinary reactions included.
+ */
+export function choiceReaction(event, agentPubkey) {
+  if (Number(event?.kind) !== KIND_REACTION) return null;
+  const agent = String(agentPubkey ?? "").toLowerCase();
+  if (!agent || !hasPubkeyMention(event, agent)) return null;
+  const optionId = (event.tags ?? []).find((tag) => tag?.[0] === "choice")?.[1];
+  if (!OPTION_ID.test(String(optionId ?? ""))) return null;
+  // NIP-25: the last event reference is the reaction's target.
+  const target = (event.tags ?? []).filter((tag) => tag?.[0] === "e" && HEX64.test(String(tag?.[1] ?? ""))).at(-1)?.[1];
+  if (!target) return null;
+  return { optionId, messageId: target.toLowerCase(), label: String(event.content ?? "").trim() };
+}
+
+/**
+ * The pick as a turn sees it: the reaction, routed to the offer's conversation (its thread; in a
+ * DM or Solo chat a top-level offer's conversation is the chat), with its content saying what was
+ * chosen. `reactionTags` keeps the signed tags for the prompt; `tags` is only the route, so a
+ * label can never read as a command and a top-level pick is never answered in a thread.
+ * `offer` is the offering message when it could be read; null when it could not.
+ */
+export function choiceTurnEvent(event, choice, offer, channelInfo = {}, context = {}) {
+  const offerRoot = offer ? threadRoot(offer) : "";
+  const conversational = isDmChannel(channelInfo, context) || isSoloChannel(channelInfo);
+  const root = offerRoot || (conversational ? "" : choice.messageId);
+  const channelTags = (event.tags ?? []).filter((tag) => tag?.[0] === "h" || tag?.[0] === "p");
+  return {
+    ...event,
+    content: `Chose "${choice.label}" (option ${choice.optionId}) on your message ${choice.messageId}. This is a tap on one of your message's options: a reaction, not a reply.`,
+    tags: [...channelTags, ...(root ? [["e", root, "", "root"]] : [])],
+    reactionTags: event.tags ?? [],
+    choice,
+  };
+}
+
 /** Pure admission decision: authorization and mention rules only; never dispatches. */
 export function classify(event, context = {}) {
   if (!event || typeof event !== "object" || !HEX64.test(event.id ?? "") || !HEX64.test(event.pubkey ?? "")) {
@@ -81,7 +121,8 @@ export function classify(event, context = {}) {
   const agent = String(context.agentPubkey ?? "").toLowerCase();
   const sender = event.pubkey.toLowerCase();
   if (agent && sender === agent) return { type: "ignore", reason: "self" };
-  if (!CHAT_KINDS.has(Number(event.kind))) return { type: "ignore", reason: event.kind === 5 ? "deletion" : "kind" };
+  const isChoice = Boolean(event.choice) && Number(event.kind) === KIND_REACTION;
+  if (!CHAT_KINDS.has(Number(event.kind)) && !isChoice) return { type: "ignore", reason: event.kind === 5 ? "deletion" : "kind" };
 
   const channelId = eventChannelId(event) || context.channelId || "";
   const channelInfo = context.channelInfo ?? {};

@@ -57,8 +57,9 @@ for ((i = 0; i < ${#args[@]}; i++)); do
 Tap-to-choose options (buzz-host; the Buzz app shows them as buttons):
       --option <ID=LABEL>        Offer an option, up to 4, in order. ID: 1-32 letters, digits,
                                  - or _; LABEL: at most 40 characters. The person the message
-                                 addresses (a mention, or the DM or Solo chat's person) taps one;
-                                 their reply is the label, tagged ["choice", ID, <message id>].
+                                 addresses (a mention, or the DM or Solo chat's person) taps one.
+                                 The tap is a reaction to your message, not a reply: content is
+                                 the label, tagged ["choice", ID]. It wakes you like a message.
       --option-style <ID=STYLE>  primary or danger
   With --option, only --channel, --content, --reply-to, --mention and --relay are accepted.
   Example: buzz messages send --channel <UUID> --content "Ready to ship?" \

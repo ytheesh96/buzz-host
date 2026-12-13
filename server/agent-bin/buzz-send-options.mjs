@@ -4,9 +4,10 @@
 // Buzz app's tap-to-choose tags:
 //   ["option", "<id>", "<label>"]                 up to 4, in order
 //   ["option-style", "<id>", "primary"|"danger"]  optional
-// A tap in the app posts the label as the person's reply, with
-// ["choice", "<id>", "<message id>"], so the agent reads the pick as a normal
-// message plus a machine-readable choice.
+// A tap in the app is a kind 7 reaction to the message, not a reply: content
+// is the label, tags ["e", <message id>], ["p", <agent>], ["h", <channel>] and
+// ["choice", "<id>"]. The runner wakes the agent with it (admission.mjs
+// choiceReaction).
 //
 // It supports the send flags agents use with options: --channel, --content
 // (or - for stdin), --reply-to, --mention, --relay. Anything else is refused,

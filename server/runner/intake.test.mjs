@@ -4,7 +4,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 
-import { classify, hostsSoloChat, soloCreator, turnRoute } from "./intake/admission.mjs";
+import { choiceReaction, choiceTurnEvent, classify, hostsSoloChat, soloCreator, turnRoute } from "./intake/admission.mjs";
 import { commandForOther } from "./session/commands.mjs";
 import { createSiblingResolver, ownerAttests } from "./intake/siblings.mjs";
 import { bytesToHex, hexToBytes, schnorr, sha256 } from "../noble.mjs";
@@ -705,4 +705,39 @@ test("queue: cancel inChannel interrupts the channel and its threads, never anot
   assert.deepEqual(interrupted.sort(), [CHANNEL, `${CHANNEL}_${"b".repeat(64)}`].sort());
   assert.deepEqual(queue.cancel(`${CHANNEL}_${"c".repeat(64)}`), { cancelled: false });
   for (const release of releases) release({});
+});
+
+test("admission: a kind:7 with a choice tag naming the agent is a pick; it routes to the offer's conversation; other reactions are ignored", () => {
+  const base = { agentPubkey: AGENT, ownerPubkey: OWNER, respondTo: "owner-only" };
+  const OFFER = "f".repeat(64);
+  const reaction = (tags, content = "Ship it") => ev({ kind: 7, content, tags: [["e", OFFER], ["p", AGENT], ["h", CHANNEL], ...tags] });
+  const choice = choiceReaction(reaction([["choice", "ship"]]), AGENT);
+  assert.deepEqual(choice, { optionId: "ship", messageId: OFFER, label: "Ship it" });
+  assert.equal(choiceReaction(reaction([]), AGENT), null);
+  assert.equal(choiceReaction(reaction([["choice", "no way"]]), AGENT), null);
+  assert.equal(choiceReaction(reaction([["choice", "ship"]]), STRANGER), null);
+  assert.equal(choiceReaction(ev({ tags: [["h", CHANNEL], ["p", AGENT], ["choice", "ship"]] }), AGENT), null);
+  // A raw reaction never starts a turn; only the pick the runner builds from it does.
+  assert.equal(classify(reaction([["choice", "ship"]]), base).reason, "kind");
+  assert.equal(classify(reaction([]), base).reason, "kind");
+
+  const solo = { id: CHANNEL, labels: ["buzz.solo"] };
+  const topLevelOffer = ev({ id: OFFER, pubkey: AGENT, tags: [["h", CHANNEL]] });
+  const inSolo = choiceTurnEvent(reaction([["choice", "ship"]]), choice, topLevelOffer, solo);
+  assert.match(inSolo.content, /^Chose "Ship it" \(option ship\) on your message f{64}\./);
+  assert.deepEqual(inSolo.tags, [["p", AGENT], ["h", CHANNEL]]);
+  assert.deepEqual(inSolo.reactionTags, [["e", OFFER], ["p", AGENT], ["h", CHANNEL], ["choice", "ship"]]);
+  assert.equal(threadRoot(inSolo), "");
+  assert.equal(turnRoute(inSolo, solo), "conversation");
+  assert.equal(classify(inSolo, { ...base, channelInfo: solo }).type, "answer");
+  // Owner-only still holds: a stranger's pick is dropped.
+  assert.equal(classify({ ...inSolo, pubkey: STRANGER }, { ...base, channelInfo: solo }).reason, "owner-only");
+
+  // An offer in a thread: the pick joins that thread.
+  const threaded = ev({ id: OFFER, pubkey: AGENT, tags: [["h", CHANNEL], ["e", ROOT, "", "root"], ["e", ROOT, "", "reply"]] });
+  assert.equal(threadRoot(choiceTurnEvent(reaction([["choice", "ship"]]), choice, threaded, {})), ROOT);
+  // A top-level offer in a channel: the offer's own thread. An unreadable offer routes the same way.
+  assert.equal(threadRoot(choiceTurnEvent(reaction([["choice", "ship"]]), choice, topLevelOffer, {})), OFFER);
+  assert.equal(threadRoot(choiceTurnEvent(reaction([["choice", "ship"]]), choice, null, {})), OFFER);
+  assert.equal(threadRoot(choiceTurnEvent(reaction([["choice", "ship"]]), choice, null, solo)), "");
 });
