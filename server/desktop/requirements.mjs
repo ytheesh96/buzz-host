@@ -52,15 +52,25 @@ export const DESKTOP_PROGRAMS = [
   { cmd: "xfce4-panel", pacman: "xfce4-panel", apt: "xfce4-panel" },
   { cmd: "bwrap", pacman: "bubblewrap", apt: "bubblewrap" },
 ];
-/** Any one will do (desktop.mjs's findBrowser order); Chromium is what we install. */
-export const BROWSERS = ["chromium", "google-chrome-stable", "brave", "firefox"];
+/** Any one will do, in desktop.mjs's findBrowser order (distros name them differently);
+ *  Chromium is what we install. */
+export const BROWSERS = [
+  "chromium",
+  "chromium-browser",
+  "google-chrome-stable",
+  "google-chrome",
+  "brave",
+  "brave-browser",
+  "firefox",
+];
 const BROWSER_PACKAGE = { pacman: "chromium", apt: "chromium" };
 
-/** What's missing: `which(cmd)` returns a path or null. */
-export function missingDesktopPrograms(which) {
+/** What's missing: `which(cmd)` returns a path or null. `browser: false`
+ *  leaves the browser out: a desktop starts without one (doctor warns). */
+export function missingDesktopPrograms(which, { browser = true } = {}) {
   const programs = DESKTOP_PROGRAMS.filter((p) => !which(p.cmd));
-  const browser = BROWSERS.some((b) => which(b)) ? null : { cmd: BROWSERS[0], ...BROWSER_PACKAGE };
-  return browser ? [...programs, browser] : programs;
+  const noBrowser = browser && !BROWSERS.some((b) => which(b)) ? { cmd: BROWSERS[0], ...BROWSER_PACKAGE } : null;
+  return noBrowser ? [...programs, noBrowser] : programs;
 }
 
 /** The package manager to name in a hint: pacman, apt or null. */

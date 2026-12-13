@@ -28,7 +28,7 @@ import { fileURLToPath } from "node:url";
 import { readLease, publicView } from "./lease.mjs";
 import * as sidecar from "../sandbox/desktop-sidecar.mjs";
 import { withFileLock } from "../file-lock.mjs";
-import { defaultCuaDriver, installHint, missingDesktopPrograms, packageManager } from "./requirements.mjs";
+import { BROWSERS, defaultCuaDriver, installHint, missingDesktopPrograms, packageManager } from "./requirements.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 export const LAUNCHER = path.join(HERE, "launcher.sh");
@@ -185,7 +185,8 @@ export function which(name, searchPath = process.env.PATH ?? "") {
  *  sees what to install instead of a launcher log tail. */
 export function preflight({ searchPath = process.env.PATH ?? "", driver = CUA_DRIVER } = {}) {
   const has = (name) => which(name, searchPath);
-  const missing = missingDesktopPrograms(has);
+  // No browser is not a blocker: the desktop starts without one (doctor warns).
+  const missing = missingDesktopPrograms(has, { browser: false });
   if (missing.length)
     return `desktop: missing ${missing.map((p) => p.cmd).join(", ")} on this host; ${installHint(packageManager(has), missing)}`;
   if (!fs.existsSync(driver))
@@ -194,7 +195,7 @@ export function preflight({ searchPath = process.env.PATH ?? "", driver = CUA_DR
 }
 
 function findBrowser() {
-  for (const b of ["chromium", "google-chrome-stable", "brave", "firefox"]) {
+  for (const b of BROWSERS) {
     try {
       return execFileSync("which", [b], { encoding: "utf8" }).trim();
     } catch {}

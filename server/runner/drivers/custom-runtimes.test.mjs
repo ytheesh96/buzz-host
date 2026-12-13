@@ -203,7 +203,15 @@ test("a definitions or secrets file other users could change (or read) is refuse
   await fs.chmod(path.join(dir, ".config", "buzz-host"), 0o777);
   clearCustomRuntimeCache();
   assert.match(readDefinitions(env).error, /folder other users can change/);
+  // Fixing the folder (as doctor says) is seen without touching the file or a restart…
   await fs.chmod(path.join(dir, ".config", "buzz-host"), 0o700);
+  assert.equal(readDefinitions(env).error, undefined);
+  assert.equal(readSecrets(env).error, undefined);
+  // …and so is loosening it again after a good read.
+  await fs.chmod(path.join(dir, ".config"), 0o777);
+  assert.match(readDefinitions(env).error, /can be changed by other users/);
+  await fs.chmod(path.join(dir, ".config"), 0o700);
+  assert.equal(readDefinitions(env).error, undefined);
 
   // A symlinked file is refused (it could point anywhere).
   await fs.rename(defs, `${defs}.real`);

@@ -632,6 +632,20 @@ test("Docker sandbox config and args harden container and never leak host secret
   assert.match(envContent, /ANTHROPIC_BASE_URL=http:\/\/127\.0\.0\.1:18461\/anthropic/);
   assert.match(envContent, new RegExp(`CLAUDE_CODE_OAUTH_TOKEN=${proxyToken}`));
   assert.match(envContent, /BUZZ_HOST_SANDBOX=1/);
+  assert.doesNotMatch(envContent, /BUZZ_HOST_GUEST_TIMER_CAPS/, "the owner's own agent");
+  // An agent the admin made for a guest (no createdByTokenId): the caller says it is a guest's.
+  const guestEnv = await fs.readFile(
+    await writeSandboxEnv({ agentDir, sandboxRunDir, pubkey: PUBKEY_A, meta: { community: "wss://buzz.example.ts.net", owner: OWNER, runtime: "claude" }, proxyToken, guestTimerCaps: true }),
+    "utf8",
+  );
+  assert.match(guestEnv, /^BUZZ_HOST_GUEST_TIMER_CAPS=1$/m);
+  // Without the caller's answer, one a guest token created still counts.
+  const createdEnv = await fs.readFile(
+    await writeSandboxEnv({ agentDir, sandboxRunDir, pubkey: PUBKEY_A, meta: { community: "wss://buzz.example.ts.net", owner: OWNER, runtime: "claude", createdByTokenId: "tok_x" }, proxyToken }),
+    "utf8",
+  );
+  assert.match(createdEnv, /^BUZZ_HOST_GUEST_TIMER_CAPS=1$/m);
+  await writeSandboxEnv({ agentDir, sandboxRunDir, pubkey: PUBKEY_A, meta: { community: "wss://buzz.example.ts.net", owner: OWNER, runtime: "hermes", concurrency: 2, respondTo: "anyone", respondToAllowlist: [], hasInstructions: true }, proxyToken });
   // Hermes needs no host overrides.
   assert.equal(await fs.readFile(path.join(agentDir, "sandbox-hosts"), "utf8"), "");
 

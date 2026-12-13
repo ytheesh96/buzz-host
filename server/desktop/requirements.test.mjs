@@ -49,8 +49,11 @@ test("missing programs map to one pacman or apt command, deduplicated", () => {
   );
   assert.match(installHint(null, missing), /^install the packages that provide: Xvnc, xdpyinfo/);
   assert.equal(installCommand("pacman", []), null);
-  // Any supported browser satisfies the browser requirement.
-  assert.ok(!missingDesktopPrograms((n) => n === "firefox").some((p) => p.cmd === "chromium"));
+  // Any supported browser satisfies the browser requirement, under any distro's name.
+  for (const b of ["firefox", "brave-browser", "chromium-browser", "google-chrome"])
+    assert.ok(!missingDesktopPrograms((n) => n === b).some((p) => p.cmd === "chromium"), b);
+  // For a start, the browser is left out (doctor still lists it).
+  assert.ok(!missingDesktopPrograms(() => false, { browser: false }).some((p) => p.cmd === "chromium"));
   assert.equal(packageManager((n) => n === "apt-get"), "apt");
   assert.equal(packageManager(() => false), null);
 });
@@ -67,14 +70,15 @@ test("preflight: names what's missing with the install command, then the driver"
   const driver = path.join(dir, "cua-driver");
   const first = preflight({ searchPath: bin, driver });
   assert.match(first, /^desktop: missing Xvnc, xauth, /);
-  assert.match(first, /run `sudo pacman -S --needed tigervnc xorg-xauth .* chromium`$/);
+  assert.match(first, /run `sudo pacman -S --needed tigervnc xorg-xauth .* xfce4-panel`$/);
   assert.ok(!first.includes("bubblewrap"));
+  assert.ok(!first.includes("chromium"), "no browser does not block a start (doctor warns)");
 
   for (const p of DESKTOP_PROGRAMS) stub(p.cmd);
-  stub("chromium");
   fs.chmodSync(path.join(bin, "xauth"), 0o755); // writeFileSync keeps an existing file's mode
   assert.equal(which("Xvnc", `/nonexistent:${bin}`), path.join(bin, "Xvnc"));
   assert.match(preflight({ searchPath: bin, driver }), /cua-driver is not installed .*buzz-host desktop install-driver/);
   fs.writeFileSync(driver, "", { mode: 0o755 });
+  // No browser on this PATH at all: it still starts.
   assert.equal(preflight({ searchPath: bin, driver }), null);
 });

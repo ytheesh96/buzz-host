@@ -2,9 +2,10 @@
 //
 // Contract: docs/orchestrator-contract.md.
 // Runs delegated workers as real Buzz Solo chats on any Omarchy agent on this
-// host — defaulting to the orchestrator agent itself (e.g. Conductor) — using
-// parallel conversations (BUZZ_ACP_AGENTS >= 4), operator wake files
-// ($BUZZ_ACP_WAKE_DIR), and per-chat runtime dispatch in acp-proxy.
+// host — defaulting to the orchestrator agent itself — using the native
+// runner's parallel conversations (BUZZ_ACP_AGENTS, the agent's concurrency),
+// wake files ($BUZZ_ACP_WAKE_DIR, read by runner/main.mjs's WakeScanner), and
+// the runner's per-chat runtime (chat-settings.json).
 //
 // Preserves every v1 guardrail: opt-in (meta.orchestrate === true),
 // owner-initiated chats (turn-authors.json), concurrency cap 4 + FIFO queue 16,
@@ -63,10 +64,10 @@ const MAX_TASK_TIMEOUT_MS = 2 * 3600_000;
 const DEFAULT_WAIT_MS = 120_000;
 const MAX_WAIT_MS = 600_000;
 const DEFAULT_CANCEL_GRACE_MS = 5_000;
-// A sleeping (lazy-pool) worker never reads its wake dir: buzz-acp only
-// dispatches wake files while its pool is up, and only a relay event wakes
-// the pool. If another agent's wake file is still unclaimed after this long,
-// orch takes it back and mentions the worker instead, so it runs exactly once.
+// A worker whose runner isn't reading its wake dir (stopped, restarting, or a
+// build that only reads it while its pool is up) never claims a wake file. If
+// another agent's wake file is still unclaimed after this long, orch takes it
+// back and mentions the worker instead, so it runs exactly once.
 const DEFAULT_WAKE_NUDGE_MS = 15_000;
 
 /** The one mention that wakes a worker whose pool slept through its wake file. */

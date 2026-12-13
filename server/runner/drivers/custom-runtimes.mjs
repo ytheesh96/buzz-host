@@ -272,11 +272,22 @@ function readPrivateSync(file, fallback, { secret = false } = {}) {
 const cache = new Map();
 function cachedRead(file, secret, parse) {
   // The stamp is from a fresh stat each time: cheap, and an edit is seen at once.
+  // The folders' owners and modes are part of it, since readPrivateSync checks
+  // them too: a fixed (or loosened) folder permission is seen at once as well.
   let probe = "missing";
   try {
     const st = statSync(file);
     probe = `${st.ino}:${st.size}:${st.mtimeMs}:${st.mode}`;
   } catch {}
+  for (let up = path.dirname(file); ; up = path.dirname(up)) {
+    try {
+      const st = statSync(up);
+      probe += `|${st.ino}:${st.uid}:${st.mode}`;
+    } catch {
+      probe += "|-";
+    }
+    if (up === path.dirname(up)) break;
+  }
   const hit = cache.get(file);
   if (hit && hit.probe === probe && hit.secret === secret) return hit.result;
   const raw = readPrivateSync(file, null, { secret });

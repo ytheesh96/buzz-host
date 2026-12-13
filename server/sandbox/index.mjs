@@ -174,6 +174,9 @@ export function createRunnerManager({
   // pubkey -> whether the owner turned Orchestrator on, and the orch_* tool list.
   isOrchestrateEnabled = null,
   orchestratorTools = [],
+  // meta -> whether the agent is a guest's (guestRuntimeLimit(...) !== null): its Claude timers are capped.
+  // Without it, only agents a guest token created count.
+  isGuestAgent = null,
   log = console,
 }) {
   const proxy = createSandboxProxy({ dataDir, runDir, homeDir, log });
@@ -282,6 +285,7 @@ export function createRunnerManager({
       proxyToken: token,
       withAttention,
       useGeminiApiKey,
+      guestTimerCaps: isGuestAgent ? await isGuestAgent(meta) : Boolean(meta.createdByTokenId),
     });
 
     return { sandboxRunDir: runSubdir, controlDir, envFile, libDir, workspaceDir };
