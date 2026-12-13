@@ -19,6 +19,7 @@ import { installedState } from "../server/host-update.mjs";
 import { migrateFromGit, restoreScript } from "./migrate.mjs";
 import {
   describeError,
+  doctorGate,
   formatUpdate,
   newDoctorFailures,
   isNetworkError,
@@ -548,6 +549,25 @@ test("newDoctorFailures: only checks that fail now and didn't before; a doctor t
   assert.deepEqual(newDoctorFailures(null, { ran: true, fails: [{ id: "x", message: "y" }] }).map((c) => c.id), ["x"], "no baseline: every failure counts");
   assert.deepEqual(newDoctorFailures({ ran: false }, { ran: true, fails: [{ id: "x", message: "y" }] }).map((c) => c.id), ["x"]);
   assert.deepEqual(newDoctorFailures(ok, { ran: false, error: "boom" }), [{ id: "doctor", message: "boom" }]);
+});
+
+test("doctorGate: a check that is only slow to come up gets one more look; a real failure stays", async () => {
+  const report = (fails) => ({ stdout: JSON.stringify({ ok: !fails.length, checks: fails.map((id) => ({ id, status: "fail", message: id })) }) });
+  const baseline = { ran: true, fails: [{ id: "linger", message: "off" }] };
+  let calls = 0;
+  const slept = [];
+  const sleep = async (ms) => slept.push(ms);
+  const flaky = async () => (++calls === 1 ? report(["port-tailnet", "linger"]) : report(["linger"]));
+  assert.deepEqual(await doctorGate("/b", baseline, { run: flaky, env: {}, sleep }), []);
+  assert.deepEqual([calls, slept], [2, [5000]]);
+  const broken = async () => {
+    throw Object.assign(new Error("exit 1"), { stdout: report(["server"]).stdout });
+  };
+  assert.deepEqual((await doctorGate("/b", baseline, { run: broken, env: {}, sleep, retryMs: 1 })).map((c) => c.id), ["server"]);
+  calls = 0;
+  const clean = async () => (calls++, report([]));
+  assert.deepEqual(await doctorGate("/b", baseline, { run: clean, env: {}, sleep }), []);
+  assert.equal(calls, 1, "no retry when nothing is new");
 });
 
 /** A 1.1.0 whose doctor fails once its own files are installed (lib/.bundle-id says "baddoctor"). */

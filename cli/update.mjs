@@ -344,8 +344,7 @@ export async function update(opts = {}, deps = {}) {
       log(`buzz-host ${version} did not come up (${why}); rolling back to ${previous}`);
     }
     if (!why && doctorOn) {
-      const after = await runDoctorJson(dest, { run, env });
-      const fresh = newDoctorFailures(baseline, after);
+      const fresh = await doctorGate(dest, baseline, { run, env, log, sleep: deps.sleep ?? defaultSleep, retryMs: deps.doctorRetryMs });
       if (fresh.length) {
         why = `doctor: ${fresh.map((c) => `${c.id}: ${c.message}`).join("; ")}`;
         log(`buzz-host ${version} is up but \`buzz-host doctor\` fails (${why}); rolling back to ${previous}`);
@@ -451,6 +450,21 @@ export function newDoctorFailures(baseline, after) {
   if (!after?.ran) return [{ id: "doctor", message: after?.error ?? "did not run" }];
   const before = new Set(baseline?.ran ? baseline.fails.map((c) => c.id) : []);
   return after.fails.filter((c) => !before.has(c.id));
+}
+
+/**
+ * Doctor after a restart: the failures that are new since `baseline`. A check
+ * that is only slow to come up (a listener a moment behind /health) gets one
+ * more chance after `retryMs`.
+ */
+export async function doctorGate(dir, baseline, { run, env, log = () => {}, sleep = defaultSleep, retryMs = 5_000 }) {
+  let fresh = newDoctorFailures(baseline, await runDoctorJson(dir, { run, env }));
+  if (fresh.length) {
+    log(`doctor: ${fresh.map((c) => c.id).join(", ")} failing; checking again in ${Math.round(retryMs / 1000)}s`);
+    await sleep(retryMs);
+    fresh = newDoctorFailures(baseline, await runDoctorJson(dir, { run, env }));
+  }
+  return fresh;
 }
 
 /** ~/.local/bin/buzz-host -> runtime/current/bin/buzz-host, unless something is there already. */

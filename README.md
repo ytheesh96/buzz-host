@@ -880,6 +880,10 @@ runs it outside buzz-host; follow it with `journalctl --user -u buzz-host-migrat
    `restore.sh` right away and the git deploy is back as it was. Otherwise it restarts each agent
    once idle.
 
+It installs a published release, which can be older than the checkout's `main`. If `main` has
+changes the machine needs, tag a release that has them first, then migrate (or pick it with
+`--version`).
+
 Config, tokens, agents (keys, instructions, memory, workspaces) and all other state stay where they
 are: the migration only changes how buzz-host's own files are installed. The auto-deploy's state
 (`~/.local/state/buzz-host-deploy`) and its clone (`~/.local/share/buzz-host-deploy/repo`) are left
@@ -936,7 +940,7 @@ Admin connections only (guests and delegate tokens get "not permitted"):
 - **`hello`** has an `update` object (cached; it never waits on the network):
   `{"managed":true,"installed":"0.1.0","latest":"0.2.0","available":true,"channel":"stable","checkedAt":"2026-12-06T04:12:00.000Z","inProgress":false,"state":"idle","autoUpdate":true}`.
   - `state` is `idle`, or one of `downloading`, `installing`, `restarting`, `rolling-back`,
-    `restarting-agents` while `inProgress`, or the last outcome (`done`, `rolled-back`, `failed`).
+    `restarting-agents` (or `migrating`, during `--migrate-from-git`) while `inProgress`, or the last outcome (`done`, `rolled-back`, `failed`).
   - `lastError`, `failedVersion` and `lastFinishedAt` appear after an update.
   - On a git-deployed host it is `{"managed":false,"reason":"…",…}`: show no Update button.
   - When the cached check is a day old, buzz-host checks GitHub in the background, and the next

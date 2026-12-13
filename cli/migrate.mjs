@@ -39,10 +39,10 @@ import { hostTarget, installedState, latestRelease, UPDATE_TIMER, UPDATE_UNIT, u
 import {
   acquireLock,
   describeError,
+  doctorGate,
   ensureBinLink,
   exists,
   fetchBundle,
-  newDoctorFailures,
   readText,
   restartAgents,
   runDoctorJson,
@@ -89,7 +89,7 @@ export function restoreScript(m) {
     "",
     'say "putting back $LIB from $BACKUP/lib"',
     'rm -rf "$LIB.restoring" "$LIB.migrated"',
-    'cp -a "$BACKUP/lib" "$LIB.restoring"',
+    'cp -a --reflink=auto "$BACKUP/lib" "$LIB.restoring" 2>/dev/null || { rm -rf "$LIB.restoring"; cp -a "$BACKUP/lib" "$LIB.restoring"; }',
     'if [ -e "$LIB" ]; then mv "$LIB" "$LIB.migrated"; fi',
     'mv "$LIB.restoring" "$LIB"',
     'rm -rf "$LIB.migrated"',
@@ -213,7 +213,7 @@ export async function migrateFromGit(opts = {}, deps = {}) {
     await fs.mkdir(path.join(backup, "units"), { recursive: true, mode: 0o700 });
     await fs.chmod(backup, 0o700);
     log(`backing up the git install into ${backup}`);
-    await run("cp", ["-a", paths.lib, path.join(backup, "lib")], { timeout: 600_000 });
+    await run("cp", ["-a", "--reflink=auto", paths.lib, path.join(backup, "lib")], { timeout: 600_000 });
     const unitFiles = [];
     for (const f of GIT_UNITS)
       if (await exists(fs, path.join(units, f))) {
@@ -264,7 +264,7 @@ export async function migrateFromGit(opts = {}, deps = {}) {
       log(`runtime/current -> ${version}; installing it`);
       await runUp({ run, env, log, dir: dest, args: [...upArgsFor(opts), "--force"] });
       if (doctorOn) {
-        const fresh = newDoctorFailures(baseline, await runDoctorJson(dest, { run, env }));
+        const fresh = await doctorGate(dest, baseline, { run, env, log, sleep, retryMs: deps.doctorRetryMs });
         if (fresh.length) throw new Error(`doctor: ${fresh.map((c) => `${c.id}: ${c.message}`).join("; ")}`);
       }
     } catch (error) {
