@@ -36,8 +36,11 @@ does). It doesn't decrypt or rewrite anything:
 - **Optional allowlist** (`--allow-file <path>`): one node id per line, `#`
   comments allowed. iroh's handshake proves the peer's node id; any peer not in
   the file is closed (code 3, `not allowed`) before a single byte reaches the
-  front door. The file is re-read on every new connection, so adding or
-  removing a friend's device needs no restart. A missing, unreadable or invalid
+  front door. The file is re-read on every new connection, before every new
+  stream, and every 5 seconds while a connection is open, so adding or
+  removing a friend's device needs no restart: a removed device's open
+  connection, and every stream on it (a chat that's already connected
+  included), is closed within about 5 seconds. A missing, unreadable or invalid
   file (one bad line is enough) admits **nobody**. Refused node ids are logged,
   so you can copy a friend's id from `journalctl --user -u
   buzz-host-iroh-gateway` and add it. Without `--allow-file`, anyone who has the
@@ -71,8 +74,9 @@ running gateway keeps its old copy until you restart it, at a time you choose.
    $EDITOR ~/.config/buzz-host/gateway/gateway.env   # BUZZ_GATEWAY_TARGET, optional BUZZ_GATEWAY_ARGS
    ```
    For the allowlist: create `~/.config/buzz-host/gateway/allow` (mode 600) and
-   add `--allow-file %h/.config/buzz-host/gateway/allow` to `BUZZ_GATEWAY_ARGS`,
-   written out as the real path (the env file doesn't expand `%h`).
+   add `--allow-file /home/<you>/.config/buzz-host/gateway/allow` to
+   `BUZZ_GATEWAY_ARGS`, with your real home directory written out: the env file
+   expands neither `%h` nor `~` nor `$HOME`.
 3. Unit:
    ```sh
    install -m 644 server/buzz-host-iroh-gateway.service ~/.config/systemd/user/

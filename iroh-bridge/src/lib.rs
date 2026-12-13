@@ -51,6 +51,10 @@ const ERR_BUSY: u32 = 1;
 const ERR_TARGET: u32 = 2;
 /// Connection close code for a peer that is not in the gateway allowlist.
 pub const ERR_NOT_ALLOWED: u32 = 3;
+/// How often an open gateway connection re-reads the allowlist, so a peer
+/// removed from it loses its connection (and every stream on it) without a
+/// restart. The list is also re-read before each new stream.
+pub const ALLOW_RECHECK_INTERVAL: Duration = Duration::from_secs(5);
 
 pub const USAGE: &str = "\
 usage:
@@ -61,7 +65,7 @@ usage:
 Proxies Iroh QUIC bi-streams on ALPN buzz-host/ws/1 between loopback TCP and a peer endpoint.
 gateway: same pipe with its own key; --alpn buzz-gateway/tls/1 accepts only that ALPN instead;
 --allow-file accepts only the node ids listed in that file (one per line, # comments, re-read
-for every connection; a missing or unreadable file refuses everyone).
+for every connection and stream and every 5 s, so a removed peer is disconnected; a missing or unreadable file refuses everyone).
 Relays: BUZZ_MESH_IROH_RELAYS=0 (direct only) | unset/1/default (n0 relays) | https://a,https://b (custom)";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -524,6 +528,8 @@ pub struct BridgeConfig {
     pub alpn: Vec<u8>,
     /// Gateway allowlist (`peer_allowed`). `None` admits every peer.
     pub allow_file: Option<PathBuf>,
+    /// How often open connections re-check `allow_file` (`ALLOW_RECHECK_INTERVAL`).
+    pub allow_recheck: Duration,
 }
 
 impl BridgeConfig {
@@ -543,6 +549,7 @@ impl BridgeConfig {
             addr_file,
             alpn: ALPN.to_vec(),
             allow_file: None,
+            allow_recheck: ALLOW_RECHECK_INTERVAL,
         }
     }
 }
@@ -554,6 +561,7 @@ pub struct Bridge {
     addr_file: PathBuf,
     alpn: Arc<Vec<u8>>,
     allow_file: Option<Arc<PathBuf>>,
+    allow_recheck: Duration,
     streams: Arc<Semaphore>,
     connections: Arc<Semaphore>,
 }
@@ -578,6 +586,7 @@ impl Bridge {
             addr_file: config.addr_file,
             alpn: Arc::new(config.alpn),
             allow_file: config.allow_file.map(Arc::new),
+            allow_recheck: config.allow_recheck.max(Duration::from_millis(10)),
             streams: Arc::new(Semaphore::new(config.max_streams)),
             // Idle connections are cheap but not free: cap them like streams.
             connections: Arc::new(Semaphore::new(config.max_streams)),
@@ -600,6 +609,7 @@ impl Bridge {
             self.target,
             self.alpn.clone(),
             self.allow_file.clone(),
+            self.allow_recheck,
             self.streams.clone(),
             self.connections.clone(),
         );
@@ -657,6 +667,7 @@ async fn accept_loop(
     target: SocketAddr,
     alpn: Arc<Vec<u8>>,
     allow_file: Option<Arc<PathBuf>>,
+    allow_recheck: Duration,
     streams: Arc<Semaphore>,
     connections: Arc<Semaphore>,
 ) {
@@ -693,18 +704,52 @@ async fn accept_loop(
                 conn.close(ERR_NOT_ALLOWED.into(), b"not allowed");
                 return;
             }
-            serve_connection(conn, target, streams).await;
+            serve_connection(conn, target, streams, allow_file, allow_recheck).await;
         });
     }
 }
 
-async fn serve_connection(conn: Connection, target: SocketAddr, streams: Arc<Semaphore>) {
+async fn serve_connection(
+    conn: Connection,
+    target: SocketAddr,
+    streams: Arc<Semaphore>,
+    allow_file: Option<Arc<PathBuf>>,
+    allow_recheck: Duration,
+) {
     let peer = conn.remote_id().fmt_short();
+    let remote_id = conn.remote_id();
+    // A peer removed from the allowlist loses the whole connection (and every
+    // stream on it, long-lived ones included): checked before each new stream
+    // and every `allow_recheck` while the connection is open.
+    let still_allowed = || peer_allowed(allow_file.as_deref().map(PathBuf::as_path), &remote_id);
+    let revoke = || {
+        eprintln!("buzz-host-iroh: closing {remote_id} (no longer in the allowlist)");
+        conn.close(ERR_NOT_ALLOWED.into(), b"not allowed");
+    };
+    let mut recheck = tokio::time::interval(allow_recheck);
+    recheck.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    recheck.tick().await; // the first tick is immediate; the handshake check just ran
     loop {
-        let (mut send, mut recv) = match conn.accept_bi().await {
+        let accepted = tokio::select! {
+            accepted = conn.accept_bi() => accepted,
+            _ = recheck.tick(), if allow_file.is_some() => {
+                if !still_allowed() {
+                    revoke();
+                    return;
+                }
+                continue;
+            }
+        };
+        let (mut send, mut recv) = match accepted {
             Ok(pair) => pair,
             Err(_) => return, // connection closed
         };
+        if allow_file.is_some() && !still_allowed() {
+            let _ = send.reset(ERR_NOT_ALLOWED.into());
+            let _ = recv.stop(ERR_NOT_ALLOWED.into());
+            revoke();
+            return;
+        }
         let Ok(permit) = streams.clone().try_acquire_owned() else {
             eprintln!("buzz-host-iroh: refusing stream from {peer}: max streams reached");
             let _ = send.reset(ERR_BUSY.into());

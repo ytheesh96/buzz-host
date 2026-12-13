@@ -328,7 +328,7 @@ async fn gateway_uses_its_alpn_and_admits_only_allowlisted_peers() {
     eprintln!("stranger refused: {err}");
     assert!(err.contains("not allowed"), "{err}");
 
-    // 4. The list is re-read per connection: adding the stranger admits them, no restart.
+    // 4. The list is re-read: adding the stranger admits them, no restart.
     fs::write(&allow_file, format!("{}\n{}\n", friend.id(), stranger.id())).unwrap();
     assert_eq!(
         round_trip(&stranger, addr.clone(), GATEWAY_ALPN, payload)
@@ -351,6 +351,162 @@ async fn gateway_uses_its_alpn_and_admits_only_allowlisted_peers() {
         !addr_file.exists(),
         "gateway removes its addr file on shutdown"
     );
+    echo.abort();
+}
+
+/// Start a gateway with an allowlist and the given re-check interval.
+async fn allowlisted_gateway(
+    dir: &TempDir,
+    target: SocketAddr,
+    allowed: &[iroh::EndpointId],
+    recheck: Duration,
+) -> (
+    iroh::EndpointAddr,
+    PathBuf,
+    oneshot::Sender<()>,
+    tokio::task::JoinHandle<()>,
+) {
+    let addr_file = dir.path().join("gateway-addr.json");
+    let allow_file = dir.path().join("allow");
+    let list: String = allowed.iter().map(|id| format!("{id}\n")).collect();
+    fs::write(&allow_file, list).unwrap();
+    let mut config = BridgeConfig::new(
+        target,
+        SecretKey::generate(),
+        RelayMode::Disabled,
+        8,
+        addr_file.clone(),
+    );
+    config.alpn = GATEWAY_ALPN.to_vec();
+    config.allow_file = Some(allow_file.clone());
+    config.allow_recheck = recheck;
+    let bridge = Bridge::bind(config).await.expect("bind gateway");
+    let (tx, rx) = oneshot::channel::<()>();
+    let task = tokio::spawn(async move {
+        bridge
+            .run(async {
+                let _ = rx.await;
+            })
+            .await
+            .expect("gateway run");
+    });
+    let record = wait_for_addr_file(&addr_file).await;
+    (
+        decode_endpoint_addr(&record.endpoint_addr).unwrap(),
+        allow_file,
+        tx,
+        task,
+    )
+}
+
+#[tokio::test]
+async fn removing_a_peer_closes_its_open_connection_and_long_lived_stream() {
+    let dir = TempDir::new("revoke");
+    let (target, echo) = echo_server().await;
+    let keep_key = SecretKey::generate();
+    let drop_key = SecretKey::generate();
+    let (keep_id, drop_id) = (keep_key.public(), drop_key.public());
+    let (addr, allow_file, tx, task) = allowlisted_gateway(
+        &dir,
+        target,
+        &[keep_id, drop_id],
+        Duration::from_millis(100),
+    )
+    .await;
+
+    // Both peers hold a connection with one long-lived stream (like a websocket).
+    let mut open = Vec::new();
+    for key in [keep_key, drop_key] {
+        let endpoint = client(key).await;
+        let conn = endpoint
+            .connect(addr.clone(), GATEWAY_ALPN)
+            .await
+            .expect("connect");
+        let (mut send, mut recv) = conn.open_bi().await.expect("open");
+        send.write_all(b"ping").await.unwrap();
+        let mut buf = [0u8; 4];
+        tokio::time::timeout(Duration::from_secs(5), recv.read_exact(&mut buf))
+            .await
+            .expect("echo timeout")
+            .expect("echo");
+        assert_eq!(&buf, b"ping");
+        open.push((endpoint, conn, send, recv));
+    }
+
+    // Remove one peer: its connection (and the stream on it) is closed with
+    // "not allowed" within a few re-check intervals, without a restart.
+    fs::write(&allow_file, format!("{keep_id}\n")).unwrap();
+    let (_, dropped, _, _) = &open[1];
+    let reason = tokio::time::timeout(Duration::from_secs(5), dropped.closed())
+        .await
+        .expect("removed peer's connection was not closed");
+    assert!(reason.to_string().contains("not allowed"), "{reason}");
+
+    // The peer still listed keeps its stream.
+    let (_, kept, send, recv) = &mut open[0];
+    send.write_all(b"pong").await.unwrap();
+    let mut buf = [0u8; 4];
+    tokio::time::timeout(Duration::from_secs(5), recv.read_exact(&mut buf))
+        .await
+        .expect("echo timeout")
+        .expect("listed peer's stream still works");
+    assert_eq!(&buf, b"pong");
+    assert!(kept.close_reason().is_none());
+
+    for (endpoint, conn, _, _) in open {
+        conn.close(0u32.into(), b"done");
+        endpoint.close().await;
+    }
+    let _ = tx.send(());
+    let _ = tokio::time::timeout(Duration::from_secs(5), task).await;
+    echo.abort();
+}
+
+#[tokio::test]
+async fn removed_peer_cannot_open_a_new_stream_on_a_pinned_connection() {
+    let dir = TempDir::new("pinned");
+    let (target, echo) = echo_server().await;
+    let key = SecretKey::generate();
+    let id = key.public();
+    // A re-check interval far longer than the test: only the per-stream check can act.
+    let (addr, allow_file, tx, task) =
+        allowlisted_gateway(&dir, target, &[id], Duration::from_secs(3600)).await;
+
+    let endpoint = client(key).await;
+    let conn = endpoint
+        .connect(addr.clone(), GATEWAY_ALPN)
+        .await
+        .expect("connect");
+    let (mut send, mut recv) = conn.open_bi().await.expect("open");
+    send.write_all(b"ok").await.unwrap();
+    send.finish().unwrap();
+    let echoed = tokio::time::timeout(Duration::from_secs(5), recv.read_to_end(64))
+        .await
+        .expect("echo timeout")
+        .expect("first stream");
+    assert_eq!(echoed, b"ok");
+
+    // Removed from the list: the next stream on the same connection is refused
+    // and the connection closed, as `buzz-host-iroh connect` would reuse it.
+    fs::write(&allow_file, "# nobody\n").unwrap();
+    let (mut send, mut recv) = conn.open_bi().await.expect("open second stream");
+    let _ = send.write_all(b"again").await;
+    let _ = send.finish();
+    let second = tokio::time::timeout(Duration::from_secs(5), recv.read_to_end(64))
+        .await
+        .expect("second stream was neither refused nor answered");
+    assert!(
+        second.is_err(),
+        "second stream must not reach the target: {second:?}"
+    );
+    let reason = tokio::time::timeout(Duration::from_secs(5), conn.closed())
+        .await
+        .expect("connection was not closed");
+    assert!(reason.to_string().contains("not allowed"), "{reason}");
+
+    endpoint.close().await;
+    let _ = tx.send(());
+    let _ = tokio::time::timeout(Duration::from_secs(5), task).await;
     echo.abort();
 }
 
