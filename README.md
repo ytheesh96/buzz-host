@@ -207,10 +207,12 @@ What it can and can't do:
     included: the forwarder reaches Serve from this host's own tailnet address,
     so Serve would add the owner's `Tailscale-User-Login` to every sandboxed
     agent's requests, and anything behind Serve that trusts that header would
-    treat the agent as the owner. For a `*.ts.net` relay name, Caddy can serve
-    the tailnet certificate itself (tailscaled must let Caddy's user fetch
-    certificates, e.g. `TS_PERMIT_CERT_UID=caddy`); for example
-    `https://<relay-name>:<port> { bind 127.0.0.1; request_header -Tailscale-User-Login; request_header -Tailscale-User-Name; request_header -Tailscale-User-Profile-Pic; reverse_proxy 127.0.0.1:<relay-port> }`.
+    treat the agent as the owner. `sudo server/sandbox/install-relay-front-door.sh <relay-name>`
+    sets one up for a `*.ts.net` relay name: Caddy as its own service on
+    `127.0.0.1:8449`, with the tailnet certificate from tailscaled, relay only
+    (`/pair` and `/_buzz-host` are 404), `Tailscale-*` headers removed.
+    `server/sandbox/check-relay-front-door.sh <relay-name>` checks it. Steps,
+    undo and the one-time tailscaled setting: `docs/relay-front-door.md`.
   - Behind the forwarder every sandboxed agent arrives from the same address
     (this host's loopback), so anything the front door reaches that limits by
     client address (buzz-host's guest sign-in limit and pairing lockout key on
