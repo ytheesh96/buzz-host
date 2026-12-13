@@ -617,6 +617,10 @@ browser…, about 65), served through `desktop/computer.mjs`.
   State in `agents/<pubkey>/desktop/`; sockets in `$XDG_RUNTIME_DIR/buzz-host/desktop/<pubkey[:16]>/`
   (a socket path is capped at 107 bytes). Its own browser profile (`desktop/bin/browser`,
   `--password-store=basic`) is the desktop's default for links.
+- **Idle stop:** a desktop with no live view, no take-over and no computer tool use for 30 minutes
+  is stopped (config `desktopIdleMs`, in ms; `0` keeps desktops running). Guests' desktops use
+  `guestDesktopIdleMs` (15 minutes). The next computer tool call or **Open desktop** starts it again;
+  the browser profile and files in the desktop folder are kept.
 - **Never the owner's screen:** the launcher and driver get an allowlisted env (no `WAYLAND_DISPLAY`,
   Hyprland variables or agent keys: an inherited `WAYLAND_DISPLAY` makes cua-driver drive the real
   Hyprland cursor), and the driver runs in `bwrap` with a minimal `/dev`, because cua-driver ≥ 0.28

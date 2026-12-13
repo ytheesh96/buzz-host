@@ -804,12 +804,36 @@ export function assertGuestDesktop(session, m) {
 
 /** Select running guest desktops that have exceeded `idleMs` with no active viewers. */
 export function findIdleGuestDesktops({ metas, isRunning, activeViewers, lastActivityAt, now = Date.now(), idleMs }) {
-  if (!Number.isFinite(idleMs) || idleMs <= 0) return [];
+  return findIdleDesktops({ metas, isRunning, activeViewers, lastActivityAt, now, guestIdleMs: idleMs, ownerIdleMs: 0 });
+}
+
+/**
+ * Running desktops to stop for being idle: no live viewer and no activity
+ * (computer tool use, a view, a start) for the agent's idle period.
+ * `guestIdleMs` applies to guest-created agents (`createdByTokenId`),
+ * `ownerIdleMs` to the rest; 0 turns either off. An owner's desktop is also
+ * kept while a human holds its take-over lease (`humanHolds`). A stopped
+ * desktop starts again on its next use.
+ */
+export function findIdleDesktops({
+  metas,
+  isRunning,
+  activeViewers,
+  lastActivityAt,
+  humanHolds = () => false,
+  now = Date.now(),
+  guestIdleMs = 0,
+  ownerIdleMs = 0,
+}) {
   const idle = [];
   for (const m of metas) {
-    if (!m?.createdByTokenId || !m.pubkey) continue;
+    if (!m?.pubkey) continue;
+    const guest = Boolean(m.createdByTokenId);
+    const idleMs = guest ? guestIdleMs : ownerIdleMs;
+    if (!Number.isFinite(idleMs) || idleMs <= 0) continue;
     if (!isRunning(m.pubkey)) continue;
     if ((activeViewers(m.pubkey) || 0) > 0) continue;
+    if (!guest && humanHolds(m.pubkey)) continue;
     const lastAt = lastActivityAt(m.pubkey);
     if (Number.isFinite(lastAt) && now - lastAt >= idleMs) {
       idle.push(m.pubkey);
