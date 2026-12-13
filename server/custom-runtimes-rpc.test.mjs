@@ -231,7 +231,11 @@ test("buzz-host: custom runtimes are listed for the owner only, picked only for 
   await assert.rejects(asFriend.call("chat.settings.set", { pubkey: friends.pubkey, channelId: CHANNEL, runtime: "custom:fake" }), /only for the host owner's own agents|not enabled for this guest token/);
   await assert.rejects(admin.call("chat.settings.set", { pubkey: givenToFriend.pubkey, channelId: CHANNEL, runtime: "custom:fake" }), /only for the host owner's own agents/);
   await assert.rejects(admin.call("settings.set", { pubkey: givenToFriend.pubkey, runtime: "custom:fake", customRuntimes: true }), /only the host owner's own agents/);
-  const boxedCatalog = await call(admin, "catalog", { pubkey: boxed.pubkey });
+  // (Its catalog probes Claude Code: a machine without it answers that instead, which lists nothing either.)
+  const boxedCatalog = await call(admin, "catalog", { pubkey: boxed.pubkey }).catch((error) => {
+    if (/isn't installed on this host/.test(error.message)) return {};
+    throw error;
+  });
   assert.equal(boxedCatalog.runtimes?.some((r) => r.id.startsWith("custom:")) ?? false, false);
   await assert.rejects(admin.call("settings.set", { pubkey: boxed.pubkey, runtime: "custom:fake", runner: "docker" }), /runs only on the host runner/);
 
