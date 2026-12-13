@@ -237,10 +237,22 @@ export function createAttention({ dataDir, runDir, log = console, extra }) {
       interests: (search) => core.interestIds(state.record, search),
       watches: (filter = {}) => core.watchSummaries(state.record, filter, seconds()),
       write: async (slug, value, options) => {
-        const after = await mutate(pubkey, (current) =>
-          core.checkedWrite(current.record, slug, value, options, seconds()),
-        );
-        return core.show(after, slug, seconds());
+        let existed = false;
+        const after = await mutate(pubkey, (current) => {
+          const now = seconds();
+          existed = core.objectAt(current.record, slug, now) !== null;
+          // As Buzz (238f52d77): removing what is already gone is done, whatever
+          // token it carries, so a retried remove whose first call succeeded
+          // does not report a conflict. Every other check still applies.
+          const gone = value === null && !existed && options?.expected?.startsWith("object-v1:");
+          return core.checkedWrite(current.record, slug, value, gone ? { ...options, expected: core.ABSENT } : options, now);
+        });
+        const shown = await core.show(after, slug, seconds());
+        // A remove says it succeeded. The show after it finds nothing, and its
+        // "not-found" reads as "it was already gone": agents then reported
+        // watches they had just removed as lost. "absent" says nothing had that id.
+        if (value === null) return { result: existed ? "removed" : "absent", expected_state: shown.expected_state };
+        return shown;
       },
     };
   }

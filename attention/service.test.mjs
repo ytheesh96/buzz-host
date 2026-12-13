@@ -385,3 +385,113 @@ test("attention-note.txt and wake prompts carry the runtime-scheduler line both 
   assert.match(offAgain, /Attention is off/);
   assert.match(offAgain, /tell your owner that Attention is off/);
 });
+
+test("a remove says it succeeded; a retried remove is absent, not a conflict", async (t) => {
+  // Agents read the old answer to a successful remove ("not-found", the show
+  // after it) as "the watch was already gone", and reported watches they had
+  // just removed themselves as lost across restarts.
+  const s = await setup();
+  t.after(() => s.attention.stop());
+  await s.attention.setEnabled(AGENT, true);
+  await s.tool("interest_set", { id: "queue", instructions: "Run the queue.", expected_state: ABSENT });
+  const added = await s.tool("watch_add", {
+    interest: "queue",
+    id: "ci-check",
+    type: "timer",
+    prompt: "Check CI.",
+    interval_secs: 1500,
+    expected_state: ABSENT,
+  });
+  const token = added.expected_state;
+
+  const removed = await s.tool("watch_remove", { id: "ci-check", interest: "queue", expected_state: token });
+  assert.equal(removed.result, "removed");
+  assert.equal(removed.expected_state, ABSENT);
+  assert.equal(removed.object, undefined, "no object: there is nothing left to show");
+  assert.ok(!(await s.attention.get(AGENT)).watches.some((w) => w.id === "ci-check"));
+
+  // The same call again (a retry whose first call worked) is done, not a conflict.
+  const retried = await s.tool("watch_remove", { id: "ci-check", interest: "queue", expected_state: token });
+  assert.equal(retried.result, "absent");
+  const never = await s.tool("watch_remove", { id: "no-such-watch", expected_state: ABSENT });
+  assert.equal(never.result, "absent", "a mistyped id is not reported as a removal");
+
+  // Every other write still checks its token: a stale one can't recreate it.
+  await assert.rejects(
+    s.tool("watch_add", { interest: "queue", id: "ci-check", type: "timer", prompt: "x", interval_secs: 600, expected_state: token }),
+    /conflict/,
+  );
+  // An Interest with watches still can't be removed; without them it says removed.
+  await s.tool("watch_add", { interest: "queue", id: "hourly", type: "timer", prompt: "x", interval_secs: 3600, expected_state: ABSENT });
+  const interest = await s.tool("interest_show", { id: "queue" });
+  await assert.rejects(s.tool("interest_remove", { id: "queue", expected_state: interest.expected_state }), /Remove its watches first/);
+  const hourly = await s.tool("watch_show", { id: "hourly" });
+  assert.equal((await s.tool("watch_remove", { id: "hourly", expected_state: hourly.expected_state })).result, "removed");
+  assert.equal((await s.tool("interest_remove", { id: "queue", expected_state: interest.expected_state })).result, "removed");
+  assert.equal((await s.tool("interest_remove", { id: "queue", expected_state: interest.expected_state })).result, "absent");
+});
+
+test("one-shot timers and event watches, added and updated, survive a restart and still fire", async (t) => {
+  const s = await setup();
+  await s.attention.setEnabled(AGENT, true);
+  await s.tool("interest_set", { id: "queue", instructions: "Run the queue.", expected_state: ABSENT });
+  await s.tool("watch_add", {
+    interest: "queue",
+    id: "hourly",
+    type: "timer",
+    prompt: "Hourly check.",
+    interval_secs: 3600,
+    max_occurrences: "unbounded",
+    expected_state: ABSENT,
+  });
+  await s.tool("watch_add", { interest: "queue", id: "once", type: "timer", prompt: "Check the deploy.", interval_secs: 420, expected_state: ABSENT });
+  const pkgs = await s.tool("watch_add", {
+    interest: "queue",
+    id: "pkgs",
+    type: "timer",
+    prompt: "Check the packages.",
+    interval_secs: 1800,
+    max_occurrences: 24,
+    expected_state: ABSENT,
+  });
+  await s.tool("watch_update", { id: "pkgs", interest: "queue", expected_state: pkgs.expected_state, prompt: "Check the packages again." });
+  const chat = await s.tool("watch_add", {
+    interest: "queue",
+    id: "worker-chat",
+    type: "event",
+    channels: [CHANNEL],
+    authors: [OWNER],
+    since: "now",
+    expected_state: ABSENT,
+  });
+  await s.tool("watch_update", { id: "worker-chat", interest: "queue", expected_state: chat.expected_state, kinds: [9] });
+  await s.attention.stop();
+
+  // A new service over the same files, as after a deploy's restart.
+  const again = createAttention({ dataDir: path.join(s.root, "agents"), runDir: path.join(s.xdg, "buzz-host"), log: quiet });
+  await again.start();
+  t.after(() => again.stop());
+  const tool = async (name, args) => JSON.parse(await again.callTool(AGENT, name, args));
+  const ids = (await tool("watch_list", {})).watches.map((w) => w.id).sort();
+  assert.deepEqual(ids, ["hourly", "once", "pkgs", "worker-chat"]);
+  assert.equal((await tool("watch_show", { id: "pkgs" })).object.prompt, "Check the packages again.");
+  assert.deepEqual((await tool("watch_show", { id: "worker-chat" })).object.kinds, [9]);
+
+  advance(421);
+  // start() runs a tick of its own, and a tick while one runs returns at once:
+  // tick until the wake is written.
+  for (let i = 0; i < 100 && !(await s.wakes()).length; i++) {
+    await again.tick();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  const wake = await s.takeWake();
+  assert.match(wake.prompt, /Prompt: Check the deploy\./);
+  assert.match(wake.prompt, /spent: true/);
+  await s.finish(wake.id);
+  const remaining = async () => (await tool("watch_list", {})).watches.map((w) => w.id);
+  for (let i = 0; i < 100 && (await remaining()).includes("once"); i++) {
+    await again.tick();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  assert.ok(!(await remaining()).includes("once"), "removed after its one wake succeeded");
+});
