@@ -271,7 +271,7 @@ export async function writeSandboxEnv({
     BUZZ_PRIVATE_KEY: key,
     BUZZ_AUTH_TAG: authTag,
     BUZZ_ACP_AGENT_OWNER: meta.owner,
-    BUZZ_ACP_AGENTS: String(meta.concurrency ?? 4),
+    BUZZ_ACP_AGENTS: String(meta.concurrency ?? 2),
     BUZZ_ACP_MODEL: meta.model || "",
     BUZZ_ACP_RESPOND_TO: meta.respondTo || "owner-only",
     BUZZ_ACP_RESPOND_TO_ALLOWLIST:

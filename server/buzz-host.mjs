@@ -141,8 +141,8 @@ function assertDesktopSupported() {
 }
 const services = createServiceManager();
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
-// What an agent saved without a setting of its own runs at; new ones start at 2.
-const DEFAULT_CONCURRENCY = 4;
+// What an agent saved without a setting of its own runs at (was 4), and what new ones start at.
+const DEFAULT_CONCURRENCY = 2;
 const NEW_AGENT_CONCURRENCY = 2;
 const MIN_CONCURRENCY = 1;
 const MAX_CONCURRENCY = 16;

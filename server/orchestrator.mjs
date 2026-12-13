@@ -1107,7 +1107,7 @@ export function createOrchestrator({
         name: m.name || pk.slice(0, 8),
         runtime: m.runtime || "claude",
         profile: m.profile || "",
-        concurrency: Number.isInteger(m.concurrency) ? m.concurrency : 4,
+        concurrency: Number.isInteger(m.concurrency) ? m.concurrency : 2,
         self: pk === orchPubkey,
         sandboxed: isSandboxed(m),
         meta: m,
