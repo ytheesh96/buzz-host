@@ -223,6 +223,11 @@ export function guestTimerDenial(tool, input = {}, { count = 0, replacing = fals
       let gap;
       try { gap = cronMinInterval(String(input?.cron ?? ""), now); } catch { return ""; }
       if (gap < caps.minIntervalMs) return `A shared agent's recurring job may run at most every ${minutes} minutes; "${input?.cron}" runs more often.`;
+    } else {
+      // The same floor for a one-shot, or one-shots chained a minute apart would make a loop.
+      let next;
+      try { next = nextCronRun(String(input?.cron ?? ""), now); } catch { return ""; }
+      if (next !== null && next - now < caps.minIntervalMs) return `A shared agent's one-shot job must be at least ${minutes} minutes away; "${input?.cron}" runs sooner.`;
     }
   }
   return "";
@@ -413,11 +418,10 @@ export class RuntimeTimers {
       match = candidates[0] ?? null;
       if (match) {
         if (match.recurring) {
-          // Several recurring jobs due together are one fire each; each moves on.
-          for (const entry of candidates.filter((c) => c.recurring && c.nextFireAt === match.nextFireAt)) {
-            entry.nextFireAt = this.nextRun(entry, Math.max(at, entry.nextFireAt));
-            entry.lastFiredAt = at;
-          }
+          // Only this job moves on: several due together are one fire each, and
+          // the others' fires must still find them.
+          match.nextFireAt = this.nextRun(match, Math.max(at, match.nextFireAt));
+          match.lastFiredAt = at;
         } else {
           delete slot.timers[match.id];
         }

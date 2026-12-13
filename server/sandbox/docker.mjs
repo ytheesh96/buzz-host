@@ -221,6 +221,8 @@ export async function writeSandboxEnv({
   withAttention = false,
   useGeminiApiKey = false,
   proxyPort = CONTAINER_PROXY_PORT,
+  // A guest's agent: made with a guest token, or made for / given to one (auth.mjs guestRuntimeLimit).
+  guestTimerCaps = Boolean(meta?.createdByTokenId),
 }) {
   const proxyBase = `http://127.0.0.1:${proxyPort}`;
   const key = (await fs.readFile(path.join(agentDir, "key"), "utf8")).trim();
@@ -294,7 +296,7 @@ export async function writeSandboxEnv({
     ANTHROPIC_BASE_URL: `${proxyBase}/anthropic`,
     CLAUDE_CODE_OAUTH_TOKEN: proxyToken,
     // A guest's agent: Claude timers capped (5, none more often than every 5 min). Claude's own timers stay on.
-    BUZZ_HOST_GUEST_TIMER_CAPS: meta.createdByTokenId ? "1" : "",
+    BUZZ_HOST_GUEST_TIMER_CAPS: guestTimerCaps ? "1" : "",
     BUZZ_SANDBOX_AGY_ENDPOINT: `${proxyBase}/agy/cloudcode`,
     ...(useGeminiApiKey
       ? {

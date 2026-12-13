@@ -193,6 +193,23 @@ test("ledger: an unreadable file starts empty, and timers of sub-agents or other
   assert.equal(h.timers.observe(SCOPE.key, SID, { type: "tool_result", id: "nope", tool_use_id: "nope", preview: "x" }), false);
 });
 
+test("fired: two recurring jobs due the same minute are two fires, each finds its own job", async (t) => {
+  const h = await ledger(t);
+  h.call("a", "CronCreate", { cron: "*/5 * * * *", prompt: "FIRST" }, RECURRING("aaaa0001"));
+  h.call("b", "CronCreate", { cron: "*/5 * * * *", prompt: "SECOND" }, RECURRING("bbbb0002"));
+  const at635 = new Date(2026, 11, 12, 6, 35, 0).getTime();
+  const first = h.timers.fired(SCOPE.key, SID, { source: "schedule_wakeup", at: at635 });
+  const second = h.timers.fired(SCOPE.key, SID, { source: "schedule_wakeup", at: at635 + 2_000 });
+  assert.ok(first && second, "both fires matched a job");
+  assert.notEqual(first.id, second.id);
+  assert.deepEqual([first.prompt, second.prompt].sort(), ["FIRST", "SECOND"]);
+  const at640 = new Date(2026, 11, 12, 6, 40, 0).getTime();
+  assert.equal(first.nextFireAt, at640);
+  assert.equal(second.nextFireAt, at640);
+  // A third fire that minute is not theirs.
+  assert.equal(h.timers.fired(SCOPE.key, SID, { source: "schedule_wakeup", at: at635 + 4_000 }), null);
+});
+
 test("guest caps: at most 5 timers, recurring no more often than every 5 min, a wakeup at least 5 min away", () => {
   const minutes = GUEST_TIMER_CAPS.minIntervalMs / 60_000;
   assert.equal(minutes, 5);
@@ -200,7 +217,13 @@ test("guest caps: at most 5 timers, recurring no more often than every 5 min, a 
   assert.equal(guestTimerDenial("CronCreate", { cron: "*/5 * * * *", recurring: true }, { count: 0, now: T0 }), "");
   assert.match(guestTimerDenial("CronCreate", { cron: "* * * * *" }, { count: 0, now: T0 }), /at most every 5 minutes/);
   assert.match(guestTimerDenial("CronCreate", { cron: "*/2 * * * *", recurring: true }, { count: 0, now: T0 }), /runs more often/);
-  assert.equal(guestTimerDenial("CronCreate", { cron: "* * * * *", recurring: false }, { count: 0, now: T0 }), "", "a one-shot is not recurring");
+  // A one-shot: the same floor, as the time until it runs (chained one-shots would loop).
+  assert.match(guestTimerDenial("CronCreate", { cron: "* * * * *", recurring: false }, { count: 0, now: T0 }), /at least 5 minutes away/);
+  const soon = new Date(T0 + 2 * 60_000);
+  const later = new Date(T0 + 10 * 60_000);
+  const at = (d) => `${d.getMinutes()} ${d.getHours()} ${d.getDate()} ${d.getMonth() + 1} *`;
+  assert.match(guestTimerDenial("CronCreate", { cron: at(soon), recurring: false }, { count: 0, now: T0 }), /runs sooner/);
+  assert.equal(guestTimerDenial("CronCreate", { cron: at(later), recurring: false }, { count: 0, now: T0 }), "");
   assert.match(guestTimerDenial("CronCreate", { cron: "0 9 * * *" }, { count: 5, now: T0 }), /already has 5 timers/);
   assert.equal(guestTimerDenial("ScheduleWakeup", { delaySeconds: 600 }, { count: 4 }), "");
   assert.match(guestTimerDenial("ScheduleWakeup", { delaySeconds: 120 }, { count: 0 }), /at least 5 minutes away/);

@@ -496,6 +496,8 @@ async function writeRuntimeEnv(pubkey, m) {
     // Custom runtimes (`buzz-host runtimes`) are the owner's: opt-in, so only the owner's own host agents run one
     // (the runner treats a runtime.env without this line as "none").
     BUZZ_HOST_CUSTOM_RUNTIMES: (await customRuntimesFor(m)) ? "1" : undefined,
+    // A guest's agent on the host runner (one the admin made for a guest): Claude timers capped, as in a sandbox.
+    BUZZ_HOST_GUEST_TIMER_CAPS: (await isGuestAgent(m)) ? "1" : undefined,
     // Quota recovery: auto-resume always explicit (1/0), backup lines only when set.
     ...quotaRecoveryEnv(sandboxed ? { ...storedQuotaRecovery(m.quotaRecovery), backupProfile: "" } : m.quotaRecovery),
     BUZZ_ACP_SYSTEM_PROMPT_FILE: m.hasInstructions
@@ -693,6 +695,14 @@ const chatSettingsDir = (pubkey, sandboxed = false) =>
  * sandboxed agent, not one a guest token created, and not one the admin made for or gave to a guest (an owner
  * pubkey bound to a guest token, as guestRuntimeLimit counts it). If the tokens can't be read, no.
  */
+/** Whether an agent is a guest's, for the guest caps (Claude timers): made with a guest token, or for or
+ *  given to a guest (its owner pubkey bound to a guest token). If the tokens can't be read, yes. */
+async function isGuestAgent(m) {
+  if (m?.createdByTokenId) return true;
+  const tokens = await tokenStore.list().catch(() => null);
+  return !tokens || guestRuntimeLimit(tokens, m) !== null;
+}
+
 async function customRuntimesFor(m) {
   if (!m || isSandboxed(m) || m.createdByTokenId) return false;
   const tokens = await tokenStore.list().catch(() => null);
@@ -1200,8 +1210,11 @@ const methods = {
       if (session.ownerPubkey && session.ownerPubkey !== auth[1]) {
         throw new Error("This access token is bound to another user");
       }
+      const wasBound = Boolean(session.ownerPubkey);
       const bound = await tokenStore.bindOwner(session.tokenId, auth[1]);
       session.ownerPubkey = bound.ownerPubkey;
+      // Newly bound: agents the admin made for that pubkey are the guest's now (no custom runtimes).
+      if (!wasBound) await reconcileCustomRuntimes(await listAllMetas());
     }
     const mergedSettings = settings
       ? enforceGuestSettings(session, settingsFrom(settings, m))
@@ -1807,6 +1820,8 @@ const methods = {
       allowSandboxDesktop: allowSandboxDesktop !== false,
       invitedBy,
     });
+    // An owner pubkey bound to a guest token: that owner's agents lose custom runtimes now, not at the next start.
+    if (record.ownerPubkey) await reconcileCustomRuntimes(await listAllMetas());
     return {
       token,
       record,
@@ -1875,6 +1890,7 @@ const methods = {
   async "tokens.revoke"(_config, { id }) {
     const record = await tokenStore.revoke(id);
     await dropTokenAccess(record);
+    if (record.ownerPubkey) await reconcileCustomRuntimes(await listAllMetas());
     return { record };
   },
 
@@ -2314,6 +2330,7 @@ const runnerManager = createRunnerManager({
   isAttentionEnabled: async (pubkey) => (await attention.load(pubkey)).record.attentionEnabled,
   isOrchestrateEnabled: async (pubkey) => (await meta(pubkey).catch(() => ({}))).orchestrate === true,
   orchestratorTools: ORCHESTRATOR_TOOLS,
+  isGuestAgent: (m) => isGuestAgent(m),
   // Computer tools for a Docker agent's own sidecar desktop.
   isDesktopEnabled: async (pubkey) => DESKTOP_SUPPORTED && (await meta(pubkey).catch(() => ({}))).desktop === true,
   computerModule: () => import("./desktop/computer.mjs"),
@@ -2430,22 +2447,34 @@ for (const m of allAgentMetas) {
 }
 // Custom runtimes are opt-in per agent (BUZZ_HOST_CUSTOM_RUNTIMES=1, the owner's own host agents only): an
 // agent whose runtime.env says otherwise (set up before custom runtimes, or since given to a guest) gets it
-// rewritten. A running one restarts only to lose them; gaining them waits for its next restart.
-for (const m of allAgentMetas) {
-  // A runtime hosts don't run any more (Codex) is left as it is, as above.
-  if (!m?.activated || isSandboxed(m) || !(isSupportedRuntime(m.runtime) || isCustomRuntime(m.runtime))) continue;
-  const env = await fs.readFile(path.join(dir(m.pubkey), "runtime.env"), "utf8").catch(() => null);
-  if (env === null) continue;
-  const want = await customRuntimesFor(m);
-  if (env.includes("BUZZ_HOST_CUSTOM_RUNTIMES='1'") === want && !env.includes("BUZZ_HOST_NO_CUSTOM_RUNTIMES")) continue;
-  try {
-    await writeRuntimeEnv(m.pubkey, m);
-    if (!want && (await active(m.pubkey)) === "active") await services.restart(m.pubkey);
-    console.log(`agent ${m.pubkey.slice(0, 8)}: custom runtimes ${want ? "allowed from its next restart" : "off"}`);
-  } catch (error) {
-    console.error(`agent ${m.pubkey.slice(0, 8)}: custom runtime setting not written: ${error.message}`);
+// rewritten, and so does one whose guest timer caps (BUZZ_HOST_GUEST_TIMER_CAPS) don't match. A running one
+// restarts only to lose custom runtimes or gain the caps; the rest waits for its next restart. Run at
+// start-up and whenever a guest token is created or revoked (binding an owner pubkey to a guest token
+// makes that owner's agents a guest's).
+async function reconcileCustomRuntimes(metas) {
+  for (const m of metas) {
+    // A runtime hosts don't run any more (Codex) is left as it is, as above.
+    if (!m?.activated || isSandboxed(m) || !(isSupportedRuntime(m.runtime) || isCustomRuntime(m.runtime))) continue;
+    const env = await fs.readFile(path.join(dir(m.pubkey), "runtime.env"), "utf8").catch(() => null);
+    if (env === null) continue;
+    const want = await customRuntimesFor(m);
+    // The guest timer caps follow the same binding.
+    const caps = await isGuestAgent(m);
+    const capsChange = env.includes("BUZZ_HOST_GUEST_TIMER_CAPS='1'") !== caps;
+    if (env.includes("BUZZ_HOST_CUSTOM_RUNTIMES='1'") === want && !env.includes("BUZZ_HOST_NO_CUSTOM_RUNTIMES") && !capsChange) continue;
+    try {
+      await writeRuntimeEnv(m.pubkey, m);
+      if ((!want || (capsChange && caps)) && (await active(m.pubkey)) === "active") await services.restart(m.pubkey);
+      console.log(
+        `agent ${m.pubkey.slice(0, 8)}: custom runtimes ${want ? "allowed from its next restart" : "off"}` +
+          (capsChange ? `; guest timer caps ${caps ? "on" : "off from its next restart"}` : ""),
+      );
+    } catch (error) {
+      console.error(`agent ${m.pubkey.slice(0, 8)}: custom runtime setting not written: ${error.message}`);
+    }
   }
 }
+await reconcileCustomRuntimes(allAgentMetas);
 // Agents whose wrapper still starts the Node buzz-mcp.mjs switch to the C
 // bridge once it is installed. Running sessions keep the process they have;
 // the next session each runtime starts picks the bridge up.
