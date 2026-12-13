@@ -3,6 +3,7 @@ import { forgetSessionChats, moveModelRestore, recordTurnAuthor, requestFresh, t
 import { splitNoReply } from "./fallback.mjs";
 import { applyModelEffortToSession } from "./picks.mjs";
 import { UsageTracker, usageOfTurn } from "../activity/usage.mjs";
+import { toolDescriptionMeta } from "../activity/frames.mjs";
 import { consumeFreshMarker, inChannelScope, threadRoot } from "../intake/scope.mjs";
 import { SESSION_BYTES } from "./memory.mjs";
 
@@ -486,6 +487,8 @@ export class SessionPool {
           : Array.isArray(batch?.blocks) ? batch.blocks.join("\n") : String(batch?.prompt ?? batch?.content ?? "");
       await this.bestEffort("activity promptWrite", () => this.activity?.promptWrite?.(text, context, turnId));
       let emittedMessage = false;
+      /** Each tool call's kind, so a later update's description is checked against it. */
+      const toolKinds = new Map();
       const publishUpdate = (update) => {
         void this.bestEffort("activity update", () => this.activity?.update?.(update, context));
       };
@@ -496,9 +499,14 @@ export class SessionPool {
         } else if (event?.type === "thought" && typeof event.text === "string") {
           publishUpdate({ sessionUpdate: "agent_thought_chunk", content: { type: "text", text: event.text } });
         } else if (event?.type === "tool_start") {
-          publishUpdate({ sessionUpdate: "tool_call", toolCallId: event.id ?? randomUUID(), title: event.title ?? event.name ?? "tool", status: event.status ?? "in_progress", kind: event.kind ?? "execute" });
+          const toolCallId = event.id ?? randomUUID();
+          const kind = event.kind ?? "execute";
+          toolKinds.set(toolCallId, kind);
+          publishUpdate({ sessionUpdate: "tool_call", toolCallId, title: event.title ?? event.name ?? "tool", status: event.status ?? "in_progress", kind, ...toolDescriptionMeta(kind, event.input) });
         } else if (event?.type === "tool_update") {
-          publishUpdate({ sessionUpdate: "tool_call_update", toolCallId: event.id, title: event.title, status: event.status, kind: event.kind });
+          // ACP adapters often send the full rawInput only on the first update.
+          const kind = event.kind ?? toolKinds.get(event.id);
+          publishUpdate({ sessionUpdate: "tool_call_update", toolCallId: event.id, title: event.title, status: event.status, kind: event.kind, ...toolDescriptionMeta(kind, event.input) });
         } else if (event?.type === "tool_result") {
           publishUpdate({ sessionUpdate: "tool_call_update", toolCallId: event.id ?? event.tool_use_id, status: event.is_error ? "failed" : "completed" });
         }
