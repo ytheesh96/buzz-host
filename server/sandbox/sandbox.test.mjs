@@ -972,6 +972,8 @@ test("install-relay-forwarder.sh refuses bad upstreams before touching the syste
   assert.equal(await tryUpstream("127.000.0.010:8443"), "127.0.0.10 8443 127.0.0.10:8443");
   assert.equal(await tryUpstream("[::1]:443"), "::1 443 [::1]:443");
   assert.equal(await tryUpstream("[::1]:08"), "::1 8 [::1]:8");
+  // The long spelling of ::1 becomes ::1, which is what ss prints for the listener check.
+  assert.equal(await tryUpstream("[0:0:0:0:0:0:0:1]:443"), "::1 443 [::1]:443");
   for (const bad of [
     "",
     "relay.example.ts.net:443",
@@ -993,6 +995,240 @@ test("install-relay-forwarder.sh refuses bad upstreams before touching the syste
   ]) {
     assert.equal(await tryUpstream(bad), null, bad);
   }
+});
+
+// Runs a marked block of install-relay-forwarder.sh with stand-in commands on PATH.
+async function forwarderBlock(t, begin, end, stubs) {
+  const here = path.dirname(new URL(import.meta.url).pathname);
+  const script = await fs.readFile(path.join(here, "install-relay-forwarder.sh"), "utf8");
+  const start = script.indexOf(begin);
+  const stop = script.indexOf(end);
+  assert.ok(start > 0 && stop > start, `${begin} .. ${end}`);
+  const bin = await makeTempDir("buzz-fwd-stubs-");
+  t.after(() => fs.rm(bin, { recursive: true, force: true }));
+  for (const [name, body] of Object.entries(stubs)) {
+    await fs.writeFile(path.join(bin, name), `#!/bin/bash\n${body}\n`, { mode: 0o755 });
+  }
+  // Only the stubs and the basics: no real ufw, nft, firewall-cmd or iptables.
+  const basics = await makeTempDir("buzz-fwd-basics-");
+  t.after(() => fs.rm(basics, { recursive: true, force: true }));
+  for (const tool of ["awk", "grep", "head", "sed", "cat", "touch", "rm"]) {
+    const { stdout } = await promisify(execFile)("bash", ["-c", `command -v ${tool}`]);
+    await fs.symlink(stdout.trim(), path.join(basics, tool));
+  }
+  return { block: script.slice(start, stop), env: { PATH: `${bin}:${basics}`, LOG: path.join(bin, "log") }, bin };
+}
+const runBlock = (block, tail, env, args = []) =>
+  promisify(execFile)("/bin/bash", ["-c", `set -euo pipefail\n${block}\n${tail}`, "x", ...args], { env }).then(
+    ({ stdout, stderr }) => ({ code: 0, stdout, stderr }),
+    (err) => ({ code: err.code, stdout: err.stdout, stderr: err.stderr }),
+  );
+const readLog = (file) => fs.readFile(file, "utf8").catch(() => "");
+
+test("install-relay-forwarder.sh: with ufw active it adds exactly the narrow rule, and --remove deletes it", async (t) => {
+  const RULE = "in on buzzsbx0 to 172.30.0.1 port 443 proto tcp";
+  // A stand-in ufw: "status" from $UFW_STATUS, "show added" lists the rule while $LOG/rule exists.
+  const { block, env } = await forwarderBlock(t, "# --- host firewall", "# --- end host firewall ---", {
+    ufw: `echo "ufw $*" >> "$LOG"
+case "$1" in
+  status) echo "Status: $UFW_STATUS" ;;
+  show) echo "Added user rules (see 'ufw status' for running firewall):"; [[ -e "$LOG.rule" ]] && echo "ufw allow ${RULE} comment 'buzz-sandbox-relay'"; true ;;
+  allow) touch "$LOG.rule"; echo "Rule added" ;;
+  delete) rm -f "$LOG.rule"; echo "Rule deleted" ;;
+esac`,
+    nft: `echo "nft $*" >> "$LOG"; cat <<'NFT'
+table ip filter {
+	chain ufw-user-input {
+	}
+	chain INPUT {
+		type filter hook input priority filter; policy drop;
+	}
+}
+table inet buzz_sandbox {
+	chain input {
+		type filter hook input priority filter - 10; policy accept;
+	}
+}
+NFT`,
+  });
+  const ufwCalls = async () => (await readLog(env.LOG)).split("\n").filter((l) => l.startsWith("ufw ") && !/^ufw (status|show)/.test(l));
+
+  // Active, no rule yet: added once, with the comment, and nothing else is warned about.
+  let r = await runBlock(block, "open_host_firewall", { ...env, UFW_STATUS: "active" });
+  assert.equal(r.code, 0, r.stderr);
+  assert.deepEqual(await ufwCalls(), [`ufw allow ${RULE} comment buzz-sandbox-relay`]);
+  assert.match(r.stdout, /ufw is active: added 'ufw allow in on buzzsbx0 to 172\.30\.0\.1 port 443 proto tcp comment buzz-sandbox-relay'/);
+  assert.equal(r.stderr, "");
+  // A re-run doesn't add it again.
+  r = await runBlock(block, "open_host_firewall", { ...env, UFW_STATUS: "active" });
+  assert.equal(r.code, 0, r.stderr);
+  assert.equal((await ufwCalls()).length, 1);
+  assert.match(r.stdout, /already there/);
+  // --remove: deleted (ours: it carries the comment; ufw deletes it by the rule alone).
+  r = await runBlock(block, "close_host_firewall", { ...env, UFW_STATUS: "active" });
+  assert.equal(r.code, 0, r.stderr);
+  assert.deepEqual((await ufwCalls()).slice(1), [`ufw delete allow ${RULE}`]);
+  // Nothing to delete: ufw isn't asked to.
+  r = await runBlock(block, "close_host_firewall", { ...env, UFW_STATUS: "inactive" });
+  assert.equal(r.code, 0, r.stderr);
+  assert.equal((await ufwCalls()).length, 2);
+  // Installed but inactive: no rule; the INPUT drop chain it would own is reported instead.
+  r = await runBlock(block, "open_host_firewall", { ...env, UFW_STATUS: "inactive" });
+  assert.equal(r.code, 0, r.stderr);
+  assert.equal((await ufwCalls()).length, 2);
+  assert.match(r.stderr, /another firewall drops incoming traffic by default[\s\S]*  ip filter INPUT\n/);
+  assert.doesNotMatch(r.stderr, /buzz_sandbox (input|filter)/);
+  // ufw refusing the rule fails the install.
+  const failing = await forwarderBlock(t, "# --- host firewall", "# --- end host firewall ---", {
+    ufw: `case "$1" in status) echo "Status: active" ;; show) echo "Added user rules" ;; allow) exit 1 ;; esac`,
+  });
+  r = await runBlock(failing.block, "open_host_firewall", failing.env);
+  assert.notEqual(r.code, 0);
+  assert.match(r.stderr, /ufw refused: ufw allow in on buzzsbx0/);
+});
+
+test("install-relay-forwarder.sh: only a ufw rule with its comment is its own; a hand-added one is kept and never deleted", async (t) => {
+  const RULE = "in on buzzsbx0 to 172.30.0.1 port 443 proto tcp";
+  // A stand-in ufw whose "show added" prints $SHOWN as is.
+  const { block, env } = await forwarderBlock(t, "# --- host firewall", "# --- end host firewall ---", {
+    ufw: `echo "ufw $*" >> "$LOG"
+case "$1" in
+  status) echo "Status: active" ;;
+  show) echo "Added user rules (see 'ufw status' for running firewall):"; printf '%s\\n' "$SHOWN" ;;
+esac`,
+  });
+  const changes = async () => (await readLog(env.LOG)).split("\n").filter((l) => /^ufw (allow|delete)/.test(l));
+  for (const shown of [`ufw allow ${RULE}`, `ufw allow ${RULE} comment 'mine'`, `ufw allow ${RULE} comment 'buzz-sandbox-relay-old'`]) {
+    let r = await runBlock(block, "open_host_firewall", { ...env, SHOWN: shown });
+    assert.equal(r.code, 0, r.stderr);
+    assert.match(r.stdout, /already there without comment buzz-sandbox-relay, so it isn't this installer's/, shown);
+    r = await runBlock(block, "close_host_firewall", { ...env, SHOWN: shown });
+    assert.deepEqual([r.code, r.stdout], [0, ""], shown);
+    assert.deepEqual(await changes(), [], shown);
+  }
+  // The exact rule with our comment, as ufw prints one added by hand with it too: ours.
+  const ours = `ufw allow 22/tcp\nufw allow ${RULE} comment 'buzz-sandbox-relay'`;
+  let r = await runBlock(block, "open_host_firewall", { ...env, SHOWN: ours });
+  assert.match(r.stdout, /the rule for the forwarder is already there/);
+  r = await runBlock(block, "close_host_firewall", { ...env, SHOWN: ours });
+  assert.equal(r.code, 0, r.stderr);
+  assert.deepEqual(await changes(), [`ufw delete allow ${RULE}`]);
+  // A wider or different rule doesn't count as either.
+  r = await runBlock(block, "open_host_firewall", { ...env, SHOWN: `ufw allow in on buzzsbx0 to any port 443 proto tcp comment 'buzz-sandbox-relay'` });
+  assert.match(r.stdout, /ufw is active: added/);
+});
+
+test("install-relay-forwarder.sh: a ufw refusal stops the install before the socket is enabled or started", async (t) => {
+  const here = path.dirname(new URL(import.meta.url).pathname);
+  const script = await fs.readFile(path.join(here, "install-relay-forwarder.sh"), "utf8");
+  const fw = script.slice(script.indexOf("# --- host firewall"), script.indexOf("# --- end host firewall ---"));
+  const install = script.slice(script.indexOf('install -m 644 "$dir/$socket"'));
+  const { env, bin } = await forwarderBlock(t, "# --- host firewall", "# --- end host firewall ---", {
+    ufw: `echo "ufw $*" >> "$LOG"; case "$1" in status) echo "Status: active" ;; show) echo "Added user rules" ;; allow) [[ -z "$REFUSE" ]] ;; esac`,
+    systemctl: `echo "systemctl $*" >> "$LOG"`,
+    install: `echo "install $*" >> "$LOG"`,
+    chmod: "true",
+  });
+  const head = `dir=${bin} socket=buzz-sandbox-relay.socket service=buzz-sandbox-relay.service dropin_dir=${bin} upstream=127.0.0.1:18449 ip=127.0.0.1\n${fw}`;
+  const calls = async () => (await readLog(env.LOG)).split("\n").filter((l) => /^(ufw allow|systemctl)/.test(l));
+
+  let r = await runBlock(head, install, { ...env, REFUSE: "1" });
+  assert.notEqual(r.code, 0);
+  assert.match(r.stderr, /ufw refused/);
+  assert.deepEqual(await calls(), ["systemctl daemon-reload", `ufw allow in on buzzsbx0 to 172.30.0.1 port 443 proto tcp comment buzz-sandbox-relay`]);
+
+  await fs.rm(env.LOG);
+  r = await runBlock(head, install, env);
+  assert.equal(r.code, 0, r.stderr);
+  assert.deepEqual(await calls(), [
+    "systemctl daemon-reload",
+    `ufw allow in on buzzsbx0 to 172.30.0.1 port 443 proto tcp comment buzz-sandbox-relay`,
+    "systemctl enable buzz-sandbox-relay.socket",
+    "systemctl restart buzz-sandbox-relay.socket",
+    "systemctl try-restart buzz-sandbox-relay.service",
+    "systemctl is-active --quiet buzz-sandbox-relay.socket",
+  ]);
+  assert.match(r.stdout, /installed buzz-sandbox-relay\.socket -> 127\.0\.0\.1:18449/);
+});
+
+test("install-relay-forwarder.sh: firewalld or another INPUT drop policy is reported with the rule to add, not changed", async (t) => {
+  const quiet = await forwarderBlock(t, "# --- host firewall", "# --- end host firewall ---", {
+    nft: `cat <<'NFT'
+table inet buzz_sandbox {
+	chain input {
+		type filter hook input priority filter - 10; policy accept;
+	}
+}
+table inet filter {
+	chain output {
+		type filter hook output priority filter; policy drop;
+	}
+}
+NFT`,
+  });
+  // No host firewall dropping input (and none of ours counts): silent.
+  let r = await runBlock(quiet.block, "open_host_firewall", quiet.env);
+  assert.deepEqual([r.code, r.stdout, r.stderr], [0, "", ""]);
+  r = await runBlock(quiet.block, "close_host_firewall", quiet.env);
+  assert.deepEqual([r.code, r.stdout, r.stderr], [0, "", ""]);
+
+  const firewalld = await forwarderBlock(t, "# --- host firewall", "# --- end host firewall ---", {
+    "firewall-cmd": `[[ "$1" == --state ]] && echo running; echo "firewall-cmd $*" >> "$LOG"`,
+  });
+  r = await runBlock(firewalld.block, "open_host_firewall", firewalld.env);
+  assert.equal(r.code, 0);
+  assert.match(r.stderr, /firewalld is running/);
+  assert.match(r.stderr, /--add-rich-rule='rule family=ipv4 destination address=172\.30\.0\.1\/32 port port=443 protocol=tcp accept'/);
+  assert.equal(await readLog(firewalld.env.LOG), "firewall-cmd --state\n", "only asked, never changed");
+
+  const legacy = await forwarderBlock(t, "# --- host firewall", "# --- end host firewall ---", {
+    "iptables-legacy": `printf -- '-P INPUT DROP\\n-A INPUT -i lo -j ACCEPT\\n'`,
+  });
+  r = await runBlock(legacy.block, "open_host_firewall", legacy.env);
+  assert.equal(r.code, 0);
+  assert.match(r.stderr, /  iptables-legacy filter INPUT\n/);
+  assert.match(r.stderr, /iptables -I INPUT -i buzzsbx0 -d 172\.30\.0\.1 -p tcp --dport 443 -j ACCEPT/);
+});
+
+test("install-relay-forwarder.sh: refuses a loopback upstream nothing listens on", async (t) => {
+  // A stand-in ss: lists $LISTEN (space-separated local addresses) on the asked port.
+  const { block, env } = await forwarderBlock(t, "# --- upstream listener ---", "# --- end upstream listener ---", {
+    ss: `p="\${@: -1}"; p="\${p#*:}"; p="\${p% )}"
+for a in $LISTEN; do [[ "\${a##*:}" == "$p" ]] && echo "LISTEN 0 4096 $a 0.0.0.0:*"; done; exit 0`,
+  });
+  const check = (ip, port, listen) =>
+    runBlock(`ip='${ip}' port=${port} upstream='${ip.includes(":") ? `[${ip}]` : ip}:${port}'\n${block}`, "echo listening", { ...env, LISTEN: listen });
+  assert.equal((await check("127.0.0.1", 8450, "127.0.0.1:8450")).stdout, "listening\n");
+  assert.equal((await check("127.0.0.1", 8450, "*:8450")).stdout, "listening\n");
+  assert.equal((await check("127.0.0.1", 8450, "0.0.0.0:8450")).stdout, "listening\n");
+  assert.equal((await check("::1", 8450, "[::1]:8450")).stdout, "listening\n");
+  for (const [ip, port, listen] of [
+    ["127.0.0.1", 8450, ""],
+    ["127.0.0.1", 8450, "127.0.0.1:8449 100.64.0.5:8450"], // another port, or the tailnet address only
+    ["127.0.0.2", 8450, "127.0.0.1:8450"],
+    ["::1", 8450, "127.0.0.1:8450"],
+  ]) {
+    const r = await check(ip, port, listen);
+    assert.equal(r.code, 1, `${ip}:${port} with ${listen}`);
+    assert.match(r.stderr, /nothing listens on .*:8450\. Install the front door first/);
+  }
+});
+
+test("install-relay-forwarder.sh: opens the host firewall before the socket starts, closes it on --remove, prints the container test", async () => {
+  const here = path.dirname(new URL(import.meta.url).pathname);
+  const script = await fs.readFile(path.join(here, "install-relay-forwarder.sh"), "utf8");
+  const remove = script.slice(script.indexOf('if [[ "${1:-}" == "--remove" ]]; then'), script.indexOf('upstream="${1:-}"'));
+  assert.match(remove, /\n  close_host_firewall \|\| true\n/);
+  const open = script.indexOf("\nopen_host_firewall\n");
+  assert.ok(open > 0 && open < script.indexOf('systemctl enable "$socket"\n'));
+  // The listener check runs before anything is installed.
+  assert.ok(script.indexOf("# --- upstream listener ---") < script.indexOf('install -m 644 "$dir/$socket"'));
+  assert.ok(script.indexOf("# --- upstream listener ---") > script.indexOf("systemctl is-active --quiet buzz-sandbox-firewall.service"));
+  assert.ok(
+    script.includes(
+      `docker run --rm --network buzz-sandbox --add-host <relay-name>:${SANDBOX_GATEWAY} curlimages/curl -sS -m 8 https://<relay-name>/ -H 'Accept: application/nostr+json'`,
+    ),
+  );
 });
 
 test("agentWorkspaceDir: only a guest's owner-only sandboxed agents share ~/buzz-sandboxes/<tokenId>", () => {
