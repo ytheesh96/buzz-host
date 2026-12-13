@@ -30,7 +30,7 @@ export function conversationKey(pool, channel, root) {
   return channel;
 }
 
-export function createControlHandler({ pool, recovery = null, drivers = {}, build = "native", pid = process.pid, freshDir = "", busy = null } = {}) {
+export function createControlHandler({ pool, recovery = null, drivers = {}, build = "native", pid = process.pid, freshDir = "", busy = null, wake = null } = {}) {
   return async function handle(request) {
     if (!request || typeof request !== "object" || Array.isArray(request)) return { error: "invalid request" };
     const op = request.op;
@@ -50,6 +50,12 @@ export function createControlHandler({ pool, recovery = null, drivers = {}, buil
       if (!isValidConversation(request.channel)) return { error: "invalid conversation" };
       const report = busy ? await busy() : { keys: pool?.busyKeys?.() ?? [] };
       return { running: [...(report.keys ?? []), ...(report.wakeScopes ?? [])].some((key) => inChannelScope(key, request.channel)) };
+    }
+    // A delegated turn (orchestrator), handed over directly instead of as a wake
+    // file. `accepted` is the ack: the wake is queued and the orchestrator writes no file.
+    if (op === "wake") {
+      if (!wake) return { error: "wakes are off" };
+      return wake(request.request);
     }
     // Quota recovery: its live state, cancelling armed auto-resumes, and "Try primary now".
     if (op === "recovery_status") {

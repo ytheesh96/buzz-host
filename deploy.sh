@@ -46,6 +46,7 @@ SERVER_FILES=(
   host-update.mjs
   agent-restart.mjs
   worker-watch.mjs
+  wake-delivery.mjs
 )
 
 atomic_copy() {

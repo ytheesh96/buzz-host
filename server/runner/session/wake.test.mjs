@@ -158,7 +158,7 @@ test("a burst while turns run: each once, none left behind", async (t) => {
   await pause(60);
   assert.deepEqual([...ran].sort(), [...ids].sort());
   await Promise.all([a.stop(), b.stop()]);
-  assert.deepEqual((await fs.readdir(dir)).filter((name) => name !== "results"), []);
+  assert.deepEqual((await fs.readdir(dir)).filter((name) => !["results", "accepted"].includes(name)), []);
 });
 
 test("stop: nothing starts after it, and the file waits for the next start", async (t) => {

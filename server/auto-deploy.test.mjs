@@ -98,6 +98,7 @@ function makeFixture(t) {
     "host-update.mjs",
     "agent-restart.mjs",
     "worker-watch.mjs",
+    "wake-delivery.mjs",
   ];
   for (const f of serverFiles) {
     const p = path.join(work, "server", f);
