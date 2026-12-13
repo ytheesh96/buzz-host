@@ -20,8 +20,13 @@ record({
     BUZZ_HOST_AGENT: process.env.BUZZ_HOST_AGENT ?? null,
     BUZZ_MANAGED_AGENT: process.env.BUZZ_MANAGED_AGENT ?? null,
     GIT_CONFIG_COUNT: process.env.GIT_CONFIG_COUNT ?? null,
+    // Custom-runtime tests: a plain env value and a secret one.
+    FAKE_PLAIN: process.env.FAKE_PLAIN ?? null,
+    FAKE_SECRET: process.env.FAKE_SECRET ?? null,
   },
 });
+// A CLI that prints its own secret on stderr (custom runtimes must redact it).
+if (script.echoSecret && process.env.FAKE_SECRET) process.stderr.write(`fake-acp: using key ${process.env.FAKE_SECRET}\n`);
 
 let sessionCounter = Number(script.sessionStart ?? 0);
 let requestCounter = 0;
@@ -166,10 +171,11 @@ function handle(message) {
   switch (method) {
     case "initialize":
       if (script.initError) { send({ id, error: { code: -32603, message: script.initError } }); return; }
-      send({ id, result: { protocolVersion: 1, agentCapabilities: { loadSession: script.loadSession !== false }, authMethods: [] } });
+      send({ id, result: { protocolVersion: 1, agentCapabilities: { loadSession: script.loadSession !== false, ...(script.agentCapabilities ?? {}) }, authMethods: script.authMethods ?? [], ...(script.agentInfo ? { agentInfo: script.agentInfo } : {}) } });
       return;
     case "session/new": {
       if (script.newError) { send({ id, error: { code: -32000, message: "Authentication required", data: { details: script.newError } } }); return; }
+      if (script.newErrorSecret && process.env.FAKE_SECRET) { send({ id, error: { code: -32603, message: `bad key ${process.env.FAKE_SECRET}` } }); return; }
       const state = newSession(params.cwd);
       record({ type: "session/new", sessionId: state.sessionId, cwd: params.cwd, additionalDirectories: params.additionalDirectories ?? null, mcpServers: params.mcpServers });
       send({ id, result: { sessionId: state.sessionId, ...(state.configOptions.length ? { configOptions: state.configOptions } : {}), ...(state.models ? { models: state.models } : {}) } });

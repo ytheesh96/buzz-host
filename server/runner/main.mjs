@@ -18,7 +18,7 @@ import { formatPrompt, formatSteerMessage, formatTimestamp, bech32Npub } from ".
 import { createMockDriver } from "./drivers/mock/driver.mjs";
 import { CLAUDE_DRIVER_ID, createClaudeDriver } from "./drivers/claude/driver.mjs";
 import { createAcpDriver } from "./drivers/acp/driver.mjs";
-import { ACP_RUNTIMES, formatTarget, hermesProfiles, parseTarget, resolveTarget, runtimeTitle } from "./drivers/acp/targets.mjs";
+import { ACP_RUNTIMES, formatTarget, hermesProfiles, parseTarget, resolveTarget, runnableRuntimes, runtimeTitle } from "./drivers/acp/targets.mjs";
 import { appendReplyFallbackNote, appendSessionModel, framedSystemPrompt, loadBasePrompt, loadInstructions } from "./prompt/system.mjs";
 import { nativeDriverMode, runtimeProblem } from "./drivers/registry.mjs";
 import { createUnsupportedDriver } from "./drivers/unsupported.mjs";
@@ -174,7 +174,8 @@ export function createDriverSet(config, env, { identity, log = console, override
       const mcpConfigDir = config.agentDir ? path.join(config.agentDir, "mcp", "sessions") : "";
       return createClaudeDriver({ env, extraEnv, idleTimeoutMs: config.turnIdleTimeoutMs, hardTimeoutMs: config.turnHardTimeoutMs, mcpConfigDir, log });
     }
-    if (parsed && ACP_RUNTIMES.has(parsed.runtime)) {
+    // A custom runtime (any ACP CLI the owner registered) uses the same ACP driver, with none of Hermes' or agy's quirks.
+    if (parsed && (ACP_RUNTIMES.has(parsed.runtime) || parsed.custom)) {
       return createAcpDriver({ target: parsed.target, env, extraEnv, idleTimeoutMs: config.turnIdleTimeoutMs, hardTimeoutMs: config.turnHardTimeoutMs, log });
     }
     return createUnsupportedDriver(target, runtimeProblem(target));
@@ -358,7 +359,7 @@ export async function createRunner(options = {}) {
     const spec = resolveTarget(target, { env });
     return { available: spec.available === true, ...(spec.reason ? { reason: spec.reason } : {}) };
   };
-  const runtimes = { defaultTarget, status: runtimeStatus, profiles: () => hermesProfiles(env) };
+  const runtimes = { defaultTarget, status: runtimeStatus, profiles: () => hermesProfiles(env), list: () => runnableRuntimes(env) };
   // Runtime moves in flight, by scope key: rollback on a failed open, and the handoff note.
   const switches = new Map();
   const chatReply = (scope, text) => (options.sendReply
@@ -959,7 +960,17 @@ function withExitCode(error, exitCode) {
  * resource is closed, so the process exits instead of hanging and systemd
  * restarts it.
  */
+/**
+ * Custom runtimes are opt-in per agent: buzz-host writes BUZZ_HOST_CUSTOM_RUNTIMES=1 into the runtime.env of the
+ * owner's own host agents only, so an agent set up before custom runtimes existed (or a guest's) never runs one.
+ */
+export function applyCustomRuntimeOptIn(env) {
+  if (env.BUZZ_HOST_CUSTOM_RUNTIMES !== "1") env.BUZZ_HOST_NO_CUSTOM_RUNTIMES = "1";
+  return env;
+}
+
 export async function main(argv = process.argv.slice(2), { env = process.env, runnerOptions = {}, log = console, signals = true } = {}) {
+  applyCustomRuntimeOptIn(env);
   let config;
   let identity;
   try {

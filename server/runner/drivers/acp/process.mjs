@@ -83,9 +83,11 @@ export class AcpProcess {
     onRequest = null,
     onStderrLine = () => {},
     onExit = () => {},
+    // Masks the runtime's own secret values (custom runtimes) in stderr and error text.
+    redact = (text) => text,
     log = console,
   } = {}) {
-    Object.assign(this, { command, args, env, cwd, label, spawnImpl, initTimeoutMs, requestTimeoutMs, killGraceMs, clientInfo, onNotification, onRequest, onStderrLine, onExit, log });
+    Object.assign(this, { command, args, env, cwd, label, spawnImpl, initTimeoutMs, requestTimeoutMs, killGraceMs, clientInfo, onNotification, onRequest, onStderrLine, onExit, redact, log });
     this.child = null;
     this.alive = false;
     this.closing = false;
@@ -190,7 +192,7 @@ export class AcpProcess {
       const waiter = this.waiters.get(message.id);
       if (!waiter) return;
       this.waiters.delete(message.id);
-      if (message.error) waiter.reject(new AcpError(errorText(message.error), { code: message.error.code ?? null, data: message.error.data }));
+      if (message.error) waiter.reject(new AcpError(this.redact(errorText(message.error)), { code: message.error.code ?? null, data: message.error.data }));
       else waiter.resolve(message.result ?? null);
       return;
     }
@@ -220,17 +222,20 @@ export class AcpProcess {
     while ((index = this.stderrBuffer.indexOf("\n")) >= 0) {
       const line = this.stderrBuffer.slice(0, index);
       this.stderrBuffer = this.stderrBuffer.slice(index + 1);
-      this.noteStderr(line);
+      // The rest of an over-long line is dropped: a secret cut in two would match redaction in neither half.
+      if (this.stderrSkipping) this.stderrSkipping = false;
+      else this.noteStderr(line);
     }
     if (this.stderrBuffer.length > STDERR_LIMIT) {
-      this.noteStderr(this.stderrBuffer);
+      if (!this.stderrSkipping) this.noteStderr(`${this.stderrBuffer} [...]`);
+      this.stderrSkipping = true;
       this.stderrBuffer = "";
     }
   }
 
   noteStderr(rawLine) {
     if (isAuthLinkLine(rawLine)) this.authRequired = true;
-    const line = maskSecrets(rawLine);
+    const line = this.redact(maskSecrets(rawLine));
     this.stderr = `${this.stderr}${line}\n`.slice(-STDERR_LIMIT);
     try { this.onStderrLine(line, { authRequired: isAuthLinkLine(rawLine) }); } catch {}
   }
@@ -246,7 +251,7 @@ export class AcpProcess {
   onChildExit(code, signal, error) {
     if (this.exitInfo) return;
     this.alive = false;
-    if (this.stderrBuffer) { this.noteStderr(this.stderrBuffer); this.stderrBuffer = ""; }
+    if (this.stderrBuffer && !this.stderrSkipping) { this.noteStderr(this.stderrBuffer); this.stderrBuffer = ""; }
     const detail = error ? `could not start: ${error.message}` : `exited unexpectedly (${code ?? signal ?? "unknown"})`;
     const tail = this.lastStderrLine();
     const message = this.closing

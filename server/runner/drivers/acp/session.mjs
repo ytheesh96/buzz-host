@@ -207,10 +207,12 @@ export class AcpSession {
     hardTimeoutMs = DEFAULT_HARD_TIMEOUT_MS,
     cancelGraceMs = DEFAULT_CANCEL_GRACE_MS,
     sessionTimeoutMs = SESSION_TIMEOUT_MS,
+    // A custom runtime's own sign-in instructions (`buzz-host runtimes add --sign-in-hint`).
+    signInHint = "",
     clock = Date.now,
     log = console,
   } = {}) {
-    Object.assign(this, { runtime, target, cwd, additionalDirectories, mcpServers, idleTimeoutMs, hardTimeoutMs, cancelGraceMs, sessionTimeoutMs, clock, log });
+    Object.assign(this, { runtime, target, cwd, additionalDirectories, mcpServers, idleTimeoutMs, hardTimeoutMs, cancelGraceMs, sessionTimeoutMs, signInHint, clock, log });
     this.id = "";
     this.sessionId = "";
     this.process = null;
@@ -449,7 +451,7 @@ export class AcpSession {
       return { ...out, error: limit.message || `${this.target} usage limit reached`, errorCode: LIMIT_ERROR_CODE, usageLimited: true, limit };
     }
     if (auth) {
-      return { ...out, stopReason: "error", text: "", error: `${this.target} is not signed in on this server (sign in with its own CLI, then retry)`, errorCode: AUTH_ERROR_CODE, authFailed: true };
+      return { ...out, stopReason: "error", text: "", error: `${this.target} is not signed in on this server (${this.signInHint || "sign in with its own CLI, then retry"})`, errorCode: AUTH_ERROR_CODE, authFailed: true };
     }
     if (out.stopReason === "error") {
       const code = rpcError?.code ?? (turn.timedOut ? undefined : null);

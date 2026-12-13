@@ -108,7 +108,7 @@ async function listWakes(dataDir, pubkey) {
   );
 }
 
-async function setupHarness({ orchestrate = true, limits = {}, realCancel = false, sidebarWorkspaces = null } = {}) {
+async function setupHarness({ orchestrate = true, limits = {}, realCancel = false, sidebarWorkspaces = null, customRuntimes = undefined, customRuntimesFor = undefined } = {}) {
   const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "buzz-orch-solo-"));
   const dataDir = path.join(tmp, "agents");
   const stateDir = path.join(tmp, "orchestrator");
@@ -186,6 +186,8 @@ async function setupHarness({ orchestrate = true, limits = {}, realCancel = fals
       current: `${rt}-default`,
       models: [{ id: `${rt}-fast`, label: `${rt} Fast`, efforts: [{ id: "high", label: "High" }] }],
     }),
+    ...(customRuntimes ? { customRuntimes } : {}),
+    ...(customRuntimesFor ? { customRuntimesFor } : {}),
     limits,
   });
 
@@ -292,6 +294,36 @@ test("self-worker default lifecycle: capabilities, delegate, chat-settings + noO
     assert.equal(listed.tasks.length, 1);
     assert.equal(listed.tasks[0].taskId, task.taskId);
     assert.equal(listed.tasks[0].prompt, undefined);
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test("custom runtimes: listed in orch_capabilities, delegated locally on the owner's host agents, never across machines", async () => {
+  const h = await setupHarness({ customRuntimes: () => [{ id: "custom:fake", title: "Fake CLI" }] });
+  try {
+    const caps = await h.call("orch_capabilities");
+    assert.deepEqual(caps.runtimes.map((r) => r.id), ["claude", "hermes", "antigravity", "custom:fake"]);
+    assert.equal(caps.runtimes.at(-1).title, "Fake CLI");
+    const task = await h.call("orch_delegate", { runtime: "custom:fake", prompt: "Say hi", label: "custom", chat: CHAT, cwd: h.workDir });
+    assert.equal(task.status, "starting");
+    const settings = JSON.parse(await fs.readFile(path.join(h.dataDir, CONDUCTOR, "chat-settings.json"), "utf8"));
+    assert.equal(settings[task.workerChannelId].runtime, "custom:fake");
+    // The worker's Solo chat is named after the runtime's title.
+    assert.match(JSON.stringify(await h.call("orch_status", { taskId: task.taskId })), /custom:fake/);
+    await assert.rejects(() => h.call("orch_delegate", { runtime: "custom:nope", prompt: "x", chat: CHAT }), /no custom runtime "nope"|Unknown runtime/);
+    await assert.rejects(() => h.call("orch_delegate", { runtime: "custom:fake", host: "m1", prompt: "x", chat: CHAT }), /can't be delegated to another machine/);
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test("custom runtimes: an agent the host says isn't the owner's own (e.g. given to a guest) neither sees nor delegates them", async () => {
+  const h = await setupHarness({ customRuntimes: () => [{ id: "custom:fake", title: "Fake CLI" }], customRuntimesFor: async () => false });
+  try {
+    const caps = await h.call("orch_capabilities");
+    assert.equal(caps.runtimes.some((r) => r.id.startsWith("custom:")), false);
+    await assert.rejects(() => h.call("orch_delegate", { runtime: "custom:fake", prompt: "x", chat: CHAT, cwd: h.workDir }), /only the owner's own host agents/);
   } finally {
     await h.cleanup();
   }
@@ -865,6 +897,7 @@ test("sandboxed orchestrator: only its owner's sandboxed agents, sandbox runtime
     links,
     cancelWorker: async () => ({ cancelled: true }),
     sandboxRuntimes: async (m) => (m.createdByTokenId ? tokenRuntimes : null),
+    customRuntimes: () => [{ id: "custom:fake", title: "Fake CLI" }],
   });
   const call = async (name, args = {}, pubkey = COWBOY) => JSON.parse(await orch.call(pubkey, name, args));
   try {
@@ -872,6 +905,8 @@ test("sandboxed orchestrator: only its owner's sandboxed agents, sandbox runtime
     assert.deepEqual(caps.agents.map((a) => a.name).sort(), ["Cowboy", "Horse"], "no host, unowned or other-owner agents");
     assert.deepEqual(caps.hosts, [], "no paired remote hosts");
     assert.deepEqual(caps.runtimes.filter((r) => r.available).map((r) => r.id).sort(), ["antigravity", "claude"]);
+    assert.equal(caps.runtimes.some((r) => r.id.startsWith("custom:")), false, "a sandboxed agent isn't offered custom runtimes");
+    await assert.rejects(() => call("orch_delegate", { runtime: "custom:fake", agent: "Horse", prompt: "hi", chat: CHAT }), /only the owner's own host agents/);
 
     // A forged turn-authors entry (the container writes that file) without a real owner message is refused.
     const FAKE_CHANNEL = "223e4567-e89b-42d3-a456-426614174000";

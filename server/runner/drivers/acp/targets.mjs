@@ -6,6 +6,10 @@
 // old chat-settings entry naming one never crashes the runner, but they
 // resolve as unavailable with DEFERRED_REASON.
 //
+// "custom:<slug>" is a custom runtime the owner registered with
+// `buzz-host runtimes add` (../custom-runtimes.mjs): parsed by shape, and
+// resolved from its stored definition (never from an adapter override).
+//
 // `BUZZ_HOST_ADAPTERS_JSON` (the sandbox/test vector, kept under its legacy
 // name so docker.mjs needs no change) overrides any target's command:
 // `{"<target or runtime>": [argv...] | {"cmd": [argv...], "env": {...}}}`.
@@ -13,6 +17,7 @@ import { accessSync, constants, readdirSync, statSync } from "node:fs";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
+import { customDefinition, customSlug, enabledCustomRuntimes, resolveCustom } from "../custom-runtimes.mjs";
 
 export const PROFILE_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/;
 export const ACP_RUNTIMES = Object.freeze(new Set(["hermes", "antigravity"]));
@@ -32,11 +37,19 @@ export function formatTarget(runtime, profile = "") {
   return rt;
 }
 
-/** `{runtime, profile, target}` for a known runtime target spec, else null. */
+/**
+ * `{runtime, profile, target}` for a known runtime target spec, else null. A
+ * custom runtime's runtime and target are both its full id ("custom:<slug>"),
+ * plus `custom: <slug>`; whether it is defined here is resolveTarget's call.
+ */
 export function parseTarget(spec) {
   if (typeof spec !== "string") return null;
   const trimmed = spec.trim();
   if (!trimmed) return null;
+  if (/^custom:/i.test(trimmed)) {
+    const slug = customSlug(trimmed);
+    return slug ? { runtime: `custom:${slug}`, profile: "", target: `custom:${slug}`, custom: slug } : null;
+  }
   const index = trimmed.indexOf(":");
   const runtime = (index >= 0 ? trimmed.slice(0, index) : trimmed).trim().toLowerCase();
   const rawProfile = index >= 0 ? trimmed.slice(index + 1).trim() : "";
@@ -50,6 +63,7 @@ export function parseTarget(spec) {
 export function runtimeTitle(spec) {
   const parsed = parseTarget(String(spec ?? ""));
   if (!parsed) return String(spec ?? "");
+  if (parsed.custom) return customDefinition(parsed.custom)?.title || parsed.custom;
   const title = RUNTIME_TITLES[parsed.runtime] ?? parsed.runtime;
   return parsed.profile ? `${title} (${parsed.profile})` : title;
 }
@@ -57,6 +71,19 @@ export function runtimeTitle(spec) {
 export function isDeferred(spec) {
   const parsed = parseTarget(String(spec ?? ""));
   return Boolean(parsed && DEFERRED_RUNTIMES.has(parsed.runtime));
+}
+
+/** A custom runtime that can't run here now (removed, disabled, binary gone): a chat on it runs on the agent's own runtime. */
+export function isUnusableCustom(spec, env = process.env) {
+  const parsed = parseTarget(String(spec ?? ""));
+  return Boolean(parsed?.custom && !resolveCustom(parsed.custom, { env }).available);
+}
+
+/** Every runtime id the native runner can be asked for here: the built-ins, then the owner's enabled custom runtimes. */
+export function runnableRuntimes(env = process.env) {
+  // An agent that can't use custom runtimes (sandboxed, a guest's) doesn't list the owner's either.
+  if (env?.BUZZ_HOST_SANDBOX === "1" || env?.BUZZ_HOST_NO_CUSTOM_RUNTIMES === "1") return [...NATIVE_RUNTIMES];
+  return [...NATIVE_RUNTIMES, ...enabledCustomRuntimes(env).map((rt) => rt.id)];
 }
 
 /** A `/profile` name that is a real (non-default) profile name. */
@@ -170,6 +197,30 @@ export function resolveTarget(spec, { env = process.env, executable = isExecutab
   const parsed = parseTarget(String(spec ?? ""));
   if (!parsed) return { target: String(spec ?? ""), runtime: "", profile: "", title: String(spec ?? ""), available: false, reason: `\`${spec}\` isn't a runtime` };
   const { runtime, profile, target } = parsed;
+  if (parsed.custom) {
+    const spec = resolveCustom(parsed.custom, { env });
+    return {
+      target,
+      runtime,
+      profile: "",
+      custom: parsed.custom,
+      title: spec.title,
+      protocol: "acp",
+      startsInFolder: spec.startsInFolder !== false,
+      // Extra folders go only to a CLI that advertises them (drivers/acp/driver.mjs).
+      extraDirs: true,
+      // Only an advertised compact command: a random CLI has no known default.
+      compactDefault: "",
+      available: spec.available === true,
+      ...(spec.available ? {} : { reason: spec.reason }),
+      command: spec.command,
+      args: spec.args,
+      env: spec.env,
+      secretValues: spec.secretValues ?? [],
+      defaultModel: spec.def?.defaultModel ?? "",
+      signInHint: spec.def?.signInHint ?? "",
+    };
+  }
   const base = {
     target,
     runtime,
@@ -245,7 +296,7 @@ export function targetEnv(baseEnv = process.env, extra = {}) {
 /** Runtime availability for `hello`/`catalog`/`/runtime`: `{id, title, available, reason?}`. */
 export function nativeRuntimeStatus(runtime, { env = process.env, executable = isExecutable } = {}) {
   const spec = resolveTarget(runtime, { env, executable });
-  return { id: runtime, title: RUNTIME_TITLES[runtime] ?? runtime, available: spec.available === true, ...(spec.reason ? { reason: spec.reason } : {}) };
+  return { id: runtime, title: spec.custom ? spec.title : (RUNTIME_TITLES[runtime] ?? runtime), available: spec.available === true, ...(spec.reason ? { reason: spec.reason } : {}) };
 }
 
 function attentionSock(env) {

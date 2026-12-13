@@ -34,13 +34,13 @@ sessions; run \`buzz-host restart --agents\` to switch sessions already
 running. A CLAUDE_CODE_OAUTH_TOKEN already in an agent's environment wins.`;
 
 /** All of stdin (piped), or one line typed/pasted at a terminal without echo. */
-export async function readSecretFromStdin({ stdin = process.stdin, stderr = process.stderr } = {}) {
+export async function readSecretFromStdin({ stdin = process.stdin, stderr = process.stderr, prompt = "Paste the token from `claude setup-token`, then press Enter: " } = {}) {
   if (!stdin.isTTY) {
     let text = "";
     for await (const chunk of stdin) text += chunk;
     return text;
   }
-  stderr.write("Paste the token from `claude setup-token`, then press Enter: ");
+  stderr.write(prompt);
   return new Promise((resolve, reject) => {
     let text = "";
     const done = (error) => {

@@ -11,6 +11,7 @@ behaviour or a live check settles an open question.
 | `claude` | `drivers/claude/` | stream-json | chat's first folder | `--add-dir` | `/compact` | folded mid-turn (UUID-acknowledged) |
 | `hermes`, `hermes:<profile>` | `drivers/acp/` | ACP v1 | agent workspace, always | not passed (note only) | `/compress` unless advertised | **queued** for the next turn |
 | `antigravity` | `drivers/acp/` | ACP v1 | chat's first folder | ACP `additionalDirectories` | `/compact` unless advertised | **queued** for the next turn |
+| `custom:<name>` | `drivers/acp/` | ACP v1 | chat's first folder (`--cwd workspace`: agent workspace) | ACP `additionalDirectories`, only when advertised | only an advertised command | **queued** for the next turn |
 | `codex`, `pi`, `goose` | — | — | — | — | — | not supported on hosts |
 
 An agent whose own runtime is one of those gets a stand-in driver
@@ -52,6 +53,25 @@ Handled from the OpenMausBot references (`antigravity-turn-outcome.ts`, `antigra
 - `stopReason: "refusal"` is how agy reports an exhausted quota (the SDK's `QUOTA_EXHAUSTED`). It becomes `usageLimited`. Harness lines such as `Error 429, Message: …, Status: RESOURCE_EXHAUSTED` or `RESOURCE_EXHAUSTED (code 429): …` (stderr, or the whole reply) do too, and so does a JSON-RPC error that names a quota. The reset time comes from `quotaResetTimeStamp`, `quotaResetDelay` or `retryDelay` when it falls within the next 8 days.
 - A lost sign-in shows up as `Open the following link to authenticate the ACP server: …` on stderr. The runner never logs the link. It fails the running turns as `authFailed` (`errorCode -32002`) and stops the adapter. The next turn starts a fresh adapter, which recovers once the owner signs in again.
 - Late `session/update`s after a cancel are ignored: only a running turn takes updates.
+
+## Custom runtimes (`custom:<name>`)
+
+Any ACP v1 CLI the owner registered with `buzz-host runtimes add`
+(`drivers/custom-runtimes.mjs`). It gets none of Hermes' or agy's special
+cases. Generic handling only:
+
+- argv and env from `runtimes.json`, secret values from `runtime-secrets.json`
+  into the child's env only; its stderr and JSON-RPC error text are redacted of
+  those values (`AcpProcess` `redact`).
+- An auth-shaped `session/new` refusal reports "not signed in" with the
+  definition's `signInHint` (else the CLI's `authMethods`), so a `/runtime`
+  move rolls back as for agy.
+- A definition or secret change retires the idle process; the next turn starts
+  the new one and loads each session back.
+- `defaultModel` is set on each new session, and `/model default` returns to it.
+- Never resolved in the Docker sandbox (`BUZZ_HOST_SANDBOX=1`) or for a guest's
+  agent (`BUZZ_HOST_NO_CUSTOM_RUNTIMES=1` in its runtime.env). A chat on a
+  removed or disabled one runs on the agent's own runtime.
 
 ## Shared ACP client behaviour
 

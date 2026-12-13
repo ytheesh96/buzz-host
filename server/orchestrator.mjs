@@ -31,6 +31,11 @@ export const RUNTIMES = {
   hermes: { title: "Hermes" },
   antigravity: { title: "Antigravity" },
 };
+/** RUNTIMES plus the owner's custom runtimes (`custom:<slug>`, `{id, title}` each), as `{id: {title, custom?}}`. */
+export function runtimesWith(custom = []) {
+  return { ...RUNTIMES, ...Object.fromEntries((custom ?? []).map((rt) => [rt.id, { title: rt.title, custom: true }])) };
+}
+const isCustomId = (id) => String(id ?? "").startsWith("custom:");
 // Runtimes a Docker-sandboxed agent can run (sandbox/docker.mjs adapters).
 export const SANDBOX_RUNTIMES = ["claude", "hermes", "antigravity"];
 // A sandboxed worker's workspace is its own /workspace mount, whatever path the
@@ -111,7 +116,7 @@ export const ORCHESTRATOR_TOOLS = [
   ),
   tool(
     "orch_delegate",
-    "Delegate work to a real Solo-chat worker on another runtime (claude, hermes, antigravity). Runs on yourself by default, on any other local Omarchy agent named by `agent`, or on a paired remote machine named by `host` (name, machineId, or linkId from orch_capabilities.hosts). The worker sees no parent chat history: `prompt` must be a self-contained brief, and `context` (optional) carries background such as decisions, constraints, or findings so far. The worker chat links back to the owner's message here. Returns workerChannelId and a buzz://message link to the worker chat (the owner's app already links it from a delegation line in this chat, so don't paste the link into your messages); then call orch_wait for the answer (or pass wakeOnDone: true to be woken in this chat when the task ends, instead of waiting). The worker is already started: don't post in or @mention it in its Solo chat yourself (that runs a duplicate turn); use orch_steer for follow-ups.",
+    "Delegate work to a real Solo-chat worker on another runtime (claude, hermes, antigravity, or a custom runtime listed in orch_capabilities). Runs on yourself by default, on any other local Omarchy agent named by `agent`, or on a paired remote machine named by `host` (name, machineId, or linkId from orch_capabilities.hosts). The worker sees no parent chat history: `prompt` must be a self-contained brief, and `context` (optional) carries background such as decisions, constraints, or findings so far. The worker chat links back to the owner's message here. Returns workerChannelId and a buzz://message link to the worker chat (the owner's app already links it from a delegation line in this chat, so don't paste the link into your messages); then call orch_wait for the answer (or pass wakeOnDone: true to be woken in this chat when the task ends, instead of waiting). The worker is already started: don't post in or @mention it in its Solo chat yourself (that runs a duplicate turn); use orch_steer for follow-ups.",
     {
       runtime: str,
       prompt: str,
@@ -185,8 +190,8 @@ function defaultLabel(prompt) {
   return first.length > 72 ? `${first.slice(0, 71)}…` : first;
 }
 
-function soloChatName(label, runtime) {
-  const rtTitle = RUNTIMES[runtime]?.title ?? runtime;
+function soloChatName(label, runtime, titles = RUNTIMES) {
+  const rtTitle = titles[runtime]?.title ?? RUNTIMES[runtime]?.title ?? runtime;
   const cleanLabel = String(label || "Worker task").replace(/\s+/g, " ").trim();
   const suffix = ` · ${rtTitle}`;
   const maxLabel = Math.max(12, 80 - suffix.length);
@@ -721,6 +726,10 @@ export function createOrchestrator({
   wakeWorker: customWakeWorker,
   cancelWorker: customCancelWorker,
   sandboxRuntimes = null,
+  // The owner's enabled custom runtimes, `[{id, title}]` (registry runtimeList); none by default.
+  customRuntimes = () => [],
+  // Whether an agent (meta) may use custom runtimes; buzz-host also excludes agents bound to a guest token.
+  customRuntimesFor = (meta) => !isSandboxed(meta) && !meta?.createdByTokenId,
   log = console,
   limits = {},
 } = {}) {
@@ -835,6 +844,19 @@ export function createOrchestrator({
   }
   const toFullView = (task, options) => fullView(latestFiling(task), options);
   const toSummaryView = (task) => summaryView(latestFiling(task));
+
+  /** Every runtime orchestration may name here: the built-ins and the owner's custom runtimes. */
+  function allRuntimes() {
+    let custom = [];
+    try { custom = customRuntimes() ?? []; } catch {}
+    return runtimesWith(custom);
+  }
+
+  /** Whether an agent may use the owner's custom runtimes (never when the check fails). */
+  async function ownerOnlyOk(meta) {
+    if (!meta || isSandboxed(meta)) return false;
+    try { return (await customRuntimesFor(meta)) === true; } catch { return false; }
+  }
 
   /** Runtimes a sandboxed agent may run: SANDBOX_RUNTIMES within its guest token's limits. */
   async function allowedSandboxRuntimes(meta) {
@@ -1151,6 +1173,10 @@ export function createOrchestrator({
 
   /** Throws unless a sandboxed worker may run `runtime` (Docker adapters, within its guest token). */
   async function checkWorkerRuntime(worker, runtime) {
+    // Custom runtimes are the owner's: host-runner agents the owner made, never a guest's or a sandboxed one.
+    if (isCustomId(runtime) && (worker.sandboxed || !(await ownerOnlyOk(worker.meta)))) {
+      throw new Error(`Runtime ${runtime} is a custom runtime: it runs only for the owner's own agents on the host runner, and ${worker.name} isn't one.`);
+    }
     if (!worker.sandboxed) return;
     const allowed = await allowedSandboxRuntimes(worker.meta);
     if (!allowed.includes(runtime)) {
@@ -1306,7 +1332,7 @@ export function createOrchestrator({
   async function startSoloWorker(pubkey, orchMeta, worker, state, task, { resume = false } = {}) {
     const owner = String(orchMeta.owner ?? "").toLowerCase();
     const channelId = resume ? task.workerChannelId : randomUUID();
-    const chatTitle = soloChatName(task.label, task.runtime);
+    const chatTitle = soloChatName(task.label, task.runtime, allRuntimes());
     const isAbortedBeforeStart = () =>
       closed || forgetting.has(pubkey) || startingCancelled.has(task.taskId) || TERMINAL_STATUSES.has(task.status);
 
@@ -1895,7 +1921,7 @@ export function createOrchestrator({
   async function startRemoteWorker(pubkey, orchMeta, link, worker, state, task, { resume = false } = {}) {
     const owner = String(orchMeta.owner ?? "").toLowerCase();
     const channelId = task.workerChannelId || randomUUID();
-    const chatTitle = soloChatName(task.label, task.runtime);
+    const chatTitle = soloChatName(task.label, task.runtime, allRuntimes());
     const ref = task.remoteRef;
     const failKey = runtimeFailKey(task.runtime, link.machineId);
     const isAbortedBeforeStart = () =>
@@ -2593,8 +2619,9 @@ export function createOrchestrator({
     const agents = await listEligibleAgents(pubkey, orchMeta);
     const defaultAgent = agents.find((a) => a.self) || null;
     const state = await loadAgent(pubkey);
+    const customOk = await ownerOnlyOk(orchMeta);
     const runtimes = await Promise.all(
-      Object.entries(RUNTIMES).map(async ([id, info]) => {
+      Object.entries(allRuntimes()).filter(([id]) => customOk || !isCustomId(id)).map(async ([id, info]) => {
         const fail = await activeAuthFailure(id);
         if (fail) {
           return { id, title: info.title, available: false, reason: fail.reason, models: null, current: "" };
@@ -2789,8 +2816,10 @@ export function createOrchestrator({
     const { meta: orchMeta, originEventId } = await requireOwnerChat(pubkey, args.chat);
 
     const runtime = String(args.runtime ?? "").trim();
-    if (!Object.hasOwn(RUNTIMES, runtime)) {
-      throw new Error(runtimeProblem(runtime) === CODEX_UNSUPPORTED ? CODEX_UNSUPPORTED : `Unknown runtime "${runtime}". Expected one of: ${Object.keys(RUNTIMES).join(", ")}.`);
+    const known = allRuntimes();
+    if (!Object.hasOwn(known, runtime)) {
+      if (isCustomId(runtime)) throw new Error(runtimeProblem(runtime) || `Unknown runtime "${runtime}".`);
+      throw new Error(runtimeProblem(runtime) === CODEX_UNSUPPORTED ? CODEX_UNSUPPORTED : `Unknown runtime "${runtime}". Expected one of: ${Object.keys(known).join(", ")}.`);
     }
     const prompt = typeof args.prompt === "string" ? args.prompt : "";
     if (!prompt.trim()) throw new Error("prompt is required");
@@ -2811,6 +2840,11 @@ export function createOrchestrator({
 
     if (isRemote && orchSandboxed) {
       throw new Error("A sandboxed agent can only delegate to its owner's sandboxed agents on this machine.");
+    }
+    if (isCustomId(runtime)) {
+      if (orchSandboxed || !(await ownerOnlyOk(orchMeta))) throw new Error(`Runtime ${runtime} is a custom runtime: only the owner's own host agents can use it.`);
+      // v1: a custom runtime is this machine's own definition; it isn't delegated across machines.
+      if (isRemote) throw new Error(`Runtime ${runtime} is a custom runtime on this machine; custom runtimes can't be delegated to another machine yet.`);
     }
     if (isRemote) {
       if (!links) throw new Error("Cross-machine delegation is not configured on this host.");
