@@ -88,7 +88,7 @@ import {
   assertGuestDesktop,
   desktopTicketTokenAllowed,
   enforceGuestSettings,
-  findIdleGuestDesktops,
+  findIdleDesktops,
   guestRuntimeLimit,
   isTokenExpired,
   isValidDesktopTicket,
@@ -269,6 +269,11 @@ function parseConfig(raw, file = CONFIG) {
       Number.isFinite(raw.guestDesktopIdleMs) && raw.guestDesktopIdleMs >= 0
         ? raw.guestDesktopIdleMs
         : 15 * 60_000,
+    // The owner's own agents' desktops: stopped after this long with no
+    // viewer, no take-over and no computer tool use; 0 keeps them running.
+    // The next computer tool call or view starts the desktop again.
+    desktopIdleMs:
+      Number.isFinite(raw.desktopIdleMs) && raw.desktopIdleMs >= 0 ? raw.desktopIdleMs : 30 * 60_000,
     // A public guest socket that never authenticates is closed after this long.
     guestSocketIdleMs:
       Number.isFinite(raw.guestSocketIdleMs) && raw.guestSocketIdleMs > 0
@@ -874,18 +879,24 @@ async function assertGuestDesktopCapacity(cfg, pubkey, m) {
     );
   }
 }
-async function stopIdleGuestDesktops(cfg) {
-  if (!cfg.guestDesktopIdleMs) return;
+// Activity before this buzz-host started is unknown (it lives in memory), so
+// a desktop gets a full idle period after a restart before it can be stopped.
+const hostStartedAt = Date.now();
+async function stopIdleDesktops(cfg) {
+  if (!DESKTOP_SUPPORTED || !(cfg.guestDesktopIdleMs > 0 || cfg.desktopIdleMs > 0)) return;
   const metas = await listAllMetas();
-  const idle = findIdleGuestDesktops({
+  const idle = findIdleDesktops({
     metas,
     isRunning: (pubkey) => desktop.status(pubkey).running,
     activeViewers: (pubkey) => activeDesktopViewers.get(pubkey) ?? 0,
-    lastActivityAt: (pubkey) => Math.max(desktop.lastUse(pubkey)?.at ?? 0, desktopLastActivity.get(pubkey) ?? 0),
-    idleMs: cfg.guestDesktopIdleMs,
+    humanHolds: (pubkey) => desktop.status(pubkey).lease?.holder === "human",
+    lastActivityAt: (pubkey) =>
+      Math.max(desktop.lastUse(pubkey)?.at ?? 0, desktopLastActivity.get(pubkey) ?? 0, hostStartedAt),
+    guestIdleMs: cfg.guestDesktopIdleMs,
+    ownerIdleMs: cfg.desktopIdleMs,
   });
   for (const pubkey of idle) {
-    console.log(`guest desktop idle stop: agent=${pubkey.slice(0, 8)}`);
+    console.log(`desktop idle stop: agent=${pubkey.slice(0, 8)}`);
     desktopLastActivity.delete(pubkey);
     await desktop.stop(pubkey).catch(() => {});
   }
@@ -2708,12 +2719,10 @@ if (Number.isInteger(config.guestPort) && config.guestPort > 0) {
 }
 
 const idleSweepTimer =
-  config.guestDesktopIdleMs > 0
+  config.guestDesktopIdleMs > 0 || config.desktopIdleMs > 0
     ? setInterval(() => {
-        void stopIdleGuestDesktops(config).catch((error) =>
-          console.error(`guest desktop idle sweep failed: ${error.message}`),
-        );
-      }, 60_000)
+        void stopIdleDesktops(config).catch((error) => console.error(`desktop idle sweep failed: ${error.message}`));
+      }, Number(process.env.BUZZHOST_DESKTOP_SWEEP_MS) > 0 ? Number(process.env.BUZZHOST_DESKTOP_SWEEP_MS) : 60_000)
     : null;
 idleSweepTimer?.unref();
 

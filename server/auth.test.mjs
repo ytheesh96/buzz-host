@@ -20,6 +20,7 @@ import {
   createTokenStore,
   desktopTicketTokenAllowed,
   enforceGuestSettings,
+  findIdleDesktops,
   findIdleGuestDesktops,
   guestRuntimeLimit,
   hashToken,
@@ -398,6 +399,37 @@ test("desktop ticket validation isolates admin and guest listeners, and idle swe
     idleMs: 15 * 60_000,
   });
   assert.deepEqual(idle, ["4".repeat(64)]);
+});
+
+test("findIdleDesktops: owner desktops stop after their own idle period, never while viewed or taken over", () => {
+  const now = 10_000_000;
+  const k = (c) => c.repeat(64);
+  const metas = [
+    { pubkey: k("a") }, // owner, idle 31 min -> stop
+    { pubkey: k("b") }, // owner, idle 31 min but a viewer is connected -> keep
+    { pubkey: k("c") }, // owner, idle 31 min but a human holds the take-over lease -> keep
+    { pubkey: k("d") }, // owner, used 10 min ago -> keep
+    { pubkey: k("e"), createdByTokenId: "tok_g" }, // guest, idle 16 min -> stop (guest period)
+    { pubkey: k("f"), createdByTokenId: "tok_g" }, // guest, idle 16 min, human lease -> stop (guest rule unchanged)
+    { pubkey: k("9") }, // owner, not running -> skip
+  ];
+  const lastAt = { [k("a")]: now - 31 * 60_000, [k("b")]: now - 31 * 60_000, [k("c")]: now - 31 * 60_000, [k("d")]: now - 10 * 60_000, [k("e")]: now - 16 * 60_000, [k("f")]: now - 16 * 60_000, [k("9")]: 0 };
+  const args = {
+    metas,
+    isRunning: (p) => p !== k("9"),
+    activeViewers: (p) => (p === k("b") ? 1 : 0),
+    humanHolds: (p) => p === k("c") || p === k("f"),
+    lastActivityAt: (p) => lastAt[p],
+    now,
+    guestIdleMs: 15 * 60_000,
+    ownerIdleMs: 30 * 60_000,
+  };
+  assert.deepEqual(findIdleDesktops(args), [k("a"), k("e"), k("f")]);
+  // 0 turns either kind off.
+  assert.deepEqual(findIdleDesktops({ ...args, ownerIdleMs: 0 }), [k("e"), k("f")]);
+  assert.deepEqual(findIdleDesktops({ ...args, guestIdleMs: 0 }), [k("a")]);
+  // The guest-only helper still ignores owner desktops.
+  assert.deepEqual(findIdleGuestDesktops({ ...args, idleMs: 15 * 60_000 }), [k("e"), k("f")]);
 });
 
 test("admin tokens: bha_ secret, hashed at rest, verify as admin, no guest caps, revoke blocks", async (t) => {

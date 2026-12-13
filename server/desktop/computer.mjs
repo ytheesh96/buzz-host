@@ -98,8 +98,23 @@ export function createComputer(pubkey, { chat, sandboxed = false, workspaceDir }
   const dir = desktop.desktopDir(pubkey);
   let child = null;
   let starting = null;
+  let ready = false; // `child` finished its MCP handshake
   let nextId = 1;
   const waiting = new Map();
+
+  /** Forget the current driver client (killing it) and fail its pending calls. */
+  function drop(error) {
+    const c = child;
+    child = null;
+    starting = null;
+    ready = false;
+    for (const [, w] of waiting) {
+      clearTimeout(w.timer);
+      w.reject(error);
+    }
+    waiting.clear();
+    c?.kill();
+  }
 
   function request(method, params) {
     const id = nextId++;
@@ -114,6 +129,9 @@ export function createComputer(pubkey, { chat, sandboxed = false, workspaceDir }
   }
 
   async function ensure() {
+    // The desktop can stop under a live client (Stop, the idle sweep): its
+    // driver is gone, so drop the client and start both again.
+    if (child && ready && !desktop.status(pubkey).driver) drop(new Error("computer: the desktop stopped"));
     if (child) return;
     starting ??= (async () => {
       const st = await desktop.start(pubkey, { sandboxed, ...(workspaceDir ? { workspaceDir } : {}) });
@@ -123,13 +141,7 @@ export function createComputer(pubkey, { chat, sandboxed = false, workspaceDir }
         stdio: ["pipe", "pipe", "ignore"],
       });
       c.on("exit", () => {
-        if (child === c) child = null;
-        starting = null;
-        for (const [, w] of waiting) {
-          clearTimeout(w.timer);
-          w.reject(new Error("computer: the desktop driver stopped"));
-        }
-        waiting.clear();
+        if (child === c) drop(new Error("computer: the desktop driver stopped"));
       });
       readline.createInterface({ input: c.stdout }).on("line", (line) => {
         let msg;
@@ -152,13 +164,12 @@ export function createComputer(pubkey, { chat, sandboxed = false, workspaceDir }
         clientInfo: { name: "buzz-host", version: "1" },
       });
       c.stdin.write(JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }) + "\n");
+      if (child === c) ready = true;
     })();
     try {
       await starting;
     } catch (e) {
-      starting = null;
-      child?.kill();
-      child = null;
+      drop(e);
       throw e;
     }
   }
