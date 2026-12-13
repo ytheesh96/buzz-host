@@ -17,11 +17,17 @@ The front door is a small Caddy server, run as its own system service:
 - It forwards to the relay (`127.0.0.1:3000` by default) and nothing else.
   `/pair` and `/_buzz-host`, which the public name sends to buzz-host's own
   listeners, answer 404 here.
-- It deletes any incoming `Tailscale-*` header and never adds identity headers,
-  so no agent can pass itself off as a tailnet user.
+- It deletes any incoming `Tailscale-*` and `Tailscale_*` header (some servers
+  read underscores as dashes; recent Caddy drops underscore headers by itself
+  too, the explicit rule keeps that if the default changes) and never adds
+  identity headers, so no agent can pass itself off as a tailnet user. It
+  answers one path of its own, `/_relay-front-door/header-check`, which the
+  check script uses to prove forged identity headers are gone; that path never
+  reaches the relay.
 - It runs as its own user (`buzz-relay-front-door`) with no capabilities, a
   read-only system, and network access limited to this machine's loopback; it
-  can't make outside connections. Its service
+  can't make outside connections. (systemd filters by address, not port, so
+  on loopback it is not limited to the relay's port; see Notes.) Its service
   (`buzz-relay-front-door.service`) is separate from buzz-host's units, so
   buzz-host updates and auto-deploys never change or restart it.
 
@@ -44,7 +50,28 @@ tailscaled only hands certificates to root, plus one other user named in its
 restarts tailscaled so it takes effect. That restart drops Tailscale (and
 Funnel) for a few seconds; it comes back by itself, with the same Serve and
 Funnel settings. `TS_PERMIT_CERT_UID` holds one user only: if something else
-already uses it, the installer stops and changes nothing.
+already uses it, the installer stops, changes nothing, and prints which file
+sets it and how to clear it.
+
+What that permission means: `buzz-relay-front-door` can ask tailscaled for the
+certificate **and its private key** for any name tailscaled can issue one for
+on this node (the same `*.ts.net` names Tailscale Serve and Funnel use), and
+can make tailscaled request or renew one from Let's Encrypt. Whoever can run
+code as that user can therefore present this node's `*.ts.net` certificate.
+That is acceptable here because:
+
+- The front door has to hold that key anyway: terminating TLS as
+  `<relay-name>` is the whole job, and the name the relay uses is one of those
+  names.
+- It's a dedicated system user with no login shell that runs only this Caddy,
+  with no capabilities, a read-only system, no admin API, and no network
+  beyond loopback, so it can't send the key off the machine directly.
+- The key only proves the name to TLS clients; it is not a Tailscale node or
+  auth key, so it can't join the tailnet, act as this node, or change Serve,
+  Funnel or ACLs. Using it to impersonate the name would also need control of
+  the traffic between a client and this node.
+- root and tailscaled on this machine already hold the same key; this adds
+  one more holder on the same machine, not a new kind of access.
 
 ## Steps (owner, in order)
 
@@ -62,8 +89,9 @@ your password; nothing else is needed.
 2. **Check it** (no sudo): `server/sandbox/check-relay-front-door.sh <relay-name>`
    (add `--port <port>` if you changed it). It connects to `127.0.0.1` as
    `<relay-name>` and checks that the port is loopback only, the certificate
-   is valid, the relay answers its NIP-11 document, and `/pair` and
-   `/_buzz-host` are 404. If tailscaled was just restarted, wait a few seconds
+   is valid, the relay answers its NIP-11 document, `/pair` and `/_buzz-host`
+   are 404, and forged `Tailscale-User-Login` / `Tailscale_User_Login` headers
+   are deleted. If tailscaled was just restarted, wait a few seconds
    first.
 3. **Install (or refresh) the sandbox egress filter:**
    `sudo server/sandbox/install-firewall.sh`
@@ -98,5 +126,14 @@ after tailscaled's next restart. Caddy itself stays installed
 - This front door is for the sandbox forwarder only. The iroh gateway
   (`docs/iroh-gateway.md`) needs a front door that also routes `/pair` and
   `/_buzz-host`, so don't point it at this one.
+- The service's network rules (`IPAddressDeny=any`, `IPAddressAllow=localhost`)
+  match addresses only, so the Caddy process could connect to any port on this
+  machine's loopback, not just the relay's. systemd has no unit option that
+  filters outgoing connections by port (`SocketBindAllow=` limits the ports a
+  service listens on, not the ones it connects to); doing it in nftables would
+  mean this installer managing firewall rules, which it deliberately doesn't.
+  Caddy's config only proxies to the relay and has no admin API, so this only
+  matters if the Caddy process itself is compromised, and then it can reach
+  what any unprivileged local process can.
 - Only `*.ts.net` relay names are supported, since the certificate comes from
   tailscaled.
