@@ -1,0 +1,31 @@
+# Optional iroh gateway (buzz-host-iroh gateway). NOT installed or started by
+# install.sh, deploy.sh or auto-deploy: see docs/iroh-gateway.md.
+#
+# It is deliberately separate from buzz-host.service: buzz-host restarts on
+# every deploy, and this unit carries people's live chat connections, so it
+# must not restart with it. A deploy replaces the binary file; this process
+# keeps running the old one until you restart this unit yourself.
+[Unit]
+Description=buzz-host iroh gateway (private iroh path to the relay's TLS front door)
+Documentation=https://github.com/ytheesh96/buzz-host/blob/main/docs/iroh-gateway.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# BUZZ_GATEWAY_TARGET (required): the loopback TLS front door, 127.0.0.1:<port>.
+# BUZZ_GATEWAY_ARGS (optional): e.g. --alpn buzz-gateway/tls/1 --allow-file %h/.config/buzz-host/gateway/allow
+# BUZZ_MESH_IROH_RELAYS (optional): iroh relay policy, as for buzz-host.
+EnvironmentFile=%h/.config/buzz-host/gateway/gateway.env
+# Its own key (its own node id), never buzz-host's iroh.key.
+ExecStart=%h/.local/lib/buzz-host/bin/buzz-host-iroh gateway --target ${BUZZ_GATEWAY_TARGET} --key-file %h/.config/buzz-host/gateway/iroh-gateway.key --addr-file %t/buzz-host-gateway/gateway-addr.json $BUZZ_GATEWAY_ARGS
+RuntimeDirectory=buzz-host-gateway
+RuntimeDirectoryMode=0700
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=yes
+PrivateTmp=yes
+UMask=0077
+
+[Install]
+WantedBy=default.target

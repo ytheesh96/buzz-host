@@ -6,8 +6,15 @@
 //! requires an access token (`bha_` / `bhg_`) or a single-use desktop ticket on
 //! every socket, never trusts Tailscale headers, and enforces idle timeouts and
 //! fragment caps. The bridge only bounds its own resource use (`--max-streams`).
+//!
+//! `buzz-host-iroh gateway` runs the same byte pipe as a separate process with
+//! its own key (so its own node id), meant for a loopback TLS front door rather
+//! than buzz-host's guest listener. It can accept a separate ALPN
+//! (`buzz-gateway/tls/1`) and can refuse every peer whose node id is not in an
+//! allowlist file. It is never started by buzz-host; see docs/iroh-gateway.md.
 
 use std::{
+    collections::HashSet,
     fs,
     io::Write,
     net::SocketAddr,
@@ -20,7 +27,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use iroh::{
     endpoint::{presets, Connection, RecvStream, SendStream},
-    Endpoint, EndpointAddr, RelayMode, RelayUrl, SecretKey, Watcher,
+    Endpoint, EndpointAddr, EndpointId, RelayMode, RelayUrl, SecretKey, Watcher,
 };
 use serde::{Deserialize, Serialize};
 use tokio::{
@@ -30,6 +37,9 @@ use tokio::{
 
 /// ALPN every buzz-host tunnel client must offer.
 pub const ALPN: &[u8] = b"buzz-host/ws/1";
+/// Optional, separate ALPN for gateway mode (`--alpn buzz-gateway/tls/1`): the
+/// stream carries a client's TLS connection to the front door, unchanged.
+pub const GATEWAY_ALPN: &[u8] = b"buzz-gateway/tls/1";
 /// Relay policy, shared with buzz-app's mesh transport.
 pub const RELAYS_ENV: &str = "BUZZ_MESH_IROH_RELAYS";
 pub const DEFAULT_MAX_STREAMS: usize = 128;
@@ -39,13 +49,19 @@ const TARGET_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// QUIC application error codes the bridge uses when it refuses a stream.
 const ERR_BUSY: u32 = 1;
 const ERR_TARGET: u32 = 2;
+/// Connection close code for a peer that is not in the gateway allowlist.
+pub const ERR_NOT_ALLOWED: u32 = 3;
 
 pub const USAGE: &str = "\
 usage:
   buzz-host-iroh --target <127.0.0.1:port|[::1]:port> --key-file <path> --addr-file <path> [--max-streams <n>]
-  buzz-host-iroh connect --addr <endpointAddr> --node-id <id> [--listen 127.0.0.1:0] [--max-streams <n>]
+  buzz-host-iroh connect --addr <endpointAddr> --node-id <id> [--listen 127.0.0.1:0] [--max-streams <n>] [--alpn <alpn>]
+  buzz-host-iroh gateway --target <127.0.0.1:port|[::1]:port> --key-file <path> --addr-file <path> [--max-streams <n>] [--alpn <alpn>] [--allow-file <path>]
 
 Proxies Iroh QUIC bi-streams on ALPN buzz-host/ws/1 between loopback TCP and a peer endpoint.
+gateway: same pipe with its own key; --alpn buzz-gateway/tls/1 accepts only that ALPN instead;
+--allow-file accepts only the node ids listed in that file (one per line, # comments, re-read
+for every connection; a missing or unreadable file refuses everyone).
 Relays: BUZZ_MESH_IROH_RELAYS=0 (direct only) | unset/1/default (n0 relays) | https://a,https://b (custom)";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -62,12 +78,22 @@ pub struct ConnectArgs {
     pub node_id: String,
     pub listen: SocketAddr,
     pub max_streams: usize,
+    pub alpn: Vec<u8>,
+}
+
+/// `buzz-host-iroh gateway`: serve mode plus the gateway-only options.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GatewayArgs {
+    pub serve: Args,
+    pub alpn: Vec<u8>,
+    pub allow_file: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
     Serve(Args),
     Connect(ConnectArgs),
+    Gateway(GatewayArgs),
 }
 
 /// Parse argv (without the program name), dispatching `connect` vs server mode.
@@ -77,8 +103,16 @@ where
     S: Into<String>,
 {
     let items: Vec<String> = args.into_iter().map(Into::into).collect();
-    if items.first().map(String::as_str) == Some("connect") {
-        return parse_connect_args(items.into_iter().skip(1)).map(|opt| opt.map(Command::Connect));
+    match items.first().map(String::as_str) {
+        Some("connect") => {
+            return parse_connect_args(items.into_iter().skip(1))
+                .map(|opt| opt.map(Command::Connect))
+        }
+        Some("gateway") => {
+            return parse_gateway_args(items.into_iter().skip(1))
+                .map(|opt| opt.map(Command::Gateway))
+        }
+        _ => {}
     }
     parse_args(items).map(|opt| opt.map(Command::Serve))
 }
@@ -93,6 +127,7 @@ where
     let mut node_id = None;
     let mut listen: SocketAddr = "127.0.0.1:0".parse().expect("loopback literal");
     let mut max_streams = DEFAULT_MAX_STREAMS;
+    let mut alpn = ALPN.to_vec();
     let mut it = args.into_iter().map(Into::into);
     while let Some(arg) = it.next() {
         let (flag, inline) = match arg.split_once('=') {
@@ -109,6 +144,7 @@ where
             }
         };
         match flag.as_str() {
+            "--alpn" => alpn = parse_alpn(&value()?)?,
             "--addr" => {
                 let raw = value()?;
                 if raw.trim().is_empty() {
@@ -140,7 +176,23 @@ where
         node_id: node_id.ok_or_else(|| anyhow!("--node-id is required"))?,
         listen,
         max_streams,
+        alpn,
     }))
+}
+
+/// The ALPNs this binary speaks: `buzz-host/ws/1` (default) or `buzz-gateway/tls/1`.
+pub fn parse_alpn(raw: &str) -> Result<Vec<u8>> {
+    let raw = raw.trim().as_bytes();
+    if raw == ALPN || raw == GATEWAY_ALPN {
+        Ok(raw.to_vec())
+    } else {
+        bail!(
+            "--alpn must be {} or {}, got {:?}",
+            String::from_utf8_lossy(ALPN),
+            String::from_utf8_lossy(GATEWAY_ALPN),
+            String::from_utf8_lossy(raw)
+        )
+    }
 }
 
 /// Parse argv (without the program name). `Ok(None)` means `--help`.
@@ -149,6 +201,25 @@ where
     I: IntoIterator<Item = S>,
     S: Into<String>,
 {
+    parse_serve_args(args, false).map(|opt| opt.map(|g| g.serve))
+}
+
+/// Parse `buzz-host-iroh gateway ...` arguments. `Ok(None)` means `--help`.
+pub fn parse_gateway_args<I, S>(args: I) -> Result<Option<GatewayArgs>>
+where
+    I: IntoIterator<Item = S>,
+    S: Into<String>,
+{
+    parse_serve_args(args, true)
+}
+
+fn parse_serve_args<I, S>(args: I, gateway: bool) -> Result<Option<GatewayArgs>>
+where
+    I: IntoIterator<Item = S>,
+    S: Into<String>,
+{
+    let mut alpn = ALPN.to_vec();
+    let mut allow_file = None;
     let mut target = None;
     let mut key_file = None;
     let mut addr_file = None;
@@ -172,6 +243,8 @@ where
             "--target" => target = Some(parse_target(&value()?)?),
             "--key-file" => key_file = Some(non_empty_path(&flag, value()?)?),
             "--addr-file" => addr_file = Some(non_empty_path(&flag, value()?)?),
+            "--alpn" if gateway => alpn = parse_alpn(&value()?)?,
+            "--allow-file" if gateway => allow_file = Some(non_empty_path(&flag, value()?)?),
             "--max-streams" => {
                 let raw = value()?;
                 max_streams = raw
@@ -183,12 +256,56 @@ where
             other => bail!("unknown argument {other:?}"),
         }
     }
-    Ok(Some(Args {
-        target: target.ok_or_else(|| anyhow!("--target is required"))?,
-        key_file: key_file.ok_or_else(|| anyhow!("--key-file is required"))?,
-        addr_file: addr_file.ok_or_else(|| anyhow!("--addr-file is required"))?,
-        max_streams,
+    Ok(Some(GatewayArgs {
+        serve: Args {
+            target: target.ok_or_else(|| anyhow!("--target is required"))?,
+            key_file: key_file.ok_or_else(|| anyhow!("--key-file is required"))?,
+            addr_file: addr_file.ok_or_else(|| anyhow!("--addr-file is required"))?,
+            max_streams,
+        },
+        alpn,
+        allow_file,
     }))
+}
+
+/// Peers a gateway admits, read from `--allow-file`: one node id per line,
+/// blank lines and `#` comments ignored. A line that isn't a node id is an
+/// error, so a typo can't silently shrink (or empty) the list.
+pub fn parse_allowlist(text: &str) -> Result<HashSet<EndpointId>> {
+    let mut ids = HashSet::new();
+    for (n, line) in text.lines().enumerate() {
+        let entry = line.split('#').next().unwrap_or("").trim();
+        if entry.is_empty() {
+            continue;
+        }
+        let id = entry
+            .parse::<EndpointId>()
+            .map_err(|e| anyhow!("line {}: {entry:?} is not a node id: {e}", n + 1))?;
+        ids.insert(id);
+    }
+    Ok(ids)
+}
+
+/// Whether `peer` may use the gateway. No allowlist: everyone (the front door
+/// and the relay do their own sign-in). With one: only listed ids; a missing,
+/// unreadable or invalid file refuses everyone (fail closed).
+pub fn peer_allowed(allow_file: Option<&Path>, peer: &EndpointId) -> bool {
+    let Some(path) = allow_file else {
+        return true;
+    };
+    match fs::read_to_string(path)
+        .with_context(|| format!("read {}", path.display()))
+        .and_then(|text| parse_allowlist(&text))
+    {
+        Ok(ids) => ids.contains(peer),
+        Err(e) => {
+            eprintln!(
+                "buzz-host-iroh: allowlist {}: {e:#}; refusing every peer",
+                path.display()
+            );
+            false
+        }
+    }
 }
 
 fn non_empty_path(flag: &str, raw: String) -> Result<PathBuf> {
@@ -403,6 +520,31 @@ pub struct BridgeConfig {
     pub relay_mode: RelayMode,
     pub max_streams: usize,
     pub addr_file: PathBuf,
+    /// The one ALPN to accept: `ALPN`, or `GATEWAY_ALPN` for a gateway.
+    pub alpn: Vec<u8>,
+    /// Gateway allowlist (`peer_allowed`). `None` admits every peer.
+    pub allow_file: Option<PathBuf>,
+}
+
+impl BridgeConfig {
+    /// buzz-host's own bridge: `ALPN`, no allowlist.
+    pub fn new(
+        target: SocketAddr,
+        secret_key: SecretKey,
+        relay_mode: RelayMode,
+        max_streams: usize,
+        addr_file: PathBuf,
+    ) -> Self {
+        Self {
+            target,
+            secret_key,
+            relay_mode,
+            max_streams,
+            addr_file,
+            alpn: ALPN.to_vec(),
+            allow_file: None,
+        }
+    }
 }
 
 pub struct Bridge {
@@ -410,6 +552,8 @@ pub struct Bridge {
     target: SocketAddr,
     relay_disabled: bool,
     addr_file: PathBuf,
+    alpn: Arc<Vec<u8>>,
+    allow_file: Option<Arc<PathBuf>>,
     streams: Arc<Semaphore>,
     connections: Arc<Semaphore>,
 }
@@ -422,7 +566,7 @@ impl Bridge {
         let relay_disabled = matches!(config.relay_mode, RelayMode::Disabled);
         let endpoint = Endpoint::builder(presets::Minimal)
             .secret_key(config.secret_key)
-            .alpns(vec![ALPN.to_vec()])
+            .alpns(vec![config.alpn.clone()])
             .relay_mode(config.relay_mode)
             .bind()
             .await
@@ -432,6 +576,8 @@ impl Bridge {
             target: config.target,
             relay_disabled,
             addr_file: config.addr_file,
+            alpn: Arc::new(config.alpn),
+            allow_file: config.allow_file.map(Arc::new),
             streams: Arc::new(Semaphore::new(config.max_streams)),
             // Idle connections are cheap but not free: cap them like streams.
             connections: Arc::new(Semaphore::new(config.max_streams)),
@@ -452,6 +598,8 @@ impl Bridge {
         let accept = accept_loop(
             self.endpoint.clone(),
             self.target,
+            self.alpn.clone(),
+            self.allow_file.clone(),
             self.streams.clone(),
             self.connections.clone(),
         );
@@ -507,6 +655,8 @@ async fn publish_addrs(endpoint: Endpoint, addr_file: PathBuf, relay_disabled: b
 async fn accept_loop(
     endpoint: Endpoint,
     target: SocketAddr,
+    alpn: Arc<Vec<u8>>,
+    allow_file: Option<Arc<PathBuf>>,
     streams: Arc<Semaphore>,
     connections: Arc<Semaphore>,
 ) {
@@ -516,6 +666,8 @@ async fn accept_loop(
             continue;
         };
         let streams = streams.clone();
+        let alpn = alpn.clone();
+        let allow_file = allow_file.clone();
         tokio::spawn(async move {
             let _permit = permit;
             let conn = match incoming.await {
@@ -525,8 +677,20 @@ async fn accept_loop(
                     return;
                 }
             };
-            if conn.alpn() != ALPN {
+            if conn.alpn() != alpn.as_slice() {
                 conn.close(0u32.into(), b"unsupported alpn");
+                return;
+            }
+            // The peer's node id is proven by the handshake; check it before any stream.
+            if !peer_allowed(
+                allow_file.as_deref().map(PathBuf::as_path),
+                &conn.remote_id(),
+            ) {
+                eprintln!(
+                    "buzz-host-iroh: refused {} (not in the allowlist)",
+                    conn.remote_id()
+                );
+                conn.close(ERR_NOT_ALLOWED.into(), b"not allowed");
                 return;
             }
             serve_connection(conn, target, streams).await;
@@ -588,6 +752,8 @@ pub struct DialerConfig {
     pub listen: SocketAddr,
     pub relay_mode: RelayMode,
     pub max_streams: usize,
+    /// ALPN to dial: `ALPN`, or `GATEWAY_ALPN` for a gateway that uses it.
+    pub alpn: Vec<u8>,
 }
 
 pub struct Dialer {
@@ -595,6 +761,7 @@ pub struct Dialer {
     listener: TcpListener,
     local_addr: SocketAddr,
     endpoint_addr: EndpointAddr,
+    alpn: Arc<Vec<u8>>,
     streams: Arc<Semaphore>,
 }
 
@@ -624,6 +791,7 @@ impl Dialer {
             listener,
             local_addr,
             endpoint_addr: config.endpoint_addr,
+            alpn: Arc::new(config.alpn),
             streams: Arc::new(Semaphore::new(config.max_streams)),
         })
     }
@@ -657,9 +825,10 @@ impl Dialer {
                 let endpoint = self.endpoint.clone();
                 let addr = self.endpoint_addr.clone();
                 let shared = shared_conn.clone();
+                let alpn = self.alpn.clone();
                 tokio::spawn(async move {
                     let _permit = permit;
-                    if let Err(e) = dial_and_proxy(tcp, endpoint, addr, shared).await {
+                    if let Err(e) = dial_and_proxy(tcp, endpoint, addr, &alpn, shared).await {
                         eprintln!("buzz-host-iroh connect: stream failed: {e:#}");
                     }
                 });
@@ -680,6 +849,7 @@ impl Dialer {
 async fn get_or_dial(
     endpoint: &Endpoint,
     addr: &EndpointAddr,
+    alpn: &[u8],
     shared: &Arc<Mutex<Option<Connection>>>,
 ) -> Result<Connection> {
     let mut guard = shared.lock().await;
@@ -689,7 +859,7 @@ async fn get_or_dial(
         }
         *guard = None;
     }
-    let conn = tokio::time::timeout(DIAL_CONNECT_TIMEOUT, endpoint.connect(addr.clone(), ALPN))
+    let conn = tokio::time::timeout(DIAL_CONNECT_TIMEOUT, endpoint.connect(addr.clone(), alpn))
         .await
         .map_err(|_| anyhow!("dial {} timed out", addr.id.fmt_short()))?
         .map_err(|e| anyhow!("dial {}: {e}", addr.id.fmt_short()))?;
@@ -708,9 +878,10 @@ async fn get_or_dial(
 async fn open_pinned_bi(
     endpoint: &Endpoint,
     addr: &EndpointAddr,
+    alpn: &[u8],
     shared: &Arc<Mutex<Option<Connection>>>,
 ) -> Result<(SendStream, RecvStream)> {
-    let conn = get_or_dial(endpoint, addr, shared).await?;
+    let conn = get_or_dial(endpoint, addr, alpn, shared).await?;
     match conn.open_bi().await {
         Ok(pair) => Ok(pair),
         Err(_) => {
@@ -721,7 +892,7 @@ async fn open_pinned_bi(
                     *guard = None;
                 }
             }
-            let fresh = get_or_dial(endpoint, addr, shared).await?;
+            let fresh = get_or_dial(endpoint, addr, alpn, shared).await?;
             fresh
                 .open_bi()
                 .await
@@ -734,10 +905,11 @@ async fn dial_and_proxy(
     mut tcp: TcpStream,
     endpoint: Endpoint,
     addr: EndpointAddr,
+    alpn: &[u8],
     shared: Arc<Mutex<Option<Connection>>>,
 ) -> Result<()> {
     let _ = tcp.set_nodelay(true);
-    let (send, recv) = open_pinned_bi(&endpoint, &addr, &shared).await?;
+    let (send, recv) = open_pinned_bi(&endpoint, &addr, alpn, &shared).await?;
     let mut quic = tokio::io::join(recv, send);
     tokio::io::copy_bidirectional(&mut tcp, &mut quic).await?;
     Ok(())

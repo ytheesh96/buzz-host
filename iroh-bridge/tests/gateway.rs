@@ -1,0 +1,420 @@
+//! `buzz-host-iroh gateway`: its own ALPN, the peer allowlist, and argument parsing.
+
+use std::{
+    fs,
+    net::SocketAddr,
+    path::{Path, PathBuf},
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+use buzz_host_iroh::{
+    decode_endpoint_addr, parse_allowlist, parse_args, parse_command, parse_connect_args,
+    parse_gateway_args, peer_allowed, AddrRecord, Bridge, BridgeConfig, Command, Dialer,
+    DialerConfig, ALPN, DEFAULT_MAX_STREAMS, GATEWAY_ALPN,
+};
+use iroh::{endpoint::presets, Endpoint, RelayMode, SecretKey};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpListener,
+    sync::oneshot,
+};
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(prefix: &str) -> Self {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "buzz-host-iroh-gw-{prefix}-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).expect("create temp dir");
+        Self(dir)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn gateway_args_parse_with_defaults_and_options() {
+    let base = [
+        "gateway",
+        "--target",
+        "127.0.0.1:8443",
+        "--key-file",
+        "/tmp/gw.key",
+        "--addr-file",
+        "/tmp/gateway-addr.json",
+    ];
+    match parse_command(base).expect("valid").expect("some") {
+        Command::Gateway(g) => {
+            assert_eq!(
+                g.serve.target,
+                "127.0.0.1:8443".parse::<SocketAddr>().unwrap()
+            );
+            assert_eq!(g.serve.key_file, PathBuf::from("/tmp/gw.key"));
+            assert_eq!(g.serve.addr_file, PathBuf::from("/tmp/gateway-addr.json"));
+            assert_eq!(g.serve.max_streams, DEFAULT_MAX_STREAMS);
+            // Off by default: today's ALPN, no allowlist.
+            assert_eq!(g.alpn, ALPN.to_vec());
+            assert_eq!(g.allow_file, None);
+        }
+        other => panic!("expected Gateway, got {other:?}"),
+    }
+
+    let g = parse_gateway_args([
+        "--target=[::1]:8443",
+        "--key-file=/k",
+        "--addr-file=/a",
+        "--alpn",
+        "buzz-gateway/tls/1",
+        "--allow-file",
+        "/etc/friends",
+        "--max-streams=32",
+    ])
+    .expect("valid")
+    .expect("some");
+    assert_eq!(g.alpn, GATEWAY_ALPN.to_vec());
+    assert_eq!(g.allow_file, Some(PathBuf::from("/etc/friends")));
+    assert_eq!(g.serve.max_streams, 32);
+
+    let ok = [
+        "--target",
+        "127.0.0.1:1",
+        "--key-file",
+        "/k",
+        "--addr-file",
+        "/a",
+    ];
+    let with = |extra: &[&str]| {
+        let mut v: Vec<String> = ok.iter().map(|s| s.to_string()).collect();
+        v.extend(extra.iter().map(|s| s.to_string()));
+        parse_gateway_args(v)
+    };
+    assert!(with(&["--alpn", "h2"]).is_err(), "unknown ALPN");
+    assert!(with(&["--allow-file", " "]).is_err(), "empty allow file");
+    // The gateway's target is loopback only, like the bridge's.
+    assert!(parse_gateway_args([
+        "--target",
+        "0.0.0.0:443",
+        "--key-file",
+        "/k",
+        "--addr-file",
+        "/a"
+    ])
+    .is_err());
+    assert!(parse_gateway_args([
+        "--target",
+        "100.64.0.1:443",
+        "--key-file",
+        "/k",
+        "--addr-file",
+        "/a"
+    ])
+    .is_err());
+    assert!(
+        parse_gateway_args(["--target", "127.0.0.1:443", "--addr-file", "/a"]).is_err(),
+        "needs its own key file"
+    );
+    assert_eq!(parse_command(["gateway", "--help"]).expect("help"), None);
+
+    // Gateway-only flags stay out of buzz-host's own serve mode.
+    let mut serve: Vec<&str> = ok.to_vec();
+    serve.extend(["--allow-file", "/x"]);
+    assert!(parse_args(serve).is_err());
+    let mut serve: Vec<&str> = ok.to_vec();
+    serve.extend(["--alpn", "buzz-gateway/tls/1"]);
+    assert!(parse_args(serve).is_err());
+
+    // Dialers can pick the gateway ALPN.
+    let c = parse_connect_args([
+        "--addr",
+        "a",
+        "--node-id",
+        "b",
+        "--alpn",
+        "buzz-gateway/tls/1",
+    ])
+    .expect("valid")
+    .expect("some");
+    assert_eq!(c.alpn, GATEWAY_ALPN.to_vec());
+    assert_eq!(
+        parse_connect_args(["--addr", "a", "--node-id", "b"])
+            .unwrap()
+            .unwrap()
+            .alpn,
+        ALPN.to_vec()
+    );
+}
+
+#[test]
+fn allowlist_parsing_and_fail_closed() {
+    let a = SecretKey::generate().public();
+    let b = SecretKey::generate().public();
+    let c = SecretKey::generate().public();
+    let text = format!("# friends\n{a}\n\n  {b}   # laptop\n");
+    let ids = parse_allowlist(&text).expect("valid list");
+    assert_eq!(ids.len(), 2);
+    assert!(ids.contains(&a) && ids.contains(&b) && !ids.contains(&c));
+    assert!(parse_allowlist("").expect("empty ok").is_empty());
+    // A typo is an error, not a silently shorter list.
+    let err = parse_allowlist(&format!("{a}\nnot-a-node-id\n"))
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("line 2"), "{err}");
+
+    let dir = TempDir::new("allow");
+    let file = dir.path().join("allow");
+    // No allowlist configured: everyone may connect (the relay signs people in).
+    assert!(peer_allowed(None, &c));
+    // Configured but missing: nobody.
+    assert!(!peer_allowed(Some(&file), &a));
+    fs::write(&file, &text).unwrap();
+    assert!(peer_allowed(Some(&file), &a));
+    assert!(!peer_allowed(Some(&file), &c));
+    // Invalid content: nobody, not even listed ids.
+    fs::write(&file, format!("{a}\ngarbage\n")).unwrap();
+    assert!(!peer_allowed(Some(&file), &a));
+    // Empty file: nobody.
+    fs::write(&file, "# nobody yet\n").unwrap();
+    assert!(!peer_allowed(Some(&file), &a));
+}
+
+async fn wait_for_addr_file(path: &Path) -> AddrRecord {
+    for _ in 0..200 {
+        if let Ok(text) = fs::read_to_string(path) {
+            if let Ok(record) = serde_json::from_str::<AddrRecord>(&text) {
+                return record;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("addr file {} was not written in time", path.display());
+}
+
+async fn echo_server() -> (SocketAddr, tokio::task::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind tcp");
+    let addr = listener.local_addr().unwrap();
+    let task = tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                loop {
+                    match sock.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            if sock.write_all(&buf[..n]).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    });
+    (addr, task)
+}
+
+async fn client(key: SecretKey) -> Endpoint {
+    Endpoint::builder(presets::Minimal)
+        .secret_key(key)
+        .relay_mode(RelayMode::Disabled)
+        .bind()
+        .await
+        .expect("bind client")
+}
+
+/// Open a stream, send `payload`, and return what comes back (or the error).
+async fn round_trip(
+    endpoint: &Endpoint,
+    addr: iroh::EndpointAddr,
+    alpn: &[u8],
+    payload: &[u8],
+) -> Result<Vec<u8>, String> {
+    let conn = tokio::time::timeout(Duration::from_secs(10), endpoint.connect(addr, alpn))
+        .await
+        .map_err(|_| "connect timeout".to_string())?
+        .map_err(|e| format!("connect: {e}"))?;
+    let result = async {
+        let (mut send, mut recv) = conn.open_bi().await.map_err(|e| format!("open: {e}"))?;
+        send.write_all(payload)
+            .await
+            .map_err(|e| format!("write: {e}"))?;
+        send.finish().map_err(|e| format!("finish: {e}"))?;
+        tokio::time::timeout(Duration::from_secs(5), recv.read_to_end(1024))
+            .await
+            .map_err(|_| "read timeout".to_string())?
+            .map_err(|e| format!("read: {e}"))
+    }
+    .await;
+    let reason = conn.close_reason().map(|r| r.to_string());
+    conn.close(0u32.into(), b"done");
+    result.map_err(|e| format!("{e} (close: {reason:?})"))
+}
+
+#[tokio::test]
+async fn gateway_uses_its_alpn_and_admits_only_allowlisted_peers() {
+    let dir = TempDir::new("e2e");
+    let addr_file = dir.path().join("gateway-addr.json");
+    let allow_file = dir.path().join("allow");
+    let (target, echo) = echo_server().await;
+
+    let friend_key = SecretKey::generate();
+    let stranger_key = SecretKey::generate();
+    fs::write(&allow_file, format!("{}\n", friend_key.public())).unwrap();
+
+    let gateway_key = SecretKey::generate();
+    let gateway_id = gateway_key.public();
+    let mut config = BridgeConfig::new(
+        target,
+        gateway_key,
+        RelayMode::Disabled,
+        8,
+        addr_file.clone(),
+    );
+    config.alpn = GATEWAY_ALPN.to_vec();
+    config.allow_file = Some(allow_file.clone());
+    let bridge = Bridge::bind(config).await.expect("bind gateway");
+    let (tx, rx) = oneshot::channel::<()>();
+    let task = tokio::spawn(async move {
+        bridge
+            .run(async {
+                let _ = rx.await;
+            })
+            .await
+            .expect("gateway run");
+    });
+
+    let record = wait_for_addr_file(&addr_file).await;
+    assert_eq!(
+        record.node_id,
+        gateway_id.to_string(),
+        "gateway publishes its own node id"
+    );
+    let addr = decode_endpoint_addr(&record.endpoint_addr).unwrap();
+
+    let friend = client(friend_key).await;
+    let stranger = client(stranger_key).await;
+
+    // 1. Listed peer on the gateway ALPN: bytes pass through unchanged.
+    let payload = b"\x16\x03\x01 tls client hello bytes";
+    assert_eq!(
+        round_trip(&friend, addr.clone(), GATEWAY_ALPN, payload)
+            .await
+            .unwrap(),
+        payload
+    );
+
+    // 2. With --alpn buzz-gateway/tls/1, the old ALPN is refused at the handshake.
+    assert!(round_trip(&friend, addr.clone(), ALPN, payload)
+        .await
+        .is_err());
+
+    // 3. Unlisted peer: the connection is closed before any stream reaches the target.
+    let err = round_trip(&stranger, addr.clone(), GATEWAY_ALPN, payload)
+        .await
+        .unwrap_err();
+    eprintln!("stranger refused: {err}");
+    assert!(err.contains("not allowed"), "{err}");
+
+    // 4. The list is re-read per connection: adding the stranger admits them, no restart.
+    fs::write(&allow_file, format!("{}\n{}\n", friend.id(), stranger.id())).unwrap();
+    assert_eq!(
+        round_trip(&stranger, addr.clone(), GATEWAY_ALPN, payload)
+            .await
+            .unwrap(),
+        payload
+    );
+
+    // 5. Removing the file refuses everyone (fail closed).
+    fs::remove_file(&allow_file).unwrap();
+    assert!(round_trip(&friend, addr.clone(), GATEWAY_ALPN, payload)
+        .await
+        .is_err());
+
+    friend.close().await;
+    stranger.close().await;
+    let _ = tx.send(());
+    let _ = tokio::time::timeout(Duration::from_secs(5), task).await;
+    assert!(
+        !addr_file.exists(),
+        "gateway removes its addr file on shutdown"
+    );
+    echo.abort();
+}
+
+#[tokio::test]
+async fn connect_mode_dials_a_gateway_alpn() {
+    let dir = TempDir::new("dial");
+    let addr_file = dir.path().join("gateway-addr.json");
+    let (target, echo) = echo_server().await;
+    let mut config = BridgeConfig::new(
+        target,
+        SecretKey::generate(),
+        RelayMode::Disabled,
+        8,
+        addr_file.clone(),
+    );
+    config.alpn = GATEWAY_ALPN.to_vec();
+    let bridge = Bridge::bind(config).await.expect("bind gateway");
+    let (tx, rx) = oneshot::channel::<()>();
+    let task = tokio::spawn(async move {
+        bridge
+            .run(async {
+                let _ = rx.await;
+            })
+            .await
+            .expect("gateway run");
+    });
+    let record = wait_for_addr_file(&addr_file).await;
+
+    let dialer = Dialer::bind(DialerConfig {
+        endpoint_addr: decode_endpoint_addr(&record.endpoint_addr).unwrap(),
+        expected_node_id: record.node_id.clone(),
+        listen: "127.0.0.1:0".parse().unwrap(),
+        relay_mode: RelayMode::Disabled,
+        max_streams: 4,
+        alpn: GATEWAY_ALPN.to_vec(),
+    })
+    .await
+    .expect("bind dialer");
+    let local = dialer.local_addr();
+    let (dtx, drx) = oneshot::channel::<()>();
+    let dtask = tokio::spawn(async move {
+        dialer
+            .run(async {
+                let _ = drx.await;
+            })
+            .await
+            .expect("dialer run");
+    });
+
+    let mut sock = tokio::net::TcpStream::connect(local)
+        .await
+        .expect("connect dialer");
+    sock.write_all(b"through-the-gateway").await.unwrap();
+    sock.shutdown().await.unwrap();
+    let mut got = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), sock.read_to_end(&mut got))
+        .await
+        .expect("read timeout")
+        .expect("read");
+    assert_eq!(got, b"through-the-gateway");
+
+    let _ = dtx.send(());
+    let _ = tokio::time::timeout(Duration::from_secs(5), dtask).await;
+    let _ = tx.send(());
+    let _ = tokio::time::timeout(Duration::from_secs(5), task).await;
+    echo.abort();
+}

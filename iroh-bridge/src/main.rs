@@ -2,7 +2,7 @@ use std::{io::Write, process::ExitCode};
 
 use buzz_host_iroh::{
     decode_endpoint_addr, load_or_create_key, parse_command, relay_mode_from, Bridge, BridgeConfig,
-    Command, Dialer, DialerConfig, RELAYS_ENV, USAGE,
+    Command, Dialer, DialerConfig, GatewayArgs, RELAYS_ENV, USAGE,
 };
 
 #[tokio::main]
@@ -21,6 +21,7 @@ async fn main() -> ExitCode {
     let result = match cmd {
         Command::Serve(args) => run_serve(args).await,
         Command::Connect(args) => run_connect(args).await,
+        Command::Gateway(args) => run_gateway(args).await,
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -34,13 +35,13 @@ async fn main() -> ExitCode {
 async fn run_serve(args: buzz_host_iroh::Args) -> anyhow::Result<()> {
     let relay_mode = relay_mode_from(std::env::var(RELAYS_ENV).ok().as_deref())?;
     let secret_key = load_or_create_key(&args.key_file)?;
-    let bridge = Bridge::bind(BridgeConfig {
-        target: args.target,
+    let bridge = Bridge::bind(BridgeConfig::new(
+        args.target,
         secret_key,
         relay_mode,
-        max_streams: args.max_streams,
-        addr_file: args.addr_file,
-    })
+        args.max_streams,
+        args.addr_file,
+    ))
     .await?;
     eprintln!(
         "buzz-host-iroh: endpoint {} -> {} (max {} streams)",
@@ -53,6 +54,35 @@ async fn run_serve(args: buzz_host_iroh::Args) -> anyhow::Result<()> {
     Ok(())
 }
 
+async fn run_gateway(args: GatewayArgs) -> anyhow::Result<()> {
+    let relay_mode = relay_mode_from(std::env::var(RELAYS_ENV).ok().as_deref())?;
+    let secret_key = load_or_create_key(&args.serve.key_file)?;
+    let mut config = BridgeConfig::new(
+        args.serve.target,
+        secret_key,
+        relay_mode,
+        args.serve.max_streams,
+        args.serve.addr_file,
+    );
+    config.alpn = args.alpn.clone();
+    config.allow_file = args.allow_file.clone();
+    let bridge = Bridge::bind(config).await?;
+    eprintln!(
+        "buzz-host-iroh gateway: endpoint {} ({}) -> {} (max {} streams, {})",
+        bridge.endpoint().id(),
+        String::from_utf8_lossy(&args.alpn),
+        args.serve.target,
+        args.serve.max_streams,
+        match &args.allow_file {
+            Some(path) => format!("allowlist {}", path.display()),
+            None => "no allowlist".to_string(),
+        }
+    );
+    bridge.run(shutdown_signal()).await?;
+    eprintln!("buzz-host-iroh gateway: stopped");
+    Ok(())
+}
+
 async fn run_connect(args: buzz_host_iroh::ConnectArgs) -> anyhow::Result<()> {
     let relay_mode = relay_mode_from(std::env::var(RELAYS_ENV).ok().as_deref())?;
     let endpoint_addr = decode_endpoint_addr(&args.addr)?;
@@ -62,6 +92,7 @@ async fn run_connect(args: buzz_host_iroh::ConnectArgs) -> anyhow::Result<()> {
         listen: args.listen,
         relay_mode,
         max_streams: args.max_streams,
+        alpn: args.alpn,
     })
     .await?;
     let ready = serde_json::json!({
