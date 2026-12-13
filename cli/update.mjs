@@ -206,11 +206,11 @@ const defaultSleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 const sha256File = async (fs, file) => createHash("sha256").update(await fs.readFile(file)).digest("hex");
 
-async function exists(fs, file) {
+export async function exists(fs, file) {
   return fs.lstat(file).then(() => true, () => false);
 }
 
-async function readText(fs, file) {
+export async function readText(fs, file) {
   return (await fs.readFile(file, "utf8").catch(() => null))?.trim() ?? null;
 }
 
@@ -225,14 +225,14 @@ async function download(fetchImpl, url, file, fs) {
 }
 
 /** Point `link` at `target` atomically (rename over the old link). */
-async function swapLink(fs, link, target) {
+export async function swapLink(fs, link, target) {
   const tmp = `${path.dirname(link)}/.${path.basename(link)}.${randomBytes(4).toString("hex")}.tmp`;
   await fs.symlink(target, tmp);
   await fs.rename(tmp, link);
 }
 
 /** Take the update lock, or say who holds it. */
-async function acquireLock(paths, fs) {
+export async function acquireLock(paths, fs) {
   await fs.mkdir(paths.state, { recursive: true, mode: 0o700 });
   for (let attempt = 0; attempt < 2; attempt++) {
     try {

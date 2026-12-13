@@ -19,6 +19,7 @@ import {
   packageManager,
 } from "../server/desktop/requirements.mjs";
 import { resolvePublicUrl } from "../server/tokens-cli.mjs";
+import { readStatus, UPDATE_TIMER, updatePaths, updateSummary } from "../server/host-update.mjs";
 import { listenerPorts, parseArgs, printJson } from "./host.mjs";
 
 export const DOCTOR_USAGE = `Usage: buzz-host doctor [--json]
@@ -150,6 +151,9 @@ export async function runChecks(host) {
     }
   }
 
+  // --- version and updates (never "fail": `buzz-host update` runs doctor to decide on a rollback)
+  await updateChecks(host, config, add);
+
   // --- buzz-host and its ports
   const state = await sm.server.status();
   const ports = listenerPorts(config);
@@ -247,6 +251,61 @@ export async function runChecks(host) {
     else add("tokens", "warn", `can't read ${paths.tokens} (${error.message})`);
   }
   return checks;
+}
+
+const ago = (ms) => {
+  const min = Math.round(ms / 60_000);
+  if (min < 60) return `${Math.max(min, 0)} min ago`;
+  const h = Math.round(min / 60);
+  return h < 48 ? `${h} h ago` : `${Math.round(h / 24)} days ago`;
+};
+
+/** Installed version, release vs git deploy, daily updates on/off (+ timer), last check and last update. */
+export async function updateChecks(host, config, add, { now = Date.now } = {}) {
+  const { fs, env, run } = host;
+  const up = updatePaths(host.home, env);
+  let s;
+  try {
+    s = await updateSummary(up, { fs, config });
+  } catch (error) {
+    add("version", "warn", `can't read the update state (${error.message})`);
+    return;
+  }
+  const git = (await fs.readFile(up.gitDeploy, "utf8").catch(() => "")).trim();
+  if (git) {
+    add("version", "info", `deployed from a git checkout (${git}); release updates are off here`,
+      "`buzz-host update --migrate-from-git` turns it into a release install that updates itself (README \"Migrating from a git checkout\")");
+    return;
+  }
+  if (!s.managed) {
+    add("version", "info", `${s.installed ? `buzz-host ${s.installed}: ` : ""}not updated from releases (${s.reason})`);
+    return;
+  }
+  if (s.available) add("version", "info", `buzz-host ${s.installed} (release install); ${s.latest} is available`, "run `buzz-host update`");
+  else add("version", "ok", `buzz-host ${s.installed} (release install${s.latest ? `, latest ${s.latest}` : ""})`);
+
+  let timer = null;
+  if (host.platform === "linux")
+    timer = await run("systemctl", ["--user", "is-enabled", UPDATE_TIMER], { timeout: 15_000 }).then((r) => String(r.stdout).trim(), (e) => String(e.stdout ?? "").trim() || "missing");
+  if (!s.autoUpdate) add("auto-update", "info", "daily updates are off (config autoUpdate: false)", "`buzz-host update --enable-auto` turns them on");
+  else if (timer !== null && timer !== "enabled")
+    add("auto-update", "warn", `daily updates are on, but ${UPDATE_TIMER} is ${timer}`, "run `buzz-host update --enable-auto` (or `buzz-host up`)");
+  else add("auto-update", "ok", `daily updates are on${s.channel === "prerelease" ? " (prerelease channel)" : ""}`);
+
+  const checked = Date.parse(s.checkedAt ?? "");
+  if (!Number.isFinite(checked)) add("update-check", s.autoUpdate ? "warn" : "info", "no release check yet", "run `buzz-host update --check`");
+  else {
+    const age = now() - checked;
+    add("update-check", s.autoUpdate && age > 3 * 24 * 3600_000 ? "warn" : "info", `last release check ${ago(age)} (${s.checkedAt})`,
+      "the daily update hasn't run lately: `journalctl --user -u buzz-host-update`");
+  }
+  const status = await readStatus(up, { fs }).catch(() => null);
+  if (s.inProgress) add("last-update", "info", `an update is running (${s.state})`);
+  else if (status?.state === "rolled-back")
+    add("last-update", "warn", `the last update was rolled back${status.failedVersion ? ` (${status.failedVersion})` : ""}${status.error ? `: ${status.error}` : ""}`,
+      "the daily update skips that version; `buzz-host update` retries it");
+  else if (status?.state === "failed") add("last-update", "warn", `the last update failed: ${status.error ?? "unknown error"}`, "see `journalctl --user -u buzz-host-update`, then `buzz-host update`");
+  else if (status?.state === "done" && status.finishedAt) add("last-update", "info", `last update ${status.from ?? "?"} -> ${status.to ?? "?"} ${ago(now() - Date.parse(status.finishedAt))}`);
 }
 
 /** Xvnc, Xfce, a browser and cua-driver for this CPU, with the one command that installs what's missing. */
