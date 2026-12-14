@@ -128,9 +128,16 @@ anything and says so.
 - **Guest machine invites.** `tokens.create` (the app's Share dialog) and
   `buzz-host tokens create --json` also return
   `routes: [{type:"iroh", nodeId, endpointAddr}, {type:"wss", url}]` when
-  `iroh-addr.json` exists. The app puts them in the `buzz-host-invite` DM, so
-  the guest's app tries buzz-host over iroh first. Without `iroh-addr.json`
-  the result is the same as before.
+  `iroh-addr.json` exists. The app puts them in the `buzz-host-invite` DM.
+  `hello` names this machine's own node as `irohNodeId` (while iroh runs).
+  Anyone can DM an invite, and an iroh route answers for whatever URL the
+  invite claims, so the guest's app first checks the invite over the
+  TLS-checked wss URL and keeps the iroh route only when that `hello` names
+  the same node (pinning it for later invites). If the wss URL can't be
+  reached, a new machine is saved as its own "Unverified machine (node …)"
+  entry, and a saved machine uses only its pinned node. Older hosts without
+  `irohNodeId` work over wss as before. Without `iroh-addr.json` the result
+  is the same as before.
 - **Address refresh.** Not automatic yet. An invite carries the address of
   the moment. If it goes stale, the app falls back to the public name; send
   a fresh invite. `readGatewayAddr` / `readRoutes` in `server/discovery.mjs`

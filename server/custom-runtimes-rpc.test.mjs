@@ -217,6 +217,18 @@ test("buzz-host: custom runtimes are listed for the owner only, picked only for 
   const guestHello = await call(asFriend, "hello", {});
   assert.equal(guestHello.runtimes.some((r) => r.custom || r.id.startsWith("custom:")), false);
 
+  // hello names this machine's iroh node id only while iroh-addr.json exists
+  // (apps pin a private route only to the node the TLS-checked hello names).
+  assert.equal("irohNodeId" in hello, false);
+  assert.equal("irohNodeId" in guestHello, false);
+  const nodeId = "cd".repeat(32);
+  await fs.writeFile(path.join(run, "buzz-host", "iroh-addr.json"), JSON.stringify({ nodeId: nodeId.toUpperCase(), endpointAddr: "eyJpZCI6ImNkIn0" }));
+  assert.equal((await asFriend.call("hello", {})).irohNodeId, nodeId);
+  assert.equal((await admin.call("hello", {})).irohNodeId, nodeId);
+  await fs.writeFile(path.join(run, "buzz-host", "iroh-addr.json"), JSON.stringify({ nodeId: "not-a-node", endpointAddr: "x" }));
+  assert.equal("irohNodeId" in (await admin.call("hello", {})), false);
+  await fs.rm(path.join(run, "buzz-host", "iroh-addr.json"));
+
   // runtimes.list: admin only; names of env and secrets, never values.
   const list = await call(admin, "runtimes.list", {});
   assert.equal(list.runtimes.length, 1);
