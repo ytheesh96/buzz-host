@@ -36,6 +36,7 @@ export const STATUS_KIND = 30003;
 export const DISCOVERY_AUTH_CONDITION = `kind=${STATUS_KIND}`;
 export const STATUS_K = "buzz-host-status";
 export const IROH_ADDR_FILE = "iroh-addr.json";
+export const GATEWAY_ADDR_FILE = "gateway-addr.json";
 const HEX64 = /^[0-9a-f]{64}$/;
 const SIG = /^[0-9a-f]{128}$/;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
@@ -305,6 +306,125 @@ export async function readIrohAddr(runDir) {
   } catch {
     return null;
   }
+}
+
+/**
+ * Where the iroh gateway (buzz-host-iroh-gateway.service) leaves its address,
+ * live one first: `$XDG_RUNTIME_DIR/buzz-host-gateway/gateway-addr.json`, then
+ * the copy install-iroh-gateway.sh keeps in
+ * `${XDG_STATE_HOME:-~/.local/state}/buzz-host/gateway-addr.json`.
+ */
+export function gatewayAddrFiles({ env = process.env, home = os.homedir(), uid = process.getuid?.() } = {}) {
+  const runtime = env.XDG_RUNTIME_DIR || (uid !== undefined ? `/run/user/${uid}` : "");
+  const state = env.XDG_STATE_HOME || path.join(home, ".local/state");
+  return [...(runtime ? [path.join(runtime, "buzz-host-gateway", GATEWAY_ADDR_FILE)] : []), path.join(state, "buzz-host", GATEWAY_ADDR_FILE)];
+}
+
+const BASE64URL = /^[A-Za-z0-9_-]+$/;
+
+/**
+ * A base64url JSON iroh `EndpointAddr` (`{ id, addrs: [{Relay: url} |
+ * {Ip: "addr:port"}] }`) decoded, or null when it isn't one (not base64url,
+ * not JSON, no 64-hex id, or no addresses).
+ */
+export function decodeEndpointAddr(value) {
+  if (!routeField(value) || !BASE64URL.test(value)) return null;
+  try {
+    const addr = JSON.parse(Buffer.from(value, "base64url").toString("utf8"));
+    if (!addr || typeof addr !== "object" || !HEX64.test(addr.id ?? "")) return null;
+    if (!Array.isArray(addr.addrs) || !addr.addrs.length || !addr.addrs.every((a) => a && typeof a === "object" && !Array.isArray(a))) return null;
+    return addr;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * `endpointAddr` with only its home relay URLs, no direct IP addresses:
+ * invites get forwarded, and iroh hole-punches to the direct path once it
+ * reaches the node through its relay. Null when it names no relay.
+ */
+export function relayOnlyEndpointAddr(endpointAddr) {
+  const addr = decodeEndpointAddr(endpointAddr);
+  const addrs = addr?.addrs.filter((a) => typeof a.Relay === "string") ?? [];
+  if (!addrs.length) return null;
+  return Buffer.from(JSON.stringify({ ...addr, addrs })).toString("base64url");
+}
+
+/**
+ * The relay gateway's address ({ nodeId, endpointAddr }) from the first
+ * readable gateway-addr.json, or null when there is none (no gateway: invites
+ * are minted as before). A file whose endpointAddr isn't a base64url
+ * EndpointAddr for its nodeId counts as missing, with a `warn`ing. Address
+ * refresh would plug in here: today an invite carries the address of the
+ * moment, and a stale one is fixed by re-sending.
+ */
+export async function readGatewayAddr(files = gatewayAddrFiles(), { warn = () => {} } = {}) {
+  for (const file of files) {
+    let value;
+    try {
+      value = JSON.parse(await fs.readFile(file, "utf8"));
+    } catch {
+      // Missing or unreadable: try the next one.
+      continue;
+    }
+    if (!routeField(value?.nodeId) || !routeField(value?.endpointAddr)) continue;
+    if (decodeEndpointAddr(value.endpointAddr)?.id !== String(value.nodeId).toLowerCase()) {
+      warn(`Ignoring ${file}: its endpointAddr is not a base64url iroh EndpointAddr for node ${String(value.nodeId).slice(0, 16)}.`);
+      continue;
+    }
+    return { nodeId: value.nodeId, endpointAddr: value.endpointAddr };
+  }
+  return null;
+}
+
+/**
+ * A relay invite as `{ relay: "wss://<name>", code }`, from the relay's invite
+ * page (`https://<name>/invite/<code>`) or an app link
+ * (`buzz://join?relay=wss://<name>&code=<code>`); null for anything else.
+ */
+export function parseRelayInvite(input) {
+  let url;
+  try {
+    url = new URL(String(input ?? "").trim());
+  } catch {
+    return null;
+  }
+  let relay;
+  let code;
+  if (url.protocol === "https:") {
+    const match = /^\/invite\/([^/]+)\/?$/.exec(url.pathname);
+    if (!match || url.search || url.hash || url.username || url.password) return null;
+    relay = `wss://${url.host}`;
+    try {
+      code = decodeURIComponent(match[1]);
+    } catch {
+      return null; // A malformed %-escape.
+    }
+  } else if (url.protocol === "buzz:" && url.host === "join") {
+    code = url.searchParams.get("code") ?? "";
+    try {
+      const target = new URL(url.searchParams.get("relay") ?? "");
+      if (target.protocol !== "wss:" && target.protocol !== "https:") return null;
+      relay = `wss://${target.host}`;
+    } catch {
+      return null;
+    }
+  } else {
+    return null;
+  }
+  return code && code.length <= 256 ? { relay, code } : null;
+}
+
+/**
+ * The app link for a relay invite: `buzz://join?relay=wss://<name>&code=…`,
+ * plus `iroh=<endpointAddr>` (the gateway's base64url EndpointAddr) when a
+ * gateway address is given. Apps without iroh routing ignore `iroh`.
+ */
+export function communityInviteLink({ relay, code }, gateway = null) {
+  const query = new URLSearchParams({ relay, code });
+  if (gateway?.endpointAddr) query.set("iroh", gateway.endpointAddr);
+  return `buzz://join?${query}`;
 }
 
 /** Ways to reach this machine, best first: iroh, then each public wss URL. */

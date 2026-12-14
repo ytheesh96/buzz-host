@@ -106,3 +106,39 @@ that dir. An `--allow-file` anywhere else is left alone. It doesn't touch
 buzz-host, its machine tunnel or the public name. Both need the systemd user
 manager: over ssh without a login session the installer stops before changing
 anything and says so.
+
+## Invites that carry the route
+
+- **Community invites.** `buzz-host invite-link <invite link>` takes the
+  invite link Buzz made (`https://<relay-name>/invite/<code>` or a
+  `buzz://join` link) and prints
+  `buzz://join?relay=wss://<relay-name>&code=…&iroh=<endpointAddr>`, with
+  the gateway's current address from `gateway-addr.json` (live file first,
+  then the `~/.local/state` copy). By default `iroh` names only the
+  gateway's node id and home relay URL, not its IP addresses, since invites
+  get forwarded; iroh reaches the gateway through that relay and then
+  hole-punches the direct path. `--with-direct` includes the IP addresses.
+  A `gateway-addr.json` whose `endpointAddr` isn't a base64url
+  `EndpointAddr` for its `nodeId` is ignored, with a warning. A recent Buzz
+  app saves the route only when the person joins with that link, or, for a
+  community it already has, after asking (and warning when the private
+  address would change to another node). Older apps ignore `iroh`. Without
+  a gateway address, the link has no `iroh`. The app itself never adds a
+  route to invites it mints: send the link this command prints.
+- **Guest machine invites.** `tokens.create` (the app's Share dialog) and
+  `buzz-host tokens create --json` also return
+  `routes: [{type:"iroh", nodeId, endpointAddr}, {type:"wss", url}]` when
+  `iroh-addr.json` exists. The app puts them in the `buzz-host-invite` DM.
+  `hello` names this machine's own node as `irohNodeId` (while iroh runs).
+  Anyone can DM an invite, and an iroh route answers for whatever URL the
+  invite claims, so the guest's app first checks the invite over the
+  TLS-checked wss URL and keeps the iroh route only when that `hello` names
+  the same node (pinning it for later invites). If the wss URL can't be
+  reached, a new machine is saved as its own "Unverified machine (node …)"
+  entry, and a saved machine uses only its pinned node. Older hosts without
+  `irohNodeId` work over wss as before. Without `iroh-addr.json` the result
+  is the same as before.
+- **Address refresh.** Not automatic yet. An invite carries the address of
+  the moment. If it goes stale, the app falls back to the public name; send
+  a fresh invite. `readGatewayAddr` / `readRoutes` in `server/discovery.mjs`
+  are where a refresh source would plug in.

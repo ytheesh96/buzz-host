@@ -41,6 +41,7 @@ import {
   machineName,
   parseOwnerProof,
   parsePubkey,
+  readIrohAddr,
   readRoutes,
 } from "./discovery.mjs";
 import { createLinkManager } from "./links.mjs";
@@ -1181,6 +1182,10 @@ const methods = {
       ),
       runnerManager.availableRunners(),
     ]);
+    // This machine's own iroh node id (from the running tunnel's iroh-addr.json).
+    // Apps trust an invite's iroh route only when a hello over the TLS-checked
+    // wss URL names the same node, so a forged invite can't pin another node.
+    const irohNodeId = (await readIrohAddr(RUN_DIR))?.nodeId?.toLowerCase();
     const runtimes = allowedSet ? allRuntimes.filter((r) => allowedSet.has(r.id)) : allRuntimes;
     const runners = isGuest
       ? session.limits?.allowHostDesktop
@@ -1192,6 +1197,8 @@ const methods = {
       host: os.hostname(),
       // Stable across restarts: clients merge manual and discovered machines on it.
       machineId: MACHINE_ID,
+      // Absent when iroh isn't running here (or on hosts older than this field).
+      ...(/^[0-9a-f]{64}$/.test(irohNodeId ?? "") ? { irohNodeId } : {}),
       role: session?.role ?? "admin",
       // Host OS and what it can do, so clients hide what this host lacks.
       platform: process.platform,
@@ -1908,10 +1915,14 @@ const methods = {
     });
     // An owner pubkey bound to a guest token: that owner's agents lose custom runtimes now, not at the next start.
     if (record.ownerPubkey) await reconcileCustomRuntimes(await listAllMetas());
+    // The machine's own iroh route, so the invite reaches it without the
+    // public URL; absent without iroh-addr.json (then the invite is as before).
+    const routes = await readRoutes(RUN_DIR, { publicGuestUrl: config.publicGuestUrl });
     return {
       token,
       record,
       inviteUrl: buildInviteUrl(config.publicGuestUrl, token),
+      ...(routes.some((route) => route.type === "iroh") ? { routes } : {}),
     };
   },
   async "tokens.createDelegate"(
