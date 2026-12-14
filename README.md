@@ -58,7 +58,7 @@ To turn such a machine into a normal install, see
 | `server/com.buzz-host.server.plist` | `~/Library/LaunchAgents/` (macOS) | buzz-host itself on macOS, filled in by `deploy.sh --local` |
 | `server/desktop/` | `~/.local/lib/buzz-host/desktop/` | Agent desktops (see below): `desktop.mjs` (Xvnc + Xfce + cua-driver per agent), `lease.mjs` (take over / hand back), `computer.mjs` (the agent's computer tools), `rfb-bridge.mjs` + `rfb-filter.mjs` (the `/desktop` live view), `launcher.sh` (Hermes Bot Desktop's) |
 | `hermes-plugin/` | `~/.hermes/plugins/` | Per-session agent identity for Hermes agents (see below) |
-| `iroh-bridge/` (`buzz-host-iroh`) | `~/.local/lib/buzz-host/bin/` | iroh QUIC to loopback TCP byte pipe: buzz-host's own iroh route (supervised by buzz-host), the `connect` dialer, and the optional `gateway` mode, a private iroh path to the relay's TLS front door with its own key, unit (`server/buzz-host-iroh-gateway.service`, never installed automatically) and optional peer allowlist. See `docs/iroh-gateway.md` |
+| `iroh-bridge/` (`buzz-host-iroh`) | `~/.local/lib/buzz-host/bin/` | iroh QUIC to loopback TCP byte pipe: buzz-host's own iroh route (supervised by buzz-host), the `connect` dialer, and the optional `gateway` mode, a private iroh path to the relay's TLS front door with its own key, unit (`server/buzz-host-iroh-gateway.service`, never installed automatically; `server/install-iroh-gateway.sh` installs or removes it) and optional peer allowlist. See `docs/iroh-gateway.md` |
 
 Server-only state: `~/.config/buzz-host/config.json` (allowed Tailscale logins,
 communities), `~/.local/share/buzz-host/agents/<pubkey>/` (key, auth.json,

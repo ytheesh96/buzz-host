@@ -1,0 +1,157 @@
+#!/bin/bash
+# Turn the optional iroh gateway (docs/iroh-gateway.md) on or off as a systemd
+# user unit. No root.
+#   server/install-iroh-gateway.sh --target 127.0.0.1:<port> [--alpn <alpn>]
+#                                  [--allow-file <path>] [--max-streams <n>]   # install / update
+#   server/install-iroh-gateway.sh --remove [--purge]                          # uninstall
+#   server/install-iroh-gateway.sh --print-env --target ...                    # show the env file, change nothing
+#
+# --target is the relay's loopback TLS front door. --alpn defaults to
+# buzz-gateway/tls/1 (what Buzz Desktop's gateway route dials); pass
+# --alpn buzz-host/ws/1 for older dialers. It installs
+# server/buzz-host-iroh-gateway.service into ~/.config/systemd/user, writes
+# ~/.config/buzz-host/gateway/gateway.env, and starts the unit. The gateway
+# makes its own key (~/.config/buzz-host/gateway/iroh-gateway.key) on first
+# start; buzz-host's iroh.key and its machine tunnel are never touched.
+#
+# A re-run with the same settings changes nothing and doesn't restart the unit
+# (it carries live chat connections). Changed settings restart it once.
+# Once it's up, a copy of its address is written to
+# ${XDG_STATE_HOME:-~/.local/state}/buzz-host/gateway-addr.json (the live one
+# is $XDG_RUNTIME_DIR/buzz-host-gateway/gateway-addr.json).
+#
+# --remove stops and disables the unit and deletes the unit, the env file and
+# the address copy. The key is kept, so a reinstall keeps the same node id;
+# --purge also deletes ~/.config/buzz-host/gateway (key and allowlist).
+set -euo pipefail
+
+here="$(cd "$(dirname "$0")" && pwd)"
+unit=buzz-host-iroh-gateway.service
+unit_src="$here/$unit"
+unit_dir="$HOME/.config/systemd/user"
+# The unit reads these through %h, so they follow $HOME, not XDG_CONFIG_HOME.
+cfg_dir="$HOME/.config/buzz-host/gateway"
+env_file="$cfg_dir/gateway.env"
+bin="$HOME/.local/lib/buzz-host/bin/buzz-host-iroh"
+runtime_addr="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/buzz-host-gateway/gateway-addr.json"
+state_dir="${XDG_STATE_HOME:-$HOME/.local/state}/buzz-host"
+state_addr="$state_dir/gateway-addr.json"
+wait_secs="${BUZZ_GATEWAY_INSTALL_WAIT:-30}"
+
+die() { echo "install-iroh-gateway: $*" >&2; exit 1; }
+sysd() { systemctl --user "$@"; }
+
+usage() { sed -n '2,8p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
+
+mode=install target="" alpn="buzz-gateway/tls/1" allow_file="" max_streams="" purge=0
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --remove) mode=remove ;;
+    --purge) purge=1 ;;
+    --print-env) mode=print ;;
+    --target) target="${2:-}"; shift ;;
+    --alpn) alpn="${2:-}"; shift ;;
+    --allow-file) allow_file="${2:-}"; shift ;;
+    --max-streams) max_streams="${2:-}"; shift ;;
+    -h|--help) usage ;;
+    *) echo "install-iroh-gateway: unknown argument: $1" >&2; usage ;;
+  esac
+  shift
+done
+
+if [[ "$mode" == remove ]]; then
+  sysd disable --now "$unit" 2>/dev/null || true
+  if [[ -f "$unit_dir/$unit" ]]; then rm -f "$unit_dir/$unit"; echo "removed $unit_dir/$unit"; fi
+  sysd daemon-reload
+  if [[ -f "$env_file" ]]; then rm -f "$env_file"; echo "removed $env_file"; fi
+  rm -f "$state_addr"
+  if [[ "$purge" == 1 ]]; then
+    rm -rf "$cfg_dir"; echo "removed $cfg_dir (gateway key and allowlist)"
+  elif [[ -f "$cfg_dir/iroh-gateway.key" ]]; then
+    echo "kept $cfg_dir/iroh-gateway.key (same node id on reinstall; --remove --purge deletes it)"
+  fi
+  echo "$unit is off. buzz-host and its machine tunnel weren't touched."
+  exit 0
+fi
+[[ "$purge" == 0 ]] || die "--purge only goes with --remove"
+
+# --- settings ---
+[[ -n "$target" ]] || die "--target 127.0.0.1:<port> is required (the relay's loopback TLS front door)"
+if [[ "$target" =~ ^127\.0\.0\.1:([0-9]{1,5})$ || "$target" =~ ^\[::1\]:([0-9]{1,5})$ ]]; then
+  port="${BASH_REMATCH[1]}"
+  (( 10#$port >= 1 && 10#$port <= 65535 )) || die "--target port out of range: $target"
+else
+  die "--target must be 127.0.0.1:<port> or [::1]:<port> (loopback only), not: $target"
+fi
+[[ "$alpn" =~ ^[A-Za-z0-9._/-]+$ ]] || die "--alpn must be non-empty with no spaces: $alpn"
+args=(--alpn "$alpn")
+if [[ -n "$allow_file" ]]; then
+  # The env file expands neither ~ nor $HOME, and the args are split on spaces.
+  [[ "$allow_file" == /* ]] || die "--allow-file must be an absolute path: $allow_file"
+  [[ "$allow_file" =~ ^[^[:space:]]+$ ]] || die "--allow-file can't contain spaces: $allow_file"
+  args+=(--allow-file "$allow_file")
+fi
+if [[ -n "$max_streams" ]]; then
+  [[ "$max_streams" =~ ^[1-9][0-9]{0,5}$ ]] || die "--max-streams must be a positive number: $max_streams"
+  args+=(--max-streams "$max_streams")
+fi
+
+# Keep an iroh relay policy the owner set by hand in an earlier env file.
+relays_line=""
+if [[ -f "$env_file" ]]; then relays_line="$(grep -E '^BUZZ_MESH_IROH_RELAYS=' "$env_file" | tail -n1 || true)"; fi
+env_content="# Written by server/install-iroh-gateway.sh: re-run it to change. See docs/iroh-gateway.md.
+BUZZ_GATEWAY_TARGET=$target
+BUZZ_GATEWAY_ARGS=${args[*]}"
+[[ -z "$relays_line" ]] || env_content+=$'\n'"$relays_line"
+
+if [[ "$mode" == print ]]; then printf '%s\n' "$env_content"; exit 0; fi
+
+# --- preconditions ---
+[[ -f "$unit_src" ]] || die "missing $unit_src (run this from a buzz-host checkout)"
+[[ -x "$bin" ]] || die "missing $bin: install buzz-host first"
+bin_help="$("$bin" --help 2>&1 || true)"
+grep -q '^ *buzz-host-iroh gateway' <<<"$bin_help" \
+  || die "$bin has no gateway mode: update buzz-host (gateway mode shipped in #127)"
+if [[ -n "$allow_file" && ! -f "$allow_file" ]]; then
+  echo "warning: $allow_file doesn't exist yet. Until it does, the gateway admits nobody." >&2
+fi
+
+# --- install ---
+changed=0
+install -d -m 700 "$HOME/.config/buzz-host" "$cfg_dir"
+chmod 700 "$cfg_dir"
+if [[ ! -f "$env_file" ]] || [[ "$(cat "$env_file")" != "$env_content" ]]; then
+  tmp="$(mktemp "$cfg_dir/.gateway.env.XXXXXX")"
+  printf '%s\n' "$env_content" >"$tmp"; chmod 600 "$tmp"; mv -f "$tmp" "$env_file"
+  echo "wrote $env_file"; changed=1
+fi
+install -d -m 755 "$unit_dir"
+if ! cmp -s "$unit_src" "$unit_dir/$unit"; then
+  install -m 644 "$unit_src" "$unit_dir/$unit"
+  echo "installed $unit_dir/$unit"; changed=1
+  sysd daemon-reload
+fi
+sysd enable "$unit" >/dev/null 2>&1 || die "systemctl --user enable $unit failed"
+
+if [[ "$changed" == 1 ]] || ! sysd is-active --quiet "$unit"; then
+  rm -f "$state_addr"
+  sysd restart "$unit"
+  echo "started $unit"
+else
+  echo "$unit already running with these settings: not restarted"
+fi
+
+# --- wait for its address ---
+for ((i = 0; i < wait_secs * 2; i++)); do
+  [[ -s "$runtime_addr" ]] && break
+  sleep 0.5
+done
+if [[ ! -s "$runtime_addr" ]]; then
+  echo "install-iroh-gateway: no address in $runtime_addr after ${wait_secs}s; see: journalctl --user -u $unit" >&2
+  exit 1
+fi
+install -d -m 700 "$state_dir"
+tmp="$(mktemp "$state_dir/.gateway-addr.XXXXXX")"
+cat "$runtime_addr" >"$tmp"; chmod 600 "$tmp"; mv -f "$tmp" "$state_addr"
+echo "gateway address: $state_addr (live copy: $runtime_addr)"
+echo "logs: journalctl --user -u $unit    undo: $0 --remove"

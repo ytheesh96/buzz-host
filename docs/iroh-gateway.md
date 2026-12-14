@@ -2,8 +2,9 @@
 
 `buzz-host-iroh gateway` gives people a private way to reach the relay over
 iroh instead of a public entrance (such as Tailscale Funnel). It's a separate
-process from buzz-host, with its own key and its own systemd user unit. Nothing
-installs or starts it for you.
+process from buzz-host, with its own key and its own systemd user unit. buzz-host's
+install, deploy and update never install or start it: you turn it on with
+`server/install-iroh-gateway.sh` (below).
 
 ## What it does
 
@@ -65,27 +66,27 @@ running gateway keeps its old copy until you restart it, at a time you choose.
 
 ## Turning it on
 
-1. Have a loopback TLS front door for `<relay-name>`, on `127.0.0.1:<port>`.
-   That's out of scope here.
-2. Config:
+1. Have a loopback TLS front door for `<relay-name>`, on `127.0.0.1:<port>`
+   (see `docs/relay-front-door.md`).
+2. From a buzz-host checkout, as yourself (no sudo):
    ```sh
-   install -d -m 700 ~/.config/buzz-host/gateway
-   install -m 600 server/iroh-gateway.env.example ~/.config/buzz-host/gateway/gateway.env
-   $EDITOR ~/.config/buzz-host/gateway/gateway.env   # BUZZ_GATEWAY_TARGET, optional BUZZ_GATEWAY_ARGS
+   server/install-iroh-gateway.sh --target 127.0.0.1:<port>
+   # optional: --alpn buzz-host/ws/1 (default buzz-gateway/tls/1)
+   #           --allow-file /home/<you>/.config/buzz-host/gateway/allow
+   #           --max-streams <n>
    ```
-   For the allowlist: create `~/.config/buzz-host/gateway/allow` (mode 600) and
-   add `--allow-file /home/<you>/.config/buzz-host/gateway/allow` to
-   `BUZZ_GATEWAY_ARGS`, with your real home directory written out: the env file
-   expands neither `%h` nor `~` nor `$HOME`.
-3. Unit:
-   ```sh
-   install -m 644 server/buzz-host-iroh-gateway.service ~/.config/systemd/user/
-   systemctl --user daemon-reload
-   systemctl --user enable --now buzz-host-iroh-gateway
-   journalctl --user -u buzz-host-iroh-gateway   # "endpoint <node id> (...) -> 127.0.0.1:<port>"
-   cat "$XDG_RUNTIME_DIR/buzz-host-gateway/gateway-addr.json"
-   ```
-   The key is created on first start in `~/.config/buzz-host/gateway/iroh-gateway.key`.
+   It copies `server/buzz-host-iroh-gateway.service` to
+   `~/.config/systemd/user/`, writes `~/.config/buzz-host/gateway/gateway.env`
+   (mode 600, in a 700 dir), enables and starts the unit, waits for its address
+   and copies it to `~/.local/state/buzz-host/gateway-addr.json`. The key is
+   created on first start in `~/.config/buzz-host/gateway/iroh-gateway.key`.
+   Re-running it with the same settings changes nothing and doesn't restart
+   the gateway; changed settings restart it once. `--print-env` shows the env
+   file it would write. A `BUZZ_MESH_IROH_RELAYS=` line you added to the env
+   file by hand is kept.
+3. Logs: `journalctl --user -u buzz-host-iroh-gateway` (`endpoint <node id> (...) -> 127.0.0.1:<port>`).
+   The live address is `$XDG_RUNTIME_DIR/buzz-host-gateway/gateway-addr.json`;
+   the copy in `~/.local/state` is from the last install run.
 4. Check from a machine off your network:
    ```sh
    buzz-host-iroh connect --addr <endpointAddr> --node-id <nodeId> [--alpn buzz-gateway/tls/1]
@@ -94,5 +95,8 @@ running gateway keeps its old copy until you restart it, at a time you choose.
    ```
    You should get the relay's NIP-11 document with a valid certificate.
 
-Turning it off: `systemctl --user disable --now buzz-host-iroh-gateway`. It
-doesn't touch buzz-host or the public name.
+Turning it off: `server/install-iroh-gateway.sh --remove` stops and disables
+the unit and deletes the unit, the env file and the address copy. It keeps the
+key, so a reinstall keeps the same node id; `--remove --purge` also deletes
+`~/.config/buzz-host/gateway` (key and allowlist). It doesn't touch buzz-host,
+its machine tunnel or the public name.
