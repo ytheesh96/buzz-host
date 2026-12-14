@@ -120,9 +120,10 @@ anything and says so.
   hole-punches the direct path. `--with-direct` includes the IP addresses.
   A `gateway-addr.json` whose `endpointAddr` isn't a base64url
   `EndpointAddr` for its `nodeId` is ignored, with a warning. A recent Buzz
-  app saves the route only when the person joins with that link, or, for a
-  community it already has, after asking (and warning when the private
-  address would change to another node). Older apps ignore `iroh`. Without
+  app asks before saving the route, both when the person joins with that
+  link and for a community it already has, and warns when the private
+  address would change to another node. It saves the route only after the
+  person says yes (and, on a first join, only once the join succeeds). Older apps ignore `iroh`. Without
   a gateway address, the link has no `iroh`. The app itself never adds a
   route to invites it mints: send the link this command prints.
 - **Guest machine invites.** `tokens.create` (the app's Share dialog) and

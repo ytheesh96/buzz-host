@@ -1,7 +1,7 @@
 // The access-token commands behind `buzz-host tokens …` and the
 // `buzz-host-tokens` compatibility shim. Deployed next to auth.mjs.
 //
-//   create --label Alice [--owner <64-hex>] [--max-agents 2] [--max-concurrency 2] [--runtimes hermes,claude,antigravity] [--allow-host-desktop] [--no-sandbox-desktop] [--with-direct]
+//   create --label Alice [--owner <64-hex>] [--max-agents 2] [--max-concurrency 2] [--runtimes hermes,claude,antigravity] [--allow-host-desktop] [--no-sandbox-desktop] [--json [--with-direct]]
 //   create-admin --label "My laptop" [--owner <64-hex>] [--url wss://...]      (same as: create --role admin ...)
 //   list
 //   revoke <tok_...>
@@ -23,7 +23,11 @@ import { runDir as resolveRunDir } from "./service-manager.mjs";
 
 export const DEFAULT_GUEST_PORT = 8467;
 
-export function parseFlags(argv) {
+// Switches that never take a value: `--with-direct Alice` keeps "Alice" as
+// the positional label instead of reading it as the switch's value.
+const SWITCHES = new Set(["with-direct"]);
+
+export function parseFlags(argv, { switches = SWITCHES } = {}) {
   const flags = {};
   const rest = [];
   for (let i = 0; i < argv.length; i++) {
@@ -31,7 +35,7 @@ export function parseFlags(argv) {
     if (a.startsWith("--")) {
       const key = a.slice(2);
       const val = argv[i + 1];
-      if (val === undefined || val.startsWith("--")) flags[key] = true;
+      if (switches.has(key) || val === undefined || val.startsWith("--")) flags[key] = true;
       else {
         flags[key] = val;
         i++;
@@ -182,6 +186,13 @@ export async function runTokens(
         out(`Revoke with:             ${prog} revoke ${record.id}`);
       }
     } else if (cmd === "create") {
+      const withDirect = flags["with-direct"] === true;
+      // --with-direct only changes the routes, which only --json prints.
+      if (withDirect && !flags.json) throw new Error("--with-direct changes only the routes in --json output; add --json");
+      // A stray positional (`--label Robin --with-direct false`) is a mistake,
+      // not a switch value: refuse it rather than mint with the IPs.
+      const extra = flags.label === undefined ? rest.slice(1) : rest;
+      if (extra.length) throw new Error(`Unexpected argument${extra.length > 1 ? "s" : ""}: ${extra.join(" ")} (--with-direct takes no value)`);
       const allowedRuntimes =
         typeof flags.runtimes === "string"
           ? flags.runtimes
@@ -204,7 +215,7 @@ export async function runTokens(
       const inviteUrl = buildInviteUrl(await publicUrl(), token);
       // With an iroh address, the routes a `buzz-host-invite` should carry:
       // node id + home relay only, unless --with-direct.
-      const routes = inviteRoutes(await readRoutes(runDirPath, { publicGuestUrl: await publicUrl() }), { direct: Boolean(flags["with-direct"]) });
+      const routes = inviteRoutes(await readRoutes(runDirPath, { publicGuestUrl: await publicUrl() }), { direct: withDirect });
       const iroh = routes.some((route) => route.type === "iroh");
       if (flags.json) {
         json({ token, inviteUrl, record, ...(iroh ? { routes } : {}) });

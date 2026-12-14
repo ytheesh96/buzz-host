@@ -346,9 +346,11 @@ export function decodeEndpointAddr(value) {
  */
 export function relayOnlyEndpointAddr(endpointAddr) {
   const addr = decodeEndpointAddr(endpointAddr);
-  const addrs = addr?.addrs.filter((a) => typeof a.Relay === "string") ?? [];
+  // Rebuilt field by field: an entry carrying both Relay and Ip, or any extra
+  // top-level field, must not carry an IP along.
+  const addrs = (addr?.addrs ?? []).filter((a) => typeof a.Relay === "string").map((a) => ({ Relay: a.Relay }));
   if (!addrs.length) return null;
-  return Buffer.from(JSON.stringify({ ...addr, addrs })).toString("base64url");
+  return Buffer.from(JSON.stringify({ id: addr.id, addrs })).toString("base64url");
 }
 
 /**
