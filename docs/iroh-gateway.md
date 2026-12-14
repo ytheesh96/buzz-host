@@ -47,6 +47,9 @@ does). It doesn't decrypt or rewrite anything:
   buzz-host-iroh-gateway` and add it. Without `--allow-file`, anyone who has the
   gateway's address can reach the front door. That's the same exposure as a
   public name, and the relay still requires sign-in and membership.
+  The installer refuses an allowlist under `/tmp` or `/var/tmp` (the unit runs
+  with `PrivateTmp=yes`, so it would never see the file and admit nobody), and
+  warns if the file isn't yours or is group- or other-writable.
 - **Optional separate ALPN** (`--alpn buzz-gateway/tls/1`): accept only this
   ALPN instead of `buzz-host/ws/1`. That keeps gateway traffic distinct from
   buzz-host machine links. Clients must then dial with the same ALPN
@@ -98,5 +101,8 @@ running gateway keeps its old copy until you restart it, at a time you choose.
 Turning it off: `server/install-iroh-gateway.sh --remove` stops and disables
 the unit and deletes the unit, the env file and the address copy. It keeps the
 key, so a reinstall keeps the same node id; `--remove --purge` also deletes
-`~/.config/buzz-host/gateway` (key and allowlist). It doesn't touch buzz-host,
-its machine tunnel or the public name.
+`~/.config/buzz-host/gateway`: the key, and the allowlist only if it lives in
+that dir. An `--allow-file` anywhere else is left alone. It doesn't touch
+buzz-host, its machine tunnel or the public name. Both need the systemd user
+manager: over ssh without a login session the installer stops before changing
+anything and says so.

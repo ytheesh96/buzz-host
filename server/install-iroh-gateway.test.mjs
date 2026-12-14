@@ -197,3 +197,98 @@ test("fails clearly when the gateway never writes its address", async () => {
     await s.cleanup();
   }
 });
+
+test("a flag with no value says so instead of exiting silently", async () => {
+  const s = await sandbox();
+  try {
+    for (const flag of ["--target", "--alpn", "--allow-file", "--max-streams"]) {
+      const args = flag === "--target" ? [flag] : ["--target", "127.0.0.1:8450", flag];
+      const r = await s.exec(...args);
+      assert.equal(r.code, 1, args.join(" "));
+      assert.match(r.stderr, new RegExp(`${flag} needs a value`));
+    }
+    assert.deepEqual(await s.calls(), []);
+  } finally {
+    await s.cleanup();
+  }
+});
+
+test("refuses an allow file under /tmp or /var/tmp (PrivateTmp hides it from the unit)", async () => {
+  const s = await sandbox();
+  try {
+    for (const p of ["/tmp/allow", "/tmp", "/var/tmp/gw/allow", "/home/x/../../tmp/allow"]) {
+      const r = await s.exec("--print-env", "--target", "127.0.0.1:8450", "--allow-file", p);
+      assert.equal(r.code, 1, p);
+      assert.match(r.stderr, /PrivateTmp/, p);
+    }
+    const ok = await s.exec("--print-env", "--target", "127.0.0.1:8450", "--allow-file", "/tmpfiles/allow");
+    assert.equal(ok.code, 0, ok.stderr);
+    assert.deepEqual(await s.calls(), []);
+  } finally {
+    await s.cleanup();
+  }
+});
+
+test("warns about a group- or other-writable allow file", async () => {
+  const s = await sandbox();
+  // Outside /tmp, which the installer refuses.
+  const dir = await fs.mkdtemp(path.join(os.homedir(), ".gw-allow-test-"));
+  try {
+    const allow = path.join(dir, "allow");
+    await fs.writeFile(allow, "# nobody yet\n");
+    for (const [m, warn] of [[0o600, false], [0o644, false], [0o664, true], [0o602, true]]) {
+      await fs.chmod(allow, m);
+      const r = await s.exec("--target", "127.0.0.1:8450", "--allow-file", allow);
+      assert.equal(r.code, 0, r.stderr);
+      assert.equal(/group- or other-writable/.test(r.stderr), warn, `mode ${m.toString(8)}: ${r.stderr}`);
+      assert.doesNotMatch(r.stderr, /isn't owned by/);
+    }
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
+    await s.cleanup();
+  }
+});
+
+test("leaves buzz-host's own config dir mode alone", async () => {
+  const s = await sandbox();
+  try {
+    const parent = path.join(s.home, ".config/buzz-host");
+    await fs.mkdir(parent, { recursive: true, mode: 0o755 });
+    await fs.chmod(parent, 0o755);
+    const r = await s.exec("--target", "127.0.0.1:8450");
+    assert.equal(r.code, 0, r.stderr);
+    assert.equal(await mode(parent), 0o755);
+    assert.equal(await mode(cfg(s.home)), 0o700);
+  } finally {
+    await s.cleanup();
+  }
+});
+
+test("no user bus: install and remove stop before changing anything", async () => {
+  const s = await sandbox();
+  try {
+    let r = await s.exec("--target", "127.0.0.1:8450");
+    assert.equal(r.code, 0, r.stderr);
+    const unitDst = path.join(s.home, ".config/systemd/user", UNIT);
+    const stateAddr = path.join(s.home, ".local/state/buzz-host/gateway-addr.json");
+    const envBefore = await fs.readFile(cfg(s.home, "gateway.env"), "utf8");
+    // Every systemctl --user call fails, as over ssh without a session.
+    await fs.writeFile(
+      path.join(s.root, "fakebin/systemctl"),
+      `#!/bin/sh\necho "$*" >>"${path.join(s.root, "systemctl.log")}"\necho "Failed to connect to bus" >&2\nexit 1\n`,
+      { mode: 0o755 },
+    );
+    const before = (await s.calls()).length;
+    for (const args of [["--remove"], ["--remove", "--purge"], ["--target", "127.0.0.1:8450", "--max-streams", "8"]]) {
+      r = await s.exec(...args);
+      assert.equal(r.code, 1, args.join(" "));
+      assert.match(r.stderr, /can't reach the systemd user manager.*Nothing was changed/, args.join(" "));
+    }
+    await fs.access(unitDst);
+    await fs.access(stateAddr);
+    assert.equal(await fs.readFile(cfg(s.home, "gateway.env"), "utf8"), envBefore);
+    assert.ok((await s.calls()).slice(before).every((c) => c === "--user show-environment"));
+  } finally {
+    await s.cleanup();
+  }
+});

@@ -22,7 +22,8 @@
 #
 # --remove stops and disables the unit and deletes the unit, the env file and
 # the address copy. The key is kept, so a reinstall keeps the same node id;
-# --purge also deletes ~/.config/buzz-host/gateway (key and allowlist).
+# --purge also deletes ~/.config/buzz-host/gateway: the key, and the allowlist
+# only if it lives in that dir (an --allow-file elsewhere is left alone).
 set -euo pipefail
 
 here="$(cd "$(dirname "$0")" && pwd)"
@@ -40,6 +41,12 @@ wait_secs="${BUZZ_GATEWAY_INSTALL_WAIT:-30}"
 
 die() { echo "install-iroh-gateway: $*" >&2; exit 1; }
 sysd() { systemctl --user "$@"; }
+# Over ssh without a login session there is often no user bus, and every
+# systemctl --user call fails. Check once, before changing anything.
+need_user_bus() {
+  sysd show-environment >/dev/null 2>&1 \
+    || die "can't reach the systemd user manager (no user bus; over ssh, log in with a session or run loginctl enable-linger $(id -un) and set XDG_RUNTIME_DIR=/run/user/$(id -u)). Nothing was changed."
+}
 
 usage() { sed -n '2,8p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
 
@@ -49,10 +56,10 @@ while [[ $# -gt 0 ]]; do
     --remove) mode=remove ;;
     --purge) purge=1 ;;
     --print-env) mode=print ;;
-    --target) target="${2:-}"; shift ;;
-    --alpn) alpn="${2:-}"; shift ;;
-    --allow-file) allow_file="${2:-}"; shift ;;
-    --max-streams) max_streams="${2:-}"; shift ;;
+    --target) [[ $# -ge 2 ]] || die "$1 needs a value"; target="$2"; shift ;;
+    --alpn) [[ $# -ge 2 ]] || die "$1 needs a value"; alpn="$2"; shift ;;
+    --allow-file) [[ $# -ge 2 ]] || die "$1 needs a value"; allow_file="$2"; shift ;;
+    --max-streams) [[ $# -ge 2 ]] || die "$1 needs a value"; max_streams="$2"; shift ;;
     -h|--help) usage ;;
     *) echo "install-iroh-gateway: unknown argument: $1" >&2; usage ;;
   esac
@@ -60,13 +67,14 @@ while [[ $# -gt 0 ]]; do
 done
 
 if [[ "$mode" == remove ]]; then
+  need_user_bus
   sysd disable --now "$unit" 2>/dev/null || true
   if [[ -f "$unit_dir/$unit" ]]; then rm -f "$unit_dir/$unit"; echo "removed $unit_dir/$unit"; fi
   sysd daemon-reload
   if [[ -f "$env_file" ]]; then rm -f "$env_file"; echo "removed $env_file"; fi
   rm -f "$state_addr"
   if [[ "$purge" == 1 ]]; then
-    rm -rf "$cfg_dir"; echo "removed $cfg_dir (gateway key and allowlist)"
+    rm -rf "$cfg_dir"; echo "removed $cfg_dir (gateway key, and the allowlist if it was in there)"
   elif [[ -f "$cfg_dir/iroh-gateway.key" ]]; then
     echo "kept $cfg_dir/iroh-gateway.key (same node id on reinstall; --remove --purge deletes it)"
   fi
@@ -89,6 +97,14 @@ if [[ -n "$allow_file" ]]; then
   # The env file expands neither ~ nor $HOME, and the args are split on spaces.
   [[ "$allow_file" == /* ]] || die "--allow-file must be an absolute path: $allow_file"
   [[ "$allow_file" =~ ^[^[:space:]]+$ ]] || die "--allow-file can't contain spaces: $allow_file"
+  # The unit runs with PrivateTmp=yes: it sees its own empty /tmp and /var/tmp,
+  # so a file there would be missing to it and admit nobody.
+  for p in "$allow_file" "$(realpath -m -- "$allow_file")"; do
+    case "$p" in
+      /tmp|/tmp/*|/var/tmp|/var/tmp/*)
+        die "--allow-file can't be under /tmp or /var/tmp (the unit has PrivateTmp=yes and wouldn't see it): $allow_file" ;;
+    esac
+  done
   args+=(--allow-file "$allow_file")
 fi
 if [[ -n "$max_streams" ]]; then
@@ -114,11 +130,20 @@ grep -q '^ *buzz-host-iroh gateway' <<<"$bin_help" \
   || die "$bin has no gateway mode: update buzz-host (gateway mode shipped in #127)"
 if [[ -n "$allow_file" && ! -f "$allow_file" ]]; then
   echo "warning: $allow_file doesn't exist yet. Until it does, the gateway admits nobody." >&2
+elif [[ -n "$allow_file" ]]; then
+  # Whoever can write the allowlist decides who reaches the front door.
+  [[ -O "$allow_file" ]] || echo "warning: $allow_file isn't owned by $(id -un). Whoever owns it decides who gets in." >&2
+  if [[ -n "$(find "$allow_file" -maxdepth 0 -perm /022 2>/dev/null)" ]]; then
+    echo "warning: $allow_file is group- or other-writable. Others could add themselves: chmod go-w $allow_file" >&2
+  fi
 fi
+need_user_bus
 
 # --- install ---
 changed=0
-install -d -m 700 "$HOME/.config/buzz-host" "$cfg_dir"
+# The parent is buzz-host's own config dir: create it if needed, never re-mode it.
+mkdir -p "$HOME/.config/buzz-host"
+install -d -m 700 "$cfg_dir"
 chmod 700 "$cfg_dir"
 if [[ ! -f "$env_file" ]] || [[ "$(cat "$env_file")" != "$env_content" ]]; then
   tmp="$(mktemp "$cfg_dir/.gateway.env.XXXXXX")"
