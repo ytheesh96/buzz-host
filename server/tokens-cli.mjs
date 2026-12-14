@@ -202,8 +202,11 @@ export async function runTokens(
         allowSandboxDesktop,
       });
       const inviteUrl = buildInviteUrl(await publicUrl(), token);
+      // With an iroh address, the routes a `buzz-host-invite` should carry.
+      const routes = await readRoutes(runDirPath, { publicGuestUrl: await publicUrl() });
+      const iroh = routes.some((route) => route.type === "iroh");
       if (flags.json) {
-        json({ token, inviteUrl, record });
+        json({ token, inviteUrl, record, ...(iroh ? { routes } : {}) });
       } else {
         out(`Created guest token ${record.id} for "${record.label}"`);
         out(

@@ -1908,10 +1908,14 @@ const methods = {
     });
     // An owner pubkey bound to a guest token: that owner's agents lose custom runtimes now, not at the next start.
     if (record.ownerPubkey) await reconcileCustomRuntimes(await listAllMetas());
+    // The machine's own iroh route, so the invite reaches it without the
+    // public URL; absent without iroh-addr.json (then the invite is as before).
+    const routes = await readRoutes(RUN_DIR, { publicGuestUrl: config.publicGuestUrl });
     return {
       token,
       record,
       inviteUrl: buildInviteUrl(config.publicGuestUrl, token),
+      ...(routes.some((route) => route.type === "iroh") ? { routes } : {}),
     };
   },
   async "tokens.createDelegate"(

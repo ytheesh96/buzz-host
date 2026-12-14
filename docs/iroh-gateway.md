@@ -106,3 +106,25 @@ that dir. An `--allow-file` anywhere else is left alone. It doesn't touch
 buzz-host, its machine tunnel or the public name. Both need the systemd user
 manager: over ssh without a login session the installer stops before changing
 anything and says so.
+
+## Invites that carry the route
+
+- **Community invites.** `buzz-host invite-link <invite link>` takes the
+  invite link Buzz made (`https://<relay-name>/invite/<code>` or a
+  `buzz://join` link) and prints
+  `buzz://join?relay=wss://<relay-name>&code=…&iroh=<endpointAddr>`, with
+  the gateway's current address from `gateway-addr.json` (live file first,
+  then the `~/.local/state` copy). A recent Buzz app saves that route for
+  the relay once the community is saved. Older apps ignore `iroh`. Without
+  a gateway address, the link has no `iroh`. A Buzz app that already has a
+  route for the relay adds it when it mints the invite.
+- **Guest machine invites.** `tokens.create` (the app's Share dialog) and
+  `buzz-host tokens create --json` also return
+  `routes: [{type:"iroh", nodeId, endpointAddr}, {type:"wss", url}]` when
+  `iroh-addr.json` exists. The app puts them in the `buzz-host-invite` DM, so
+  the guest's app tries buzz-host over iroh first. Without `iroh-addr.json`
+  the result is the same as before.
+- **Address refresh.** Not automatic yet. An invite carries the address of
+  the moment. If it goes stale, the app falls back to the public name; send
+  a fresh invite. `readGatewayAddr` / `readRoutes` in `server/discovery.mjs`
+  are where a refresh source would plug in.

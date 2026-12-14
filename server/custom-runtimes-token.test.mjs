@@ -150,7 +150,9 @@ test("tokens.create bound to an owner turns custom runtimes off for that owner's
 
   const admin = await connect(port);
   defer(() => admin.close());
-  await admin.call("tokens.create", { label: "friend", ownerPubkey: pk(8), allowedRuntimes: ["claude"] });
+  const created = await admin.call("tokens.create", { label: "friend", ownerPubkey: pk(8), allowedRuntimes: ["claude"] });
+  // Without iroh-addr.json the invite carries no routes, as before.
+  assert.equal("routes" in created, false);
   assert.doesNotMatch(await env(forFriend), /CUSTOM_RUNTIMES='1'/);
   // …and it is a guest's agent for the timer caps too.
   assert.match(await env(forFriend), /^export BUZZ_HOST_GUEST_TIMER_CAPS='1'$/m);
@@ -159,4 +161,11 @@ test("tokens.create bound to an owner turns custom runtimes off for that owner's
   const restarted = (await fs.readFile(calls, "utf8")).split("\n").filter((l) => /restart/.test(l));
   assert.equal(restarted.filter((l) => l.includes(forFriend)).length, 1, `restarted: ${restarted}`);
   assert.equal(restarted.filter((l) => l.includes(mine)).length, 0);
+
+  // With it, the invite carries the machine's iroh route (placeholder address).
+  const iroh = { nodeId: "cd".repeat(32), endpointAddr: "eyJpZCI6ImNkIn0" };
+  await fs.mkdir(path.join(run, "buzz-host"), { recursive: true });
+  await fs.writeFile(path.join(run, "buzz-host", "iroh-addr.json"), JSON.stringify({ ...iroh, updatedAt: 1 }));
+  const routed = await admin.call("tokens.create", { label: "friend 2", allowedRuntimes: ["claude"] });
+  assert.deepEqual(routed.routes?.[0], { type: "iroh", ...iroh });
 });
