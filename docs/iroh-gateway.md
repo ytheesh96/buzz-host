@@ -120,15 +120,20 @@ anything and says so.
   hole-punches the direct path. `--with-direct` includes the IP addresses.
   A `gateway-addr.json` whose `endpointAddr` isn't a base64url
   `EndpointAddr` for its `nodeId` is ignored, with a warning. A recent Buzz
-  app saves the route only when the person joins with that link, or, for a
-  community it already has, after asking (and warning when the private
-  address would change to another node). Older apps ignore `iroh`. Without
+  app asks before saving the route, both when the person joins with that
+  link and for a community it already has, and warns when the private
+  address would change to another node. It saves the route only after the
+  person says yes (and, on a first join, only once the join succeeds). Older apps ignore `iroh`. Without
   a gateway address, the link has no `iroh`. The app itself never adds a
   route to invites it mints: send the link this command prints.
 - **Guest machine invites.** `tokens.create` (the app's Share dialog) and
   `buzz-host tokens create --json` also return
   `routes: [{type:"iroh", nodeId, endpointAddr}, {type:"wss", url}]` when
   `iroh-addr.json` exists. The app puts them in the `buzz-host-invite` DM.
+  As with `invite-link`, `endpointAddr` names only the machine's node id and
+  home relay URL, not its IP addresses (an address without a home relay
+  gives no iroh route). `withDirect: true` (RPC) or `--with-direct` (CLI)
+  includes the IP addresses.
   `hello` names this machine's own node as `irohNodeId` (while iroh runs).
   Anyone can DM an invite, and an iroh route answers for whatever URL the
   invite claims, so the guest's app first checks the invite over the

@@ -9,7 +9,10 @@ export const TOKENS_USAGE = `Usage: buzz-host tokens <command> [options]
 Commands:
   create [--label <name>] [--owner <64-hex>] [--max-agents <n>] [--max-concurrency <n>]
          [--runtimes hermes,claude,antigravity] [--allow-host-desktop] [--no-sandbox-desktop] [--url wss://…]
-                          Guest token (bhg_): a sandboxed friend account with caps
+         [--json [--with-direct]]
+                          Guest token (bhg_): a sandboxed friend account with caps. Its iroh
+                          route (--json) names only this machine's node id and home relay;
+                          --with-direct (a switch, needs --json) also includes its IP addresses
   create-admin [--label <name>] [--owner <64-hex>] [--url wss://…]
                           Admin token (bha_): full access to this host, like a password
   create-delegate --label <name> --owner <64-hex> [--agents all|<pk,…>] [--runtimes claude,hermes]

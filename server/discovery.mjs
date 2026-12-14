@@ -346,9 +346,27 @@ export function decodeEndpointAddr(value) {
  */
 export function relayOnlyEndpointAddr(endpointAddr) {
   const addr = decodeEndpointAddr(endpointAddr);
-  const addrs = addr?.addrs.filter((a) => typeof a.Relay === "string") ?? [];
+  // Rebuilt field by field: an entry carrying both Relay and Ip, or any extra
+  // top-level field, must not carry an IP along.
+  const addrs = (addr?.addrs ?? []).filter((a) => typeof a.Relay === "string").map((a) => ({ Relay: a.Relay }));
   if (!addrs.length) return null;
-  return Buffer.from(JSON.stringify({ ...addr, addrs })).toString("base64url");
+  return Buffer.from(JSON.stringify({ id: addr.id, addrs })).toString("base64url");
+}
+
+/**
+ * The routes a guest/machine invite carries: each iroh route's endpointAddr
+ * cut down to its node id and home relay (see relayOnlyEndpointAddr), since
+ * invites get forwarded and would otherwise leak every public and LAN IP of
+ * this machine. An iroh route naming no relay is dropped (the invite falls
+ * back to wss). `direct: true` keeps the full addresses (explicit opt-in).
+ */
+export function inviteRoutes(routes, { direct = false } = {}) {
+  if (direct) return routes;
+  return routes.flatMap((route) => {
+    if (route.type !== "iroh") return [route];
+    const endpointAddr = relayOnlyEndpointAddr(route.endpointAddr);
+    return endpointAddr ? [{ ...route, endpointAddr }] : [];
+  });
 }
 
 /**
