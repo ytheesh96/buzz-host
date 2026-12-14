@@ -114,10 +114,17 @@ anything and says so.
   `buzz://join` link) and prints
   `buzz://join?relay=wss://<relay-name>&code=…&iroh=<endpointAddr>`, with
   the gateway's current address from `gateway-addr.json` (live file first,
-  then the `~/.local/state` copy). A recent Buzz app saves that route for
-  the relay once the community is saved. Older apps ignore `iroh`. Without
-  a gateway address, the link has no `iroh`. A Buzz app that already has a
-  route for the relay adds it when it mints the invite.
+  then the `~/.local/state` copy). By default `iroh` names only the
+  gateway's node id and home relay URL, not its IP addresses, since invites
+  get forwarded; iroh reaches the gateway through that relay and then
+  hole-punches the direct path. `--with-direct` includes the IP addresses.
+  A `gateway-addr.json` whose `endpointAddr` isn't a base64url
+  `EndpointAddr` for its `nodeId` is ignored, with a warning. A recent Buzz
+  app saves the route only when the person joins with that link, or, for a
+  community it already has, after asking (and warning when the private
+  address would change to another node). Older apps ignore `iroh`. Without
+  a gateway address, the link has no `iroh`. The app itself never adds a
+  route to invites it mints: send the link this command prints.
 - **Guest machine invites.** `tokens.create` (the app's Share dialog) and
   `buzz-host tokens create --json` also return
   `routes: [{type:"iroh", nodeId, endpointAddr}, {type:"wss", url}]` when
