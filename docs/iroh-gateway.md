@@ -129,6 +129,10 @@ anything and says so.
   `buzz-host tokens create --json` also return
   `routes: [{type:"iroh", nodeId, endpointAddr}, {type:"wss", url}]` when
   `iroh-addr.json` exists. The app puts them in the `buzz-host-invite` DM.
+  As with `invite-link`, `endpointAddr` names only the machine's node id and
+  home relay URL, not its IP addresses (an address without a home relay
+  gives no iroh route). `withDirect: true` (RPC) or `--with-direct` (CLI)
+  includes the IP addresses.
   `hello` names this machine's own node as `irohNodeId` (while iroh runs).
   Anyone can DM an invite, and an iroh route answers for whatever URL the
   invite claims, so the guest's app first checks the invite over the

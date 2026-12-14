@@ -7,7 +7,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { communityInviteLink, decodeEndpointAddr, gatewayAddrFiles, parseRelayInvite, readGatewayAddr, relayOnlyEndpointAddr } from "./discovery.mjs";
+import { communityInviteLink, decodeEndpointAddr, gatewayAddrFiles, inviteRoutes, parseRelayInvite, readGatewayAddr, relayOnlyEndpointAddr } from "./discovery.mjs";
 import { runTokens } from "./tokens-cli.mjs";
 import { runInviteLink } from "../cli/invite-link.mjs";
 
@@ -17,7 +17,7 @@ const RELAY = { Relay: "https://iroh-relay.example./" };
 const DIRECT = [{ Ip: "192.0.2.1:4433" }, { Ip: "[2001:db8::1]:4433" }];
 const gatewayAddr = (id, addrs = [RELAY, ...DIRECT]) => ({ nodeId: id, endpointAddr: encode({ id, addrs }), updatedAt: 1 });
 const GATEWAY = gatewayAddr("ab".repeat(32));
-const MACHINE = { nodeId: "cd".repeat(32), endpointAddr: "eyJpZCI6ImNkIn0", updatedAt: 1 };
+const MACHINE = gatewayAddr("cd".repeat(32));
 
 async function tmp(t) {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), "invite-routes-"));
@@ -82,9 +82,9 @@ test("a guest token's JSON carries the machine's iroh route only when it has one
   const dir = await tmp(t);
   const runDir = path.join(dir, "run");
   await fs.mkdir(runDir);
-  const create = async () => {
+  const create = async (...flags) => {
     const lines = [];
-    const code = await runTokens(["create", "--label", "Robin", "--url", "wss://machine.example/_buzz-host", "--json"], {
+    const code = await runTokens(["create", "--label", "Robin", "--url", "wss://machine.example/_buzz-host", "--json", ...flags], {
       out: (l) => lines.push(l),
       err() {},
       tokensFile: path.join(dir, "tokens.json"),
@@ -99,11 +99,32 @@ test("a guest token's JSON carries the machine's iroh route only when it has one
 
   await write(path.join(runDir, "iroh-addr.json"), MACHINE);
   const routed = await create();
+  // Node id + home relay only: no IP address leaves in the invite.
   assert.deepEqual(routed.routes, [
-    { type: "iroh", nodeId: MACHINE.nodeId, endpointAddr: MACHINE.endpointAddr },
+    { type: "iroh", nodeId: MACHINE.nodeId, endpointAddr: relayOnlyEndpointAddr(MACHINE.endpointAddr) },
     { type: "wss", url: "wss://machine.example/_buzz-host" },
   ]);
+  assert.deepEqual(decodeEndpointAddr(routed.routes[0].endpointAddr), { id: MACHINE.nodeId, addrs: [RELAY] });
+  assert.equal(/192\.0\.2\.1|2001:db8/.test(JSON.stringify(routed)), false);
   assert.equal(routed.inviteUrl, `wss://machine.example/_buzz-host#token=${routed.token}`);
+
+  // --with-direct: the full address, IPs included.
+  const direct = await create("--with-direct");
+  assert.deepEqual(direct.routes[0], { type: "iroh", nodeId: MACHINE.nodeId, endpointAddr: MACHINE.endpointAddr });
+
+  // No home relay: no iroh route by default (wss only), the IPs only on request.
+  await write(path.join(runDir, "iroh-addr.json"), gatewayAddr("cd".repeat(32), DIRECT));
+  assert.deepEqual(Object.keys(await create()).sort(), ["inviteUrl", "record", "token"]);
+  assert.equal((await create("--with-direct")).routes[0].type, "iroh");
+});
+
+test("inviteRoutes: relay-only iroh routes, wss routes untouched, full addresses only on request", () => {
+  const wss = { type: "wss", url: "wss://machine.example/_buzz-host" };
+  const iroh = { type: "iroh", nodeId: GATEWAY.nodeId, endpointAddr: GATEWAY.endpointAddr };
+  assert.deepEqual(inviteRoutes([iroh, wss]), [{ ...iroh, endpointAddr: relayOnlyEndpointAddr(GATEWAY.endpointAddr) }, wss]);
+  assert.deepEqual(inviteRoutes([iroh, wss], { direct: true }), [iroh, wss]);
+  assert.deepEqual(inviteRoutes([{ type: "iroh", nodeId: "n0de", endpointAddr: "garbage" }, wss]), [wss]);
+  assert.deepEqual(inviteRoutes([]), []);
 });
 
 test("a gateway address whose endpointAddr isn't a base64url EndpointAddr counts as missing, with a warning", async (t) => {

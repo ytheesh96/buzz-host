@@ -352,6 +352,22 @@ export function relayOnlyEndpointAddr(endpointAddr) {
 }
 
 /**
+ * The routes a guest/machine invite carries: each iroh route's endpointAddr
+ * cut down to its node id and home relay (see relayOnlyEndpointAddr), since
+ * invites get forwarded and would otherwise leak every public and LAN IP of
+ * this machine. An iroh route naming no relay is dropped (the invite falls
+ * back to wss). `direct: true` keeps the full addresses (explicit opt-in).
+ */
+export function inviteRoutes(routes, { direct = false } = {}) {
+  if (direct) return routes;
+  return routes.flatMap((route) => {
+    if (route.type !== "iroh") return [route];
+    const endpointAddr = relayOnlyEndpointAddr(route.endpointAddr);
+    return endpointAddr ? [{ ...route, endpointAddr }] : [];
+  });
+}
+
+/**
  * The relay gateway's address ({ nodeId, endpointAddr }) from the first
  * readable gateway-addr.json, or null when there is none (no gateway: invites
  * are minted as before). A file whose endpointAddr isn't a base64url

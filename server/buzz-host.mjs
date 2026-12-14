@@ -42,6 +42,7 @@ import {
   parseOwnerProof,
   parsePubkey,
   readIrohAddr,
+  inviteRoutes,
   readRoutes,
 } from "./discovery.mjs";
 import { createLinkManager } from "./links.mjs";
@@ -1902,7 +1903,7 @@ const methods = {
   // `buzz-host tokens` CLI on the machine, never from an app connection.
   async "tokens.create"(config, params = {}) {
     assertSandboxedShare(params);
-    const { label, ownerPubkey, maxAgents, maxConcurrency, allowedRuntimes, allowSandboxDesktop, invitedBy } = params;
+    const { label, ownerPubkey, maxAgents, maxConcurrency, allowedRuntimes, allowSandboxDesktop, invitedBy, withDirect } = params;
     const { token, record } = await tokenStore.create({
       label,
       ownerPubkey,
@@ -1917,7 +1918,9 @@ const methods = {
     if (record.ownerPubkey) await reconcileCustomRuntimes(await listAllMetas());
     // The machine's own iroh route, so the invite reaches it without the
     // public URL; absent without iroh-addr.json (then the invite is as before).
-    const routes = await readRoutes(RUN_DIR, { publicGuestUrl: config.publicGuestUrl });
+    // Node id + home relay only (invites get forwarded): `withDirect: true`
+    // asks for the direct IP addresses too.
+    const routes = inviteRoutes(await readRoutes(RUN_DIR, { publicGuestUrl: config.publicGuestUrl }), { direct: withDirect === true });
     return {
       token,
       record,

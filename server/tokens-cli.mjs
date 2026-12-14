@@ -1,7 +1,7 @@
 // The access-token commands behind `buzz-host tokens …` and the
 // `buzz-host-tokens` compatibility shim. Deployed next to auth.mjs.
 //
-//   create --label Alice [--owner <64-hex>] [--max-agents 2] [--max-concurrency 2] [--runtimes hermes,claude,antigravity] [--allow-host-desktop] [--no-sandbox-desktop]
+//   create --label Alice [--owner <64-hex>] [--max-agents 2] [--max-concurrency 2] [--runtimes hermes,claude,antigravity] [--allow-host-desktop] [--no-sandbox-desktop] [--with-direct]
 //   create-admin --label "My laptop" [--owner <64-hex>] [--url wss://...]      (same as: create --role admin ...)
 //   list
 //   revoke <tok_...>
@@ -16,7 +16,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { buildInviteUrl, createTokenStore, isTokenExpired } from "./auth.mjs";
-import { loadMachineId, loadMachineKey, machineName as resolveMachineName, parsePubkey, readRoutes } from "./discovery.mjs";
+import { inviteRoutes, loadMachineId, loadMachineKey, machineName as resolveMachineName, parsePubkey, readRoutes } from "./discovery.mjs";
 import { encodeLinkBlob } from "./links.mjs";
 import { autoPairPolicy, machineIdentity, pairBlocked } from "./pairing.mjs";
 import { runDir as resolveRunDir } from "./service-manager.mjs";
@@ -202,8 +202,9 @@ export async function runTokens(
         allowSandboxDesktop,
       });
       const inviteUrl = buildInviteUrl(await publicUrl(), token);
-      // With an iroh address, the routes a `buzz-host-invite` should carry.
-      const routes = await readRoutes(runDirPath, { publicGuestUrl: await publicUrl() });
+      // With an iroh address, the routes a `buzz-host-invite` should carry:
+      // node id + home relay only, unless --with-direct.
+      const routes = inviteRoutes(await readRoutes(runDirPath, { publicGuestUrl: await publicUrl() }), { direct: Boolean(flags["with-direct"]) });
       const iroh = routes.some((route) => route.type === "iroh");
       if (flags.json) {
         json({ token, inviteUrl, record, ...(iroh ? { routes } : {}) });

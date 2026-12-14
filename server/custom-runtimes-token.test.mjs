@@ -162,10 +162,16 @@ test("tokens.create bound to an owner turns custom runtimes off for that owner's
   assert.equal(restarted.filter((l) => l.includes(forFriend)).length, 1, `restarted: ${restarted}`);
   assert.equal(restarted.filter((l) => l.includes(mine)).length, 0);
 
-  // With it, the invite carries the machine's iroh route (placeholder address).
-  const iroh = { nodeId: "cd".repeat(32), endpointAddr: "eyJpZCI6ImNkIn0" };
+  // With it, the invite carries the machine's iroh route (placeholder
+  // address): node id + home relay only, the IPs only with withDirect.
+  const encode = (value) => Buffer.from(JSON.stringify(value)).toString("base64url");
+  const nodeId = "cd".repeat(32);
+  const relay = { Relay: "https://iroh-relay.example./" };
+  const iroh = { nodeId, endpointAddr: encode({ id: nodeId, addrs: [relay, { Ip: "192.0.2.1:4433" }, { Ip: "[2001:db8::1]:4433" }] }) };
   await fs.mkdir(path.join(run, "buzz-host"), { recursive: true });
   await fs.writeFile(path.join(run, "buzz-host", "iroh-addr.json"), JSON.stringify({ ...iroh, updatedAt: 1 }));
   const routed = await admin.call("tokens.create", { label: "friend 2", allowedRuntimes: ["claude"] });
-  assert.deepEqual(routed.routes?.[0], { type: "iroh", ...iroh });
+  assert.deepEqual(routed.routes?.[0], { type: "iroh", nodeId, endpointAddr: encode({ id: nodeId, addrs: [relay] }) });
+  const direct = await admin.call("tokens.create", { label: "friend 3", allowedRuntimes: ["claude"], withDirect: true });
+  assert.deepEqual(direct.routes?.[0], { type: "iroh", ...iroh });
 });
