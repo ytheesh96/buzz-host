@@ -791,6 +791,8 @@ What the pieces do:
   - It also holds prebuilt `bin/buzz` (upstream block/buzz at
     `bundle/UPSTREAM_REF`), `bin/buzz-host-iroh` and `bin/buzz-mcp-bridge`.
   - Linux binaries are built on Debian 12 (glibc 2.36).
+  - PRs and pushes to main build and smoke-test the Linux targets only; `darwin-arm64` builds
+    only on a `v*` tag or a manual run (workflow_dispatch).
   - To build one locally: `bundle/build-upstream.sh <bins>`, then
     `bundle/make-bundle.sh --version … --target … --bins <bins> --out <dir>`.
 - **install.sh** checks the tarball and unpacks it into
