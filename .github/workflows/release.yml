@@ -5,12 +5,13 @@
 # - Push a tag `v<semver>`: build, smoke-test and publish a GitHub Release
 #   with buzz-host-<target>.tar.gz, SHA256SUMS and install.sh.
 # - A PR that changes bundle inputs, a push to main, or a manual run
-#   (workflow_dispatch): build and smoke-test all targets, then a dry-run of
-#   the publish job (SHA256SUMS checked, nothing published). Bundles are kept
-#   as workflow artifacts.
-# - darwin-arm64 (a macOS runner) only builds on `v*` tags and manual runs;
-#   PRs and pushes to main build the Linux targets only, to keep the shared
-#   macOS runner queue free.
+#   (workflow_dispatch): build and smoke-test the targets below, then a
+#   dry-run of the publish job (SHA256SUMS checked, nothing published).
+#   Bundles are kept as workflow artifacts.
+# - Targets: linux-x64 and linux-arm64 always. darwin-arm64 (a macOS runner)
+#   only on `v*` tags and manual runs; PRs and pushes to main skip it, to
+#   keep the shared macOS runner queue free. A tag release fails unless all
+#   three bundles were built.
 # - A manual run with `release_tag` set publishes a *draft* prerelease, which
 #   stays private until someone publishes it on GitHub.
 name: release
@@ -76,6 +77,7 @@ jobs:
         env:
           WITH_DARWIN: ${{ startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch' }}
         run: |
+          set -euo pipefail
           # Debian 12 (glibc 2.36) containers: bundles run on older distros than the runner's.
           include='[
             {"target":"linux-x64","runner":"ubuntu-24.04","container":"rust:1-bookworm"},
@@ -85,8 +87,9 @@ jobs:
             {"target":"darwin-arm64","runner":"macos-15","container":""}'
           fi
           include+=']'
-          echo "include=$(jq -c . <<<"$include")" >> "$GITHUB_OUTPUT"
-          jq -r '.[].target' <<<"$include"
+          compact=$(jq -c . <<<"$include")
+          echo "include=$compact" >> "$GITHUB_OUTPUT"
+          jq -r '.[].target' <<<"$compact"
 
   build:
     needs: [test, targets]
@@ -117,11 +120,13 @@ jobs:
       - name: Version
         id: version
         shell: bash
+        env:
+          RELEASE_TAG: ${{ inputs.release_tag }}
         run: |
           if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
             v="${GITHUB_REF#refs/tags/v}"
-          elif [[ -n "${{ inputs.release_tag }}" ]]; then
-            v="${{ inputs.release_tag }}"; v="${v#v}"
+          elif [[ -n "$RELEASE_TAG" ]]; then
+            v="$RELEASE_TAG"; v="${v#v}"
           else
             v="0.0.0-dev.${GITHUB_RUN_NUMBER}"
           fi
@@ -245,6 +250,21 @@ jobs:
           pattern: bundle-*
           path: dist
           merge-multiple: true
+      # The builds are fail-fast: false and the matrix depends on the ref, so a
+      # tag release checks that every target's bundle is here before publishing.
+      - name: All bundles present (tags)
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          set -euo pipefail
+          missing=0
+          for t in linux-x64 linux-arm64 darwin-arm64; do
+            if [[ ! -f "dist/buzz-host-$t.tar.gz" ]]; then
+              echo "::error::missing bundle buzz-host-$t.tar.gz for tag $GITHUB_REF_NAME"
+              missing=1
+            fi
+          done
+          ls -l dist
+          exit "$missing"
       - name: SHA256SUMS
         run: |
           cd dist
