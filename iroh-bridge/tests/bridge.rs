@@ -329,6 +329,8 @@ async fn bridge_proxies_bi_stream_to_loopback_tcp_and_cleans_up_addr_file() {
         alpn: ALPN.to_vec(),
         allow_file: None,
         allow_recheck: ALLOW_RECHECK_INTERVAL,
+        allow_mode: Default::default(),
+        pending_file: None,
     })
     .await
     .expect("bind bridge");
@@ -431,6 +433,8 @@ async fn bridge_enforces_max_streams_cap() {
         alpn: ALPN.to_vec(),
         allow_file: None,
         allow_recheck: ALLOW_RECHECK_INTERVAL,
+        allow_mode: Default::default(),
+        pending_file: None,
     })
     .await
     .expect("bind bridge");
@@ -532,6 +536,8 @@ async fn bridge_enforces_per_peer_stream_cap() {
         alpn: ALPN.to_vec(),
         allow_file: None,
         allow_recheck: ALLOW_RECHECK_INTERVAL,
+        allow_mode: Default::default(),
+        pending_file: None,
     })
     .await
     .expect("bind bridge");
@@ -656,6 +662,8 @@ impl HoldBridge {
             alpn: ALPN.to_vec(),
             allow_file: None,
             allow_recheck: ALLOW_RECHECK_INTERVAL,
+            allow_mode: Default::default(),
+            pending_file: None,
         })
         .await
         .expect("bind bridge");
@@ -865,6 +873,8 @@ async fn dialer_forwards_loopback_tcp_through_bridge_and_enforces_pinned_node_id
         alpn: ALPN.to_vec(),
         allow_file: None,
         allow_recheck: ALLOW_RECHECK_INTERVAL,
+        allow_mode: Default::default(),
+        pending_file: None,
     })
     .await
     .expect("bind bridge");

@@ -69,6 +69,8 @@ async fn run_gateway(args: GatewayArgs) -> anyhow::Result<()> {
     config.max_streams_per_peer = args.serve.max_streams_per_peer;
     config.alpn = args.alpn.clone();
     config.allow_file = args.allow_file.clone();
+    config.allow_mode = args.allow_mode;
+    config.pending_file = args.pending_file.clone();
     let bridge = Bridge::bind(config).await?;
     eprintln!(
         "buzz-host-iroh gateway: endpoint {} ({}) -> {} (max {} streams, {} per peer, {})",
@@ -78,7 +80,18 @@ async fn run_gateway(args: GatewayArgs) -> anyhow::Result<()> {
         args.serve.max_streams,
         args.serve.max_streams_per_peer,
         match &args.allow_file {
-            Some(path) => format!("allowlist {}", path.display()),
+            Some(path) => format!(
+                "allowlist {} ({}; pending devices in {})",
+                path.display(),
+                match args.allow_mode {
+                    buzz_host_iroh::AllowMode::Enforce => "enforce",
+                    buzz_host_iroh::AllowMode::Log => "log-only: admits everyone",
+                },
+                args.pending_file
+                    .clone()
+                    .unwrap_or_else(|| buzz_host_iroh::devices::default_pending_file(path))
+                    .display()
+            ),
             None => "no allowlist".to_string(),
         }
     );

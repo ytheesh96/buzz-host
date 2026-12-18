@@ -2,8 +2,8 @@
 # Turn the optional iroh gateway (docs/iroh-gateway.md) on or off as a systemd
 # user unit. No root.
 #   server/install-iroh-gateway.sh --target 127.0.0.1:<port> [--alpn <alpn>]
-#                                  [--allow-file <path>] [--max-streams <n>]
-#                                  [--max-streams-per-peer <n>]               # install / update
+#                                  [--allow-file <path>] [--allow-mode log|enforce]
+#                                  [--max-streams <n>] [--max-streams-per-peer <n>]  # install / update
 #   server/install-iroh-gateway.sh --remove [--purge]                          # uninstall
 #   server/install-iroh-gateway.sh --print-env --target ...                    # show the env file, change nothing
 #
@@ -11,6 +11,12 @@
 # --max-streams-per-peer (default 32, at most --max-streams) caps one peer node
 # id's concurrent streams. Both end up in BUZZ_GATEWAY_ARGS in the env file;
 # pass them again on a re-run to keep them (a re-run writes only what it's given).
+#
+# --allow-mode log admits everyone but logs (and lists as pending) the devices
+# the allowlist would refuse; enforce (the default with --allow-file) refuses
+# them. --allow-mode without --allow-file uses ~/.config/buzz-host/gateway/allow,
+# and log mode creates it (empty) if it's missing. Approve devices with
+# `buzz-host devices` or the Devices list in Buzz.
 #
 # --target is the relay's loopback TLS front door. --alpn defaults to
 # buzz-gateway/tls/1 (what Buzz Desktop's gateway route dials); pass
@@ -28,8 +34,8 @@
 #
 # --remove stops and disables the unit and deletes the unit, the env file and
 # the address copy. The key is kept, so a reinstall keeps the same node id;
-# --purge also deletes ~/.config/buzz-host/gateway: the key, and the allowlist
-# only if it lives in that dir (an --allow-file elsewhere is left alone).
+# --purge also deletes ~/.config/buzz-host/gateway: the key, pending.json, and
+# the allowlist only if it lives in that dir (an --allow-file elsewhere is left alone).
 set -euo pipefail
 
 here="$(cd "$(dirname "$0")" && pwd)"
@@ -56,7 +62,7 @@ need_user_bus() {
 
 usage() { sed -n '2,9p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
 
-mode=install target="" alpn="buzz-gateway/tls/1" allow_file="" max_streams="" max_streams_per_peer="" purge=0
+mode=install target="" alpn="buzz-gateway/tls/1" allow_file="" allow_mode="" default_allow=0 max_streams="" max_streams_per_peer="" purge=0
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --remove) mode=remove ;;
@@ -65,6 +71,7 @@ while [[ $# -gt 0 ]]; do
     --target) [[ $# -ge 2 ]] || die "$1 needs a value"; target="$2"; shift ;;
     --alpn) [[ $# -ge 2 ]] || die "$1 needs a value"; alpn="$2"; shift ;;
     --allow-file) [[ $# -ge 2 ]] || die "$1 needs a value"; allow_file="$2"; shift ;;
+    --allow-mode) [[ $# -ge 2 ]] || die "$1 needs a value"; allow_mode="$2"; shift ;;
     --max-streams) [[ $# -ge 2 ]] || die "$1 needs a value"; max_streams="$2"; shift ;;
     --max-streams-per-peer) [[ $# -ge 2 ]] || die "$1 needs a value"; max_streams_per_peer="$2"; shift ;;
     -h|--help) usage ;;
@@ -100,19 +107,27 @@ else
 fi
 [[ "$alpn" =~ ^[A-Za-z0-9._/-]+$ ]] || die "--alpn must be non-empty with no spaces: $alpn"
 args=(--alpn "$alpn")
+case "$allow_mode" in
+  "") ;;
+  # The default list lives under $HOME (the unit sees it), so the checks below
+  # are for a path the owner gave.
+  log|enforce) [[ -n "$allow_file" ]] || { allow_file="$cfg_dir/allow"; default_allow=1; } ;;
+  *) die "--allow-mode must be log or enforce, not: $allow_mode" ;;
+esac
 if [[ -n "$allow_file" ]]; then
   # The env file expands neither ~ nor $HOME, and the args are split on spaces.
   [[ "$allow_file" == /* ]] || die "--allow-file must be an absolute path: $allow_file"
   [[ "$allow_file" =~ ^[^[:space:]]+$ ]] || die "--allow-file can't contain spaces: $allow_file"
   # The unit runs with PrivateTmp=yes: it sees its own empty /tmp and /var/tmp,
   # so a file there would be missing to it and admit nobody.
-  for p in "$allow_file" "$(realpath -m -- "$allow_file")"; do
+  [[ "$default_allow" == 1 ]] || for p in "$allow_file" "$(realpath -m -- "$allow_file")"; do
     case "$p" in
       /tmp|/tmp/*|/var/tmp|/var/tmp/*)
         die "--allow-file can't be under /tmp or /var/tmp (the unit has PrivateTmp=yes and wouldn't see it): $allow_file" ;;
     esac
   done
   args+=(--allow-file "$allow_file")
+  [[ -z "$allow_mode" ]] || args+=(--allow-mode "$allow_mode")
 fi
 if [[ -n "$max_streams" ]]; then
   [[ "$max_streams" =~ ^[1-9][0-9]{0,5}$ ]] || die "--max-streams must be a positive number: $max_streams"
@@ -147,7 +162,17 @@ if [[ -n "$max_streams_per_peer" ]]; then
   grep -q -- '--max-streams-per-peer' <<<"$bin_help" \
     || die "$bin has no --max-streams-per-peer: update buzz-host"
 fi
-if [[ -n "$allow_file" && ! -f "$allow_file" ]]; then
+if [[ -n "$allow_mode" ]]; then
+  # An older binary would refuse the flag and the unit would crash-loop.
+  grep -q -- '--allow-mode' <<<"$bin_help" \
+    || die "$bin has no --allow-mode: update buzz-host"
+fi
+if [[ "$default_allow" == 1 && "$allow_mode" == enforce && ! -f "$allow_file" ]]; then
+  die "--allow-mode enforce with no approved devices would admit nobody. Start with --allow-mode log, approve devices (buzz-host devices), then switch to enforce."
+fi
+if [[ -n "$allow_file" && ! -f "$allow_file" && "$allow_mode" == log ]]; then
+  : # created below, once the config dir exists
+elif [[ -n "$allow_file" && ! -f "$allow_file" ]]; then
   echo "warning: $allow_file doesn't exist yet. Until it does, the gateway admits nobody." >&2
 elif [[ -n "$allow_file" ]]; then
   # Whoever can write the allowlist decides who reaches the front door.
@@ -164,6 +189,16 @@ changed=0
 mkdir -p "$HOME/.config/buzz-host"
 install -d -m 700 "$cfg_dir"
 chmod 700 "$cfg_dir"
+if [[ -n "$allow_file" && ! -e "$allow_file" && "$allow_mode" == log ]]; then
+  # Log mode with no list yet: start an empty one, so the gateway logs
+  # "would refuse" per device instead of "can't read the allowlist".
+  install -d -m 700 "$(dirname -- "$allow_file")"
+  tmp="$(mktemp "$(dirname -- "$allow_file")/.allow.XXXXXX")"
+  printf '%s\n' "# Devices approved for this machine's iroh gateway: one node id per line." \
+    "# Change it with \`buzz-host devices\` (or the Devices list in Buzz)." >"$tmp"
+  chmod 600 "$tmp"; mv -f "$tmp" "$allow_file"
+  echo "created $allow_file (empty: approve devices with buzz-host devices)"
+fi
 if [[ ! -f "$env_file" ]] || [[ "$(cat "$env_file")" != "$env_content" ]]; then
   tmp="$(mktemp "$cfg_dir/.gateway.env.XXXXXX")"
   printf '%s\n' "$env_content" >"$tmp"; chmod 600 "$tmp"; mv -f "$tmp" "$env_file"

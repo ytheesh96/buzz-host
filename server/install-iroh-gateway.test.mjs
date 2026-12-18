@@ -12,7 +12,7 @@ const here = path.dirname(new URL(import.meta.url).pathname);
 const installer = path.join(here, "install-iroh-gateway.sh");
 const UNIT = "buzz-host-iroh-gateway.service";
 
-async function sandbox({ gatewayMode = true, perPeerFlag = true } = {}) {
+async function sandbox({ gatewayMode = true, perPeerFlag = true, allowModeFlag = true } = {}) {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "gw-install-"));
   const home = path.join(root, "home");
   const run = path.join(root, "run");
@@ -23,7 +23,7 @@ async function sandbox({ gatewayMode = true, perPeerFlag = true } = {}) {
   await fs.mkdir(run, { recursive: true });
   await fs.mkdir(fakeBin);
   // buzz-host-iroh: just enough of the usage text.
-  const perPeer = perPeerFlag ? " [--max-streams-per-peer <n>]" : "";
+  const perPeer = (perPeerFlag ? " [--max-streams-per-peer <n>]" : "") + (allowModeFlag ? " [--allow-file <path> [--allow-mode log|enforce]]" : "");
   const usage = gatewayMode
     ? `usage:\n  buzz-host-iroh --target x\n  buzz-host-iroh gateway --target x --key-file y --addr-file z${perPeer}\n`
     : "usage:\n  buzz-host-iroh --target x\n";
@@ -111,6 +111,7 @@ test("argument checks: non-loopback target, bad port, relative or spaced allow f
       ["--target", "127.0.0.1:8450", "--max-streams-per-peer", "x"],
       ["--target", "127.0.0.1:8450", "--max-streams-per-peer", "129"],
       ["--target", "127.0.0.1:8450", "--max-streams", "8", "--max-streams-per-peer", "9"],
+      ["--target", "127.0.0.1:8450", "--allow-mode", "off"],
       ["--target", "127.0.0.1:8450", "--purge"],
       ["--bogus"],
     ]) {
@@ -130,6 +131,19 @@ test("refuses a buzz-host-iroh without gateway mode", async () => {
     assert.equal(r.code, 1);
     assert.match(r.stderr, /no gateway mode/);
     assert.deepEqual(await s.calls(), []);
+  } finally {
+    await s.cleanup();
+  }
+});
+
+test("refuses --allow-mode on a buzz-host-iroh that lacks it, before changing anything", async () => {
+  const s = await sandbox({ allowModeFlag: false });
+  try {
+    const r = await s.exec("--target", "127.0.0.1:8450", "--allow-mode", "log");
+    assert.equal(r.code, 1);
+    assert.match(r.stderr, /no --allow-mode/);
+    assert.deepEqual(await s.calls(), []);
+    await assert.rejects(fs.access(path.join(s.home, ".config/buzz-host/gateway")), "nothing written");
   } finally {
     await s.cleanup();
   }
@@ -228,7 +242,7 @@ test("fails clearly when the gateway never writes its address", async () => {
 test("a flag with no value says so instead of exiting silently", async () => {
   const s = await sandbox();
   try {
-    for (const flag of ["--target", "--alpn", "--allow-file", "--max-streams", "--max-streams-per-peer"]) {
+    for (const flag of ["--target", "--alpn", "--allow-file", "--allow-mode", "--max-streams", "--max-streams-per-peer"]) {
       const args = flag === "--target" ? [flag] : ["--target", "127.0.0.1:8450", flag];
       const r = await s.exec(...args);
       assert.equal(r.code, 1, args.join(" "));
@@ -315,6 +329,48 @@ test("no user bus: install and remove stop before changing anything", async () =
     await fs.access(stateAddr);
     assert.equal(await fs.readFile(cfg(s.home, "gateway.env"), "utf8"), envBefore);
     assert.ok((await s.calls()).slice(before).every((c) => c === "--user show-environment"));
+  } finally {
+    await s.cleanup();
+  }
+});
+
+test("--allow-mode: log or enforce, default allow file, log mode starts an empty list", async () => {
+  const s = await sandbox();
+  try {
+    let r = await s.exec("--print-env", "--target", "127.0.0.1:8450", "--allow-file", "/h/allow", "--allow-mode", "log");
+    assert.equal(r.code, 0, r.stderr);
+    assert.match(r.stdout, /^BUZZ_GATEWAY_ARGS=--alpn buzz-gateway\/tls\/1 --allow-file \/h\/allow --allow-mode log$/m);
+    // Without --allow-file, the mode uses the default list in the gateway's config dir.
+    r = await s.exec("--print-env", "--target", "127.0.0.1:8450", "--allow-mode", "enforce");
+    assert.equal(r.code, 0, r.stderr);
+    assert.ok(r.stdout.includes(`--allow-file ${cfg(s.home, "allow")} --allow-mode enforce`), r.stdout);
+    // An --allow-file alone keeps today's behaviour (enforce) and today's args.
+    r = await s.exec("--print-env", "--target", "127.0.0.1:8450", "--allow-file", "/h/allow");
+    assert.match(r.stdout, /^BUZZ_GATEWAY_ARGS=--alpn buzz-gateway\/tls\/1 --allow-file \/h\/allow$/m);
+
+    // Enforce with no list yet would lock everyone out: refused, nothing changed.
+    r = await s.exec("--target", "127.0.0.1:8450", "--allow-mode", "enforce");
+    assert.notEqual(r.code, 0);
+    assert.match(r.stderr, /admit nobody/);
+    assert.deepEqual(await s.calls(), []);
+
+    // Install in log mode: the empty list is created (0600), with no "admits nobody" warning.
+    r = await s.exec("--target", "127.0.0.1:8450", "--allow-mode", "log");
+    assert.equal(r.code, 0, r.stderr);
+    assert.doesNotMatch(r.stderr, /admits nobody/);
+    const allow = cfg(s.home, "allow");
+    assert.equal(await mode(allow), 0o600);
+    assert.match(await fs.readFile(allow, "utf8"), /^# Devices approved/);
+    // A re-run keeps an existing list as it is.
+    await fs.writeFile(allow, "# mine\n");
+    r = await s.exec("--target", "127.0.0.1:8450", "--allow-mode", "log");
+    assert.equal(r.code, 0, r.stderr);
+    assert.match(r.stdout, /not restarted/);
+    assert.equal(await fs.readFile(allow, "utf8"), "# mine\n");
+    // Switching to enforce restarts once with the new args.
+    r = await s.exec("--target", "127.0.0.1:8450", "--allow-mode", "enforce");
+    assert.equal(r.code, 0, r.stderr);
+    assert.match(await fs.readFile(cfg(s.home, "gateway.env"), "utf8"), /--allow-mode enforce$/m);
   } finally {
     await s.cleanup();
   }

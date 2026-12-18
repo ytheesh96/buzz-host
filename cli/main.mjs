@@ -6,6 +6,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { runClaudeToken } from "./claude-token.mjs";
 import { runDesktop } from "./desktop.mjs";
+import { runDevicesCommand } from "./devices.mjs";
 import { runDoctor } from "./doctor.mjs";
 import { createHost, stdio, UsageError } from "./host.mjs";
 import { runInviteLink } from "./invite-link.mjs";
@@ -54,6 +55,7 @@ export const COMMANDS = {
   pair: managed("Print the URL, token and pairing URL for connecting a device (--qr for a QR code)", runPair),
   tokens: managed("Manage access tokens: create | create-admin | create-delegate | list | revoke", runTokensCommand),
   "invite-link": managed("Print the Buzz app link for a community invite, with the relay's iroh route when the gateway runs", runInviteLink),
+  devices: managed("Devices approved for this machine's iroh gateway: list | pending | approve | remove | rename", runDevicesCommand),
   links: managed("Manage peer host links for cross-machine delegation: add | list | test | update | remove", runLinksCommand),
   runtimes: managed("Custom runtimes (any ACP CLI): add | list | show | rm | enable | disable | secret | test", runRuntimesCommand),
   logs: managed("Show buzz-host's log, or one agent's", runLogs),

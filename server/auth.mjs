@@ -98,6 +98,11 @@ export const ADMIN_ONLY_METHODS = new Set([
   "host.update.start",
   "workspaces.next",
   "workspaces.answer",
+  // The iroh gateway's approved devices: who may reach this machine's relay.
+  "gateway.devices.list",
+  "gateway.devices.approve",
+  "gateway.devices.remove",
+  "gateway.devices.rename",
 ]);
 
 export function hashToken(token) {
@@ -715,6 +720,15 @@ export function assertMethodAllowed(session, methodName) {
   if (session.role !== "admin") {
     throw new Error(`Unknown session role "${session.role}"`);
   }
+}
+
+/**
+ * For methods only the owner may call even if the method gates above change:
+ * an authenticated admin session (the owner's app, or an admin token).
+ */
+export function assertOwnerSession(session, methodName) {
+  if (session?.authenticated !== true || session.role !== "admin")
+    throw new Error(`Method "${methodName}" is only for this machine's owner`);
 }
 
 /** Enforce guest policy caps on runtime, runner, profile, and concurrency. */
