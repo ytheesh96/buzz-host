@@ -1,0 +1,102 @@
+import assert from "node:assert/strict";
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import {
+  describeGatewayBinary,
+  GATEWAY_RESTART_COMMAND,
+  GATEWAY_UNIT,
+  gatewayAfterInstall,
+  gatewayBinaryState,
+  restartGatewayFromEnv,
+} from "./gateway-binary.mjs";
+
+/** A lib/bin/buzz-host-iroh, an older copy, and a fake /proc whose <pid>/exe links where we say. */
+async function setup(t, { active = true, pid = 4242, exe = "installed" } = {}) {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "bh-gwbin-"));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const binPath = path.join(dir, "lib/bin/buzz-host-iroh");
+  await fs.mkdir(path.dirname(binPath), { recursive: true });
+  await fs.writeFile(binPath, "new\n", { mode: 0o755 });
+  const old = path.join(dir, "old-buzz-host-iroh");
+  await fs.writeFile(old, "old\n", { mode: 0o755 });
+  const procRoot = path.join(dir, "proc");
+  await fs.mkdir(path.join(procRoot, String(pid)), { recursive: true });
+  const target = exe === "installed" ? binPath : exe === "old" ? old : exe;
+  await fs.symlink(target, path.join(procRoot, String(pid), "exe"));
+  const calls = [];
+  const state = { restartFails: false };
+  const run = async (cmd, args) => {
+    calls.push([cmd, ...args]);
+    if (cmd !== "systemctl") throw new Error(`unexpected ${cmd}`);
+    if (args[1] === "show") return { stdout: active ? `MainPID=${pid}\nActiveState=active\n` : "MainPID=0\nActiveState=inactive\n" };
+    if (args[1] === "restart") {
+      if (state.restartFails) throw Object.assign(new Error("exit 1"), { stderr: "Job failed\n" });
+      return { stdout: "" };
+    }
+    throw new Error(`unexpected systemctl ${args.join(" ")}`);
+  };
+  return { binPath, procRoot, run, calls, state, platform: "linux", fs };
+}
+
+test("gatewayBinaryState: current when the unit runs the installed file", async (t) => {
+  const h = await setup(t);
+  assert.deepEqual(await gatewayBinaryState(h), { state: "current", pid: 4242 });
+  assert.deepEqual(h.calls[0], ["systemctl", "--user", "show", GATEWAY_UNIT, "-p", "ActiveState", "-p", "MainPID"]);
+});
+
+test("gatewayBinaryState: stale after the file was replaced (different inode)", async (t) => {
+  const h = await setup(t, { exe: "old" });
+  assert.deepEqual(await gatewayBinaryState(h), { state: "stale", pid: 4242 });
+});
+
+test("gatewayBinaryState: stale from the '(deleted)' link text when /proc/<pid>/exe can't be followed", async (t) => {
+  const h = await setup(t, { exe: "/home/u/.local/lib/buzz-host/bin/buzz-host-iroh (deleted)" });
+  assert.equal((await gatewayBinaryState(h)).state, "stale");
+});
+
+test("gatewayBinaryState: none when the unit isn't running, not on Linux or systemd can't be asked; unknown when the binary is missing", async (t) => {
+  const off = await setup(t, { active: false });
+  assert.deepEqual(await gatewayBinaryState(off), { state: "none" });
+  const mac = await setup(t);
+  assert.deepEqual(await gatewayBinaryState({ ...mac, platform: "darwin" }), { state: "none" });
+  assert.equal(mac.calls.length, 0, "no systemctl on macOS");
+  const gone = await setup(t);
+  await fs.rm(gone.binPath);
+  assert.equal((await gatewayBinaryState(gone)).state, "unknown");
+  const broken = await setup(t);
+  assert.equal((await gatewayBinaryState({ ...broken, run: async () => { throw new Error("no bus"); } })).state, "none");
+});
+
+test("gatewayAfterInstall: never restarts without the opt-in", async (t) => {
+  const h = await setup(t, { exe: "old" });
+  const g = await gatewayAfterInstall({ ...h, restart: false });
+  assert.equal(g.state, "stale");
+  assert.equal(h.calls.filter((c) => c[2] === "restart").length, 0);
+  assert.match(describeGatewayBinary(g), /old binary — restart when convenient/);
+  assert.ok(describeGatewayBinary(g).includes(GATEWAY_RESTART_COMMAND));
+});
+
+test("gatewayAfterInstall: with the opt-in, restarts a stale gateway once and leaves a current one alone", async (t) => {
+  const h = await setup(t, { exe: "old" });
+  const g = await gatewayAfterInstall({ ...h, restart: true });
+  assert.deepEqual(g, { state: "restarted", previousPid: 4242 });
+  assert.deepEqual(h.calls.filter((c) => c[2] === "restart"), [["systemctl", "--user", "restart", GATEWAY_UNIT]]);
+
+  const cur = await setup(t);
+  assert.equal((await gatewayAfterInstall({ ...cur, restart: true })).state, "current");
+  assert.equal(cur.calls.filter((c) => c[2] === "restart").length, 0);
+
+  const fail = await setup(t, { exe: "old" });
+  fail.state.restartFails = true;
+  const f = await gatewayAfterInstall({ ...fail, restart: true });
+  assert.equal(f.state, "restart-failed");
+  assert.equal(f.error, "Job failed");
+  assert.match(describeGatewayBinary(f), /still runs the old binary/);
+});
+
+test("restartGatewayFromEnv: only an explicit yes", () => {
+  for (const v of ["1", "true", "YES", "on"]) assert.equal(restartGatewayFromEnv({ BUZZ_HOST_RESTART_GATEWAY: v }), true, v);
+  for (const v of [undefined, "", "0", "false", "no"]) assert.equal(restartGatewayFromEnv({ BUZZ_HOST_RESTART_GATEWAY: v }), false, String(v));
+});

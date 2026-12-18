@@ -154,11 +154,31 @@ export function parseAllowFile(text, file = "allow file") {
   return { lines, devices };
 }
 
+// An emoji, then optional variation selector / skin-tone modifier, at the end of a string.
+const EMOJI_BEFORE = /\p{Extended_Pictographic}[\u{FE0E}\u{FE0F}\u{1F3FB}-\u{1F3FF}]*$/u;
+const EMOJI_AFTER = /^\p{Extended_Pictographic}/u;
+// A subdivision flag (black flag + tag letters + cancel tag), e.g. England's.
+const TAG_FLAG = /\u{1F3F4}[\u{E0020}-\u{E007E}]+\u{E007F}/gu;
+
+/**
+ * The format character `ch` at `offset` in `text` is part of an emoji: a
+ * zero-width joiner between two emoji (family, rainbow flag, ...), or a tag
+ * character inside a subdivision flag. Variation selectors (U+FE0E/U+FE0F)
+ * aren't format characters, so they are never stripped.
+ */
+function emojiFormatChar(ch, offset, text, flagSpans) {
+  if (ch === "\u200D") return EMOJI_BEFORE.test(text.slice(0, offset)) && EMOJI_AFTER.test(text.slice(offset + 1));
+  return flagSpans.some(([from, to]) => offset >= from && offset < to);
+}
+
 function cleanLabel(label) {
-  const clean = String(label ?? "")
+  const text = String(label ?? "");
+  const flagSpans = [...text.matchAll(TAG_FLAG)].map((m) => [m.index, m.index + m[0].length]);
+  const clean = text
     // C0/C1 controls, and bidi/format characters (U+200B-U+200F, U+202A-U+202E,
-    // U+2060-U+206F, U+FEFF...) that could make one name look like another.
-    .replace(/[\p{Cc}\p{Cf}\u2028\u2029]/gu, " ")
+    // U+2060-U+206F, U+FEFF...) that could make one name look like another,
+    // except the joiners and tags inside an emoji (emojiFormatChar).
+    .replace(/[\p{Cc}\p{Cf}\u2028\u2029]/gu, (ch, offset) => (emojiFormatChar(ch, offset, text, flagSpans) ? ch : " "))
     .replace(/\s+/g, " ")
     .trim();
   if (clean.includes("#")) throw new Error("A device name can't contain #");
@@ -299,12 +319,21 @@ export async function approveDevice({ home, now = Date.now() }, ref, label = "")
   });
 }
 
+/** No approved device matched `ref`: say why a short code can't (as approve does). */
+function noApprovedMatch(ref) {
+  const key = String(ref ?? "").trim();
+  const hex = hexRef(key);
+  if (hex && hex.length < DEVICE_CODE_LENGTH)
+    return new Error(`Give the device's code (all ${DEVICE_CODE_LENGTH} characters, like abcd-ef01-2345), its full node id or its name`);
+  return new Error(`No approved device matches ${key}`);
+}
+
 /** Remove an approved device (node id, code or name). Its open connection closes within ~5 s in enforce mode. */
 export async function removeDevice({ home }, ref) {
   const settings = await readGatewaySettings({ home });
   return updateAllowFile(settings.allowFile, ({ lines, devices }) => {
     const hit = matchOne(devices, ref, "device");
-    if (!hit) throw new Error(`No approved device matches ${String(ref ?? "").trim()}`);
+    if (!hit) throw noApprovedMatch(ref);
     // Every line with that id: the gateway admits it while any one is left.
     const drop = new Set(devices.filter((d) => d.nodeId === hit.nodeId).map((d) => d.index));
     return {
@@ -320,7 +349,7 @@ export async function renameDevice({ home, now = Date.now() }, ref, label) {
   const name = cleanLabel(label);
   return updateAllowFile(settings.allowFile, ({ lines, devices }) => {
     const hit = matchOne(devices, ref, "device");
-    if (!hit) throw new Error(`No approved device matches ${String(ref ?? "").trim()}`);
+    if (!hit) throw noApprovedMatch(ref);
     const next = [...lines];
     next[hit.index] = deviceLine(hit.nodeId, name, hit.added ?? today(now));
     return { lines: next, result: { nodeId: hit.nodeId, code: deviceCode(hit.nodeId), label: name } };

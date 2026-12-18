@@ -97,11 +97,17 @@ key per install) is approved once by the owner.
   free to make, so the overall cap is what keeps a caller that uses a new one
   per connection from flooding the disk or the log. When the list is full,
   an id seen in more than two distinct minutes outlives every one-burst id;
-  within each group the fewest attempts, then the oldest first sighting, go
-  first (never by recency, which reconnecting would refresh), and the id that
-  just connected is never the one dropped, so a real device that keeps
-  retrying stays listed. The same file keeps the last connection time of
-  approved devices (`seen`). Only the gateway writes it.
+  within each group the id seen in the fewest distinct minutes (counted up to
+  10), then the oldest first sighting, goes first. The number of attempts
+  doesn't count (a caller can pump it in one burst), nor does recency
+  (reconnecting would refresh it), and the id that just connected is never
+  the one dropped. A real device that keeps retrying over a few minutes is
+  therefore likely to stay listed, but not guaranteed: someone flooding the
+  gateway with many ids that each keep retrying for as long can still push it
+  off. The reliable path doesn't need the list: approve the device by its full
+  node id, which its Buzz app can copy (see Approving). The same file keeps
+  the last connection time of approved devices (`seen`). Only the gateway
+  writes it.
 - **Approving.** The device's Buzz app shows `This device: <code>` (the first
   12 characters of its node id, in groups of four: `abcd-ef01-2345`) and, while the gateway refuses it, that it's
   waiting for approval. The owner approves it in Buzz (Machines → this machine
@@ -117,8 +123,12 @@ key per install) is approved once by the owner.
   longer unique prefix of the node id; shorter prefixes are refused because
   node ids are free to make and an 8-character collision is cheap) of a
   *pending* device, or a full node id (also for a device
-  that hasn't connected yet; it must be a real Ed25519 key, since one bad
-  line would make the gateway refuse everyone). The app uses the owner-only RPCs
+  that hasn't connected yet, or one that has dropped off a flooded pending
+  list; it must be a real Ed25519 key, since one bad line would make the
+  gateway refuse everyone). Ask the device's owner to copy the full node id
+  from their Buzz app when the code isn't in the pending list.
+  `rename` and `remove` take the same 12-character code, the full node id
+  or the device's name. The app uses the owner-only RPCs
   `gateway.devices.list|approve|remove|rename` (admin sessions only: guest and
   delegate tokens are refused). Every change takes a lock, re-reads the file,
   checks every line is a node id (the gateway's rule), writes a private temp
@@ -145,6 +155,14 @@ connections, so it must not restart with it. `server/buzz-host-iroh-gateway.serv
 isn't part of the unit lists that `install.sh`, `deploy.sh` and auto-deploy
 copy or restart. A deploy replaces the `buzz-host-iroh` file on disk, and the
 running gateway keeps its old copy until you restart it, at a time you choose.
+
+To see whether it is behind: `buzz-host status` prints "gateway running an old
+binary — restart when convenient" once the file was replaced, and
+`buzz-host update` prints the same after installing a release. Restart it with
+`systemctl --user restart buzz-host-iroh-gateway`. To have `buzz-host update`
+do that for you, pass `--restart-gateway` or set `BUZZ_HOST_RESTART_GATEWAY=1`
+(it restarts only a gateway that runs an old binary). Nothing restarts it by
+default.
 
 ## Turning it on
 

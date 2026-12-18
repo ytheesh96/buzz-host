@@ -63,6 +63,7 @@ async function setup(t, { platform = "linux", config = { port: 8457, guestPort: 
     if (cmd === "systemctl") {
       const [, sub, unit] = args;
       if (sub === "show-environment") return { stdout: "PATH=/usr/bin\n" };
+      if (sub === "show" && unit === "buzz-host-iroh-gateway.service") return { stdout: state.gatewayShow ?? "MainPID=0\nActiveState=inactive\n" };
       if (sub === "is-active") {
         const s = state.units[unit] ?? "inactive";
         if (s === "active") return { stdout: "active\n" };
@@ -114,6 +115,7 @@ async function setup(t, { platform = "linux", config = { port: 8457, guestPort: 
     env: { PATH: path.join(home, "bin"), HOME: home, XDG_RUNTIME_DIR: path.join(home, "run") },
     // Never the real /usr/bin etc.: doctor must not see this machine's installed runtimes.
     systemBinDirs: [path.join(home, "sys/bin")],
+    procRoot: path.join(home, "proc"),
     run,
     fetchImpl,
   });
@@ -177,7 +179,8 @@ test("status --json: the documented shape; exit 3 when buzz-host is down", async
   state.units[unitName(keys[1].pubkey)] = "failed";
   assert.equal(await runStatus(["--json"], host, io), 0);
   const j = io.json();
-  assert.deepEqual(Object.keys(j).sort(), ["agents", "bundleId", "discovery", "iroh", "platform", "server", "url", "version"]);
+  assert.deepEqual(Object.keys(j).sort(), ["agents", "bundleId", "discovery", "gateway", "iroh", "platform", "server", "url", "version"]);
+  assert.equal(j.gateway, null, "no gateway unit running");
   assert.deepEqual(j.discovery, { enabled: true, relays: [], machinePubkey: null, owner: null });
   assert.deepEqual(j.server, { unit: "buzz-host.service", state: "active", listeners: [{ role: "token", port: 8467, healthy: true }] });
   assert.deepEqual(j.iroh, { nodeId: "node1" });
@@ -190,6 +193,31 @@ test("status --json: the documented shape; exit 3 when buzz-host is down", async
   assert.equal(await runStatus(["--json"], host, io), 3);
   assert.equal(io.json().server.state, "inactive");
   assert.equal(io.json().server.listeners[0].healthy, false);
+});
+
+test("status: says when the iroh gateway unit runs an old buzz-host-iroh", async (t) => {
+  const { home, host, io, state } = await setup(t, { units: { "buzz-host.service": "active" } });
+  const bin = path.join(host.paths.bin, "buzz-host-iroh");
+  await fs.mkdir(path.dirname(bin), { recursive: true });
+  await fs.writeFile(bin, "new\n");
+  await fs.writeFile(path.join(home, "old-iroh"), "old\n");
+  await fs.mkdir(path.join(home, "proc/777"), { recursive: true });
+  await fs.symlink(path.join(home, "old-iroh"), path.join(home, "proc/777/exe"));
+  state.gatewayShow = "ActiveState=active\nMainPID=777\n";
+  assert.equal(await runStatus([], host, io), 0);
+  assert.match(io.text(), /^gateway running an old binary — restart when convenient: systemctl --user restart buzz-host-iroh-gateway$/m);
+  assert.equal(callsTo(state, "systemctl", "restart").length, 0, "status never restarts it");
+
+  io.lines.length = 0;
+  assert.equal(await runStatus(["--json"], host, io), 0);
+  assert.deepEqual(io.json().gateway, { state: "stale", pid: 777 });
+
+  // After a restart it runs the installed file.
+  await fs.rm(path.join(home, "proc/777/exe"));
+  await fs.symlink(bin, path.join(home, "proc/777/exe"));
+  io.lines.length = 0;
+  await runStatus([], host, io);
+  assert.match(io.text(), /^gateway running \(pid 777\)$/m);
 });
 
 test("status (launchd): uses launchctl and reports the same shape", async (t) => {

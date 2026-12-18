@@ -5,7 +5,7 @@
 // this process. No network, no real services.
 
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import fs from "node:fs/promises";
 import { createServer } from "node:http";
@@ -127,7 +127,7 @@ async function fakeBin(dir) {
   for (const name of ["systemctl", "loginctl", "launchctl"]) {
     await fs.writeFile(
       path.join(bin, name),
-      `#!/bin/sh\nprintf '%s %s\\n' "${name}" "$*" >> "$FAKE_LOG"\ncase "$*" in *is-active*buzz-host-deploy*) echo inactive; exit 3 ;; *is-active*) echo active ;; *is-enabled*) echo enabled ;; *show-user*) echo Linger=yes ;; esac\nexit 0\n`,
+      `#!/bin/sh\nprintf '%s %s\\n' "${name}" "$*" >> "$FAKE_LOG"\ncase "$*" in *show*buzz-host-iroh-gateway*) [ -n "$FAKE_GW_PID" ] && printf 'ActiveState=active\\nMainPID=%s\\n' "$FAKE_GW_PID" || printf 'ActiveState=inactive\\nMainPID=0\\n' ;; *is-active*buzz-host-deploy*) echo inactive; exit 3 ;; *is-active*) echo active ;; *is-enabled*) echo enabled ;; *show-user*) echo Linger=yes ;; esac\nexit 0\n`,
       { mode: 0o755 },
     );
   }
@@ -211,6 +211,13 @@ test("update argument parsing", () => {
   assert.equal(parseUpdateArgs(["--disable-auto"]).action, "disable-auto");
   assert.equal(parseUpdateArgs(["--migrate-from-git", "--check", "--version", "v1.2.3"]).action, "migrate");
   assert.equal(parseUpdateArgs(["--no-doctor"]).doctor, false);
+  assert.equal(parseUpdateArgs(["--restart-gateway"]).restartGateway, true);
+  assert.equal(parseUpdateArgs([]).restartGateway, undefined, "the gateway is never restarted by default");
+  assert.match(
+    formatUpdate({ action: "updated", previous: "1.0.0", version: "1.1.0", agents: [], gateway: { state: "stale", pid: 9 } }),
+    /running an old binary — restart when convenient: systemctl --user restart buzz-host-iroh-gateway/,
+  );
+  assert.doesNotMatch(formatUpdate({ action: "updated", previous: "1.0.0", version: "1.1.0", agents: [] }), /gateway/);
   assert.throws(() => parseUpdateArgs(["--rollback", "--disable-auto"]), /don't go together/);
   assert.throws(() => parseUpdateArgs(["--rollback", "--scheduled"]), /don't go together/);
   assert.throws(() => parseUpdateArgs(["--rollback", "--version", "1.0.0"]), /takes no --check/);
@@ -296,6 +303,37 @@ test("e2e: a checksum mismatch or a git-deployed host changes nothing", { skip: 
   r = await h.cli(["update", "--json", "--scheduled"]);
   assert.equal(r.code, 0);
   assert.equal(r.json.action, "skipped");
+});
+
+test("e2e: a gateway unit still on the old buzz-host-iroh is reported, and restarted only with --restart-gateway", linuxOnly, async (t) => {
+  const h = await setup(t, { service: true });
+  await fs.mkdir(path.join(h.paths.lib, "bin"), { recursive: true });
+  await fs.writeFile(path.join(h.paths.lib, "bin/buzz-host-iroh"), "#!/bin/sh\n", { mode: 0o755 });
+  // A live process whose /proc/<pid>/exe is some other file: the "old binary".
+  const gw = spawn("sleep", ["300"], { stdio: "ignore" });
+  t.after(() => gw.kill());
+  h.env.FAKE_GW_PID = String(gw.pid);
+  await fs.writeFile(h.env.FAKE_LOG, "");
+  const gatewayRestarts = async () => (await h.log()).filter((l) => l.startsWith("systemctl --user restart buzz-host-iroh-gateway"));
+
+  await h.releases.publish(await makeTarball(h.dir, "1.1.0"));
+  let r = await h.cli(["update", "--json", "--no-adapters", "--no-agents"]);
+  assert.equal(r.code, 0, r.stderr);
+  assert.equal(r.json.action, "updated");
+  assert.deepEqual(r.json.gateway, { state: "stale", pid: gw.pid });
+  assert.deepEqual(await gatewayRestarts(), [], "not restarted by default");
+
+  await h.releases.publish(await makeTarball(h.dir, "1.2.0"));
+  r = await h.cli(["update", "--json", "--no-adapters", "--no-agents", "--restart-gateway"]);
+  assert.equal(r.code, 0, r.stderr);
+  assert.deepEqual(r.json.gateway, { state: "restarted", previousPid: gw.pid });
+  assert.deepEqual(await gatewayRestarts(), ["systemctl --user restart buzz-host-iroh-gateway.service"]);
+
+  delete h.env.FAKE_GW_PID;
+  await h.releases.publish(await makeTarball(h.dir, "1.3.0"));
+  r = await h.cli(["update", "--json", "--no-adapters", "--no-agents"]);
+  assert.equal(r.json.action, "updated");
+  assert.equal("gateway" in r.json, false, "no gateway unit: nothing to say");
 });
 
 test("e2e: a release that fails its health check is rolled back, and the daily job doesn't retry it", linuxOnly, async (t) => {

@@ -141,7 +141,10 @@ test("approve: full ids pre-approve, codes must be unique and pending, names are
   await approveDevice(h.ctx, a.slice(0, 20));
   assert.deepEqual((await listDevices(h.ctx)).pending.map((p) => p.nodeId), [b]);
   await assert.rejects(removeDevice(h.ctx, "nobody"), /No approved device matches nobody/);
-  await assert.rejects(renameDevice(h.ctx, a.slice(0, 8), "Same"), /No approved device matches/);
+  // A short code says it's too short (as approve does), not that nothing matches.
+  await assert.rejects(renameDevice(h.ctx, a.slice(0, 8), "Same"), /all 12 characters/);
+  await assert.rejects(removeDevice(h.ctx, "abcd-0000"), /all 12 characters/);
+  await assert.rejects(removeDevice(h.ctx, "ffff-0000-0000"), /No approved device matches ffff-0000-0000/);
   await renameDevice(h.ctx, a.slice(0, 20), "Same");
   await renameDevice(h.ctx, own, "Same");
   await assert.rejects(removeDevice(h.ctx, "same"), /2 devices are named "same"/i);
@@ -269,4 +272,27 @@ test("device codes are 12 characters in groups of four; names lose control and b
   assert.equal(deviceCode(dev), `${dev.slice(0, 4)}-${dev.slice(4, 8)}-${dev.slice(8, 12)}`);
   const result = await approveDevice(h.ctx, dev, "\u202Eevil\u0085name\u200B\u2066x\u2069");
   assert.equal(result.label, "evil name x");
+});
+
+test("names keep emoji made with zero-width joiners, variation selectors and flag tags", async (t) => {
+  const h = await home(t);
+  const keep = [
+    "Family 👨\u200D👩\u200D👧 iPad", // ZWJ family
+    "🏳\uFE0F\u200D🌈 phone", // rainbow flag: variation selector, then ZWJ
+    "🧑🏽\u200D💻 laptop", // skin-tone modifier before the ZWJ
+    "❤\uFE0F\u200D🔥",
+    "🏴\u{E0067}\u{E0062}\u{E0065}\u{E006E}\u{E0067}\u{E007F} tablet", // England
+    "☺\uFE0E text style",
+  ];
+  for (const name of keep) assert.equal((await approveDevice(h.ctx, id(), name)).label, name, JSON.stringify(name));
+  // A joiner that isn't between two emoji, and bidi/format characters next to emoji, still go.
+  const strip = [
+    ["a\u200Db", "a b"],
+    ["👍\u200D x", "👍 x"],
+    ["x\u200D👍", "x 👍"],
+    ["👍\u202E👎", "👍 👎"],
+    ["\u{E0067}stray tag", "stray tag"],
+    ["👍\u200B\u200D👎", "👍 👎"],
+  ];
+  for (const [name, want] of strip) assert.equal((await approveDevice(h.ctx, id(), name)).label, want, JSON.stringify(name));
 });

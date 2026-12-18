@@ -1,6 +1,8 @@
 // `buzz-host status | down | restart`: the server unit and every agent's unit,
 // on systemd (--user) or launchd through server/service-manager.mjs.
 
+import path from "node:path";
+import { GATEWAY_RESTART_COMMAND, gatewayBinaryState } from "../server/gateway-binary.mjs";
 import { loadMachineKey, readAuthorizedAgents, readIrohAddr } from "../server/discovery.mjs";
 import { resolvePublicUrl } from "../server/tokens-cli.mjs";
 import { listenerPorts, parseArgs, printJson } from "./host.mjs";
@@ -15,8 +17,9 @@ and this bundle's version. Exits 0 when buzz-host is running, 3 when it isn't.
 
 Options:
   --json   Print one JSON object: {version, bundleId, platform, server, url,
-           iroh, discovery, agents[]} (server.state is systemd's is-active word: active,
-           activating, inactive, failed, unknown)
+           iroh, gateway, discovery, agents[]} (server.state is systemd's is-active word: active,
+           activating, inactive, failed, unknown; gateway is null unless the optional
+           iroh gateway unit runs, else {state: current | stale | unknown})
   -h, --help`;
 
 export const DOWN_USAGE = `Usage: buzz-host down [agent] [--keep-agents] [--json]
@@ -58,12 +61,13 @@ export async function collectStatus(host) {
     ...agents.map((a) => host.services.status(a.pubkey)),
   ]);
   const running = state === "active";
-  const [guestOk, tailnetOk, iroh, authorized, machineKey] = await Promise.all([
+  const [guestOk, tailnetOk, iroh, authorized, machineKey, gw] = await Promise.all([
     running ? host.healthy(ports.guest) : false,
     running && ports.tailnet ? host.healthy(ports.tailnet) : false,
     readIrohAddr(host.runDir),
     readAuthorizedAgents(host.paths.agents, { warn() {} }),
     loadMachineKey({ file: host.paths.machineKey, create: false }).catch(() => null),
+    gatewayBinaryState({ platform: host.platform, run: host.run, fs: host.fs, binPath: path.join(host.paths.bin, "buzz-host-iroh"), procRoot: host.procRoot }),
   ]);
   const listeners = [{ role: "token", port: ports.guest, healthy: guestOk }];
   if (ports.tailnet) listeners.push({ role: "tailnet", port: ports.tailnet, healthy: tailnetOk });
@@ -73,6 +77,7 @@ export async function collectStatus(host) {
     platform: host.platform,
     server: { unit: host.services.server.unit, state, listeners },
     iroh: iroh ? { nodeId: iroh.nodeId } : null,
+    gateway: gw.state === "none" ? null : gw,
     discovery: discoveryReport(config, authorized, machineKey?.pubkey),
     config,
     agents: agents.map((a, i) => ({ pubkey: a.pubkey, name: a.name, runtime: a.runtime, runner: a.runner, unit: host.services.unit(a.pubkey), state: states[i] })),
@@ -97,6 +102,9 @@ export async function runStatus(argv, host, io) {
     for (const l of s.server.listeners) io.out(`        ${l.role} listener :${l.port} ${running ? (l.healthy ? "answers /health" : "NOT answering /health") : ""}`.trimEnd());
     io.out(`url     ${url}`);
     if (s.iroh) io.out(`iroh    ${s.iroh.nodeId}`);
+    if (s.gateway?.state === "stale") io.out(`gateway running an old binary — restart when convenient: ${GATEWAY_RESTART_COMMAND}`);
+    else if (s.gateway?.state === "current") io.out(`gateway running (pid ${s.gateway.pid})`);
+    else if (s.gateway) io.out(`gateway running; can't tell which binary (${s.gateway.error})`);
     io.out(`discovery ${describeDiscovery(s.discovery)}`);
     io.out("");
     if (!s.agents.length) io.out("No agents.");

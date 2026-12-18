@@ -80,6 +80,8 @@ export function createHost(deps = {}) {
     fetchImpl = fetch,
     // System-wide install locations doctor checks besides HOME and PATH (tests pass their own).
     systemBinDirs = ["/usr/local/bin", "/usr/bin", "/opt/homebrew/bin"],
+    // Where `status` looks up the gateway's running binary (tests pass their own).
+    procRoot = "/proc",
   } = deps;
   if (platform !== "linux" && platform !== "darwin")
     throw new Error(`buzz-host does not support ${platform} hosts (only linux and darwin)`);
@@ -106,6 +108,7 @@ export function createHost(deps = {}) {
     run,
     fetchImpl,
     systemBinDirs,
+    procRoot,
     paths,
     services,
     runDir: runDir({ platform, env, uid }),

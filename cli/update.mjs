@@ -16,6 +16,9 @@
 //   6. Restart each running agent when it has no turn in progress
 //      (server/agent-restart.mjs), so it runs the new runner code.
 //   7. Keep the new and the previous version in runtime/, drop older ones.
+//   8. If the separate iroh gateway unit (docs/iroh-gateway.md) still runs the
+//      old buzz-host-iroh, say so (result.gateway). It is restarted only with
+//      --restart-gateway or BUZZ_HOST_RESTART_GATEWAY=1: it carries live chat.
 //
 // `--rollback` points runtime/current back at the kept previous version (and
 // marks the one it left as failed, so the daily job doesn't reinstall it).
@@ -49,6 +52,7 @@ import {
   updatePaths,
   writeJson,
 } from "../server/host-update.mjs";
+import { describeGatewayBinary, gatewayAfterInstall, restartGatewayFromEnv } from "../server/gateway-binary.mjs";
 import { createHost, UsageError } from "./host.mjs";
 import { ensureUpdater } from "./up.mjs";
 
@@ -80,6 +84,9 @@ Options:
   --no-service         Install files only; don't restart anything (tests, containers)
   --no-adapters        Passed to \`up\`; only releases up to v0.1.5 use it
   --no-doctor          Don't run \`buzz-host doctor\` after the restart (no rollback on its failures)
+  --restart-gateway    Also restart the iroh gateway unit (buzz-host-iroh-gateway) when it
+                       still runs the old binary. Off by default: it drops people's live
+                       chat connections. Same as BUZZ_HOST_RESTART_GATEWAY=1
   --scheduled          Run as the daily updater job (see README "Updates")
 
 Other actions (one at a time):
@@ -108,6 +115,7 @@ export function parseUpdateArgs(argv) {
       case "--no-adapters": opts.adapters = false; break;
       case "--scheduled": opts.scheduled = true; break;
       case "--no-doctor": opts.doctor = false; break;
+      case "--restart-gateway": opts.restartGateway = true; break;
       case "--rollback": modes.push(arg); opts.action = "rollback"; break;
       case "--enable-auto": modes.push(arg); opts.action = "enable-auto"; break;
       case "--disable-auto": modes.push(arg); opts.action = "disable-auto"; break;
@@ -375,6 +383,23 @@ export async function update(opts = {}, deps = {}) {
     await ensureBinLink(fs, paths);
     log(`buzz-host ${version} is running`);
 
+    // ---- the separate iroh gateway unit: say so when it runs the old binary ----
+    let gateway = null;
+    if (opts.service !== false) {
+      const g = await gatewayAfterInstall({
+        platform,
+        run,
+        fs,
+        binPath: path.join(paths.lib, "bin/buzz-host-iroh"),
+        procRoot: deps.procRoot,
+        restart: opts.restartGateway === true || restartGatewayFromEnv(env),
+        log,
+      });
+      if (g.state !== "none" && g.state !== "current") gateway = g;
+      const line = describeGatewayBinary(g);
+      if (line) log(line);
+    }
+
     // ---- agents ----
     let agents = [];
     if (opts.agents !== false && opts.service !== false) {
@@ -382,7 +407,7 @@ export async function update(opts = {}, deps = {}) {
       agents = await restartAgents({ opts, deps, home, env, platform, fs, run, fetchImpl, log, setStatus });
     }
     await setStatus({ state: "done", error: undefined, failedVersion: undefined, pendingAgents: undefined, previous, finishedAt: new Date(now()).toISOString() });
-    return { code: 0, result: { ...result, action: "updated", version, previous, agents } };
+    return { code: 0, result: { ...result, action: "updated", version, previous, agents, ...(gateway ? { gateway } : {}) } };
   } catch (error) {
     await setStatus({ state: "failed", error: describeError(error), finishedAt: new Date(now()).toISOString() }).catch(() => {});
     throw error;
@@ -646,6 +671,7 @@ export function formatUpdate(result) {
     case "updated":
       lines.push(`updated buzz-host ${result.previous} -> ${result.version}`);
       for (const a of result.agents ?? []) lines.push(`  agent ${a.name}: ${a.result}`);
+      if (describeGatewayBinary(result.gateway)) lines.push(describeGatewayBinary(result.gateway));
       break;
     case "rolled-back":
       if (result.requested) {
