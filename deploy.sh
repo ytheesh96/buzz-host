@@ -38,6 +38,7 @@ SERVER_FILES=(
   tokens-cli.mjs
   links.mjs
   links-cli.mjs
+  gateway-devices.mjs
   pairing.mjs
   delegate-executor.mjs
   quota-recovery.mjs

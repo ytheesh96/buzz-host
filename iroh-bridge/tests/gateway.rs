@@ -8,9 +8,10 @@ use std::{
 };
 
 use buzz_host_iroh::{
-    decode_endpoint_addr, parse_allowlist, parse_args, parse_command, parse_connect_args,
-    parse_gateway_args, peer_allowed, AddrRecord, Bridge, BridgeConfig, Command, Dialer,
-    DialerConfig, ALPN, DEFAULT_MAX_STREAMS, DEFAULT_MAX_STREAMS_PER_PEER, GATEWAY_ALPN,
+    decode_endpoint_addr, devices::read_book, parse_allowlist, parse_args, parse_command,
+    parse_connect_args, parse_gateway_args, peer_allowed, AddrRecord, AllowMode, Bridge,
+    BridgeConfig, Command, Dialer, DialerConfig, ALPN, DEFAULT_MAX_STREAMS,
+    DEFAULT_MAX_STREAMS_PER_PEER, GATEWAY_ALPN,
 };
 use iroh::{endpoint::presets, Endpoint, RelayMode, SecretKey};
 use tokio::{
@@ -71,6 +72,8 @@ fn gateway_args_parse_with_defaults_and_options() {
             // Off by default: today's ALPN, no allowlist.
             assert_eq!(g.alpn, ALPN.to_vec());
             assert_eq!(g.allow_file, None);
+            assert_eq!(g.allow_mode, AllowMode::Enforce);
+            assert_eq!(g.pending_file, None);
         }
         other => panic!("expected Gateway, got {other:?}"),
     }
@@ -118,6 +121,34 @@ fn gateway_args_parse_with_defaults_and_options() {
     };
     assert!(with(&["--alpn", "h2"]).is_err(), "unknown ALPN");
     assert!(with(&["--allow-file", " "]).is_err(), "empty allow file");
+    // --allow-mode / --pending-file: only with an allowlist.
+    let g = with(&[
+        "--allow-file",
+        "/c/allow",
+        "--allow-mode",
+        "log",
+        "--pending-file=/c/p.json",
+    ])
+    .expect("valid")
+    .expect("some");
+    assert_eq!(g.allow_mode, AllowMode::Log);
+    assert_eq!(g.pending_file, Some(PathBuf::from("/c/p.json")));
+    assert_eq!(
+        with(&["--allow-file", "/c/allow", "--allow-mode", "enforce"])
+            .unwrap()
+            .unwrap()
+            .allow_mode,
+        AllowMode::Enforce
+    );
+    assert!(with(&["--allow-file", "/c/allow", "--allow-mode", "off"]).is_err());
+    assert!(
+        with(&["--allow-mode", "log"]).is_err(),
+        "log mode needs --allow-file"
+    );
+    assert!(
+        with(&["--pending-file", "/p"]).is_err(),
+        "pending file needs --allow-file"
+    );
     // The gateway's target is loopback only, like the bridge's.
     assert!(parse_gateway_args([
         "--target",
@@ -146,6 +177,9 @@ fn gateway_args_parse_with_defaults_and_options() {
     // Gateway-only flags stay out of buzz-host's own serve mode.
     let mut serve: Vec<&str> = ok.to_vec();
     serve.extend(["--allow-file", "/x"]);
+    assert!(parse_args(serve).is_err());
+    let mut serve: Vec<&str> = ok.to_vec();
+    serve.extend(["--allow-mode", "log"]);
     assert!(parse_args(serve).is_err());
     let mut serve: Vec<&str> = ok.to_vec();
     serve.extend(["--alpn", "buzz-gateway/tls/1"]);
@@ -584,6 +618,138 @@ async fn connect_mode_dials_a_gateway_alpn() {
 
     let _ = dtx.send(());
     let _ = tokio::time::timeout(Duration::from_secs(5), dtask).await;
+    let _ = tx.send(());
+    let _ = tokio::time::timeout(Duration::from_secs(5), task).await;
+    echo.abort();
+}
+
+#[tokio::test]
+async fn log_mode_admits_unknown_peers_and_records_them_as_pending() {
+    let dir = TempDir::new("log");
+    let addr_file = dir.path().join("gateway-addr.json");
+    let allow_file = dir.path().join("allow");
+    let pending_file = dir.path().join("pending.json");
+    let (target, echo) = echo_server().await;
+    let friend_key = SecretKey::generate();
+    let stranger_key = SecretKey::generate();
+    fs::write(
+        &allow_file,
+        format!("{}  # Laptop · added 2026-12-17\n", friend_key.public()),
+    )
+    .unwrap();
+
+    let mut config = BridgeConfig::new(
+        target,
+        SecretKey::generate(),
+        RelayMode::Disabled,
+        8,
+        addr_file.clone(),
+    );
+    config.alpn = GATEWAY_ALPN.to_vec();
+    config.allow_file = Some(allow_file.clone());
+    config.allow_mode = AllowMode::Log;
+    config.allow_recheck = Duration::from_millis(50);
+    let bridge = Bridge::bind(config).await.expect("bind gateway");
+    let (tx, rx) = oneshot::channel::<()>();
+    let task = tokio::spawn(async move {
+        bridge
+            .run(async {
+                let _ = rx.await;
+            })
+            .await
+            .expect("gateway run");
+    });
+    let record = wait_for_addr_file(&addr_file).await;
+    let addr = decode_endpoint_addr(&record.endpoint_addr).unwrap();
+    let friend = client(friend_key).await;
+    let stranger = client(stranger_key).await;
+    let payload = b"hello";
+
+    // Both get through: log mode never refuses.
+    assert_eq!(
+        round_trip(&friend, addr.clone(), GATEWAY_ALPN, payload)
+            .await
+            .unwrap(),
+        payload
+    );
+    assert_eq!(
+        round_trip(&stranger, addr.clone(), GATEWAY_ALPN, payload)
+            .await
+            .unwrap(),
+        payload
+    );
+
+    // The stranger is pending; the friend's last connection is recorded.
+    let book = read_book(&pending_file);
+    assert_eq!(book.mode, "log");
+    assert_eq!(book.pending.len(), 1, "{book:?}");
+    assert_eq!(book.pending[0].node_id, stranger.id().to_string());
+    assert!(book.pending[0].refused >= 1);
+    assert!(book.seen.contains_key(&friend.id().to_string()));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&pending_file).unwrap().permissions().mode();
+        assert_eq!(mode & 0o077, 0, "pending file is private");
+    }
+
+    // Approving the stranger (adding its line) clears it from pending on its next connection.
+    fs::write(
+        &allow_file,
+        format!("{}\n{}  # Phone\n", friend.id(), stranger.id()),
+    )
+    .unwrap();
+    assert_eq!(
+        round_trip(&stranger, addr.clone(), GATEWAY_ALPN, payload)
+            .await
+            .unwrap(),
+        payload
+    );
+    let book = read_book(&pending_file);
+    assert!(book.pending.is_empty(), "{book:?}");
+    assert!(book.seen.contains_key(&stranger.id().to_string()));
+
+    // A missing allow file in log mode still admits everyone.
+    fs::remove_file(&allow_file).unwrap();
+    assert_eq!(
+        round_trip(&friend, addr.clone(), GATEWAY_ALPN, payload)
+            .await
+            .unwrap(),
+        payload
+    );
+
+    friend.close().await;
+    stranger.close().await;
+    let _ = tx.send(());
+    let _ = tokio::time::timeout(Duration::from_secs(5), task).await;
+    echo.abort();
+}
+
+#[tokio::test]
+async fn enforce_mode_records_refused_peers_as_pending() {
+    let dir = TempDir::new("pending");
+    let (target, echo) = echo_server().await;
+    let friend_key = SecretKey::generate();
+    let (addr, allow_file, tx, task) = allowlisted_gateway(
+        &dir,
+        target,
+        &[friend_key.public()],
+        Duration::from_millis(50),
+    )
+    .await;
+    let stranger = client(SecretKey::generate()).await;
+    let err = round_trip(&stranger, addr.clone(), GATEWAY_ALPN, b"x")
+        .await
+        .unwrap_err();
+    assert!(err.contains("not allowed"), "{err}");
+    let _ = round_trip(&stranger, addr.clone(), GATEWAY_ALPN, b"x").await;
+    let book = read_book(&allow_file.with_file_name("pending.json"));
+    assert_eq!(book.mode, "enforce");
+    assert_eq!(book.pending.len(), 1, "{book:?}");
+    assert_eq!(book.pending[0].node_id, stranger.id().to_string());
+    // Written at most once a minute per id, so the file may lag the count.
+    assert!(book.pending[0].refused >= 1);
+    stranger.close().await;
     let _ = tx.send(());
     let _ = tokio::time::timeout(Duration::from_secs(5), task).await;
     echo.abort();

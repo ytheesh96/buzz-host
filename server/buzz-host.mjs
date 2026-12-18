@@ -46,6 +46,7 @@ import {
   readRoutes,
 } from "./discovery.mjs";
 import { createLinkManager } from "./links.mjs";
+import { approveDevice, listDevices, removeDevice, renameDevice } from "./gateway-devices.mjs";
 import {
   autoPairPolicy,
   createPairingService,
@@ -88,6 +89,7 @@ import {
   createAuthRateLimiter,
   createTokenStore,
   assertGuestDesktop,
+  assertOwnerSession,
   desktopTicketTokenAllowed,
   enforceGuestSettings,
   findIdleDesktops,
@@ -857,6 +859,11 @@ const UNSERIALIZED = new Set([
   "workspaces.answer",
   "links.list",
   "links.test",
+  // Small locked file edits; an approval must not wait behind an agent turn.
+  "gateway.devices.list",
+  "gateway.devices.approve",
+  "gateway.devices.remove",
+  "gateway.devices.rename",
   "pair.challenge",
   "pairing.status",
   "delegate.hello",
@@ -1208,7 +1215,8 @@ const methods = {
       // see this host's home; a guest sees only its shared sandbox folder
       // (~/buzz-sandboxes/<tokenId>, shown as /workspace).
       // events: the version of events.subscribe (server push), so clients stop polling.
-      capabilities: { desktop: DESKTOP_SUPPORTED, sandboxDesktop: DESKTOP_SUPPORTED, fs: true, fsWrite: true, events: EVENTS_VERSION },
+      // gatewayDevices: the owner can list and approve iroh gateway devices (gateway.devices.*).
+      capabilities: { desktop: DESKTOP_SUPPORTED, sandboxDesktop: DESKTOP_SUPPORTED, fs: true, fsWrite: true, events: EVENTS_VERSION, gatewayDevices: true },
       // Which access token this connection uses (never the secret).
       ...(session?.tokenId ? { tokenId: session.tokenId } : {}),
       ...(isGuest
@@ -2069,6 +2077,26 @@ const methods = {
   },
   async "delegate.sync"(config, params, session) {
     return delegateExecutor.methods["delegate.sync"](config, params, session);
+  },
+
+  // Devices approved for this machine's iroh gateway (gateway-devices.mjs;
+  // `buzz-host devices` is the same at a shell). Owner only: ADMIN_ONLY_METHODS
+  // refuses guests and delegates, and each method checks again here.
+  async "gateway.devices.list"(_config, _params, session) {
+    assertOwnerSession(session, "gateway.devices.list");
+    return listDevices({ home: HOME });
+  },
+  async "gateway.devices.approve"(_config, params, session) {
+    assertOwnerSession(session, "gateway.devices.approve");
+    return approveDevice({ home: HOME }, params?.device, params?.label ?? "");
+  },
+  async "gateway.devices.remove"(_config, params, session) {
+    assertOwnerSession(session, "gateway.devices.remove");
+    return removeDevice({ home: HOME }, params?.device);
+  },
+  async "gateway.devices.rename"(_config, params, session) {
+    assertOwnerSession(session, "gateway.devices.rename");
+    return renameDevice({ home: HOME }, params?.device, params?.label ?? "");
   },
 
   // Remote files for Buzz Desktop (fs.mjs): admins work in this host's home,

@@ -42,9 +42,9 @@ does). It doesn't decrypt or rewrite anything:
   removing a friend's device needs no restart: a removed device's open
   connection, and every stream on it (a chat that's already connected
   included), is closed within about 5 seconds. A missing, unreadable or invalid
-  file (one bad line is enough) admits **nobody**. Refused node ids are logged,
-  so you can copy a friend's id from `journalctl --user -u
-  buzz-host-iroh-gateway` and add it. Without `--allow-file`, anyone who has the
+  file (one bad line is enough) admits **nobody**. Refused node ids are logged
+  and listed as pending (see [Approved devices](#approved-devices)), so you can
+  approve a friend's device without copying ids around. Without `--allow-file`, anyone who has the
   gateway's address can reach the front door. That's the same exposure as a
   public name, and the relay still requires sign-in and membership.
   The installer refuses an allowlist under `/tmp` or `/var/tmp` (the unit runs
@@ -77,6 +77,57 @@ does). It doesn't decrypt or rewrite anything:
   ending). The unit runs with `NoNewPrivileges`, `PrivateTmp` and
   `UMask=0077`.
 
+## Approved devices
+
+With an allowlist, each device (each Buzz app install: the app keeps one iroh
+key per install) is approved once by the owner.
+
+- **Modes** (`--allow-mode`, needs `--allow-file`): `enforce` (the default)
+  refuses unlisted devices; `log` admits everyone and logs
+  `would refuse <id> (... device code <code>)`, so you can see who'd be cut off
+  before turning enforcement on. In log mode, a device removed from the list
+  keeps its connection (`would close <id>` is logged once per connection).
+  Without `--allow-file` nothing is checked or recorded, as before.
+- **Pending list.** Both modes record every unlisted node id in
+  `pending.json` next to the allow file (`--pending-file` to put it
+  elsewhere): node id, first and last seen (unix seconds) and how many
+  connections were refused (or would have been). No IP addresses. It keeps the
+  64 most recently seen ids, is written atomically, and at most once a minute
+  per id; the log lines follow the same schedule, so a peer that retries in a
+  loop floods neither. The same file keeps the last connection time of
+  approved devices (`seen`). Only the gateway writes it.
+- **Approving.** The device's Buzz app shows `This device: <code>` (the first
+  8 characters of its node id) and, while the gateway refuses it, that it's
+  waiting for approval. The owner approves it in Buzz (Machines → this machine
+  → Devices) or at a shell:
+  ```sh
+  buzz-host devices pending                       # waiting devices, newest first
+  buzz-host devices approve <code> --label "Laptop"
+  buzz-host devices list                          # approved + waiting, and the mode
+  buzz-host devices rename <code|name> "Work laptop"
+  buzz-host devices remove <code|name>
+  ```
+  `approve` takes a device code (or any unique prefix of at least 4
+  characters) of a *pending* device, or a full node id (also for a device
+  that hasn't connected yet). The app uses the owner-only RPCs
+  `gateway.devices.list|approve|remove|rename` (admin sessions only: guest and
+  delegate tokens are refused). Every change takes a lock, re-reads the file,
+  checks every line is a node id (the gateway's rule), writes a private temp
+  file and renames it over the list, so the gateway never sees a half-written
+  file. Lines are `<node id>  # <name> · added <date>`; lines you wrote by
+  hand are kept. A list with a line that isn't a node id is never written to:
+  fix it by hand first. Changes apply without a restart (the list is re-read
+  for every connection).
+- **Rolling it out.** Install with `--allow-mode log` (it creates an empty
+  `~/.config/buzz-host/gateway/allow` if there's none), let your own devices
+  and friends' connect, approve them from the pending list, and watch the
+  `would refuse` lines. When only unknown ids are left, re-run the installer
+  with `--allow-mode enforce` (one gateway restart). Apps older than the
+  per-install key get a new node id every launch and can't be approved, so
+  wait until everyone has updated.
+- **Removing a device** doesn't remove the person from the relay; to cut
+  someone off fully, also remove their relay membership.
+
 ## Why a separate unit
 
 buzz-host restarts on every deploy. The gateway carries people's live chat
@@ -94,6 +145,7 @@ running gateway keeps its old copy until you restart it, at a time you choose.
    server/install-iroh-gateway.sh --target 127.0.0.1:<port>
    # optional: --alpn buzz-host/ws/1 (default buzz-gateway/tls/1)
    #           --allow-file /home/<you>/.config/buzz-host/gateway/allow
+   #           --allow-mode log|enforce   (see Approved devices)
    #           --max-streams <n> --max-streams-per-peer <n>
    ```
    It copies `server/buzz-host-iroh-gateway.service` to
@@ -119,8 +171,8 @@ running gateway keeps its old copy until you restart it, at a time you choose.
 Turning it off: `server/install-iroh-gateway.sh --remove` stops and disables
 the unit and deletes the unit, the env file and the address copy. It keeps the
 key, so a reinstall keeps the same node id; `--remove --purge` also deletes
-`~/.config/buzz-host/gateway`: the key, and the allowlist only if it lives in
-that dir. An `--allow-file` anywhere else is left alone. It doesn't touch
+`~/.config/buzz-host/gateway`: the key, `pending.json`, and the allowlist only
+if it lives in that dir. An `--allow-file` anywhere else is left alone. It doesn't touch
 buzz-host, its machine tunnel or the public name. Both need the systemd user
 manager: over ssh without a login session the installer stops before changing
 anything and says so.

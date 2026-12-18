@@ -12,7 +12,11 @@
 //! its own key (so its own node id), meant for a loopback TLS front door rather
 //! than buzz-host's guest listener. It can accept a separate ALPN
 //! (`buzz-gateway/tls/1`) and can refuse every peer whose node id is not in an
-//! allowlist file. It is never started by buzz-host; see docs/iroh-gateway.md.
+//! allowlist file, or (`--allow-mode log`) admit them and log who it would
+//! refuse (src/devices.rs). It is never started by buzz-host; see
+//! docs/iroh-gateway.md.
+
+pub mod devices;
 
 use std::{
     collections::{HashMap, HashSet},
@@ -31,6 +35,8 @@ use iroh::{
     Endpoint, EndpointAddr, EndpointId, RelayMode, RelayUrl, SecretKey, Watcher,
 };
 use serde::{Deserialize, Serialize};
+pub use devices::{AllowMode, AllowPolicy};
+use devices::Recheck;
 use tokio::{
     net::{TcpListener, TcpStream},
     sync::{Mutex, Semaphore},
@@ -77,7 +83,7 @@ pub const USAGE: &str = "\
 usage:
   buzz-host-iroh --target <127.0.0.1:port|[::1]:port> --key-file <path> --addr-file <path> [--max-streams <n>] [--max-streams-per-peer <n>]
   buzz-host-iroh connect --addr <endpointAddr> --node-id <id> [--listen 127.0.0.1:0] [--max-streams <n>] [--alpn <alpn>]
-  buzz-host-iroh gateway --target <127.0.0.1:port|[::1]:port> --key-file <path> --addr-file <path> [--max-streams <n>] [--max-streams-per-peer <n>] [--alpn <alpn>] [--allow-file <path>]
+  buzz-host-iroh gateway --target <127.0.0.1:port|[::1]:port> --key-file <path> --addr-file <path> [--max-streams <n>] [--max-streams-per-peer <n>] [--alpn <alpn>] [--allow-file <path> [--allow-mode log|enforce] [--pending-file <path>]]
 
 Proxies Iroh QUIC bi-streams on ALPN buzz-host/ws/1 between loopback TCP and a peer endpoint.
 --max-streams (default 128) caps concurrent connections and streams; --max-streams-per-peer
@@ -86,6 +92,8 @@ one peer node id.
 gateway: same pipe with its own key; --alpn buzz-gateway/tls/1 accepts only that ALPN instead;
 --allow-file accepts only the node ids listed in that file (one per line, # comments, re-read
 for every connection and stream and every 5 s, so a removed peer is disconnected; a missing or unreadable file refuses everyone).
+--allow-mode log admits everyone but logs \"would refuse <id>\" (default enforce). Both modes record unknown
+node ids in --pending-file (default: pending.json next to the allow file) for `buzz-host devices`.
 Relays: BUZZ_MESH_IROH_RELAYS=0 (direct only) | unset/1/default (n0 relays) | https://a,https://b (custom)";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -113,6 +121,10 @@ pub struct GatewayArgs {
     pub serve: Args,
     pub alpn: Vec<u8>,
     pub allow_file: Option<PathBuf>,
+    /// `--allow-mode` (only with `--allow-file`).
+    pub allow_mode: AllowMode,
+    /// `--pending-file` (only with `--allow-file`); `None`: next to it.
+    pub pending_file: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -246,6 +258,8 @@ where
 {
     let mut alpn = ALPN.to_vec();
     let mut allow_file = None;
+    let mut allow_mode = None;
+    let mut pending_file = None;
     let mut target = None;
     let mut key_file = None;
     let mut addr_file = None;
@@ -272,6 +286,8 @@ where
             "--addr-file" => addr_file = Some(non_empty_path(&flag, value()?)?),
             "--alpn" if gateway => alpn = parse_alpn(&value()?)?,
             "--allow-file" if gateway => allow_file = Some(non_empty_path(&flag, value()?)?),
+            "--allow-mode" if gateway => allow_mode = Some(AllowMode::parse(&value()?)?),
+            "--pending-file" if gateway => pending_file = Some(non_empty_path(&flag, value()?)?),
             "--max-streams" => {
                 let raw = value()?;
                 max_streams = raw
@@ -303,6 +319,9 @@ where
         None if gateway => DEFAULT_MAX_STREAMS_PER_PEER.min(max_streams),
         None => max_streams,
     };
+    if allow_file.is_none() && (allow_mode.is_some() || pending_file.is_some()) {
+        bail!("--allow-mode and --pending-file need --allow-file");
+    }
     Ok(Some(GatewayArgs {
         serve: Args {
             target: target.ok_or_else(|| anyhow!("--target is required"))?,
@@ -313,6 +332,8 @@ where
         },
         alpn,
         allow_file,
+        allow_mode: allow_mode.unwrap_or_default(),
+        pending_file,
     }))
 }
 
@@ -586,6 +607,10 @@ pub struct BridgeConfig {
     pub allow_file: Option<PathBuf>,
     /// How often open connections re-check `allow_file` (`ALLOW_RECHECK_INTERVAL`).
     pub allow_recheck: Duration,
+    /// Enforce the allowlist, or only log who it would refuse.
+    pub allow_mode: AllowMode,
+    /// Where unknown node ids are recorded; `None`: next to `allow_file`.
+    pub pending_file: Option<PathBuf>,
 }
 
 impl BridgeConfig {
@@ -608,6 +633,8 @@ impl BridgeConfig {
             alpn: ALPN.to_vec(),
             allow_file: None,
             allow_recheck: ALLOW_RECHECK_INTERVAL,
+            allow_mode: AllowMode::Enforce,
+            pending_file: None,
         }
     }
 }
@@ -618,7 +645,7 @@ pub struct Bridge {
     relay_disabled: bool,
     addr_file: PathBuf,
     alpn: Arc<Vec<u8>>,
-    allow_file: Option<Arc<PathBuf>>,
+    allow: Option<Arc<AllowPolicy>>,
     allow_recheck: Duration,
     streams: StreamCaps,
     connections: Arc<Semaphore>,
@@ -643,7 +670,9 @@ impl Bridge {
             relay_disabled,
             addr_file: config.addr_file,
             alpn: Arc::new(config.alpn),
-            allow_file: config.allow_file.map(Arc::new),
+            allow: config
+                .allow_file
+                .map(|file| Arc::new(AllowPolicy::new(file, config.allow_mode, config.pending_file))),
             allow_recheck: config.allow_recheck.max(Duration::from_millis(10)),
             streams: StreamCaps {
                 global: Arc::new(Semaphore::new(config.max_streams)),
@@ -673,7 +702,7 @@ impl Bridge {
             self.endpoint.clone(),
             self.target,
             self.alpn.clone(),
-            self.allow_file.clone(),
+            self.allow.clone(),
             self.allow_recheck,
             self.streams.clone(),
             self.connections.clone(),
@@ -735,7 +764,7 @@ async fn accept_loop(
     endpoint: Endpoint,
     target: SocketAddr,
     alpn: Arc<Vec<u8>>,
-    allow_file: Option<Arc<PathBuf>>,
+    allow: Option<Arc<AllowPolicy>>,
     allow_recheck: Duration,
     streams: StreamCaps,
     connections: Arc<Semaphore>,
@@ -778,7 +807,7 @@ async fn accept_loop(
         };
         let streams = streams.clone();
         let alpn = alpn.clone();
-        let allow_file = allow_file.clone();
+        let allow = allow.clone();
         let handshake_log = handshake_log.clone();
         let refusal_log = refusal_log.clone();
         // Read before awaiting: on failure only the transport path is left to
@@ -802,15 +831,9 @@ async fn accept_loop(
                 conn.close(0u32.into(), b"unsupported alpn");
                 return;
             }
-            // The peer's node id is proven by the handshake; check it before any stream.
-            if !peer_allowed(
-                allow_file.as_deref().map(PathBuf::as_path),
-                &conn.remote_id(),
-            ) {
-                eprintln!(
-                    "buzz-host-iroh: refused {} (not in the allowlist)",
-                    conn.remote_id()
-                );
+            // The peer's node id is proven by the handshake; check it before
+            // any stream (AllowPolicy logs and records it).
+            if allow.as_ref().is_some_and(|a| !a.admit(&conn.remote_id())) {
                 conn.close(ERR_NOT_ALLOWED.into(), b"not allowed");
                 return;
             }
@@ -818,7 +841,7 @@ async fn accept_loop(
                 conn,
                 target,
                 streams,
-                allow_file,
+                allow,
                 allow_recheck,
                 refusal_log,
             )
@@ -1214,7 +1237,7 @@ async fn serve_connection(
     conn: Connection,
     target: SocketAddr,
     streams: StreamCaps,
-    allow_file: Option<Arc<PathBuf>>,
+    allow: Option<Arc<AllowPolicy>>,
     allow_recheck: Duration,
     refusal_log: Arc<StdMutex<LogLimiter>>,
 ) {
@@ -1222,8 +1245,22 @@ async fn serve_connection(
     let remote_id = conn.remote_id();
     // A peer removed from the allowlist loses the whole connection (and every
     // stream on it, long-lived ones included): checked before each new stream
-    // and every `allow_recheck` while the connection is open.
-    let still_allowed = || peer_allowed(allow_file.as_deref().map(PathBuf::as_path), &remote_id);
+    // and every `allow_recheck` while the connection is open. In log mode it
+    // stays, and that is logged once per connection.
+    let mut would_revoke_logged = false;
+    let mut still_allowed = || match allow.as_ref().map(|a| a.recheck(&remote_id)) {
+        None | Some(Recheck::Allowed) => true,
+        Some(Recheck::Revoke) => false,
+        Some(Recheck::WouldRevoke) => {
+            if !would_revoke_logged {
+                would_revoke_logged = true;
+                eprintln!(
+                    "buzz-host-iroh: would close {remote_id} (not in the allowlist; log-only mode, kept open)"
+                );
+            }
+            true
+        }
+    };
     let revoke = || {
         eprintln!("buzz-host-iroh: closing {remote_id} (no longer in the allowlist)");
         conn.close(ERR_NOT_ALLOWED.into(), b"not allowed");
@@ -1234,7 +1271,7 @@ async fn serve_connection(
     loop {
         let accepted = tokio::select! {
             accepted = conn.accept_bi() => accepted,
-            _ = recheck.tick(), if allow_file.is_some() => {
+            _ = recheck.tick(), if allow.is_some() => {
                 if !still_allowed() {
                     revoke();
                     return;
@@ -1246,7 +1283,7 @@ async fn serve_connection(
             Ok(pair) => pair,
             Err(_) => return, // connection closed
         };
-        if allow_file.is_some() && !still_allowed() {
+        if allow.is_some() && !still_allowed() {
             let _ = send.reset(ERR_NOT_ALLOWED.into());
             let _ = recv.stop(ERR_NOT_ALLOWED.into());
             revoke();

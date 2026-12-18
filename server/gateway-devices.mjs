@@ -1,0 +1,267 @@
+// Approved devices for the iroh gateway (docs/iroh-gateway.md): the allow file
+// the gateway reads (`--allow-file`, one node id per line) and the pending
+// file it writes (`--pending-file`, pending.json next to the allow file).
+// `buzz-host devices` and the owner-only gateway.devices.* RPCs both use this
+// module; the gateway itself is a separate Rust process and only reads the
+// allow file.
+//
+// Allow file lines look like `<64-hex node id>  # <label> · added YYYY-MM-DD`.
+// Every write is: take the lock, re-read, change, check that every entry is a
+// node id, write a private temp file, fsync, rename. The gateway re-reads the
+// file for every connection, so it must never see a half-written one (an
+// invalid file admits nobody).
+
+import { randomBytes } from "node:crypto";
+import fs from "node:fs/promises";
+import path from "node:path";
+import { gatewayAddrFiles, readGatewayAddr } from "./discovery.mjs";
+import { readJsonObjectSafe, withFileLock } from "./file-lock.mjs";
+
+const NODE_ID = /^[0-9a-f]{64}$/;
+const HEX_PREFIX = /^[0-9a-f]{4,64}$/;
+/** Characters of a node id a device shows as its code (the app shows the same). */
+export const DEVICE_CODE_LENGTH = 8;
+const MAX_LABEL = 60;
+const ALLOW_HEADER = [
+  "# Devices approved for this machine's iroh gateway: one node id per line.",
+  "# Change it with `buzz-host devices` (or the Devices list in Buzz) so the gateway never reads a half-written file.",
+];
+
+export const deviceCode = (nodeId) => String(nodeId).slice(0, DEVICE_CODE_LENGTH);
+
+/** Where the gateway's files live by default. */
+export function gatewayPaths({ home }) {
+  const dir = path.join(home, ".config/buzz-host/gateway");
+  return { dir, envFile: path.join(dir, "gateway.env"), allowFile: path.join(dir, "allow") };
+}
+
+/** Split `BUZZ_GATEWAY_ARGS` the way systemd does for an unquoted `$VAR`: on whitespace. */
+function gatewayArgs(envText) {
+  const line = envText
+    .split("\n")
+    .reverse()
+    .find((l) => /^\s*BUZZ_GATEWAY_ARGS=/.test(l));
+  if (!line) return [];
+  return line.replace(/^\s*BUZZ_GATEWAY_ARGS=/, "").trim().split(/\s+/).filter(Boolean);
+}
+
+function argValue(args, flag) {
+  let value;
+  for (let i = 0; i < args.length; i++) {
+    if (args[i] === flag) value = args[i + 1];
+    else if (args[i].startsWith(`${flag}=`)) value = args[i].slice(flag.length + 1);
+  }
+  return value;
+}
+
+/**
+ * The gateway's settings as installed (gateway.env): `mode` is "not-installed",
+ * "off" (no allowlist: anyone with the address gets in), "log" or "enforce".
+ * Without an allowlist in use, approvals go to the default allow file, so the
+ * owner can approve devices before turning it on.
+ */
+export async function readGatewaySettings({ home }) {
+  const paths = gatewayPaths({ home });
+  let envText = null;
+  try {
+    envText = await fs.readFile(paths.envFile, "utf8");
+  } catch (error) {
+    if (error?.code !== "ENOENT") throw error;
+  }
+  const args = envText === null ? [] : gatewayArgs(envText);
+  const configured = argValue(args, "--allow-file");
+  const allowFile = configured || paths.allowFile;
+  const mode = envText === null ? "not-installed" : configured ? (argValue(args, "--allow-mode") === "log" ? "log" : "enforce") : "off";
+  const pendingFile = (configured && argValue(args, "--pending-file")) || path.join(path.dirname(allowFile), "pending.json");
+  return { mode, allowFile, pendingFile };
+}
+
+function parseComment(comment) {
+  const m = /^(.*?)\s*·\s*added (\d{4}-\d{2}-\d{2})\s*$/.exec(comment);
+  return m ? { label: m[1].trim(), added: m[2] } : { label: comment.trim(), added: null };
+}
+
+/**
+ * Parse an allow file the way the gateway does (blank lines and `#` comments
+ * ignored) and keep every line, so a rewrite preserves what the owner wrote by
+ * hand. Throws on a line that isn't a node id: the gateway would refuse
+ * everyone with that file, and writing more to it would hide the problem.
+ */
+export function parseAllowFile(text, file = "allow file") {
+  const lines = text === "" ? [] : text.replace(/\n$/, "").split("\n");
+  const devices = [];
+  lines.forEach((line, index) => {
+    const hash = line.indexOf("#");
+    const entry = (hash === -1 ? line : line.slice(0, hash)).trim();
+    if (!entry) return;
+    if (!NODE_ID.test(entry))
+      throw new Error(`${file} line ${index + 1} isn't a node id (64 hex characters); fix it by hand first`);
+    devices.push({ nodeId: entry, index, ...parseComment(hash === -1 ? "" : line.slice(hash + 1)) });
+  });
+  return { lines, devices };
+}
+
+function cleanLabel(label) {
+  const clean = String(label ?? "")
+    .replace(/[\u0000-\u001f\u007f]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (clean.includes("#")) throw new Error("A device name can't contain #");
+  if (clean.length > MAX_LABEL) throw new Error(`A device name can be at most ${MAX_LABEL} characters`);
+  return clean;
+}
+
+const today = (now) => new Date(now).toISOString().slice(0, 10);
+const deviceLine = (nodeId, label, added) => `${nodeId}  # ${label ? `${label} · ` : ""}added ${added}`;
+
+async function readText(file) {
+  try {
+    return await fs.readFile(file, "utf8");
+  } catch (error) {
+    if (error?.code === "ENOENT") return null;
+    throw error;
+  }
+}
+
+async function writeAtomic(file, text) {
+  await fs.mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
+  const tmp = path.join(path.dirname(file), `.${path.basename(file)}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`);
+  const handle = await fs.open(tmp, "wx", 0o600);
+  try {
+    await handle.writeFile(text, "utf8");
+    await handle.sync();
+  } finally {
+    await handle.close();
+  }
+  try {
+    await fs.rename(tmp, file);
+  } catch (error) {
+    await fs.rm(tmp, { force: true });
+    throw error;
+  }
+}
+
+/** Read-modify-write the allow file under its lock; `change(parsed)` returns the new lines. */
+async function updateAllowFile(file, change) {
+  return withFileLock(file, async () => {
+    const current = await readText(file);
+    const parsed = parseAllowFile(current ?? "", file);
+    const { lines, result } = await change(parsed, current === null);
+    const text = `${lines.join("\n")}\n`;
+    parseAllowFile(text, file); // the same check the gateway applies, before it can see the file
+    await writeAtomic(file, text);
+    return result;
+  });
+}
+
+/** Unknown devices from the pending file, newest first, minus any already approved. */
+async function readPending(pendingFile, approved) {
+  const book = await readJsonObjectSafe(pendingFile, {});
+  const list = Array.isArray(book.pending) ? book.pending : [];
+  const seen = book.seen && typeof book.seen === "object" ? book.seen : {};
+  const num = (v) => (Number.isFinite(v) && v >= 0 ? Math.floor(v) : 0);
+  const pending = list
+    .filter((p) => p && NODE_ID.test(p.nodeId ?? "") && !approved.has(p.nodeId))
+    .map((p) => ({
+      nodeId: p.nodeId,
+      code: deviceCode(p.nodeId),
+      firstSeen: num(p.firstSeen),
+      lastSeen: num(p.lastSeen),
+      refused: num(p.refused),
+    }))
+    .sort((a, b) => b.lastSeen - a.lastSeen);
+  return { pending, seen };
+}
+
+/** Everything the Devices list shows. */
+export async function listDevices({ home, env = process.env, uid = process.getuid?.() }) {
+  const settings = await readGatewaySettings({ home });
+  const text = await readText(settings.allowFile);
+  const { devices } = parseAllowFile(text ?? "", settings.allowFile);
+  const approvedIds = new Set(devices.map((d) => d.nodeId));
+  const { pending, seen } = await readPending(settings.pendingFile, approvedIds);
+  const addr = await readGatewayAddr(gatewayAddrFiles({ env, home, uid })).catch(() => null);
+  return {
+    gateway: { mode: settings.mode, nodeId: addr?.nodeId ?? null, allowFile: settings.allowFile },
+    devices: devices.map(({ nodeId, label, added }) => ({
+      nodeId,
+      code: deviceCode(nodeId),
+      label,
+      added,
+      lastSeen: Number.isFinite(seen[nodeId]) ? seen[nodeId] : null,
+    })),
+    pending,
+  };
+}
+
+function matchOne(candidates, ref, what) {
+  const key = String(ref ?? "").trim();
+  const lower = key.toLowerCase();
+  if (!key) throw new Error(`Give a ${what}: its node id, device code or name`);
+  if (NODE_ID.test(lower)) return candidates.find((c) => c.nodeId === lower) ?? null;
+  const byLabel = candidates.filter((c) => c.label && c.label.toLowerCase() === lower);
+  if (byLabel.length === 1) return byLabel[0];
+  if (byLabel.length > 1) throw new Error(`${byLabel.length} devices are named "${key}": use the device code`);
+  if (!HEX_PREFIX.test(lower)) return null;
+  const byPrefix = candidates.filter((c) => c.nodeId.startsWith(lower));
+  if (byPrefix.length > 1) throw new Error(`${byPrefix.length} devices start with ${key}: give more of the code`);
+  return byPrefix[0] ?? null;
+}
+
+/**
+ * Approve a device: a full node id (also for one that hasn't connected yet), or
+ * the device code / unique prefix of a pending one.
+ */
+export async function approveDevice({ home, now = Date.now() }, ref, label = "") {
+  const settings = await readGatewaySettings({ home });
+  const name = cleanLabel(label);
+  const lower = String(ref ?? "").trim().toLowerCase();
+  let nodeId = NODE_ID.test(lower) ? lower : null;
+  if (!nodeId) {
+    if (!HEX_PREFIX.test(lower)) throw new Error("Give the device's code (at least 4 characters) or its full node id");
+    const text = await readText(settings.allowFile);
+    const approved = new Set(parseAllowFile(text ?? "", settings.allowFile).devices.map((d) => d.nodeId));
+    const { pending } = await readPending(settings.pendingFile, approved);
+    const hit = matchOne(pending, lower, "pending device");
+    if (!hit) {
+      const already = [...approved].filter((id) => id.startsWith(lower));
+      if (already.length === 1) throw new Error(`Device ${deviceCode(already[0])} is already approved`);
+      throw new Error(`No waiting device has code ${lower}. It shows up here after it tries to connect.`);
+    }
+    nodeId = hit.nodeId;
+  }
+  return updateAllowFile(settings.allowFile, ({ lines, devices }, created) => {
+    if (devices.some((d) => d.nodeId === nodeId)) throw new Error(`Device ${deviceCode(nodeId)} is already approved`);
+    const added = today(now);
+    return {
+      lines: [...(created || !lines.length ? ALLOW_HEADER : lines), deviceLine(nodeId, name, added)],
+      result: { nodeId, code: deviceCode(nodeId), label: name, added, mode: settings.mode },
+    };
+  });
+}
+
+/** Remove an approved device (node id, code or name). Its open connection closes within ~5 s in enforce mode. */
+export async function removeDevice({ home }, ref) {
+  const settings = await readGatewaySettings({ home });
+  return updateAllowFile(settings.allowFile, ({ lines, devices }) => {
+    const hit = matchOne(devices, ref, "device");
+    if (!hit) throw new Error(`No approved device matches ${String(ref ?? "").trim()}`);
+    return {
+      lines: lines.filter((_, i) => i !== hit.index),
+      result: { nodeId: hit.nodeId, code: deviceCode(hit.nodeId), label: hit.label, mode: settings.mode },
+    };
+  });
+}
+
+/** Rename an approved device (node id, code or name); keeps its approval date. */
+export async function renameDevice({ home, now = Date.now() }, ref, label) {
+  const settings = await readGatewaySettings({ home });
+  const name = cleanLabel(label);
+  return updateAllowFile(settings.allowFile, ({ lines, devices }) => {
+    const hit = matchOne(devices, ref, "device");
+    if (!hit) throw new Error(`No approved device matches ${String(ref ?? "").trim()}`);
+    const next = [...lines];
+    next[hit.index] = deviceLine(hit.nodeId, name, hit.added ?? today(now));
+    return { lines: next, result: { nodeId: hit.nodeId, code: deviceCode(hit.nodeId), label: name } };
+  });
+}
