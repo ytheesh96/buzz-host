@@ -198,10 +198,10 @@ test("buzz-host devices CLI", async (t) => {
   assert.match(out.join("\n"), /Usage: buzz-host devices/);
   out.length = 0;
   assert.equal(await runDevicesCommand(["pending"], host, io), 0);
-  assert.match(out.join("\n"), new RegExp(`${deviceCode(dev)}  first seen .* 3 attempts`));
+  assert.match(out.join("\n"), new RegExp(`${deviceCode(dev)}  first seen .* 3 attempts  node id ${dev}$`, "m"));
   out.length = 0;
   assert.equal(await runDevicesCommand(["approve", deviceCode(dev), "--label", "Laptop"], host, io), 0);
-  assert.deepEqual(out, [`Approved ${deviceCode(dev)} (Laptop).`]);
+  assert.deepEqual(out, [`Approved ${deviceCode(dev)} (Laptop), node id ${dev}.`]);
   out.length = 0;
   assert.equal(await runDevicesCommand(["list", "--json"], host, io), 0);
   const view = JSON.parse(out.join("\n"));
@@ -293,6 +293,19 @@ test("names keep emoji made with zero-width joiners, variation selectors and fla
     ["👍\u202E👎", "👍 👎"],
     ["\u{E0067}stray tag", "stray tag"],
     ["👍\u200B\u200D👎", "👍 👎"],
+    // Only tag digits and lowercase tag letters make a subdivision flag.
+    ["🏴\u{E0047}\u{E0042}\u{E007F} x", "🏴 x"],
+    ["🏴\u{E0020}\u{E007F} x", "🏴 x"],
+    ["🏴\u{E0075}\u{E0073}\u{E0074}\u{E0078}\u{E0037}\u{E007F} y", "🏴\u{E0075}\u{E0073}\u{E0074}\u{E0078}\u{E0037}\u{E007F} y"],
   ];
   for (const [name, want] of strip) assert.equal((await approveDevice(h.ctx, id(), name)).label, want, JSON.stringify(name));
+});
+
+test("over-long raw names are refused before they are cleaned", async (t) => {
+  const h = await home(t);
+  // Whitespace that would collapse to a short name is still refused when the raw input is huge.
+  await assert.rejects(approveDevice(h.ctx, id(), `a${" ".repeat(1000)}b`), /at most 60/);
+  await assert.rejects(approveDevice(h.ctx, id(), "👍\u200D".repeat(5000)), /at most 60/);
+  // Up to 240 raw characters are fine when the cleaned name fits.
+  assert.equal((await approveDevice(h.ctx, id(), `a${" ".repeat(200)}b`)).label, "a b");
 });

@@ -43,7 +43,7 @@ function printPending(io, pending) {
   }
   io.out("Waiting for approval (newest first):");
   for (const p of pending)
-    io.out(`  ${p.code}  first seen ${when(p.firstSeen)}  last seen ${when(p.lastSeen)}  ${p.refused} attempt${p.refused === 1 ? "" : "s"}  ${p.nodeId}`);
+    io.out(`  ${p.code}  first seen ${when(p.firstSeen)}  last seen ${when(p.lastSeen)}  ${p.refused} attempt${p.refused === 1 ? "" : "s"}  node id ${p.nodeId}`);
   io.out("Approve one with: buzz-host devices approve <code> --label <name>");
 }
 
@@ -75,7 +75,7 @@ export async function runDevicesCommand(argv, host, io) {
         else {
           io.out("Approved:");
           for (const d of view.devices)
-            io.out(`  ${d.code}  ${d.label || "(no name)"}  added ${d.added ?? "?"}  last seen ${when(d.lastSeen)}  ${d.nodeId}`);
+            io.out(`  ${d.code}  ${d.label || "(no name)"}  added ${d.added ?? "?"}  last seen ${when(d.lastSeen)}  node id ${d.nodeId}`);
         }
       }
       printPending(io, view.pending);
@@ -86,7 +86,8 @@ export async function runDevicesCommand(argv, host, io) {
       const result = await approveDevice(ctx, positional[0], opts.label ?? "");
       if (opts.json) printJson(io, result);
       else {
-        io.out(`Approved ${result.code}${result.label ? ` (${result.label})` : ""}.`);
+        // The full id too: the 12-character code alone is cheap to imitate.
+        io.out(`Approved ${result.code}${result.label ? ` (${result.label})` : ""}, node id ${result.nodeId}.`);
         if (result.mode !== "enforce" && result.mode !== "log") io.out(MODE_TEXT[result.mode]);
       }
       return 0;

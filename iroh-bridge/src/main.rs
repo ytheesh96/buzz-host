@@ -43,13 +43,15 @@ async fn run_serve(args: buzz_host_iroh::Args) -> anyhow::Result<()> {
         args.addr_file,
     );
     config.max_streams_per_peer = args.max_streams_per_peer;
+    config.max_conns_per_peer = args.max_conns_per_peer;
     let bridge = Bridge::bind(config).await?;
     eprintln!(
-        "buzz-host-iroh: endpoint {} -> {} (max {} streams, {} per peer)",
+        "buzz-host-iroh: endpoint {} -> {} (max {} streams, {} per peer, {} connections per peer)",
         bridge.endpoint().id(),
         args.target,
         args.max_streams,
-        args.max_streams_per_peer
+        args.max_streams_per_peer,
+        args.max_conns_per_peer
     );
     bridge.run(shutdown_signal()).await?;
     eprintln!("buzz-host-iroh: stopped");
@@ -67,18 +69,20 @@ async fn run_gateway(args: GatewayArgs) -> anyhow::Result<()> {
         args.serve.addr_file,
     );
     config.max_streams_per_peer = args.serve.max_streams_per_peer;
+    config.max_conns_per_peer = args.serve.max_conns_per_peer;
     config.alpn = args.alpn.clone();
     config.allow_file = args.allow_file.clone();
     config.allow_mode = args.allow_mode;
     config.pending_file = args.pending_file.clone();
     let bridge = Bridge::bind(config).await?;
     eprintln!(
-        "buzz-host-iroh gateway: endpoint {} ({}) -> {} (max {} streams, {} per peer, {})",
+        "buzz-host-iroh gateway: endpoint {} ({}) -> {} (max {} streams, {} per peer, {} connections per peer, {})",
         bridge.endpoint().id(),
         String::from_utf8_lossy(&args.alpn),
         args.serve.target,
         args.serve.max_streams,
         args.serve.max_streams_per_peer,
+        args.serve.max_conns_per_peer,
         match &args.allow_file {
             Some(path) => format!(
                 "allowlist {} ({}; pending devices in {})",

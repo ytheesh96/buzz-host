@@ -10,8 +10,8 @@ use std::{
 use buzz_host_iroh::{
     decode_endpoint_addr, devices::read_book, parse_allowlist, parse_args, parse_command,
     parse_connect_args, parse_gateway_args, peer_allowed, AddrRecord, AllowMode, Bridge,
-    BridgeConfig, Command, Dialer, DialerConfig, ALPN, DEFAULT_MAX_STREAMS,
-    DEFAULT_MAX_STREAMS_PER_PEER, GATEWAY_ALPN,
+    BridgeConfig, Command, Dialer, DialerConfig, ALPN, DEFAULT_MAX_CONNS_PER_PEER,
+    DEFAULT_MAX_STREAMS, DEFAULT_MAX_STREAMS_PER_PEER, GATEWAY_ALPN,
 };
 use iroh::{endpoint::presets, Endpoint, RelayMode, SecretKey};
 use tokio::{
@@ -69,6 +69,7 @@ fn gateway_args_parse_with_defaults_and_options() {
             assert_eq!(g.serve.max_streams, DEFAULT_MAX_STREAMS);
             // Gateway peers are untrusted: a per-peer share by default.
             assert_eq!(g.serve.max_streams_per_peer, DEFAULT_MAX_STREAMS_PER_PEER);
+            assert_eq!(g.serve.max_conns_per_peer, DEFAULT_MAX_CONNS_PER_PEER);
             // Off by default: today's ALPN, no allowlist.
             assert_eq!(g.alpn, ALPN.to_vec());
             assert_eq!(g.allow_file, None);
@@ -105,6 +106,18 @@ fn gateway_args_parse_with_defaults_and_options() {
     .expect("valid")
     .expect("some");
     assert_eq!(small.serve.max_streams_per_peer, 8);
+    let tiny = parse_gateway_args([
+        "--target=127.0.0.1:1",
+        "--key-file=/k",
+        "--addr-file=/a",
+        "--max-streams=2",
+    ])
+    .expect("valid")
+    .expect("some");
+    assert_eq!(
+        tiny.serve.max_conns_per_peer, 2,
+        "default never above --max-streams"
+    );
 
     let ok = [
         "--target",
@@ -120,6 +133,22 @@ fn gateway_args_parse_with_defaults_and_options() {
         parse_gateway_args(v)
     };
     assert!(with(&["--alpn", "h2"]).is_err(), "unknown ALPN");
+    assert_eq!(
+        with(&["--max-conns-per-peer", "2"])
+            .unwrap()
+            .unwrap()
+            .serve
+            .max_conns_per_peer,
+        2
+    );
+    for bad in [
+        &["--max-conns-per-peer=0"][..],
+        &["--max-conns-per-peer=x"],
+        &["--max-conns-per-peer=129"],
+        &["--max-streams=8", "--max-conns-per-peer=9"],
+    ] {
+        assert!(with(bad).is_err(), "expected {bad:?} to be rejected");
+    }
     assert!(with(&["--allow-file", " "]).is_err(), "empty allow file");
     // --allow-mode / --pending-file: only with an allowlist.
     let g = with(&[

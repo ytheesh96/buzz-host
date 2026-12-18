@@ -12,7 +12,7 @@ const here = path.dirname(new URL(import.meta.url).pathname);
 const installer = path.join(here, "install-iroh-gateway.sh");
 const UNIT = "buzz-host-iroh-gateway.service";
 
-async function sandbox({ gatewayMode = true, perPeerFlag = true, allowModeFlag = true } = {}) {
+async function sandbox({ gatewayMode = true, perPeerFlag = true, connsFlag = true, allowModeFlag = true } = {}) {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "gw-install-"));
   const home = path.join(root, "home");
   const run = path.join(root, "run");
@@ -23,7 +23,10 @@ async function sandbox({ gatewayMode = true, perPeerFlag = true, allowModeFlag =
   await fs.mkdir(run, { recursive: true });
   await fs.mkdir(fakeBin);
   // buzz-host-iroh: just enough of the usage text.
-  const perPeer = (perPeerFlag ? " [--max-streams-per-peer <n>]" : "") + (allowModeFlag ? " [--allow-file <path> [--allow-mode log|enforce]]" : "");
+  const perPeer =
+    (perPeerFlag ? " [--max-streams-per-peer <n>]" : "") +
+    (connsFlag ? " [--max-conns-per-peer <n>]" : "") +
+    (allowModeFlag ? " [--allow-file <path> [--allow-mode log|enforce]]" : "");
   const usage = gatewayMode
     ? `usage:\n  buzz-host-iroh --target x\n  buzz-host-iroh gateway --target x --key-file y --addr-file z${perPeer}\n`
     : "usage:\n  buzz-host-iroh --target x\n";
@@ -86,6 +89,9 @@ test("print-env: loopback target, gateway ALPN by default, options in order", as
     const r4 = await s.exec("--print-env", "--target", "127.0.0.1:8450", "--max-streams-per-peer", "128");
     assert.equal(r4.code, 0, r4.stderr);
     assert.match(r4.stdout, /^BUZZ_GATEWAY_ARGS=--alpn buzz-gateway\/tls\/1 --max-streams-per-peer 128$/m);
+    const r5 = await s.exec("--print-env", "--target", "127.0.0.1:8450", "--max-streams-per-peer", "16", "--max-conns-per-peer", "2");
+    assert.equal(r5.code, 0, r5.stderr);
+    assert.match(r5.stdout, /^BUZZ_GATEWAY_ARGS=--alpn buzz-gateway\/tls\/1 --max-streams-per-peer 16 --max-conns-per-peer 2$/m);
     assert.deepEqual(await s.calls(), [], "print-env changes nothing");
     await assert.rejects(fs.access(cfg(s.home)));
   } finally {
@@ -111,6 +117,10 @@ test("argument checks: non-loopback target, bad port, relative or spaced allow f
       ["--target", "127.0.0.1:8450", "--max-streams-per-peer", "x"],
       ["--target", "127.0.0.1:8450", "--max-streams-per-peer", "129"],
       ["--target", "127.0.0.1:8450", "--max-streams", "8", "--max-streams-per-peer", "9"],
+      ["--target", "127.0.0.1:8450", "--max-conns-per-peer", "0"],
+      ["--target", "127.0.0.1:8450", "--max-conns-per-peer", "x"],
+      ["--target", "127.0.0.1:8450", "--max-conns-per-peer", "129"],
+      ["--target", "127.0.0.1:8450", "--max-streams", "8", "--max-conns-per-peer", "9"],
       ["--target", "127.0.0.1:8450", "--allow-mode", "off"],
       ["--target", "127.0.0.1:8450", "--purge"],
       ["--bogus"],
@@ -157,6 +167,20 @@ test("refuses --max-streams-per-peer on a buzz-host-iroh that lacks it", async (
     assert.match(r.stderr, /no --max-streams-per-peer/);
     assert.deepEqual(await s.calls(), []);
     // Without the flag, an older binary is still fine.
+    const ok = await s.exec("--target", "127.0.0.1:8450");
+    assert.equal(ok.code, 0, ok.stderr);
+  } finally {
+    await s.cleanup();
+  }
+});
+
+test("refuses --max-conns-per-peer on a buzz-host-iroh that lacks it", async () => {
+  const s = await sandbox({ connsFlag: false });
+  try {
+    const r = await s.exec("--target", "127.0.0.1:8450", "--max-conns-per-peer", "2");
+    assert.equal(r.code, 1);
+    assert.match(r.stderr, /no --max-conns-per-peer/);
+    assert.deepEqual(await s.calls(), []);
     const ok = await s.exec("--target", "127.0.0.1:8450");
     assert.equal(ok.code, 0, ok.stderr);
   } finally {
@@ -276,7 +300,7 @@ test("warns about a group- or other-writable allow file", async () => {
   const dir = await fs.mkdtemp(path.join(os.homedir(), ".gw-allow-test-"));
   try {
     const allow = path.join(dir, "allow");
-    await fs.writeFile(allow, "# nobody yet\n");
+    await fs.writeFile(allow, `# one device\n${"a".repeat(64)}  # phone\n`);
     for (const [m, warn] of [[0o600, false], [0o644, false], [0o664, true], [0o602, true]]) {
       await fs.chmod(allow, m);
       const r = await s.exec("--target", "127.0.0.1:8450", "--allow-file", allow);
@@ -284,6 +308,49 @@ test("warns about a group- or other-writable allow file", async () => {
       assert.equal(/group- or other-writable/.test(r.stderr), warn, `mode ${m.toString(8)}: ${r.stderr}`);
       assert.doesNotMatch(r.stderr, /isn't owned by/);
     }
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
+    await s.cleanup();
+  }
+});
+
+test("an empty custom allow file is refused in enforce mode (its default with --allow-file)", async () => {
+  const s = await sandbox();
+  const dir = await fs.mkdtemp(path.join(os.homedir(), ".gw-allow-test-"));
+  try {
+    const allow = path.join(dir, "allow");
+    for (const text of ["", "\n", "# only comments\n   # indented\n\n"]) {
+      await fs.writeFile(allow, text);
+      const r = await s.exec("--target", "127.0.0.1:8450", "--allow-file", allow);
+      assert.equal(r.code, 1, JSON.stringify(text));
+      assert.match(r.stderr, /no approved devices/);
+    }
+    assert.deepEqual(await s.calls(), []);
+    // Log mode accepts it (that's how a list is started).
+    const r = await s.exec("--target", "127.0.0.1:8450", "--allow-file", allow, "--allow-mode", "log");
+    assert.equal(r.code, 0, r.stderr);
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
+    await s.cleanup();
+  }
+});
+
+test("log mode creates a missing custom allow file without re-moding an existing directory", async () => {
+  const s = await sandbox();
+  const dir = await fs.mkdtemp(path.join(os.homedir(), ".gw-allow-test-"));
+  try {
+    await fs.chmod(dir, 0o755);
+    const allow = path.join(dir, "allow");
+    let r = await s.exec("--target", "127.0.0.1:8450", "--allow-file", allow, "--allow-mode", "log");
+    assert.equal(r.code, 0, r.stderr);
+    assert.equal(await mode(dir), 0o755, "the existing directory keeps its mode");
+    assert.equal(await mode(allow), 0o600);
+    // A missing directory is created private.
+    const nested = path.join(dir, "new", "allow");
+    r = await s.exec("--target", "127.0.0.1:8450", "--allow-file", nested, "--allow-mode", "log");
+    assert.equal(r.code, 0, r.stderr);
+    assert.equal(await mode(path.dirname(nested)), 0o700);
+    assert.equal(await mode(dir), 0o755);
   } finally {
     await fs.rm(dir, { recursive: true, force: true });
     await s.cleanup();
@@ -367,7 +434,15 @@ test("--allow-mode: log or enforce, default allow file, log mode starts an empty
     assert.equal(r.code, 0, r.stderr);
     assert.match(r.stdout, /not restarted/);
     assert.equal(await fs.readFile(allow, "utf8"), "# mine\n");
-    // Switching to enforce restarts once with the new args.
+    // Enforce with a list that exists but has no entries would admit nobody too.
+    const before = (await s.calls()).length;
+    r = await s.exec("--target", "127.0.0.1:8450", "--allow-mode", "enforce");
+    assert.notEqual(r.code, 0);
+    assert.match(r.stderr, /no approved devices: enforcing it would admit nobody/);
+    assert.equal((await s.calls()).length, before, "nothing reached systemctl");
+    assert.doesNotMatch(await fs.readFile(cfg(s.home, "gateway.env"), "utf8"), /enforce/);
+    // Switching to enforce with a device listed restarts once with the new args.
+    await fs.writeFile(allow, `# mine\n${"a".repeat(64)}  # phone\n`);
     r = await s.exec("--target", "127.0.0.1:8450", "--allow-mode", "enforce");
     assert.equal(r.code, 0, r.stderr);
     assert.match(await fs.readFile(cfg(s.home, "gateway.env"), "utf8"), /--allow-mode enforce$/m);

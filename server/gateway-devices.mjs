@@ -23,6 +23,9 @@ export const DEVICE_CODE_LENGTH = 12;
 // A shorter prefix is cheap to collide with on purpose (node ids are free).
 const HEX_PREFIX = new RegExp(`^[0-9a-f]{${DEVICE_CODE_LENGTH},64}$`);
 const MAX_LABEL = 60;
+// Longer raw input is refused before it is cleaned (cleaning looks around
+// every joiner, so its cost grows with the input, not the result).
+const MAX_RAW_LABEL = MAX_LABEL * 4;
 const ALLOW_HEADER = [
   "# Devices approved for this machine's iroh gateway: one node id per line.",
   "# Change it with `buzz-host devices` (or the Devices list in Buzz) so the gateway never reads a half-written file.",
@@ -157,8 +160,9 @@ export function parseAllowFile(text, file = "allow file") {
 // An emoji, then optional variation selector / skin-tone modifier, at the end of a string.
 const EMOJI_BEFORE = /\p{Extended_Pictographic}[\u{FE0E}\u{FE0F}\u{1F3FB}-\u{1F3FF}]*$/u;
 const EMOJI_AFTER = /^\p{Extended_Pictographic}/u;
-// A subdivision flag (black flag + tag letters + cancel tag), e.g. England's.
-const TAG_FLAG = /\u{1F3F4}[\u{E0020}-\u{E007E}]+\u{E007F}/gu;
+// A subdivision flag (black flag + tag digits / lowercase tag letters + cancel
+// tag), e.g. England's. Other tag characters are never part of a flag.
+const TAG_FLAG = /\u{1F3F4}[\u{E0030}-\u{E0039}\u{E0061}-\u{E007A}]+\u{E007F}/gu;
 
 /**
  * The format character `ch` at `offset` in `text` is part of an emoji: a
@@ -173,6 +177,7 @@ function emojiFormatChar(ch, offset, text, flagSpans) {
 
 function cleanLabel(label) {
   const text = String(label ?? "");
+  if (text.length > MAX_RAW_LABEL) throw new Error(`A device name can be at most ${MAX_LABEL} characters`);
   const flagSpans = [...text.matchAll(TAG_FLAG)].map((m) => [m.index, m.index + m[0].length]);
   const clean = text
     // C0/C1 controls, and bidi/format characters (U+200B-U+200F, U+202A-U+202E,
