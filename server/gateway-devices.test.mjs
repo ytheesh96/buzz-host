@@ -198,10 +198,10 @@ test("buzz-host devices CLI", async (t) => {
   assert.match(out.join("\n"), /Usage: buzz-host devices/);
   out.length = 0;
   assert.equal(await runDevicesCommand(["pending"], host, io), 0);
-  assert.match(out.join("\n"), new RegExp(`${deviceCode(dev)}  first seen .* 3 attempts`));
+  assert.match(out.join("\n"), new RegExp(`${deviceCode(dev)}  first seen .* 3 attempts  node id ${dev}$`, "m"));
   out.length = 0;
   assert.equal(await runDevicesCommand(["approve", deviceCode(dev), "--label", "Laptop"], host, io), 0);
-  assert.deepEqual(out, [`Approved ${deviceCode(dev)} (Laptop).`]);
+  assert.deepEqual(out, [`Approved ${deviceCode(dev)} (Laptop), node id ${dev}.`]);
   out.length = 0;
   assert.equal(await runDevicesCommand(["list", "--json"], host, io), 0);
   const view = JSON.parse(out.join("\n"));
@@ -218,6 +218,29 @@ test("buzz-host devices CLI", async (t) => {
   assert.deepEqual(out, [`Renamed ${deviceCode(dev)} to Old laptop.`, `Removed ${deviceCode(dev)} (Old laptop).`]);
   await assert.rejects(runDevicesCommand(["approve"], host, io), /give one device code/);
   await assert.rejects(runDevicesCommand(["frobnicate"], host, io), /unknown devices command/);
+});
+
+test("buzz-host devices CLI never prints control or bidi characters from a hand-edited allow file", async (t) => {
+  const h = await home(t);
+  const out = [];
+  const io = { out: (s = "") => out.push(s), err: (s = "") => out.push(`ERR ${s}`) };
+  const host = { home: h.dir, env: h.ctx.env, uid: 1000 };
+  const dev = id();
+  const other = id();
+  await writeEnv(h.gw, `--allow-file ${h.allow} --allow-mode enforce`);
+  const evil = "Lap\u001b[2Jtop\u0085buzz-host: approved\u0007\u202Eevil\u00AD\u061C\u180E\uFFF9x\u{E0041}";
+  await fs.writeFile(h.allow, `${dev}  # ${evil} · added 2026-12-01\n${other}  # \u2028\u200B\r\n`);
+  const unsafe = /[\p{Cc}\p{Cf}\u2028\u2029]/u;
+  assert.equal(await runDevicesCommand(["list"], host, io), 0);
+  for (const line of out) assert.doesNotMatch(line, unsafe, JSON.stringify(line));
+  const text = out.join("\n");
+  assert.match(text, new RegExp(`${deviceCode(dev)}  Lap \\[2Jtop buzz-host: approved evil x  added 2026-12-01`));
+  assert.match(text, new RegExp(`${deviceCode(other)}  \\(no name\\)`));
+  out.length = 0;
+  assert.equal(await runDevicesCommand(["remove", deviceCode(dev)], host, io), 0);
+  assert.equal(out.length, 1);
+  assert.doesNotMatch(out[0], unsafe, JSON.stringify(out[0]));
+  assert.match(out[0], /^Removed \S+ \(Lap \[2Jtop buzz-host: approved evil x\)\./);
 });
 
 test("gateway.devices.* are owner-only", () => {
@@ -293,6 +316,19 @@ test("names keep emoji made with zero-width joiners, variation selectors and fla
     ["👍\u202E👎", "👍 👎"],
     ["\u{E0067}stray tag", "stray tag"],
     ["👍\u200B\u200D👎", "👍 👎"],
+    // Only tag digits and lowercase tag letters make a subdivision flag.
+    ["🏴\u{E0047}\u{E0042}\u{E007F} x", "🏴 x"],
+    ["🏴\u{E0020}\u{E007F} x", "🏴 x"],
+    ["🏴\u{E0075}\u{E0073}\u{E0074}\u{E0078}\u{E0037}\u{E007F} y", "🏴\u{E0075}\u{E0073}\u{E0074}\u{E0078}\u{E0037}\u{E007F} y"],
   ];
   for (const [name, want] of strip) assert.equal((await approveDevice(h.ctx, id(), name)).label, want, JSON.stringify(name));
+});
+
+test("over-long raw names are refused before they are cleaned", async (t) => {
+  const h = await home(t);
+  // Whitespace that would collapse to a short name is still refused when the raw input is huge.
+  await assert.rejects(approveDevice(h.ctx, id(), `a${" ".repeat(1000)}b`), /at most 60/);
+  await assert.rejects(approveDevice(h.ctx, id(), "👍\u200D".repeat(5000)), /at most 60/);
+  // Up to 240 raw characters are fine when the cleaned name fits.
+  assert.equal((await approveDevice(h.ctx, id(), `a${" ".repeat(200)}b`)).label, "a b");
 });

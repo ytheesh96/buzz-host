@@ -3,14 +3,17 @@
 # user unit. No root.
 #   server/install-iroh-gateway.sh --target 127.0.0.1:<port> [--alpn <alpn>]
 #                                  [--allow-file <path>] [--allow-mode log|enforce]
-#                                  [--max-streams <n>] [--max-streams-per-peer <n>]  # install / update
+#                                  [--max-streams <n>] [--max-streams-per-peer <n>]
+#                                  [--max-conns-per-peer <n>]                  # install / update
 #   server/install-iroh-gateway.sh --remove [--purge]                          # uninstall
 #   server/install-iroh-gateway.sh --print-env --target ...                    # show the env file, change nothing
 #
 # --max-streams (default 128) caps concurrent connections and streams;
 # --max-streams-per-peer (default 32, at most --max-streams) caps one peer node
-# id's concurrent streams. Both end up in BUZZ_GATEWAY_ARGS in the env file;
-# pass them again on a re-run to keep them (a re-run writes only what it's given).
+# id's concurrent streams; --max-conns-per-peer (default 4, at most
+# --max-streams) caps its concurrent connections. They end up in
+# BUZZ_GATEWAY_ARGS in the env file; pass them again on a re-run to keep them
+# (a re-run writes only what it's given).
 #
 # --allow-mode log admits everyone but logs (and lists as pending) the devices
 # the allowlist would refuse; enforce (the default with --allow-file) refuses
@@ -60,9 +63,9 @@ need_user_bus() {
     || die "can't reach the systemd user manager (no user bus; over ssh, log in with a session or run loginctl enable-linger $(id -un) and set XDG_RUNTIME_DIR=/run/user/$(id -u)). Nothing was changed."
 }
 
-usage() { sed -n '2,9p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
+usage() { sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
 
-mode=install target="" alpn="buzz-gateway/tls/1" allow_file="" allow_mode="" default_allow=0 max_streams="" max_streams_per_peer="" purge=0
+mode=install target="" alpn="buzz-gateway/tls/1" allow_file="" allow_mode="" default_allow=0 max_streams="" max_streams_per_peer="" max_conns_per_peer="" purge=0
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --remove) mode=remove ;;
@@ -74,6 +77,7 @@ while [[ $# -gt 0 ]]; do
     --allow-mode) [[ $# -ge 2 ]] || die "$1 needs a value"; allow_mode="$2"; shift ;;
     --max-streams) [[ $# -ge 2 ]] || die "$1 needs a value"; max_streams="$2"; shift ;;
     --max-streams-per-peer) [[ $# -ge 2 ]] || die "$1 needs a value"; max_streams_per_peer="$2"; shift ;;
+    --max-conns-per-peer) [[ $# -ge 2 ]] || die "$1 needs a value"; max_conns_per_peer="$2"; shift ;;
     -h|--help) usage ;;
     *) echo "install-iroh-gateway: unknown argument: $1" >&2; usage ;;
   esac
@@ -141,6 +145,13 @@ if [[ -n "$max_streams_per_peer" ]]; then
     || die "--max-streams-per-peer ($max_streams_per_peer) can't exceed --max-streams (${max_streams:-128})"
   args+=(--max-streams-per-peer "$max_streams_per_peer")
 fi
+if [[ -n "$max_conns_per_peer" ]]; then
+  [[ "$max_conns_per_peer" =~ ^[1-9][0-9]{0,5}$ ]] \
+    || die "--max-conns-per-peer must be a positive number: $max_conns_per_peer"
+  (( 10#$max_conns_per_peer <= 10#${max_streams:-128} )) \
+    || die "--max-conns-per-peer ($max_conns_per_peer) can't exceed --max-streams (${max_streams:-128})"
+  args+=(--max-conns-per-peer "$max_conns_per_peer")
+fi
 
 # Keep an iroh relay policy the owner set by hand in an earlier env file.
 relays_line=""
@@ -152,6 +163,23 @@ BUZZ_GATEWAY_ARGS=${args[*]}"
 
 if [[ "$mode" == print ]]; then printf '%s\n' "$env_content"; exit 0; fi
 
+# What the gateway would make of an allow file, in its own format: each line
+# up to the first `#`, trimmed; blank ones are skipped and the rest must be a
+# node id (64 lowercase hex, or 52 base32 characters). The gateway doesn't
+# strip a byte order mark, so a line holding one isn't an entry. Prints `ok`
+# (at least one entry, none invalid), `bad:<line>` or `empty`. Whether the
+# key is a valid Ed25519 point is left to the gateway.
+allow_file_status() {
+  LC_ALL=C awk '
+    { sub(/\r$/, "")
+      i = index($0, "#"); e = i ? substr($0, 1, i - 1) : $0
+      gsub(/^[[:space:]]+|[[:space:]]+$/, "", e)
+      if (e == "") next
+      if ((length(e) == 64 && e ~ /^[0-9a-f]+$/) || (length(e) == 52 && e ~ /^[A-Za-z2-7]+$/)) { ok++; next }
+      bad = NR; exit }
+    END { if (bad) print "bad:" bad; else if (ok) print "ok"; else print "empty" }' "$1"
+}
+
 # --- preconditions ---
 [[ -f "$unit_src" ]] || die "missing $unit_src (run this from a buzz-host checkout)"
 [[ -x "$bin" ]] || die "missing $bin: install buzz-host first"
@@ -162,6 +190,10 @@ if [[ -n "$max_streams_per_peer" ]]; then
   grep -q -- '--max-streams-per-peer' <<<"$bin_help" \
     || die "$bin has no --max-streams-per-peer: update buzz-host"
 fi
+if [[ -n "$max_conns_per_peer" ]]; then
+  grep -q -- '--max-conns-per-peer' <<<"$bin_help" \
+    || die "$bin has no --max-conns-per-peer: update buzz-host"
+fi
 if [[ -n "$allow_mode" ]]; then
   # An older binary would refuse the flag and the unit would crash-loop.
   grep -q -- '--allow-mode' <<<"$bin_help" \
@@ -169,6 +201,21 @@ if [[ -n "$allow_mode" ]]; then
 fi
 if [[ "$default_allow" == 1 && "$allow_mode" == enforce && ! -f "$allow_file" ]]; then
   die "--allow-mode enforce with no approved devices would admit nobody. Start with --allow-mode log, approve devices (buzz-host devices), then switch to enforce."
+fi
+# In enforce mode (the default with --allow-file) an existing list the gateway
+# can't use locks everyone out just the same: unreadable, a line that isn't a
+# node id (the gateway then refuses every peer), or no entries at all.
+if [[ -n "$allow_file" && "$allow_mode" != log && -e "$allow_file" ]]; then
+  [[ -f "$allow_file" && -r "$allow_file" ]] \
+    || die "$allow_file exists but isn't a readable file: enforcing it would admit nobody."
+  allow_status="$(allow_file_status "$allow_file")"
+  case "$allow_status" in
+    ok) ;;
+    bad:*)
+      die "$allow_file line ${allow_status#bad:} isn't a node id (64 lowercase hex characters, or 52 base32 ones): the gateway would refuse every peer. Fix it by hand (a byte order mark counts as part of the line), or install with --allow-mode log." ;;
+    *)
+      die "$allow_file has no approved devices: enforcing it would admit nobody. Install with --allow-mode log, approve devices (buzz-host devices), then switch to enforce." ;;
+  esac
 fi
 if [[ -n "$allow_file" && ! -f "$allow_file" && "$allow_mode" == log ]]; then
   : # created below, once the config dir exists
@@ -192,7 +239,10 @@ chmod 700 "$cfg_dir"
 if [[ -n "$allow_file" && ! -e "$allow_file" && "$allow_mode" == log ]]; then
   # Log mode with no list yet: start an empty one, so the gateway logs
   # "would refuse" per device instead of "can't read the allowlist".
-  install -d -m 700 "$(dirname -- "$allow_file")"
+  # Create its directory only if it's missing: an existing one (a custom
+  # --allow-file may live anywhere) keeps its mode.
+  allow_dir="$(dirname -- "$allow_file")"
+  [[ -d "$allow_dir" ]] || install -d -m 700 "$allow_dir"
   tmp="$(mktemp "$(dirname -- "$allow_file")/.allow.XXXXXX")"
   printf '%s\n' "# Devices approved for this machine's iroh gateway: one node id per line." \
     "# Change it with \`buzz-host devices\` (or the Devices list in Buzz)." >"$tmp"

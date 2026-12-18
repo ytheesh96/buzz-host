@@ -58,18 +58,20 @@ does). It doesn't decrypt or rewrite anything:
 - **Resource bounds.** `--max-streams` (default 128) caps both concurrent
   connections and concurrent streams. `--max-streams-per-peer` (default 32 in
   gateway mode, never more than `--max-streams`) caps the concurrent streams of
-  one node id across all its connections. Set either with the installer flags of
-  the same names (they land in `BUZZ_GATEWAY_ARGS` in `gateway.env`).
-  The per-peer cap is not a defense against a hostile caller on its own:
+  one node id across all its connections, and `--max-conns-per-peer` (default 4
+  in gateway mode, never more than `--max-streams`) caps its concurrent
+  connections. Set any of them with the installer flags of the same names (they
+  land in `BUZZ_GATEWAY_ARGS` in `gateway.env`).
+  The per-peer caps are not a defense against a hostile caller on its own:
   without `--allow-file`, node ids are free, so a caller can mint a new one per
   connection and get a fresh share each time. It only keeps one honest or
   allowlisted peer (a buggy client, a friend's device) from taking every
-  stream; the allowlist is the real protection. Connections have no per-peer
-  share either: one caller can still hold all `--max-streams` connection slots.
-  buzz-host's own bridge (machine links and desktops) keeps the per-peer cap at
-  `--max-streams` by default, so a single `connect` process, which carries up
+  stream or connection slot; the allowlist is the real protection.
+  buzz-host's own bridge (machine links and desktops) keeps both per-peer caps
+  at `--max-streams` by default, so a single `connect` process, which carries up
   to `--max-streams` local sockets as one node id, isn't limited by it.
-  `handshake failed` and refused-stream log lines are limited to one per
+  `handshake failed`, refused-stream and refused-connection log lines are
+  limited to one per
   caller (IPv4 address, IPv6 /64, or relayed node id for handshakes; node id
   and reason for refusals) per minute, and 20 in total per minute each; the
   rest, including counts from callers that went quiet, go into one summary
@@ -95,16 +97,21 @@ key per install) is approved once by the owner.
   64 ids, is written atomically, at most once a minute per id and at most 20
   times a minute overall; the log lines follow the same schedule. Node ids are
   free to make, so the overall cap is what keeps a caller that uses a new one
-  per connection from flooding the disk or the log. When the list is full,
-  an id seen in more than two distinct minutes outlives every one-burst id;
-  within each group the id seen in the fewest distinct minutes (counted up to
-  10), then the oldest first sighting, goes first. The number of attempts
-  doesn't count (a caller can pump it in one burst), nor does recency
-  (reconnecting would refresh it), and the id that just connected is never
-  the one dropped. A real device that keeps retrying over a few minutes is
-  therefore likely to stay listed, but not guaranteed: someone flooding the
-  gateway with many ids that each keep retrying for as long can still push it
-  off. The reliable path doesn't need the list: approve the device by its full
+  per connection from flooding the disk or the log. Ids not seen for 7 days
+  are dropped. When the list is full, the id that just connected is never the
+  one dropped; ids not seen for 15 minutes go first (the longest unseen
+  first), so old one-burst ids make room for devices that are retrying now.
+  Among recently seen ids, one seen in more than two distinct minutes
+  outlives every one-burst id; within each group the id seen in the fewest
+  distinct minutes (counted up to 10), then the newest first sighting, then
+  the latest to arrive, goes first, so a flood of fresh ids (even in the same
+  second) can't push out a device that is waiting and retrying. The number of
+  attempts doesn't count (a caller can pump it in one burst), and among recent
+  ids reconnecting doesn't refresh an id's place. A real device that keeps
+  retrying every few minutes is therefore likely to stay listed, but not
+  guaranteed: someone flooding the gateway with many ids that each keep
+  retrying for as long can still push it off, and a device that stops
+  retrying for 15 minutes can be pushed off by any newcomer. The reliable path doesn't need the list: approve the device by its full
   node id, which its Buzz app can copy (see Approving). The same file keeps
   the last connection time of approved devices (`seen`). Only the gateway
   writes it.
@@ -114,7 +121,7 @@ key per install) is approved once by the owner.
   → Devices) or at a shell:
   ```sh
   buzz-host devices pending                       # waiting devices, newest first
-  buzz-host devices approve <code> --label "Laptop"
+  buzz-host devices approve <code> --label "Laptop"   # prints the full node id
   buzz-host devices list                          # approved + waiting, and the mode
   buzz-host devices rename <code|name> "Work laptop"
   buzz-host devices remove <code|name>
@@ -142,7 +149,9 @@ key per install) is approved once by the owner.
   and friends' connect, approve them from the pending list, and watch the
   `would refuse` lines. When only unknown ids are left, re-run the installer
   with `--allow-mode enforce` (one gateway restart; the installer refuses
-  `enforce` on the default list while it doesn't exist). Apps older than the
+  `enforce` on the default list while it doesn't exist, and on any list it
+  can't read, that has a line that isn't a node id, or that has no entries
+  yet). Apps older than the
   per-install key get a new node id every launch and can't be approved, so
   wait until everyone has updated.
 - **Removing a device** doesn't remove the person from the relay; to cut
@@ -174,7 +183,7 @@ default.
    # optional: --alpn buzz-host/ws/1 (default buzz-gateway/tls/1)
    #           --allow-file /home/<you>/.config/buzz-host/gateway/allow
    #           --allow-mode log|enforce   (see Approved devices)
-   #           --max-streams <n> --max-streams-per-peer <n>
+   #           --max-streams <n> --max-streams-per-peer <n> --max-conns-per-peer <n>
    ```
    It copies `server/buzz-host-iroh-gateway.service` to
    `~/.config/systemd/user/`, writes `~/.config/buzz-host/gateway/gateway.env`

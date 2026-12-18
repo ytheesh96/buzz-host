@@ -6,7 +6,7 @@
 //! requires an access token (`bha_` / `bhg_`) or a single-use desktop ticket on
 //! every socket, never trusts Tailscale headers, and enforces idle timeouts and
 //! fragment caps. The bridge only bounds its own resource use (`--max-streams`,
-//! `--max-streams-per-peer`).
+//! `--max-streams-per-peer`, `--max-conns-per-peer`).
 //!
 //! `buzz-host-iroh gateway` runs the same byte pipe as a separate process with
 //! its own key (so its own node id), meant for a loopback TLS front door rather
@@ -56,6 +56,15 @@ pub const DEFAULT_MAX_STREAMS: usize = 128;
 /// the owner's machine links and desktops, and one `connect` process (one node
 /// id) carries up to `--max-streams` local sockets.
 pub const DEFAULT_MAX_STREAMS_PER_PEER: usize = 32;
+/// Default `--max-conns-per-peer` of `gateway` mode (never above
+/// `--max-streams`): one node id may hold this many connections at once, so
+/// one untrusted peer can't take every connection slot (they share
+/// `--max-streams`). A device's app needs one, plus one while it reconnects.
+/// buzz-host's own bridge defaults to `--max-streams`, like its stream share.
+pub const DEFAULT_MAX_CONNS_PER_PEER: usize = 4;
+/// Peer-supplied text in a log line (a QUIC close reason, an error built from
+/// one) is cut to this many characters (see `log_safe`).
+pub(crate) const LOG_TEXT_MAX_CHARS: usize = 200;
 /// How long to wait for a home relay before publishing the first address.
 pub const ONLINE_TIMEOUT: Duration = Duration::from_secs(10);
 const TARGET_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -68,7 +77,7 @@ pub const ERR_NOT_ALLOWED: u32 = 3;
 /// removed from it loses its connection (and every stream on it) without a
 /// restart. The list is also re-read before each new stream.
 pub const ALLOW_RECHECK_INTERVAL: Duration = Duration::from_secs(5);
-/// Repetitive log lines (`handshake failed`, refused streams) are limited to one
+/// Repetitive log lines (`handshake failed`, refused streams and connections) are limited to one
 /// per caller per this window, and `LOG_LIMIT_MAX_LINES` across all callers per
 /// window; the rest are counted in one summary line per window.
 pub(crate) const LOG_LIMIT_WINDOW: Duration = Duration::from_secs(60);
@@ -81,14 +90,15 @@ const LOG_SUMMARY_TICK: Duration = Duration::from_secs(5);
 
 pub const USAGE: &str = "\
 usage:
-  buzz-host-iroh --target <127.0.0.1:port|[::1]:port> --key-file <path> --addr-file <path> [--max-streams <n>] [--max-streams-per-peer <n>]
+  buzz-host-iroh --target <127.0.0.1:port|[::1]:port> --key-file <path> --addr-file <path> [--max-streams <n>] [--max-streams-per-peer <n>] [--max-conns-per-peer <n>]
   buzz-host-iroh connect --addr <endpointAddr> --node-id <id> [--listen 127.0.0.1:0] [--max-streams <n>] [--alpn <alpn>]
-  buzz-host-iroh gateway --target <127.0.0.1:port|[::1]:port> --key-file <path> --addr-file <path> [--max-streams <n>] [--max-streams-per-peer <n>] [--alpn <alpn>] [--allow-file <path> [--allow-mode log|enforce] [--pending-file <path>]]
+  buzz-host-iroh gateway --target <127.0.0.1:port|[::1]:port> --key-file <path> --addr-file <path> [--max-streams <n>] [--max-streams-per-peer <n>] [--max-conns-per-peer <n>] [--alpn <alpn>] [--allow-file <path> [--allow-mode log|enforce] [--pending-file <path>]]
 
 Proxies Iroh QUIC bi-streams on ALPN buzz-host/ws/1 between loopback TCP and a peer endpoint.
 --max-streams (default 128) caps concurrent connections and streams; --max-streams-per-peer
 (at most --max-streams; default --max-streams, or 32 for gateway) caps the concurrent streams of
-one peer node id.
+one peer node id; --max-conns-per-peer (at most --max-streams; default --max-streams, or 4 for
+gateway) caps its concurrent connections.
 gateway: same pipe with its own key; --alpn buzz-gateway/tls/1 accepts only that ALPN instead;
 --allow-file accepts only the node ids listed in that file (one per line, # comments, re-read
 for every connection and stream and every 5 s, so a removed peer is disconnected; a missing or unreadable file refuses everyone).
@@ -104,6 +114,8 @@ pub struct Args {
     pub max_streams: usize,
     /// Concurrent streams one peer (node id) may hold; `1..=max_streams`.
     pub max_streams_per_peer: usize,
+    /// Concurrent connections one peer (node id) may hold; `1..=max_streams`.
+    pub max_conns_per_peer: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -265,6 +277,7 @@ where
     let mut addr_file = None;
     let mut max_streams = DEFAULT_MAX_STREAMS;
     let mut max_streams_per_peer = None;
+    let mut max_conns_per_peer = None;
     let mut it = args.into_iter().map(Into::into);
     while let Some(arg) = it.next() {
         let (flag, inline) = match arg.split_once('=') {
@@ -307,9 +320,29 @@ where
                     })?;
                 max_streams_per_peer = Some(n);
             }
+            "--max-conns-per-peer" => {
+                let raw = value()?;
+                let n = raw
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|n| *n >= 1)
+                    .ok_or_else(|| {
+                        anyhow!("--max-conns-per-peer must be at least 1, got {raw:?}")
+                    })?;
+                max_conns_per_peer = Some(n);
+            }
             other => bail!("unknown argument {other:?}"),
         }
     }
+    let max_conns_per_peer = match max_conns_per_peer {
+        Some(n) if n > max_streams => {
+            bail!("--max-conns-per-peer ({n}) must not exceed --max-streams ({max_streams})")
+        }
+        Some(n) => n,
+        // Only gateway peers are untrusted; see DEFAULT_MAX_CONNS_PER_PEER.
+        None if gateway => DEFAULT_MAX_CONNS_PER_PEER.min(max_streams),
+        None => max_streams,
+    };
     let max_streams_per_peer = match max_streams_per_peer {
         Some(n) if n > max_streams => {
             bail!("--max-streams-per-peer ({n}) must not exceed --max-streams ({max_streams})")
@@ -329,6 +362,7 @@ where
             addr_file: addr_file.ok_or_else(|| anyhow!("--addr-file is required"))?,
             max_streams,
             max_streams_per_peer,
+            max_conns_per_peer,
         },
         alpn,
         allow_file,
@@ -600,6 +634,9 @@ pub struct BridgeConfig {
     pub max_streams: usize,
     /// Concurrent streams per peer node id; clamped to `1..=max_streams`.
     pub max_streams_per_peer: usize,
+    /// Concurrent connections per peer node id; clamped to `1..=max_streams`
+    /// (connections share the `max_streams` pool).
+    pub max_conns_per_peer: usize,
     pub addr_file: PathBuf,
     /// The one ALPN to accept: `ALPN`, or `GATEWAY_ALPN` for a gateway.
     pub alpn: Vec<u8>,
@@ -629,6 +666,7 @@ impl BridgeConfig {
             relay_mode,
             max_streams,
             max_streams_per_peer: max_streams,
+            max_conns_per_peer: max_streams,
             addr_file,
             alpn: ALPN.to_vec(),
             allow_file: None,
@@ -648,7 +686,7 @@ pub struct Bridge {
     allow: Option<Arc<AllowPolicy>>,
     allow_recheck: Duration,
     streams: StreamCaps,
-    connections: Arc<Semaphore>,
+    connections: ConnCaps,
 }
 
 impl Bridge {
@@ -680,14 +718,21 @@ impl Bridge {
             allow_recheck: config.allow_recheck.max(Duration::from_millis(10)),
             streams: StreamCaps {
                 global: Arc::new(Semaphore::new(config.max_streams)),
-                per_peer: PeerStreams::new(
+                per_peer: PeerSlots::new(
                     config
                         .max_streams_per_peer
                         .clamp(1, config.max_streams.max(1)),
                 ),
             },
             // Idle connections are cheap but not free: cap them like streams.
-            connections: Arc::new(Semaphore::new(config.max_streams)),
+            connections: ConnCaps {
+                global: Arc::new(Semaphore::new(config.max_streams)),
+                per_peer: PeerSlots::new(
+                    config
+                        .max_conns_per_peer
+                        .clamp(1, config.max_streams.max(1)),
+                ),
+            },
         })
     }
 
@@ -771,7 +816,7 @@ async fn accept_loop(
     allow: Option<Arc<AllowPolicy>>,
     allow_recheck: Duration,
     streams: StreamCaps,
-    connections: Arc<Semaphore>,
+    connections: ConnCaps,
 ) {
     let handshake_log = Arc::new(StdMutex::new(LogLimiter::new(
         "handshake failures",
@@ -781,6 +826,13 @@ async fn accept_loop(
     // Shared by every connection: one peer's refusals can't flood the log.
     let refusal_log = Arc::new(StdMutex::new(LogLimiter::new(
         "refused streams",
+        LOG_LIMIT_WINDOW,
+        LOG_LIMIT_MAX_LINES,
+    )));
+    // Connections refused for the per-peer cap: their own limiter, so the
+    // summary names what it counted.
+    let conn_refusal_log = Arc::new(StdMutex::new(LogLimiter::new(
+        "refused connections",
         LOG_LIMIT_WINDOW,
         LOG_LIMIT_MAX_LINES,
     )));
@@ -796,7 +848,7 @@ async fn accept_loop(
             },
             _ = summary_tick.tick() => {
                 let now = Instant::now();
-                for log in [&handshake_log, &refusal_log] {
+                for log in [&handshake_log, &refusal_log, &conn_refusal_log] {
                     let summary = log.lock().ok().and_then(|mut l| l.flush(now));
                     if let Some(summary) = summary {
                         eprintln!("{}", summary.line());
@@ -805,7 +857,7 @@ async fn accept_loop(
                 continue;
             }
         };
-        let Ok(permit) = connections.clone().try_acquire_owned() else {
+        let Ok(permit) = connections.global.clone().try_acquire_owned() else {
             incoming.refuse();
             continue;
         };
@@ -814,6 +866,8 @@ async fn accept_loop(
         let allow = allow.clone();
         let handshake_log = handshake_log.clone();
         let refusal_log = refusal_log.clone();
+        let conn_refusal_log = conn_refusal_log.clone();
+        let per_peer_conns = connections.per_peer.clone();
         // Read before awaiting: on failure only the transport path is left to
         // tell callers apart (the TLS client certificate may never arrive).
         // The `Caller` text is built only if the handshake fails.
@@ -841,6 +895,16 @@ async fn accept_loop(
                 conn.close(ERR_NOT_ALLOWED.into(), b"not allowed");
                 return;
             }
+            // Per-node-id connection share, so one peer can't hold every
+            // connection slot; the node id is only known after the handshake.
+            let Some(_peer_permit) = per_peer_conns.try_acquire(conn.remote_id()) else {
+                let peer = conn.remote_id();
+                log_limited(&conn_refusal_log, &peer.to_string(), |suppressed| {
+                    refused_connection_line(&peer.fmt_short(), suppressed)
+                });
+                conn.close(ERR_BUSY.into(), b"too many connections");
+                return;
+            };
             serve_connection(conn, target, streams, allow, allow_recheck, refusal_log).await;
         });
     }
@@ -951,14 +1015,87 @@ pub(crate) fn refused_stream_line(
     line
 }
 
+pub(crate) fn refused_connection_line(peer: &dyn std::fmt::Display, suppressed: u64) -> String {
+    let mut line = format!(
+        "buzz-host-iroh: refusing connection from {peer}: max connections per peer reached"
+    );
+    if suppressed > 0 {
+        line.push_str(&format!(
+            " [{suppressed} more like it suppressed since it was last logged or summarized]"
+        ));
+    }
+    line
+}
+
+/// Every Unicode format (`Cf`) character, as of Unicode 17 (the same set as
+/// JavaScript's `\p{Cf}`, which `server/gateway-devices.mjs` uses), plus the
+/// unassigned U+2065 inside the invisible-operator block.
+const FORMAT_CHARS: &[(char, char)] = &[
+    ('\u{00AD}', '\u{00AD}'),
+    ('\u{0600}', '\u{0605}'),
+    ('\u{061C}', '\u{061C}'),
+    ('\u{06DD}', '\u{06DD}'),
+    ('\u{070F}', '\u{070F}'),
+    ('\u{0890}', '\u{0891}'),
+    ('\u{08E2}', '\u{08E2}'),
+    ('\u{180E}', '\u{180E}'),
+    ('\u{200B}', '\u{200F}'),
+    ('\u{202A}', '\u{202E}'),
+    ('\u{2060}', '\u{206F}'),
+    ('\u{FEFF}', '\u{FEFF}'),
+    ('\u{FFF9}', '\u{FFFB}'),
+    ('\u{110BD}', '\u{110BD}'),
+    ('\u{110CD}', '\u{110CD}'),
+    ('\u{13430}', '\u{1343F}'),
+    ('\u{1BCA0}', '\u{1BCA3}'),
+    ('\u{1D173}', '\u{1D17A}'),
+    ('\u{E0001}', '\u{E0001}'),
+    ('\u{E0020}', '\u{E007F}'),
+];
+
+/// Not safe in a one-line log entry: a control (`Cc`) or format (`Cf`)
+/// character, or a line or paragraph separator (U+2028, U+2029).
+fn log_unsafe_char(ch: char) -> bool {
+    ch.is_control()
+        || matches!(ch, '\u{2028}' | '\u{2029}')
+        || FORMAT_CHARS
+            .binary_search_by(|&(lo, hi)| {
+                if hi < ch {
+                    std::cmp::Ordering::Less
+                } else if lo > ch {
+                    std::cmp::Ordering::Greater
+                } else {
+                    std::cmp::Ordering::Equal
+                }
+            })
+            .is_ok()
+}
+
+/// `text` made safe for a one-line log entry: control, line-separator and
+/// bidi/format characters become `?` (a peer can put a newline in a QUIC close
+/// reason and forge a journal line), and it is cut to `LOG_TEXT_MAX_CHARS`
+/// characters with a trailing `...`.
+pub(crate) fn log_safe(text: &str) -> String {
+    let mut out = String::with_capacity(text.len().min(LOG_TEXT_MAX_CHARS * 4));
+    for (n, ch) in text.chars().enumerate() {
+        if n == LOG_TEXT_MAX_CHARS {
+            out.push_str("...");
+            break;
+        }
+        out.push(if log_unsafe_char(ch) { '?' } else { ch });
+    }
+    out
+}
+
 pub(crate) fn handshake_failed_line(
     caller: &Caller,
     err: &dyn std::fmt::Display,
     suppressed: u64,
 ) -> String {
     let mut line = format!(
-        "buzz-host-iroh: handshake failed ({}): {err}",
-        caller.describe
+        "buzz-host-iroh: handshake failed ({}): {}",
+        caller.describe,
+        log_safe(&err.to_string())
     );
     if suppressed > 0 {
         line.push_str(&format!(
@@ -1162,25 +1299,33 @@ impl LogLimiter {
 #[derive(Clone)]
 struct StreamCaps {
     global: Arc<Semaphore>,
-    per_peer: PeerStreams,
+    per_peer: PeerSlots,
 }
 
-/// Per-peer stream counts behind `--max-streams-per-peer`. An entry exists only
-/// while that peer holds at least one stream, so memory is bounded by the
-/// global stream cap.
+/// The two connection caps: `--max-streams` connections shared by everyone,
+/// and `--max-conns-per-peer` for each peer node id.
 #[derive(Clone)]
-pub(crate) struct PeerStreams {
+struct ConnCaps {
+    global: Arc<Semaphore>,
+    per_peer: PeerSlots,
+}
+
+/// Per-peer counts behind `--max-streams-per-peer` (streams) and
+/// `--max-conns-per-peer` (connections). An entry exists only while that peer
+/// holds at least one slot, so memory is bounded by the global cap.
+#[derive(Clone)]
+pub(crate) struct PeerSlots {
     max_per_peer: usize,
     open: Arc<StdMutex<HashMap<EndpointId, usize>>>,
 }
 
-/// One open stream of `peer`; dropping it releases the slot.
-pub(crate) struct PeerStreamPermit {
+/// One open stream (or connection) of `peer`; dropping it releases the slot.
+pub(crate) struct PeerSlotPermit {
     peer: EndpointId,
     open: Arc<StdMutex<HashMap<EndpointId, usize>>>,
 }
 
-impl PeerStreams {
+impl PeerSlots {
     pub(crate) fn new(max_per_peer: usize) -> Self {
         Self {
             max_per_peer,
@@ -1188,15 +1333,15 @@ impl PeerStreams {
         }
     }
 
-    /// A slot for one more stream of `peer`, or `None` at the per-peer cap.
-    pub(crate) fn try_acquire(&self, peer: EndpointId) -> Option<PeerStreamPermit> {
+    /// One more slot for `peer`, or `None` at the per-peer cap.
+    pub(crate) fn try_acquire(&self, peer: EndpointId) -> Option<PeerSlotPermit> {
         let mut open = self.open.lock().unwrap_or_else(|e| e.into_inner());
         let count = open.entry(peer).or_insert(0);
         if *count >= self.max_per_peer {
             return None;
         }
         *count += 1;
-        Some(PeerStreamPermit {
+        Some(PeerSlotPermit {
             peer,
             open: self.open.clone(),
         })
@@ -1217,7 +1362,7 @@ impl PeerStreams {
     }
 }
 
-impl Drop for PeerStreamPermit {
+impl Drop for PeerSlotPermit {
     fn drop(&mut self) {
         let mut open = self.open.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(count) = open.get_mut(&self.peer) {
@@ -1320,7 +1465,10 @@ async fn serve_connection(
         tokio::spawn(async move {
             let _permits = permits;
             if let Err(e) = proxy_stream(send, recv, target).await {
-                eprintln!("buzz-host-iroh: stream from {peer}: {e:#}");
+                eprintln!(
+                    "buzz-host-iroh: stream from {peer}: {}",
+                    log_safe(&format!("{e:#}"))
+                );
             }
         });
     }
@@ -1438,7 +1586,10 @@ impl Dialer {
                 tokio::spawn(async move {
                     let _permit = permit;
                     if let Err(e) = dial_and_proxy(tcp, endpoint, addr, &alpn, shared).await {
-                        eprintln!("buzz-host-iroh connect: stream failed: {e:#}");
+                        eprintln!(
+                            "buzz-host-iroh connect: stream failed: {}",
+                            log_safe(&format!("{e:#}"))
+                        );
                     }
                 });
             }
@@ -1728,7 +1879,7 @@ mod tests {
 
     #[test]
     fn peer_streams_cap_each_peer_and_forget_idle_ones() {
-        let caps = PeerStreams::new(2);
+        let caps = PeerSlots::new(2);
         let a = SecretKey::generate().public();
         let b = SecretKey::generate().public();
         let a1 = caps.try_acquire(a).expect("a 1");
@@ -1805,6 +1956,133 @@ mod tests {
         assert_eq!(l.flush(t0 + secs(85)), None);
         let second = l.flush(t0 + secs(121)).expect("the rest reported");
         assert_eq!((second.count, second.callers), (2, 2));
+    }
+
+    #[test]
+    fn log_safe_strips_control_characters_and_caps_length() {
+        assert_eq!(log_safe("plain reason"), "plain reason");
+        assert_eq!(
+            log_safe("bad\nbuzz-host-iroh: allowed x\r\u{1b}[31m\u{0}"),
+            "bad?buzz-host-iroh: allowed x??[31m?"
+        );
+        assert_eq!(
+            log_safe("a\u{2028}b\u{202E}c\u{2066}d\u{FEFF}e\u{85}"),
+            "a?b?c?d?e?"
+        );
+        assert_eq!(log_safe("ünïcödé ok"), "ünïcödé ok");
+        let long = "é".repeat(LOG_TEXT_MAX_CHARS + 50);
+        let cut = log_safe(&long);
+        assert_eq!(cut.chars().count(), LOG_TEXT_MAX_CHARS + 3);
+        assert!(cut.ends_with("é..."));
+        assert_eq!(
+            log_safe(&"x".repeat(LOG_TEXT_MAX_CHARS)),
+            "x".repeat(LOG_TEXT_MAX_CHARS)
+        );
+    }
+
+    #[test]
+    fn log_safe_covers_every_control_and_format_character() {
+        // Cc, Cf and the line/paragraph separators, including the ones outside
+        // the bidi blocks: Arabic letter mark, soft hyphen, Mongolian vowel
+        // separator, interlinear annotation and tag characters.
+        for ch in [
+            '\u{0}',
+            '\u{7F}',
+            '\u{9F}',
+            '\u{00AD}',
+            '\u{0600}',
+            '\u{061C}',
+            '\u{06DD}',
+            '\u{070F}',
+            '\u{0890}',
+            '\u{08E2}',
+            '\u{180E}',
+            '\u{200B}',
+            '\u{200E}',
+            '\u{2028}',
+            '\u{2029}',
+            '\u{202A}',
+            '\u{2064}',
+            '\u{2066}',
+            '\u{206F}',
+            '\u{FEFF}',
+            '\u{FFF9}',
+            '\u{FFFA}',
+            '\u{FFFB}',
+            '\u{110BD}',
+            '\u{110CD}',
+            '\u{13430}',
+            '\u{1343F}',
+            '\u{1BCA0}',
+            '\u{1D173}',
+            '\u{1D17A}',
+            '\u{E0001}',
+            '\u{E0020}',
+            '\u{E0041}',
+            '\u{E007F}',
+        ] {
+            assert!(log_unsafe_char(ch), "U+{:04X} is unsafe", ch as u32);
+            assert_eq!(log_safe(&format!("a{ch}b")), "a?b");
+        }
+        // Neighbours of the ranges stay (letters, marks, symbols, space).
+        for ch in [
+            ' ',
+            'a',
+            '\u{00AC}',
+            '\u{00AE}',
+            '\u{0606}',
+            '\u{061B}',
+            '\u{061D}',
+            '\u{180D}',
+            '\u{180F}',
+            '\u{2027}',
+            '\u{202F}',
+            '\u{FFF8}',
+            '\u{FFFC}',
+            '\u{FFFD}',
+            '\u{E0000}',
+            '\u{E0002}',
+            '\u{E0080}',
+            '\u{E0100}',
+            'é',
+            '😀',
+        ] {
+            assert!(!log_unsafe_char(ch), "U+{:04X} is safe", ch as u32);
+        }
+        // The table is sorted and disjoint (binary search depends on it).
+        for pair in FORMAT_CHARS.windows(2) {
+            assert!(pair[0].0 <= pair[0].1 && pair[0].1 < pair[1].0, "{pair:?}");
+        }
+    }
+
+    #[test]
+    fn handshake_failed_line_cannot_forge_a_second_line() {
+        let direct =
+            Caller::from_incoming_addr(&IncomingAddr::Ip("127.0.0.1:4433".parse().unwrap()), true);
+        let reason = format!(
+            "closed by peer: x\nbuzz-host-iroh: allowed {}{}",
+            "a".repeat(64),
+            "z".repeat(500)
+        );
+        let line = handshake_failed_line(&direct, &reason, 2);
+        assert_eq!(line.lines().count(), 1, "{line}");
+        assert!(line.starts_with("buzz-host-iroh: handshake failed (direct 127.0.0.1:4433): closed by peer: x?buzz-host-iroh: allowed "));
+        assert!(line.ends_with(
+            "... [2 more from this caller suppressed since it was last logged or summarized]"
+        ));
+        assert!(line.len() < 400);
+    }
+
+    #[test]
+    fn refused_connection_lines() {
+        assert_eq!(
+            refused_connection_line(&"abc", 0),
+            "buzz-host-iroh: refusing connection from abc: max connections per peer reached"
+        );
+        assert_eq!(
+            refused_connection_line(&"abc", 4),
+            "buzz-host-iroh: refusing connection from abc: max connections per peer reached [4 more like it suppressed since it was last logged or summarized]"
+        );
     }
 
     #[test]
