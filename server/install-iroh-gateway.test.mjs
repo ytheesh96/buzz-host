@@ -335,6 +335,12 @@ test("--allow-mode: log or enforce, default allow file, log mode starts an empty
     r = await s.exec("--print-env", "--target", "127.0.0.1:8450", "--allow-file", "/h/allow");
     assert.match(r.stdout, /^BUZZ_GATEWAY_ARGS=--alpn buzz-gateway\/tls\/1 --allow-file \/h\/allow$/m);
 
+    // Enforce with no list yet would lock everyone out: refused, nothing changed.
+    r = await s.exec("--target", "127.0.0.1:8450", "--allow-mode", "enforce");
+    assert.notEqual(r.code, 0);
+    assert.match(r.stderr, /admit nobody/);
+    assert.deepEqual(await s.calls(), []);
+
     // Install in log mode: the empty list is created (0600), with no "admits nobody" warning.
     r = await s.exec("--target", "127.0.0.1:8450", "--allow-mode", "log");
     assert.equal(r.code, 0, r.stderr);

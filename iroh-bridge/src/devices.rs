@@ -7,8 +7,11 @@
 //! in the pending file (`buzz-host devices pending` reads it), and the last
 //! time each approved id connected. The book is bounded (`MAX_PENDING`,
 //! `MAX_SEEN`), stores no IP addresses, and is rewritten atomically at most
-//! once per id per `BOOK_WRITE_INTERVAL`; the log lines follow the same
-//! schedule, so a peer that retries in a loop can't flood either.
+//! once per id per `BOOK_WRITE_INTERVAL` and `MAX_WRITES_PER_WINDOW` times per
+//! window overall; the log lines follow the same schedule. Node ids are free,
+//! so the overall cap is what stops a caller minting a new one per connection
+//! from flooding the disk or the log; such ids are also the first evicted
+//! (one attempt each), so a real device that keeps retrying stays listed.
 
 use std::{
     collections::HashMap,
@@ -28,6 +31,8 @@ pub const MAX_PENDING: usize = 64;
 pub const MAX_SEEN: usize = 256;
 /// At most one book write (and one log line) per node id per this window.
 pub const BOOK_WRITE_INTERVAL: Duration = Duration::from_secs(60);
+/// At most this many book writes (and log lines) per window, all ids together.
+pub const MAX_WRITES_PER_WINDOW: u32 = 20;
 /// File name of the default pending file, next to the allow file.
 pub const DEFAULT_PENDING_FILE_NAME: &str = "pending.json";
 
@@ -115,13 +120,15 @@ pub struct BookFile {
 pub struct DeviceBook {
     file: BookFile,
     last_write: HashMap<String, Instant>,
+    window_start: Option<Instant>,
+    writes_in_window: u32,
 }
 
 impl DeviceBook {
     pub fn from_file(file: BookFile) -> Self {
         let mut book = Self {
             file,
-            last_write: HashMap::new(),
+            ..Self::default()
         };
         book.trim();
         book
@@ -131,25 +138,53 @@ impl DeviceBook {
         &self.file
     }
 
+    /// Whether to write (and log) now: once per id per window, and at most
+    /// `MAX_WRITES_PER_WINDOW` times per window overall. A change that isn't
+    /// written now goes out with the next write (each write is the whole book).
     fn due(&mut self, id: &str, now: Instant) -> bool {
-        match self.last_write.get(id) {
-            Some(at) if now.saturating_duration_since(*at) < BOOK_WRITE_INTERVAL => false,
-            _ => {
-                if self.last_write.len() >= MAX_PENDING + MAX_SEEN {
-                    self.last_write
-                        .retain(|_, at| now.saturating_duration_since(*at) < BOOK_WRITE_INTERVAL);
-                }
-                self.last_write.insert(id.to_string(), now);
-                true
-            }
+        if self
+            .last_write
+            .get(id)
+            .is_some_and(|at| now.saturating_duration_since(*at) < BOOK_WRITE_INTERVAL)
+        {
+            return false;
         }
+        if self
+            .window_start
+            .is_none_or(|start| now.saturating_duration_since(start) >= BOOK_WRITE_INTERVAL)
+        {
+            self.window_start = Some(now);
+            self.writes_in_window = 0;
+            // Only ids written within the window still matter; with the cap
+            // above that's at most MAX_WRITES_PER_WINDOW of them.
+            self.last_write
+                .retain(|_, at| now.saturating_duration_since(*at) < BOOK_WRITE_INTERVAL);
+        }
+        if self.writes_in_window >= MAX_WRITES_PER_WINDOW {
+            return false;
+        }
+        self.writes_in_window += 1;
+        self.last_write.insert(id.to_string(), now);
+        true
     }
 
     fn trim(&mut self) {
+        // Over the cap, drop one-attempt ids first (what a caller minting a
+        // new id per connection leaves), least recently seen first.
+        while self.file.pending.len() > MAX_PENDING {
+            let victim = self
+                .file
+                .pending
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, p)| (p.refused.min(2), p.last_seen))
+                .map(|(i, _)| i)
+                .expect("non-empty");
+            self.file.pending.swap_remove(victim);
+        }
         self.file
             .pending
             .sort_by_key(|p| std::cmp::Reverse(p.last_seen));
-        self.file.pending.truncate(MAX_PENDING);
         if self.file.seen.len() > MAX_SEEN {
             let mut seen: Vec<(String, u64)> = self.file.seen.drain().collect();
             seen.sort_by_key(|s| std::cmp::Reverse(s.1));
@@ -224,6 +259,9 @@ pub struct AllowPolicy {
     mode: AllowMode,
     pending_file: PathBuf,
     book: StdMutex<DeviceBook>,
+    /// Held while writing the pending file, so writes land in order; the book
+    /// lock is held only to copy it, never across the write.
+    write_lock: StdMutex<()>,
     /// Last time an unreadable allow file was logged (one line per window).
     error_logged: StdMutex<Option<Instant>>,
 }
@@ -237,6 +275,7 @@ impl AllowPolicy {
             mode,
             pending_file,
             book: StdMutex::new(book),
+            write_lock: StdMutex::new(()),
             error_logged: StdMutex::new(None),
         }
     }
@@ -280,11 +319,21 @@ impl AllowPolicy {
         }
     }
 
-    fn write_book(&self, book: &mut DeviceBook) {
-        book.file.version = 1;
-        book.file.mode = self.mode.as_str().to_string();
-        book.file.updated_at = unix_now();
-        let result = serde_json::to_vec_pretty(&book.file)
+    /// Write the whole book. Takes the write lock first and copies the book
+    /// under it, so a later write never lands before an earlier one, and
+    /// handshakes wait on the book only for the copy, not for the disk.
+    fn write_book(&self) {
+        let _writing = self.write_lock.lock().unwrap_or_else(|p| p.into_inner());
+        let mut file = self
+            .book
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .file
+            .clone();
+        file.version = 1;
+        file.mode = self.mode.as_str().to_string();
+        file.updated_at = unix_now();
+        let result = serde_json::to_vec_pretty(&file)
             .map_err(anyhow::Error::from)
             .and_then(|mut json| {
                 json.push(b'\n');
@@ -301,11 +350,21 @@ impl AllowPolicy {
     /// Check a peer whose handshake just finished. `false`: close it.
     pub fn admit(&self, peer: &EndpointId) -> bool {
         let id = peer.to_string();
-        let mut book = self.book.lock().unwrap_or_else(|p| p.into_inner());
-        match self.lookup(peer) {
+        let listed = self.lookup(peer);
+        let (due, refused) = {
+            let mut book = self.book.lock().unwrap_or_else(|p| p.into_inner());
+            let due = match listed {
+                Some(_) => book.note_allowed(&id, unix_now(), Instant::now()),
+                None => book.note_unknown(&id, unix_now(), Instant::now()),
+            };
+            (due, book.pending(&id).map_or(1, |p| p.refused))
+        };
+        if due {
+            self.write_book();
+        }
+        match listed {
             Some(label) => {
-                if book.note_allowed(&id, unix_now(), Instant::now()) {
-                    self.write_book(&mut book);
+                if due {
                     let label = if label.is_empty() {
                         String::new()
                     } else {
@@ -316,17 +375,14 @@ impl AllowPolicy {
                 true
             }
             None => {
-                if book.note_unknown(&id, unix_now(), Instant::now()) {
-                    self.write_book(&mut book);
-                    let n = book.pending(&id).map_or(1, |p| p.refused);
+                if due {
+                    let code = device_code(&id);
                     match self.mode {
                         AllowMode::Enforce => eprintln!(
-                            "buzz-host-iroh: refused {id} (not in the allowlist; {n} so far; device code {})",
-                            device_code(&id)
+                            "buzz-host-iroh: refused {id} (not in the allowlist; {refused} so far; device code {code})"
                         ),
                         AllowMode::Log => eprintln!(
-                            "buzz-host-iroh: would refuse {id} (not in the allowlist; log-only mode, admitted; {n} so far; device code {})",
-                            device_code(&id)
+                            "buzz-host-iroh: would refuse {id} (not in the allowlist; log-only mode, admitted; {refused} so far; device code {code})"
                         ),
                     }
                 }
@@ -390,6 +446,32 @@ mod tests {
         assert!(book.pending(&id(0)).is_none(), "oldest dropped");
         assert!(book.pending(&id(MAX_PENDING as u8 + 9)).is_some());
         assert!(book.last_write.len() <= MAX_PENDING + MAX_SEEN + 1);
+    }
+
+    #[test]
+    fn writes_are_capped_overall_so_fresh_ids_cannot_flood() {
+        let mut book = DeviceBook::default();
+        let t0 = Instant::now();
+        let written = (0..200u16)
+            .filter(|n| book.note_unknown(&format!("{n:04x}").repeat(16), 100, t0))
+            .count();
+        assert_eq!(written, MAX_WRITES_PER_WINDOW as usize);
+        assert!(book.last_write.len() <= MAX_WRITES_PER_WINDOW as usize);
+        // The next window writes again.
+        assert!(book.note_unknown(&id(1), 200, t0 + BOOK_WRITE_INTERVAL));
+    }
+
+    #[test]
+    fn a_retrying_device_outlives_a_flood_of_one_attempt_ids() {
+        let mut book = DeviceBook::default();
+        let t0 = Instant::now();
+        book.note_unknown(&id(0xee), 10, t0);
+        book.note_unknown(&id(0xee), 20, t0);
+        for n in 0..500u16 {
+            book.note_unknown(&format!("{n:04x}").repeat(16), 100 + u64::from(n), t0);
+        }
+        assert_eq!(book.snapshot().pending.len(), MAX_PENDING);
+        assert_eq!(book.pending(&id(0xee)).map(|p| p.refused), Some(2));
     }
 
     #[test]

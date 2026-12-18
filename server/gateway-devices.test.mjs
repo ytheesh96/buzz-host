@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { randomBytes } from "node:crypto";
+import { generateKeyPairSync, randomBytes } from "node:crypto";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -9,6 +9,7 @@ import { ADMIN_ONLY_METHODS, assertMethodAllowed, assertOwnerSession } from "./a
 import {
   approveDevice,
   deviceCode,
+  isNodeId,
   listDevices,
   parseAllowFile,
   readGatewaySettings,
@@ -16,7 +17,15 @@ import {
   renameDevice,
 } from "./gateway-devices.mjs";
 
-const id = () => randomBytes(32).toString("hex");
+// A real node id (an Ed25519 public key), like the gateway records.
+const id = () => Buffer.from(generateKeyPairSync("ed25519").publicKey.export({ format: "jwk" }).x, "base64url").toString("hex");
+/** A valid node id starting with `prefix`. */
+function idWithPrefix(prefix) {
+  for (;;) {
+    const candidate = prefix + randomBytes(32).toString("hex").slice(prefix.length);
+    if (isNodeId(candidate)) return candidate;
+  }
+}
 const NOW = Date.UTC(2026, 11, 17, 12);
 
 async function home(t) {
@@ -116,13 +125,13 @@ test("approve: full ids pre-approve, codes must be unique and pending, names are
   assert.equal(result.mode, "not-installed");
   assert.equal((await listDevices(h.ctx)).devices[0].nodeId, own);
 
-  const a = `abcd${id().slice(4)}`;
-  const b = `abcd${id().slice(4)}`;
+  const a = idWithPrefix("abcd");
+  const b = idWithPrefix("abcd");
   await writePending(h.pending, [
     { nodeId: a, firstSeen: 1, lastSeen: 2, refused: 1 },
     { nodeId: b, firstSeen: 1, lastSeen: 3, refused: 1 },
   ]);
-  await assert.rejects(approveDevice(h.ctx, "abcd"), /2 devices start with abcd/);
+  await assert.rejects(approveDevice(h.ctx, "abcd"), /2 devices match abcd/);
   await assert.rejects(approveDevice(h.ctx, "abc"), /at least 4 characters/);
   await assert.rejects(approveDevice(h.ctx, "ffff0000"), /No waiting device has code ffff0000/);
   await assert.rejects(approveDevice(h.ctx, a.slice(0, 10), "has # hash"), /can't contain #/);
@@ -219,4 +228,34 @@ test("gateway.devices.* are owner-only", () => {
     for (const session of [guest, delegate, { role: "admin" }, null])
       assert.throws(() => assertOwnerSession(session, method), /only for this machine's owner/);
   }
+});
+
+test("only real node ids are written: a mistyped one would make the gateway refuse everyone", async (t) => {
+  const h = await home(t);
+  // Cross-checked against the gateway's parser (iroh EndpointId::from_str).
+  assert.equal(isNodeId("ab".repeat(32)), false);
+  assert.equal(isNodeId("f".repeat(64)), false, "non-canonical");
+  assert.equal(isNodeId(id()), true);
+  assert.equal(isNodeId(id().toUpperCase()), false);
+  await assert.rejects(approveDevice(h.ctx, "ab".repeat(32)), /isn't a valid node id/);
+  await assert.rejects(fs.access(h.allow), "nothing written");
+  await fs.writeFile(h.allow, `${"ab".repeat(32)}\n`);
+  await assert.rejects(approveDevice(h.ctx, id()), /line 1 isn't a node id/);
+  // A byte order mark: JS trims it, the gateway doesn't.
+  await fs.writeFile(h.allow, `\uFEFF${id()}\n`);
+  await assert.rejects(listDevices(h.ctx), /line 1 isn't a node id/);
+});
+
+test("remove drops every line of a duplicated id; a name and a code that point at two devices is ambiguous", async (t) => {
+  const h = await home(t);
+  const dup = id();
+  const other = idWithPrefix("abcd");
+  await fs.writeFile(h.allow, `${dup}  # One\n${other}  # Two\n${dup}  # Copy\n`);
+  await removeDevice(h.ctx, dup);
+  assert.equal(await fs.readFile(h.allow, "utf8"), `${other}  # Two\n`);
+  const named = id();
+  await approveDevice(h.ctx, named, "abcd");
+  await assert.rejects(removeDevice(h.ctx, "abcd"), /2 devices match abcd/);
+  await removeDevice(h.ctx, deviceCode(other));
+  assert.equal((await removeDevice(h.ctx, "abcd")).nodeId, named);
 });

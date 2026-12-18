@@ -92,9 +92,12 @@ key per install) is approved once by the owner.
   `pending.json` next to the allow file (`--pending-file` to put it
   elsewhere): node id, first and last seen (unix seconds) and how many
   connections were refused (or would have been). No IP addresses. It keeps the
-  64 most recently seen ids, is written atomically, and at most once a minute
-  per id; the log lines follow the same schedule, so a peer that retries in a
-  loop floods neither. The same file keeps the last connection time of
+  64 ids, is written atomically, at most once a minute per id and at most 20
+  times a minute overall; the log lines follow the same schedule. Node ids are
+  free to make, so the overall cap is what keeps a caller that uses a new one
+  per connection from flooding the disk or the log; when the list is full,
+  ids seen only once are dropped first, so a real device that keeps retrying
+  stays listed. The same file keeps the last connection time of
   approved devices (`seen`). Only the gateway writes it.
 - **Approving.** The device's Buzz app shows `This device: <code>` (the first
   8 characters of its node id) and, while the gateway refuses it, that it's
@@ -109,7 +112,8 @@ key per install) is approved once by the owner.
   ```
   `approve` takes a device code (or any unique prefix of at least 4
   characters) of a *pending* device, or a full node id (also for a device
-  that hasn't connected yet). The app uses the owner-only RPCs
+  that hasn't connected yet; it must be a real Ed25519 key, since one bad
+  line would make the gateway refuse everyone). The app uses the owner-only RPCs
   `gateway.devices.list|approve|remove|rename` (admin sessions only: guest and
   delegate tokens are refused). Every change takes a lock, re-reads the file,
   checks every line is a node id (the gateway's rule), writes a private temp
@@ -122,7 +126,8 @@ key per install) is approved once by the owner.
   `~/.config/buzz-host/gateway/allow` if there's none), let your own devices
   and friends' connect, approve them from the pending list, and watch the
   `would refuse` lines. When only unknown ids are left, re-run the installer
-  with `--allow-mode enforce` (one gateway restart). Apps older than the
+  with `--allow-mode enforce` (one gateway restart; the installer refuses
+  `enforce` on the default list while it doesn't exist). Apps older than the
   per-install key get a new node id every launch and can't be approved, so
   wait until everyone has updated.
 - **Removing a device** doesn't remove the person from the relay; to cut

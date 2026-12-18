@@ -29,6 +29,45 @@ const ALLOW_HEADER = [
 
 export const deviceCode = (nodeId) => String(nodeId).slice(0, DEVICE_CODE_LENGTH);
 
+// An iroh node id is an Ed25519 public key: 64 hex characters that also
+// decode to a point on the curve (RFC 8032 5.1.3). About half of all 64-hex
+// strings don't, and the gateway refuses everyone when one line of its list
+// doesn't parse, so a mistyped id must never be written. This is at least as
+// strict as the gateway's parser (it also rejects non-canonical encodings).
+const P = 2n ** 255n - 19n;
+const mod = (a) => ((a % P) + P) % P;
+function pow(base, exp) {
+  let result = 1n;
+  let b = mod(base);
+  for (let e = exp; e > 0n; e >>= 1n) {
+    if (e & 1n) result = (result * b) % P;
+    b = (b * b) % P;
+  }
+  return result;
+}
+const D = mod(-121665n * pow(121666n, P - 2n));
+const SQRT_M1 = pow(2n, (P - 1n) / 4n);
+
+/** Whether `hex` is a node id the gateway accepts (64 lowercase hex, a valid Ed25519 point). */
+export function isNodeId(hex) {
+  if (typeof hex !== "string" || !NODE_ID.test(hex)) return false;
+  const bytes = Buffer.from(hex, "hex");
+  const sign = bytes[31] >> 7;
+  bytes[31] &= 0x7f;
+  const y = BigInt(`0x${Buffer.from(bytes).reverse().toString("hex")}`);
+  if (y >= P) return false;
+  const y2 = (y * y) % P;
+  const u = mod(y2 - 1n);
+  const v = mod(D * y2 + 1n);
+  const v3 = (((v * v) % P) * v) % P;
+  let x = (((u * v3) % P) * pow((u * ((((v3 * v3) % P) * v) % P)) % P, (P - 5n) / 8n)) % P;
+  const vx2 = (((v * x) % P) * x) % P;
+  if (vx2 === mod(-u)) x = (x * SQRT_M1) % P;
+  else if (vx2 !== u) return false;
+  return !(x === 0n && sign === 1);
+}
+
+
 /** Where the gateway's files live by default. */
 export function gatewayPaths({ home }) {
   const dir = path.join(home, ".config/buzz-host/gateway");
@@ -92,10 +131,12 @@ export function parseAllowFile(text, file = "allow file") {
   const devices = [];
   lines.forEach((line, index) => {
     const hash = line.indexOf("#");
-    const entry = (hash === -1 ? line : line.slice(0, hash)).trim();
+    const raw = hash === -1 ? line : line.slice(0, hash);
+    const entry = raw.trim();
     if (!entry) return;
-    if (!NODE_ID.test(entry))
-      throw new Error(`${file} line ${index + 1} isn't a node id (64 hex characters); fix it by hand first`);
+    // JS trim() drops a byte order mark; the gateway's (Rust) trim doesn't.
+    if (raw.includes("\uFEFF") || !isNodeId(entry))
+      throw new Error(`${file} line ${index + 1} isn't a node id; fix it by hand first`);
     devices.push({ nodeId: entry, index, ...parseComment(hash === -1 ? "" : line.slice(hash + 1)) });
   });
   return { lines, devices };
@@ -200,12 +241,13 @@ function matchOne(candidates, ref, what) {
   if (!key) throw new Error(`Give a ${what}: its node id, device code or name`);
   if (NODE_ID.test(lower)) return candidates.find((c) => c.nodeId === lower) ?? null;
   const byLabel = candidates.filter((c) => c.label && c.label.toLowerCase() === lower);
-  if (byLabel.length === 1) return byLabel[0];
-  if (byLabel.length > 1) throw new Error(`${byLabel.length} devices are named "${key}": use the device code`);
-  if (!HEX_PREFIX.test(lower)) return null;
-  const byPrefix = candidates.filter((c) => c.nodeId.startsWith(lower));
-  if (byPrefix.length > 1) throw new Error(`${byPrefix.length} devices start with ${key}: give more of the code`);
-  return byPrefix[0] ?? null;
+  const byPrefix = HEX_PREFIX.test(lower) ? candidates.filter((c) => c.nodeId.startsWith(lower)) : [];
+  const ids = new Set([...byLabel, ...byPrefix].map((c) => c.nodeId));
+  if (ids.size > 1) {
+    if (!byPrefix.length) throw new Error(`${byLabel.length} devices are named "${key}": use the device code`);
+    throw new Error(`${ids.size} devices match ${key}: give more of the code`);
+  }
+  return byLabel[0] ?? byPrefix[0] ?? null;
 }
 
 /**
@@ -216,6 +258,7 @@ export async function approveDevice({ home, now = Date.now() }, ref, label = "")
   const settings = await readGatewaySettings({ home });
   const name = cleanLabel(label);
   const lower = String(ref ?? "").trim().toLowerCase();
+  if (NODE_ID.test(lower) && !isNodeId(lower)) throw new Error("That isn't a valid node id (check for a typo)");
   let nodeId = NODE_ID.test(lower) ? lower : null;
   if (!nodeId) {
     if (!HEX_PREFIX.test(lower)) throw new Error("Give the device's code (at least 4 characters) or its full node id");
@@ -246,8 +289,10 @@ export async function removeDevice({ home }, ref) {
   return updateAllowFile(settings.allowFile, ({ lines, devices }) => {
     const hit = matchOne(devices, ref, "device");
     if (!hit) throw new Error(`No approved device matches ${String(ref ?? "").trim()}`);
+    // Every line with that id: the gateway admits it while any one is left.
+    const drop = new Set(devices.filter((d) => d.nodeId === hit.nodeId).map((d) => d.index));
     return {
-      lines: lines.filter((_, i) => i !== hit.index),
+      lines: lines.filter((_, i) => !drop.has(i)),
       result: { nodeId: hit.nodeId, code: deviceCode(hit.nodeId), label: hit.label, mode: settings.mode },
     };
   });

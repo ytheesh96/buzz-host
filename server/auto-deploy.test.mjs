@@ -90,6 +90,7 @@ function makeFixture(t) {
     "tokens-cli.mjs",
     "links.mjs",
     "links-cli.mjs",
+    "gateway-devices.mjs",
     "pairing.mjs",
     "delegate-executor.mjs",
     "quota-recovery.mjs",
