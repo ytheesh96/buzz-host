@@ -56,7 +56,12 @@ does). It doesn't decrypt or rewrite anything:
   (`buzz-host-iroh connect --alpn buzz-gateway/tls/1`). The default stays
   `buzz-host/ws/1`, because that's what existing dialers speak.
 - **Resource bounds.** `--max-streams` (default 128) caps both concurrent
-  connections and concurrent streams. The unit runs with `NoNewPrivileges`,
+  connections and concurrent streams. `--max-streams-per-peer` (default 32,
+  never more than `--max-streams`) caps the concurrent streams of one node id
+  across all its connections, so a single peer can't take every stream.
+  `handshake failed` log lines are limited to one per caller (IPv4 address,
+  IPv6 /64, or relayed node id) and 20 in total per minute; the rest are
+  counted in one summary line per minute. The unit runs with `NoNewPrivileges`,
   `PrivateTmp` and `UMask=0077`.
 
 ## Why a separate unit

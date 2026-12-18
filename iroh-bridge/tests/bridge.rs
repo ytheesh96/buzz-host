@@ -9,7 +9,7 @@ use buzz_host_iroh::{
     decode_endpoint_addr, encode_endpoint_addr, load_or_create_key, parse_args, parse_command,
     parse_connect_args, parse_listen, parse_target, relay_mode_from, write_addr_file, AddrRecord,
     Bridge, BridgeConfig, Command, Dialer, DialerConfig, ALLOW_RECHECK_INTERVAL, ALPN,
-    DEFAULT_MAX_STREAMS,
+    DEFAULT_MAX_STREAMS, DEFAULT_MAX_STREAMS_PER_PEER,
 };
 use iroh::{endpoint::presets, Endpoint, RelayMode, SecretKey};
 use tokio::{
@@ -60,6 +60,7 @@ fn parse_args_valid_and_defaults() {
     assert_eq!(args.key_file, PathBuf::from("/tmp/iroh.key"));
     assert_eq!(args.addr_file, PathBuf::from("/tmp/iroh-addr.json"));
     assert_eq!(args.max_streams, DEFAULT_MAX_STREAMS);
+    assert_eq!(args.max_streams_per_peer, DEFAULT_MAX_STREAMS_PER_PEER);
 
     let custom = parse_args([
         "--target=[::1]:9000",
@@ -74,6 +75,32 @@ fn parse_args_valid_and_defaults() {
     .expect("some args");
     assert_eq!(custom.target, "[::1]:9000".parse::<SocketAddr>().unwrap());
     assert_eq!(custom.max_streams, 32);
+    assert_eq!(custom.max_streams_per_peer, 32);
+
+    // The default per-peer cap never exceeds a smaller --max-streams.
+    let small = parse_args([
+        "--target=127.0.0.1:9000",
+        "--key-file=/tmp/k",
+        "--addr-file=/tmp/a",
+        "--max-streams=8",
+    ])
+    .expect("valid args")
+    .expect("some args");
+    assert_eq!(small.max_streams_per_peer, 8);
+
+    // Explicit per-peer cap, in either flag order.
+    let per_peer = parse_args([
+        "--max-streams-per-peer",
+        "4",
+        "--target=127.0.0.1:9000",
+        "--key-file=/tmp/k",
+        "--addr-file=/tmp/a",
+        "--max-streams=8",
+    ])
+    .expect("valid per-peer args")
+    .expect("some args");
+    assert_eq!(per_peer.max_streams, 8);
+    assert_eq!(per_peer.max_streams_per_peer, 4);
 
     assert_eq!(parse_args(["--help"]).expect("help"), None);
     assert_eq!(parse_args(["-h"]).expect("short help"), None);
@@ -103,6 +130,21 @@ fn parse_args_rejects_invalid_inputs() {
         "--unknown",
     ])
     .is_err());
+    let base = [
+        "--target=127.0.0.1:8458",
+        "--key-file=/tmp/k",
+        "--addr-file=/tmp/a",
+    ];
+    for bad in [
+        vec!["--max-streams-per-peer=0"],
+        vec!["--max-streams-per-peer=x"],
+        vec!["--max-streams-per-peer=9", "--max-streams=8"],
+        vec!["--max-streams-per-peer=129"],
+    ] {
+        let mut argv = base.to_vec();
+        argv.extend(bad.iter().copied());
+        assert!(parse_args(argv).is_err(), "expected {bad:?} to be rejected");
+    }
 }
 
 #[test]
@@ -258,6 +300,7 @@ async fn bridge_proxies_bi_stream_to_loopback_tcp_and_cleans_up_addr_file() {
         secret_key: SecretKey::generate(),
         relay_mode: RelayMode::Disabled,
         max_streams: 4,
+        max_streams_per_peer: 4,
         addr_file: addr_file.clone(),
         alpn: ALPN.to_vec(),
         allow_file: None,
@@ -356,6 +399,7 @@ async fn bridge_enforces_max_streams_cap() {
         secret_key: SecretKey::generate(),
         relay_mode: RelayMode::Disabled,
         max_streams: 1,
+        max_streams_per_peer: 1,
         addr_file: addr_file.clone(),
         alpn: ALPN.to_vec(),
         allow_file: None,
@@ -405,6 +449,136 @@ async fn bridge_enforces_max_streams_cap() {
     let _ = s1.finish();
     conn.close(0u32.into(), b"done");
     client.close().await;
+    let _ = shutdown_tx.send(());
+    let _ = tokio::time::timeout(Duration::from_secs(5), bridge_task).await;
+    hold_task.abort();
+}
+
+/// A stream that is either served (echoes `ping`) or refused (reset/stopped).
+async fn try_stream(conn: &iroh::endpoint::Connection) -> (bool, iroh::endpoint::SendStream) {
+    let (mut send, mut recv) = conn.open_bi().await.expect("open stream");
+    let _ = send.write_all(b"ping").await;
+    let mut reply = [0u8; 4];
+    let served = tokio::time::timeout(Duration::from_secs(3), recv.read_exact(&mut reply))
+        .await
+        .expect("stream should be served or refused promptly")
+        .is_ok();
+    assert!(!served || &reply == b"ping");
+    (served, send)
+}
+
+#[tokio::test]
+async fn bridge_enforces_per_peer_stream_cap() {
+    let dir = TempDir::new("peer-cap");
+    let addr_file = dir.path().join("iroh-addr.json");
+
+    // TCP server that echoes once, then holds the connection until the client closes.
+    let tcp_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind tcp");
+    let tcp_addr = tcp_listener.local_addr().unwrap();
+    let hold_task = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = tcp_listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = [0u8; 64];
+                if let Ok(n) = sock.read(&mut buf).await {
+                    if n > 0 {
+                        let _ = sock.write_all(&buf[..n]).await;
+                        let _ = sock.read(&mut buf).await;
+                    }
+                }
+            });
+        }
+    });
+
+    let bridge = Bridge::bind(BridgeConfig {
+        target: tcp_addr,
+        secret_key: SecretKey::generate(),
+        relay_mode: RelayMode::Disabled,
+        max_streams: 8,
+        max_streams_per_peer: 2,
+        addr_file: addr_file.clone(),
+        alpn: ALPN.to_vec(),
+        allow_file: None,
+        allow_recheck: ALLOW_RECHECK_INTERVAL,
+    })
+    .await
+    .expect("bind bridge");
+
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let bridge_task = tokio::spawn(async move {
+        bridge
+            .run(async {
+                let _ = shutdown_rx.await;
+            })
+            .await
+            .expect("bridge run");
+    });
+
+    let record = wait_for_addr_file(&addr_file).await;
+    let endpoint_addr = decode_endpoint_addr(&record.endpoint_addr).expect("decode addr");
+
+    let client = |key: SecretKey| async move {
+        Endpoint::builder(presets::Minimal)
+            .secret_key(key)
+            .relay_mode(RelayMode::Disabled)
+            .bind()
+            .await
+            .expect("bind client")
+    };
+    let greedy = client(SecretKey::generate()).await;
+    let conn_a = greedy
+        .connect(endpoint_addr.clone(), ALPN)
+        .await
+        .expect("connect a");
+
+    // Peer A gets its two streams, then is refused although the global cap has room.
+    let (ok1, s1) = try_stream(&conn_a).await;
+    let (ok2, s2) = try_stream(&conn_a).await;
+    assert!(ok1 && ok2, "first two streams of peer A are served");
+    let (over, _) = try_stream(&conn_a).await;
+    assert!(!over, "third concurrent stream of peer A is refused");
+
+    // The cap is per node id, not per connection: a second connection from A is capped too.
+    let conn_a2 = greedy
+        .connect(endpoint_addr.clone(), ALPN)
+        .await
+        .expect("connect a again");
+    let (over2, _) = try_stream(&conn_a2).await;
+    assert!(!over2, "peer A's second connection shares its cap");
+
+    // Another peer is unaffected.
+    let other = client(SecretKey::generate()).await;
+    let conn_b = other
+        .connect(endpoint_addr.clone(), ALPN)
+        .await
+        .expect("connect b");
+    let (ok_b, sb) = try_stream(&conn_b).await;
+    assert!(ok_b, "peer B is served while A is at its cap");
+
+    // When one of A's streams ends, A gets a slot back.
+    let mut s1 = s1;
+    let _ = s1.finish();
+    drop(s1);
+    let mut freed = false;
+    for _ in 0..50 {
+        let (ok, s) = try_stream(&conn_a).await;
+        if ok {
+            freed = true;
+            drop(s);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(freed, "peer A can open a stream again after one ends");
+
+    drop((s2, sb));
+    conn_a.close(0u32.into(), b"done");
+    conn_a2.close(0u32.into(), b"done");
+    conn_b.close(0u32.into(), b"done");
+    greedy.close().await;
+    other.close().await;
     let _ = shutdown_tx.send(());
     let _ = tokio::time::timeout(Duration::from_secs(5), bridge_task).await;
     hold_task.abort();
@@ -486,6 +660,7 @@ async fn dialer_forwards_loopback_tcp_through_bridge_and_enforces_pinned_node_id
         secret_key: SecretKey::generate(),
         relay_mode: RelayMode::Disabled,
         max_streams: 8,
+        max_streams_per_peer: 8,
         addr_file: addr_file.clone(),
         alpn: ALPN.to_vec(),
         allow_file: None,

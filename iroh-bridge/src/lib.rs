@@ -5,7 +5,8 @@
 //! The bridge adds no authentication of its own: the guest listener already
 //! requires an access token (`bha_` / `bhg_`) or a single-use desktop ticket on
 //! every socket, never trusts Tailscale headers, and enforces idle timeouts and
-//! fragment caps. The bridge only bounds its own resource use (`--max-streams`).
+//! fragment caps. The bridge only bounds its own resource use (`--max-streams`,
+//! `--max-streams-per-peer`).
 //!
 //! `buzz-host-iroh gateway` runs the same byte pipe as a separate process with
 //! its own key (so its own node id), meant for a loopback TLS front door rather
@@ -17,7 +18,7 @@ use std::{
     collections::{HashMap, HashSet},
     fs,
     io::Write,
-    net::SocketAddr,
+    net::{IpAddr, Ipv6Addr, SocketAddr},
     path::{Path, PathBuf},
     sync::{Arc, Mutex as StdMutex},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -43,6 +44,9 @@ pub const GATEWAY_ALPN: &[u8] = b"buzz-gateway/tls/1";
 /// Relay policy, shared with buzz-app's mesh transport.
 pub const RELAYS_ENV: &str = "BUZZ_MESH_IROH_RELAYS";
 pub const DEFAULT_MAX_STREAMS: usize = 128;
+/// Default share of `--max-streams` one peer may hold (never above it), so a
+/// single peer can't take every stream.
+pub const DEFAULT_MAX_STREAMS_PER_PEER: usize = 32;
 /// How long to wait for a home relay before publishing the first address.
 pub const ONLINE_TIMEOUT: Duration = Duration::from_secs(10);
 const TARGET_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -55,18 +59,22 @@ pub const ERR_NOT_ALLOWED: u32 = 3;
 /// removed from it loses its connection (and every stream on it) without a
 /// restart. The list is also re-read before each new stream.
 pub const ALLOW_RECHECK_INTERVAL: Duration = Duration::from_secs(5);
-/// At most one `handshake failed` line per caller per this window.
-pub const HANDSHAKE_LOG_WINDOW: Duration = Duration::from_secs(60);
+/// At most one `handshake failed` line per caller per this window, and at most
+/// `HANDSHAKE_LOG_MAX_LINES` across all callers per window.
+pub(crate) const HANDSHAKE_LOG_WINDOW: Duration = Duration::from_secs(60);
+pub(crate) const HANDSHAKE_LOG_MAX_LINES: u32 = 20;
 /// Callers tracked by `HandshakeLogLimiter` before stale ones are pruned.
 const HANDSHAKE_LOG_MAX_CALLERS: usize = 1024;
 
 pub const USAGE: &str = "\
 usage:
-  buzz-host-iroh --target <127.0.0.1:port|[::1]:port> --key-file <path> --addr-file <path> [--max-streams <n>]
+  buzz-host-iroh --target <127.0.0.1:port|[::1]:port> --key-file <path> --addr-file <path> [--max-streams <n>] [--max-streams-per-peer <n>]
   buzz-host-iroh connect --addr <endpointAddr> --node-id <id> [--listen 127.0.0.1:0] [--max-streams <n>] [--alpn <alpn>]
-  buzz-host-iroh gateway --target <127.0.0.1:port|[::1]:port> --key-file <path> --addr-file <path> [--max-streams <n>] [--alpn <alpn>] [--allow-file <path>]
+  buzz-host-iroh gateway --target <127.0.0.1:port|[::1]:port> --key-file <path> --addr-file <path> [--max-streams <n>] [--max-streams-per-peer <n>] [--alpn <alpn>] [--allow-file <path>]
 
 Proxies Iroh QUIC bi-streams on ALPN buzz-host/ws/1 between loopback TCP and a peer endpoint.
+--max-streams (default 128) caps concurrent connections and streams; --max-streams-per-peer
+(default 32, at most --max-streams) caps the concurrent streams of one peer node id.
 gateway: same pipe with its own key; --alpn buzz-gateway/tls/1 accepts only that ALPN instead;
 --allow-file accepts only the node ids listed in that file (one per line, # comments, re-read
 for every connection and stream and every 5 s, so a removed peer is disconnected; a missing or unreadable file refuses everyone).
@@ -78,6 +86,8 @@ pub struct Args {
     pub key_file: PathBuf,
     pub addr_file: PathBuf,
     pub max_streams: usize,
+    /// Concurrent streams one peer (node id) may hold; `1..=max_streams`.
+    pub max_streams_per_peer: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -232,6 +242,7 @@ where
     let mut key_file = None;
     let mut addr_file = None;
     let mut max_streams = DEFAULT_MAX_STREAMS;
+    let mut max_streams_per_peer = None;
     let mut it = args.into_iter().map(Into::into);
     while let Some(arg) = it.next() {
         let (flag, inline) = match arg.split_once('=') {
@@ -261,15 +272,34 @@ where
                     .filter(|n| (1..=65_536).contains(n))
                     .ok_or_else(|| anyhow!("--max-streams must be 1..=65536, got {raw:?}"))?;
             }
+            "--max-streams-per-peer" => {
+                let raw = value()?;
+                let n = raw
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|n| *n >= 1)
+                    .ok_or_else(|| {
+                        anyhow!("--max-streams-per-peer must be at least 1, got {raw:?}")
+                    })?;
+                max_streams_per_peer = Some(n);
+            }
             other => bail!("unknown argument {other:?}"),
         }
     }
+    let max_streams_per_peer = match max_streams_per_peer {
+        Some(n) if n > max_streams => {
+            bail!("--max-streams-per-peer ({n}) must not exceed --max-streams ({max_streams})")
+        }
+        Some(n) => n,
+        None => DEFAULT_MAX_STREAMS_PER_PEER.min(max_streams),
+    };
     Ok(Some(GatewayArgs {
         serve: Args {
             target: target.ok_or_else(|| anyhow!("--target is required"))?,
             key_file: key_file.ok_or_else(|| anyhow!("--key-file is required"))?,
             addr_file: addr_file.ok_or_else(|| anyhow!("--addr-file is required"))?,
             max_streams,
+            max_streams_per_peer,
         },
         alpn,
         allow_file,
@@ -527,6 +557,8 @@ pub struct BridgeConfig {
     pub secret_key: SecretKey,
     pub relay_mode: RelayMode,
     pub max_streams: usize,
+    /// Concurrent streams per peer node id; clamped to `1..=max_streams`.
+    pub max_streams_per_peer: usize,
     pub addr_file: PathBuf,
     /// The one ALPN to accept: `ALPN`, or `GATEWAY_ALPN` for a gateway.
     pub alpn: Vec<u8>,
@@ -537,7 +569,7 @@ pub struct BridgeConfig {
 }
 
 impl BridgeConfig {
-    /// buzz-host's own bridge: `ALPN`, no allowlist.
+    /// buzz-host's own bridge: `ALPN`, no allowlist, the default per-peer cap.
     pub fn new(
         target: SocketAddr,
         secret_key: SecretKey,
@@ -550,6 +582,7 @@ impl BridgeConfig {
             secret_key,
             relay_mode,
             max_streams,
+            max_streams_per_peer: DEFAULT_MAX_STREAMS_PER_PEER.min(max_streams),
             addr_file,
             alpn: ALPN.to_vec(),
             allow_file: None,
@@ -566,7 +599,7 @@ pub struct Bridge {
     alpn: Arc<Vec<u8>>,
     allow_file: Option<Arc<PathBuf>>,
     allow_recheck: Duration,
-    streams: Arc<Semaphore>,
+    streams: StreamCaps,
     connections: Arc<Semaphore>,
 }
 
@@ -591,7 +624,14 @@ impl Bridge {
             alpn: Arc::new(config.alpn),
             allow_file: config.allow_file.map(Arc::new),
             allow_recheck: config.allow_recheck.max(Duration::from_millis(10)),
-            streams: Arc::new(Semaphore::new(config.max_streams)),
+            streams: StreamCaps {
+                global: Arc::new(Semaphore::new(config.max_streams)),
+                per_peer: PeerStreams::new(
+                    config
+                        .max_streams_per_peer
+                        .clamp(1, config.max_streams.max(1)),
+                ),
+            },
             // Idle connections are cheap but not free: cap them like streams.
             connections: Arc::new(Semaphore::new(config.max_streams)),
         })
@@ -672,13 +712,31 @@ async fn accept_loop(
     alpn: Arc<Vec<u8>>,
     allow_file: Option<Arc<PathBuf>>,
     allow_recheck: Duration,
-    streams: Arc<Semaphore>,
+    streams: StreamCaps,
     connections: Arc<Semaphore>,
 ) {
     let handshake_log = Arc::new(StdMutex::new(HandshakeLogLimiter::new(
         HANDSHAKE_LOG_WINDOW,
+        HANDSHAKE_LOG_MAX_LINES,
     )));
-    while let Some(incoming) = endpoint.accept().await {
+    // Prints the "N more suppressed" summary when a window ends, even if no
+    // further handshake fails after it.
+    let mut summary_tick = tokio::time::interval(HANDSHAKE_LOG_WINDOW);
+    summary_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        let incoming = tokio::select! {
+            incoming = endpoint.accept() => match incoming {
+                Some(incoming) => incoming,
+                None => return,
+            },
+            _ = summary_tick.tick() => {
+                let summary = handshake_log.lock().ok().and_then(|mut l| l.flush(Instant::now()));
+                if let Some(summary) = summary {
+                    eprintln!("{}", summary.line());
+                }
+                continue;
+            }
+        };
         let Ok(permit) = connections.clone().try_acquire_owned() else {
             incoming.refuse();
             continue;
@@ -689,17 +747,23 @@ async fn accept_loop(
         let handshake_log = handshake_log.clone();
         // Read before awaiting: on failure only the transport path is left to
         // tell callers apart (the TLS client certificate may never arrive).
-        let caller =
-            Caller::from_incoming_addr(&incoming.remote_addr(), incoming.remote_addr_validated());
+        // The `Caller` text is built only if the handshake fails.
+        let remote_addr = incoming.remote_addr();
+        let validated = incoming.remote_addr_validated();
         tokio::spawn(async move {
             let _permit = permit;
             let conn = match incoming.await {
                 Ok(conn) => conn,
                 Err(e) => {
-                    let decision = handshake_log
-                        .lock()
-                        .map(|mut l| l.check(&caller.key, Instant::now()))
-                        .unwrap_or(LogDecision::Log { suppressed: 0 });
+                    let caller = Caller::from_incoming_addr(&remote_addr, validated);
+                    let now = Instant::now();
+                    let (summary, decision) = match handshake_log.lock() {
+                        Ok(mut l) => (l.flush(now), l.check(&caller.key, now)),
+                        Err(_) => (None, LogDecision::Log { suppressed: 0 }),
+                    };
+                    if let Some(summary) = summary {
+                        eprintln!("{}", summary.line());
+                    }
                     if let LogDecision::Log { suppressed } = decision {
                         eprintln!("{}", handshake_failed_line(&caller, &e, suppressed));
                     }
@@ -729,20 +793,21 @@ async fn accept_loop(
 
 /// Who an incoming connection came from, as far as the transport knows.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Caller {
-    /// Rate-limit key: the caller's IP (not port: retries pick new ports) or
-    /// relayed endpoint id.
-    pub key: String,
+pub(crate) struct Caller {
+    /// Rate-limit key: the caller's IPv4 address or IPv6 /64 (not port:
+    /// retries pick new ports; not the full IPv6 address: one host can hold a
+    /// whole /64), or the relayed endpoint id.
+    pub(crate) key: String,
     /// Log text, e.g. `direct <ip:port> (unvalidated)` or `relay <host> from <id>`.
-    pub describe: String,
+    pub(crate) describe: String,
 }
 
 impl Caller {
-    pub fn from_incoming_addr(addr: &IncomingAddr, validated: bool) -> Self {
+    pub(crate) fn from_incoming_addr(addr: &IncomingAddr, validated: bool) -> Self {
         let validated = if validated { "" } else { " (unvalidated)" };
         match addr {
             IncomingAddr::Ip(sock) => Self {
-                key: format!("ip:{}", sock.ip()),
+                key: ip_key(sock.ip()),
                 describe: format!("direct {sock}{validated}"),
             },
             // The relay frames each datagram with the sender's endpoint id
@@ -762,7 +827,19 @@ impl Caller {
     }
 }
 
-pub fn handshake_failed_line(
+/// `ip:<v4>` or `ip:<first 64 bits>::/64` for IPv6 (IPv4-mapped IPv6 counts as v4).
+fn ip_key(ip: IpAddr) -> String {
+    match ip.to_canonical() {
+        IpAddr::V4(v4) => format!("ip:{v4}"),
+        IpAddr::V6(v6) => {
+            let s = v6.segments();
+            let prefix = Ipv6Addr::new(s[0], s[1], s[2], s[3], 0, 0, 0, 0);
+            format!("ip:{prefix}/64")
+        }
+    }
+}
+
+pub(crate) fn handshake_failed_line(
     caller: &Caller,
     err: &dyn std::fmt::Display,
     suppressed: u64,
@@ -773,67 +850,249 @@ pub fn handshake_failed_line(
     );
     if suppressed > 0 {
         line.push_str(&format!(
-            " [{suppressed} more from this caller suppressed in the last {}s]",
-            HANDSHAKE_LOG_WINDOW.as_secs()
+            " [{suppressed} more from this caller suppressed since its last logged failure]"
         ));
     }
     line
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LogDecision {
-    /// Print, noting how many lines were dropped since the last one printed.
+pub(crate) enum LogDecision {
+    /// Print, noting how many of this caller's lines were dropped since its
+    /// last printed one.
     Log {
         suppressed: u64,
     },
     Suppress,
 }
 
-/// At most one log line per key per `window`; the next printed line carries
-/// the count of dropped ones.
-pub struct HandshakeLogLimiter {
+/// Handshake failures no caller line will report: dropped by the global cap,
+/// or pending counts of callers the limiter forgot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SuppressedSummary {
+    pub(crate) failures: u64,
+    pub(crate) callers: usize,
+    /// `callers` hit `HANDSHAKE_LOG_MAX_CALLERS` and stopped counting.
+    pub(crate) callers_capped: bool,
+}
+
+impl SuppressedSummary {
+    pub(crate) fn line(&self) -> String {
+        let plus = if self.callers_capped { "+" } else { "" };
+        format!(
+            "buzz-host-iroh: {} more handshake failures from {}{plus} callers suppressed",
+            self.failures, self.callers
+        )
+    }
+}
+
+struct CallerEntry {
+    last_logged: Instant,
+    suppressed: u64,
+}
+
+/// Rate limit for `handshake failed` lines: at most one per caller key per
+/// `window` (the next printed line carries the count dropped since the
+/// previous one), and at most `max_lines` across all callers per window.
+/// Everything the global cap drops, and the pending counts of callers pruned
+/// from the table, go into one summary line when the window ends (`flush`).
+/// Memory is bounded by `HANDSHAKE_LOG_MAX_CALLERS`.
+pub(crate) struct HandshakeLogLimiter {
     window: Duration,
-    seen: HashMap<String, (Instant, u64)>,
+    max_lines: u32,
+    seen: HashMap<String, CallerEntry>,
+    /// Start of the current global window; `None` until the next failure.
+    window_start: Option<Instant>,
+    lines_in_window: u32,
+    dropped: u64,
+    dropped_callers: HashSet<String>,
+    dropped_callers_capped: bool,
 }
 
 impl HandshakeLogLimiter {
-    pub fn new(window: Duration) -> Self {
+    pub(crate) fn new(window: Duration, max_lines: u32) -> Self {
         Self {
             window,
+            max_lines,
             seen: HashMap::new(),
+            window_start: None,
+            lines_in_window: 0,
+            dropped: 0,
+            dropped_callers: HashSet::new(),
+            dropped_callers_capped: false,
         }
     }
 
-    pub fn check(&mut self, key: &str, now: Instant) -> LogDecision {
-        if let Some((last, suppressed)) = self.seen.get_mut(key) {
-            if now.saturating_duration_since(*last) < self.window {
-                *suppressed += 1;
+    /// End the global window if it is over, returning the summary of what it
+    /// dropped (if anything). Call before `check` and periodically.
+    pub(crate) fn flush(&mut self, now: Instant) -> Option<SuppressedSummary> {
+        let start = self.window_start?;
+        if now.saturating_duration_since(start) < self.window {
+            return None;
+        }
+        self.window_start = None;
+        self.lines_in_window = 0;
+        if self.dropped == 0 {
+            return None;
+        }
+        let summary = SuppressedSummary {
+            failures: std::mem::take(&mut self.dropped),
+            callers: self.dropped_callers.len(),
+            callers_capped: self.dropped_callers_capped,
+        };
+        self.dropped_callers.clear();
+        self.dropped_callers_capped = false;
+        Some(summary)
+    }
+
+    pub(crate) fn check(&mut self, key: &str, now: Instant) -> LogDecision {
+        self.window_start.get_or_insert(now);
+        let window = self.window;
+        let pending = match self.seen.get_mut(key) {
+            Some(entry) if now.saturating_duration_since(entry.last_logged) < window => {
+                entry.suppressed += 1;
                 return LogDecision::Suppress;
             }
-            let dropped = std::mem::take(suppressed);
-            *last = now;
-            return LogDecision::Log {
-                suppressed: dropped,
-            };
+            Some(entry) => std::mem::take(&mut entry.suppressed),
+            None => {
+                self.make_room(now);
+                0
+            }
+        };
+        // This caller may print again. Its window restarts either way, so a
+        // caller over the global cap stays quiet for a full window too.
+        self.seen.insert(
+            key.to_string(),
+            CallerEntry {
+                last_logged: now,
+                suppressed: 0,
+            },
+        );
+        if self.lines_in_window >= self.max_lines {
+            self.drop_into_summary(key, pending + 1);
+            return LogDecision::Suppress;
         }
+        self.lines_in_window += 1;
+        LogDecision::Log {
+            suppressed: pending,
+        }
+    }
+
+    /// Keep the table under `HANDSHAKE_LOG_MAX_CALLERS`: prune callers whose
+    /// window is over, else forget everyone. Pending counts go to the summary.
+    fn make_room(&mut self, now: Instant) {
+        if self.seen.len() < HANDSHAKE_LOG_MAX_CALLERS {
+            return;
+        }
+        let window = self.window;
+        let mut forgotten = Vec::new();
+        self.seen.retain(|key, entry| {
+            let keep = now.saturating_duration_since(entry.last_logged) < window;
+            if !keep && entry.suppressed > 0 {
+                forgotten.push((key.clone(), entry.suppressed));
+            }
+            keep
+        });
         if self.seen.len() >= HANDSHAKE_LOG_MAX_CALLERS {
-            let window = self.window;
-            self.seen
-                .retain(|_, (last, _)| now.saturating_duration_since(*last) < window);
-            if self.seen.len() >= HANDSHAKE_LOG_MAX_CALLERS {
-                // Still full of active callers: forget them all rather than grow.
-                self.seen.clear();
+            // Still full of active callers: forget them all rather than grow.
+            forgotten.extend(
+                self.seen
+                    .drain()
+                    .filter(|(_, e)| e.suppressed > 0)
+                    .map(|(k, e)| (k, e.suppressed)),
+            );
+        }
+        for (key, count) in forgotten {
+            self.drop_into_summary(&key, count);
+        }
+    }
+
+    fn drop_into_summary(&mut self, key: &str, count: u64) {
+        self.dropped += count;
+        if self.dropped_callers.len() < HANDSHAKE_LOG_MAX_CALLERS {
+            self.dropped_callers.insert(key.to_string());
+        } else if !self.dropped_callers.contains(key) {
+            self.dropped_callers_capped = true;
+        }
+    }
+}
+
+/// The two stream caps: `--max-streams` shared by everyone, and
+/// `--max-streams-per-peer` for each peer node id.
+#[derive(Clone)]
+struct StreamCaps {
+    global: Arc<Semaphore>,
+    per_peer: PeerStreams,
+}
+
+/// Per-peer stream counts behind `--max-streams-per-peer`. An entry exists only
+/// while that peer holds at least one stream, so memory is bounded by the
+/// global stream cap.
+#[derive(Clone)]
+pub(crate) struct PeerStreams {
+    max_per_peer: usize,
+    open: Arc<StdMutex<HashMap<EndpointId, usize>>>,
+}
+
+/// One open stream of `peer`; dropping it releases the slot.
+pub(crate) struct PeerStreamPermit {
+    peer: EndpointId,
+    open: Arc<StdMutex<HashMap<EndpointId, usize>>>,
+}
+
+impl PeerStreams {
+    pub(crate) fn new(max_per_peer: usize) -> Self {
+        Self {
+            max_per_peer,
+            open: Arc::new(StdMutex::new(HashMap::new())),
+        }
+    }
+
+    /// A slot for one more stream of `peer`, or `None` at the per-peer cap.
+    pub(crate) fn try_acquire(&self, peer: EndpointId) -> Option<PeerStreamPermit> {
+        let mut open = self.open.lock().unwrap_or_else(|e| e.into_inner());
+        let count = open.entry(peer).or_insert(0);
+        if *count >= self.max_per_peer {
+            return None;
+        }
+        *count += 1;
+        Some(PeerStreamPermit {
+            peer,
+            open: self.open.clone(),
+        })
+    }
+
+    #[cfg(test)]
+    fn open_count(&self, peer: &EndpointId) -> Option<usize> {
+        self.open
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(peer)
+            .copied()
+    }
+
+    #[cfg(test)]
+    fn peers(&self) -> usize {
+        self.open.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+}
+
+impl Drop for PeerStreamPermit {
+    fn drop(&mut self) {
+        let mut open = self.open.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(count) = open.get_mut(&self.peer) {
+            *count -= 1;
+            if *count == 0 {
+                open.remove(&self.peer);
             }
         }
-        self.seen.insert(key.to_string(), (now, 0));
-        LogDecision::Log { suppressed: 0 }
     }
 }
 
 async fn serve_connection(
     conn: Connection,
     target: SocketAddr,
-    streams: Arc<Semaphore>,
+    streams: StreamCaps,
     allow_file: Option<Arc<PathBuf>>,
     allow_recheck: Duration,
 ) {
@@ -871,15 +1130,22 @@ async fn serve_connection(
             revoke();
             return;
         }
-        let Ok(permit) = streams.clone().try_acquire_owned() else {
+        // Per-peer cap first, so a peer at its own cap never touches the
+        // shared one. Both refuse the stream the same way.
+        let Some(peer_permit) = streams.per_peer.try_acquire(remote_id) else {
+            eprintln!("buzz-host-iroh: refusing stream from {peer}: max streams per peer reached");
+            let _ = send.reset(ERR_BUSY.into());
+            let _ = recv.stop(ERR_BUSY.into());
+            continue;
+        };
+        let Ok(permit) = streams.global.clone().try_acquire_owned() else {
             eprintln!("buzz-host-iroh: refusing stream from {peer}: max streams reached");
             let _ = send.reset(ERR_BUSY.into());
             let _ = recv.stop(ERR_BUSY.into());
             continue;
         };
-        let peer = peer.clone();
         tokio::spawn(async move {
-            let _permit = permit;
+            let _permits = (permit, peer_permit);
             if let Err(e) = proxy_stream(send, recv, target).await {
                 eprintln!("buzz-host-iroh: stream from {peer}: {e:#}");
             }
@@ -1085,42 +1351,127 @@ async fn dial_and_proxy(
 mod tests {
     use super::*;
 
+    const W: Duration = Duration::from_secs(60);
+
+    fn secs(n: u64) -> Duration {
+        Duration::from_secs(n)
+    }
+
     #[test]
     fn limiter_logs_once_per_window_and_reports_suppressed() {
-        let mut l = HandshakeLogLimiter::new(Duration::from_secs(60));
+        let mut l = HandshakeLogLimiter::new(W, HANDSHAKE_LOG_MAX_LINES);
         let t0 = Instant::now();
         assert_eq!(l.check("ip:a", t0), LogDecision::Log { suppressed: 0 });
-        assert_eq!(
-            l.check("ip:a", t0 + Duration::from_secs(1)),
-            LogDecision::Suppress
-        );
-        assert_eq!(
-            l.check("ip:a", t0 + Duration::from_secs(59)),
-            LogDecision::Suppress
-        );
+        assert_eq!(l.check("ip:a", t0 + secs(1)), LogDecision::Suppress);
+        assert_eq!(l.check("ip:a", t0 + secs(59)), LogDecision::Suppress);
         // A different caller is not affected.
         assert_eq!(
-            l.check("ip:b", t0 + Duration::from_secs(2)),
+            l.check("ip:b", t0 + secs(2)),
             LogDecision::Log { suppressed: 0 }
         );
         assert_eq!(
-            l.check("ip:a", t0 + Duration::from_secs(60)),
+            l.check("ip:a", t0 + secs(60)),
             LogDecision::Log { suppressed: 2 }
         );
         assert_eq!(
-            l.check("ip:a", t0 + Duration::from_secs(200)),
+            l.check("ip:a", t0 + secs(200)),
             LogDecision::Log { suppressed: 0 }
         );
     }
 
     #[test]
-    fn limiter_stays_bounded() {
-        let mut l = HandshakeLogLimiter::new(Duration::from_secs(60));
+    fn limiter_caps_lines_across_callers_and_summarizes_the_rest() {
+        let mut l = HandshakeLogLimiter::new(W, 3);
         let t0 = Instant::now();
-        for i in 0..(HANDSHAKE_LOG_MAX_CALLERS * 3) {
+        for i in 0..3 {
+            assert_eq!(
+                l.check(&format!("ip:{i}"), t0),
+                LogDecision::Log { suppressed: 0 }
+            );
+        }
+        // New callers over the global cap are dropped into the summary, and
+        // so are repeats from a dropped caller once its own window is over.
+        for i in 3..10 {
+            assert_eq!(l.check(&format!("ip:{i}"), t0), LogDecision::Suppress);
+        }
+        assert_eq!(l.check("ip:9", t0 + secs(1)), LogDecision::Suppress);
+        assert_eq!(l.flush(t0 + secs(59)), None, "window not over yet");
+        let summary = l.flush(t0 + secs(60)).expect("summary at window end");
+        assert_eq!(
+            summary,
+            SuppressedSummary {
+                failures: 7,
+                callers: 7,
+                callers_capped: false
+            }
+        );
+        assert_eq!(
+            summary.line(),
+            "buzz-host-iroh: 7 more handshake failures from 7 callers suppressed"
+        );
+        // ip:9's repeat inside its own window is still pending on it.
+        assert_eq!(
+            l.check("ip:9", t0 + secs(61)),
+            LogDecision::Log { suppressed: 1 }
+        );
+        // Nothing dropped in the new window: no summary.
+        assert_eq!(l.flush(t0 + secs(200)), None);
+    }
+
+    #[test]
+    fn limiter_prunes_stale_callers_and_keeps_their_counts() {
+        let mut l = HandshakeLogLimiter::new(W, u32::MAX);
+        let t0 = Instant::now();
+        // Fill the table at t0; caller 0 has two suppressed failures pending.
+        for i in 0..HANDSHAKE_LOG_MAX_CALLERS {
             l.check(&format!("ip:{i}"), t0);
         }
+        l.check("ip:0", t0 + secs(1));
+        l.check("ip:0", t0 + secs(2));
+        assert_eq!(l.seen.len(), HANDSHAKE_LOG_MAX_CALLERS);
+
+        // Half the callers fail again later, so they stay fresh.
+        let t1 = t0 + secs(70);
+        for i in (HANDSHAKE_LOG_MAX_CALLERS / 2)..HANDSHAKE_LOG_MAX_CALLERS {
+            l.check(&format!("ip:{i}"), t1);
+        }
+        // A new caller after the first half went stale: `retain` drops only
+        // the stale half, and ip:0's pending count moves to the summary.
+        let t2 = t0 + secs(100);
+        assert_eq!(l.check("ip:new", t2), LogDecision::Log { suppressed: 0 });
+        assert_eq!(l.seen.len(), HANDSHAKE_LOG_MAX_CALLERS / 2 + 1);
+        assert!(!l.seen.contains_key("ip:0"));
+        assert!(l
+            .seen
+            .contains_key(&format!("ip:{}", HANDSHAKE_LOG_MAX_CALLERS - 1)));
+        assert_eq!(
+            l.flush(t2),
+            Some(SuppressedSummary {
+                failures: 2,
+                callers: 1,
+                callers_capped: false
+            })
+        );
+    }
+
+    #[test]
+    fn limiter_stays_bounded_and_counts_forgotten_callers() {
+        let mut l = HandshakeLogLimiter::new(W, u32::MAX);
+        let t0 = Instant::now();
+        for i in 0..HANDSHAKE_LOG_MAX_CALLERS {
+            l.check(&format!("ip:{i}"), t0);
+            l.check(&format!("ip:{i}"), t0); // one suppressed each
+        }
+        // All active: the next new caller forces a full reset.
+        l.check("ip:new", t0);
         assert!(l.seen.len() <= HANDSHAKE_LOG_MAX_CALLERS);
+        for i in 0..(HANDSHAKE_LOG_MAX_CALLERS * 3) {
+            l.check(&format!("ip:more{i}"), t0);
+        }
+        assert!(l.seen.len() <= HANDSHAKE_LOG_MAX_CALLERS);
+        let summary = l.flush(t0 + W).expect("forgotten counts are reported");
+        assert_eq!(summary.failures, HANDSHAKE_LOG_MAX_CALLERS as u64);
+        assert_eq!(summary.callers, HANDSHAKE_LOG_MAX_CALLERS);
     }
 
     #[test]
@@ -1152,7 +1503,7 @@ mod tests {
         assert_eq!(
             line,
             format!(
-                "buzz-host-iroh: handshake failed (relay relay.example.org. from {}): authentication failed [3 more from this caller suppressed in the last 60s]",
+                "buzz-host-iroh: handshake failed (relay relay.example.org. from {}): authentication failed [3 more from this caller suppressed since its last logged failure]",
                 id.fmt_short()
             )
         );
@@ -1160,5 +1511,54 @@ mod tests {
             handshake_failed_line(&direct, &"x", 0),
             "buzz-host-iroh: handshake failed (direct 127.0.0.1:4433 (unvalidated)): x"
         );
+    }
+
+    #[test]
+    fn ipv6_callers_share_a_key_per_64() {
+        let a = Caller::from_incoming_addr(
+            &IncomingAddr::Ip("[2001:db8:1:2:aaaa::1]:4433".parse().unwrap()),
+            false,
+        );
+        let b = Caller::from_incoming_addr(
+            &IncomingAddr::Ip("[2001:db8:1:2:bbbb::9]:5000".parse().unwrap()),
+            true,
+        );
+        let other = Caller::from_incoming_addr(
+            &IncomingAddr::Ip("[2001:db8:1:3::1]:4433".parse().unwrap()),
+            false,
+        );
+        assert_eq!(a.key, "ip:2001:db8:1:2::/64");
+        assert_eq!(a.key, b.key);
+        assert_ne!(a.key, other.key);
+        // The log line still shows the full address.
+        assert_eq!(
+            a.describe,
+            "direct [2001:db8:1:2:aaaa::1]:4433 (unvalidated)"
+        );
+        // IPv4-mapped IPv6 is keyed as IPv4.
+        let mapped = Caller::from_incoming_addr(
+            &IncomingAddr::Ip("[::ffff:192.0.2.7]:1".parse().unwrap()),
+            false,
+        );
+        assert_eq!(mapped.key, "ip:192.0.2.7");
+    }
+
+    #[test]
+    fn peer_streams_cap_each_peer_and_forget_idle_ones() {
+        let caps = PeerStreams::new(2);
+        let a = SecretKey::generate().public();
+        let b = SecretKey::generate().public();
+        let a1 = caps.try_acquire(a).expect("a 1");
+        let a2 = caps.try_acquire(a).expect("a 2");
+        assert!(caps.try_acquire(a).is_none(), "a is at its cap");
+        // Another peer is unaffected.
+        let b1 = caps.try_acquire(b).expect("b 1");
+        assert_eq!(caps.open_count(&a), Some(2));
+        drop(a1);
+        let a3 = caps.try_acquire(a).expect("a slot freed");
+        drop((a2, a3));
+        assert_eq!(caps.open_count(&a), None, "entry removed with last stream");
+        drop(b1);
+        assert_eq!(caps.peers(), 0);
     }
 }

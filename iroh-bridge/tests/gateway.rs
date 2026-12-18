@@ -82,12 +82,14 @@ fn gateway_args_parse_with_defaults_and_options() {
         "--allow-file",
         "/etc/friends",
         "--max-streams=32",
+        "--max-streams-per-peer=8",
     ])
     .expect("valid")
     .expect("some");
     assert_eq!(g.alpn, GATEWAY_ALPN.to_vec());
     assert_eq!(g.allow_file, Some(PathBuf::from("/etc/friends")));
     assert_eq!(g.serve.max_streams, 32);
+    assert_eq!(g.serve.max_streams_per_peer, 8);
 
     let ok = [
         "--target",
