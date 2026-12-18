@@ -536,6 +536,8 @@ async fn bridge_enforces_per_peer_stream_cap() {
         alpn: ALPN.to_vec(),
         allow_file: None,
         allow_recheck: ALLOW_RECHECK_INTERVAL,
+        allow_mode: Default::default(),
+        pending_file: None,
     })
     .await
     .expect("bind bridge");
@@ -660,6 +662,8 @@ impl HoldBridge {
             alpn: ALPN.to_vec(),
             allow_file: None,
             allow_recheck: ALLOW_RECHECK_INTERVAL,
+            allow_mode: Default::default(),
+            pending_file: None,
         })
         .await
         .expect("bind bridge");

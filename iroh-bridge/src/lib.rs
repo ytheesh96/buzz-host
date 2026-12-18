@@ -30,13 +30,13 @@ use std::{
 
 use anyhow::{anyhow, bail, Context, Result};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+use devices::Recheck;
+pub use devices::{AllowMode, AllowPolicy};
 use iroh::{
     endpoint::{presets, Connection, IncomingAddr, RecvStream, SendStream},
     Endpoint, EndpointAddr, EndpointId, RelayMode, RelayUrl, SecretKey, Watcher,
 };
 use serde::{Deserialize, Serialize};
-pub use devices::{AllowMode, AllowPolicy};
-use devices::Recheck;
 use tokio::{
     net::{TcpListener, TcpStream},
     sync::{Mutex, Semaphore},
@@ -670,9 +670,13 @@ impl Bridge {
             relay_disabled,
             addr_file: config.addr_file,
             alpn: Arc::new(config.alpn),
-            allow: config
-                .allow_file
-                .map(|file| Arc::new(AllowPolicy::new(file, config.allow_mode, config.pending_file))),
+            allow: config.allow_file.map(|file| {
+                Arc::new(AllowPolicy::new(
+                    file,
+                    config.allow_mode,
+                    config.pending_file,
+                ))
+            }),
             allow_recheck: config.allow_recheck.max(Duration::from_millis(10)),
             streams: StreamCaps {
                 global: Arc::new(Semaphore::new(config.max_streams)),
@@ -837,15 +841,7 @@ async fn accept_loop(
                 conn.close(ERR_NOT_ALLOWED.into(), b"not allowed");
                 return;
             }
-            serve_connection(
-                conn,
-                target,
-                streams,
-                allow,
-                allow_recheck,
-                refusal_log,
-            )
-            .await;
+            serve_connection(conn, target, streams, allow, allow_recheck, refusal_log).await;
         });
     }
 }
