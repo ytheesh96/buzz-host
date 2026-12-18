@@ -162,6 +162,11 @@ if [[ -n "$max_streams_per_peer" ]]; then
   grep -q -- '--max-streams-per-peer' <<<"$bin_help" \
     || die "$bin has no --max-streams-per-peer: update buzz-host"
 fi
+if [[ -n "$allow_mode" ]]; then
+  # An older binary would refuse the flag and the unit would crash-loop.
+  grep -q -- '--allow-mode' <<<"$bin_help" \
+    || die "$bin has no --allow-mode: update buzz-host"
+fi
 if [[ "$default_allow" == 1 && "$allow_mode" == enforce && ! -f "$allow_file" ]]; then
   die "--allow-mode enforce with no approved devices would admit nobody. Start with --allow-mode log, approve devices (buzz-host devices), then switch to enforce."
 fi

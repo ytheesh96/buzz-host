@@ -125,21 +125,24 @@ test("approve: full ids pre-approve, codes must be unique and pending, names are
   assert.equal(result.mode, "not-installed");
   assert.equal((await listDevices(h.ctx)).devices[0].nodeId, own);
 
-  const a = idWithPrefix("abcd");
-  const b = idWithPrefix("abcd");
+  const a = idWithPrefix("abcd00000000");
+  const b = idWithPrefix("abcd00000000");
   await writePending(h.pending, [
     { nodeId: a, firstSeen: 1, lastSeen: 2, refused: 1 },
     { nodeId: b, firstSeen: 1, lastSeen: 3, refused: 1 },
   ]);
-  await assert.rejects(approveDevice(h.ctx, "abcd"), /2 devices match abcd/);
-  await assert.rejects(approveDevice(h.ctx, "abc"), /at least 4 characters/);
-  await assert.rejects(approveDevice(h.ctx, "ffff0000"), /No waiting device has code ffff0000/);
-  await assert.rejects(approveDevice(h.ctx, a.slice(0, 10), "has # hash"), /can't contain #/);
-  await assert.rejects(approveDevice(h.ctx, a.slice(0, 10), "x".repeat(61)), /at most 60/);
-  await approveDevice(h.ctx, a.slice(0, 10));
+  await assert.rejects(approveDevice(h.ctx, "abcd-0000-0000"), /2 devices match abcd-0000-0000/);
+  // A prefix shorter than the 12-character code is refused, even if unique.
+  await assert.rejects(approveDevice(h.ctx, a.slice(0, 8)), /all 12 characters/);
+  await assert.rejects(approveDevice(h.ctx, "abc"), /all 12 characters/);
+  await assert.rejects(approveDevice(h.ctx, "ffff 0000 0000"), /No waiting device has code ffff-0000-0000/);
+  await assert.rejects(approveDevice(h.ctx, a.slice(0, 20), "has # hash"), /can't contain #/);
+  await assert.rejects(approveDevice(h.ctx, a.slice(0, 20), "x".repeat(61)), /at most 60/);
+  await approveDevice(h.ctx, a.slice(0, 20));
   assert.deepEqual((await listDevices(h.ctx)).pending.map((p) => p.nodeId), [b]);
   await assert.rejects(removeDevice(h.ctx, "nobody"), /No approved device matches nobody/);
-  await renameDevice(h.ctx, a.slice(0, 8), "Same");
+  await assert.rejects(renameDevice(h.ctx, a.slice(0, 8), "Same"), /No approved device matches/);
+  await renameDevice(h.ctx, a.slice(0, 20), "Same");
   await renameDevice(h.ctx, own, "Same");
   await assert.rejects(removeDevice(h.ctx, "same"), /2 devices are named "same"/i);
 });
@@ -249,13 +252,21 @@ test("only real node ids are written: a mistyped one would make the gateway refu
 test("remove drops every line of a duplicated id; a name and a code that point at two devices is ambiguous", async (t) => {
   const h = await home(t);
   const dup = id();
-  const other = idWithPrefix("abcd");
+  const other = idWithPrefix("abcdabcdabcd");
   await fs.writeFile(h.allow, `${dup}  # One\n${other}  # Two\n${dup}  # Copy\n`);
   await removeDevice(h.ctx, dup);
   assert.equal(await fs.readFile(h.allow, "utf8"), `${other}  # Two\n`);
   const named = id();
-  await approveDevice(h.ctx, named, "abcd");
-  await assert.rejects(removeDevice(h.ctx, "abcd"), /2 devices match abcd/);
+  await approveDevice(h.ctx, named, "abcdabcdabcd");
+  await assert.rejects(removeDevice(h.ctx, "abcdabcdabcd"), /2 devices match abcdabcdabcd/);
   await removeDevice(h.ctx, deviceCode(other));
-  assert.equal((await removeDevice(h.ctx, "abcd")).nodeId, named);
+  assert.equal((await removeDevice(h.ctx, "abcdabcdabcd")).nodeId, named);
+});
+
+test("device codes are 12 characters in groups of four; names lose control and bidi characters", async (t) => {
+  const h = await home(t);
+  const dev = id();
+  assert.equal(deviceCode(dev), `${dev.slice(0, 4)}-${dev.slice(4, 8)}-${dev.slice(8, 12)}`);
+  const result = await approveDevice(h.ctx, dev, "\u202Eevil\u0085name\u200B\u2066x\u2069");
+  assert.equal(result.label, "evil name x");
 });

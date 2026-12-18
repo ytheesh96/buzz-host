@@ -18,16 +18,28 @@ import { gatewayAddrFiles, readGatewayAddr } from "./discovery.mjs";
 import { readJsonObjectSafe, withFileLock } from "./file-lock.mjs";
 
 const NODE_ID = /^[0-9a-f]{64}$/;
-const HEX_PREFIX = /^[0-9a-f]{4,64}$/;
 /** Characters of a node id a device shows as its code (the app shows the same). */
-export const DEVICE_CODE_LENGTH = 8;
+export const DEVICE_CODE_LENGTH = 12;
+// A shorter prefix is cheap to collide with on purpose (node ids are free).
+const HEX_PREFIX = new RegExp(`^[0-9a-f]{${DEVICE_CODE_LENGTH},64}$`);
 const MAX_LABEL = 60;
 const ALLOW_HEADER = [
   "# Devices approved for this machine's iroh gateway: one node id per line.",
   "# Change it with `buzz-host devices` (or the Devices list in Buzz) so the gateway never reads a half-written file.",
 ];
 
-export const deviceCode = (nodeId) => String(nodeId).slice(0, DEVICE_CODE_LENGTH);
+/** `abcd-ef01-2345`: the first 12 characters of a node id in groups of four. */
+export const deviceCode = (nodeId) =>
+  String(nodeId)
+    .slice(0, DEVICE_CODE_LENGTH)
+    .replace(/(.{4})(?=.)/g, "$1-");
+
+/** A typed code or id as hex: `ABCD-ef01 2345` → `abcdef012345`; null if it isn't one. */
+function hexRef(ref) {
+  const lower = String(ref ?? "").trim().toLowerCase();
+  if (!/^[0-9a-f][0-9a-f\s-]*$/.test(lower)) return null;
+  return lower.replace(/[\s-]/g, "");
+}
 
 // An iroh node id is an Ed25519 public key: 64 hex characters that also
 // decode to a point on the curve (RFC 8032 5.1.3). About half of all 64-hex
@@ -144,7 +156,9 @@ export function parseAllowFile(text, file = "allow file") {
 
 function cleanLabel(label) {
   const clean = String(label ?? "")
-    .replace(/[\u0000-\u001f\u007f]/g, " ")
+    // C0/C1 controls, and bidi/format characters (U+200B-U+200F, U+202A-U+202E,
+    // U+2060-U+206F, U+FEFF...) that could make one name look like another.
+    .replace(/[\p{Cc}\p{Cf}\u2028\u2029]/gu, " ")
     .replace(/\s+/g, " ")
     .trim();
   if (clean.includes("#")) throw new Error("A device name can't contain #");
@@ -238,10 +252,11 @@ export async function listDevices({ home, env = process.env, uid = process.getui
 function matchOne(candidates, ref, what) {
   const key = String(ref ?? "").trim();
   const lower = key.toLowerCase();
+  const hex = hexRef(key);
   if (!key) throw new Error(`Give a ${what}: its node id, device code or name`);
-  if (NODE_ID.test(lower)) return candidates.find((c) => c.nodeId === lower) ?? null;
+  if (hex && NODE_ID.test(hex)) return candidates.find((c) => c.nodeId === hex) ?? null;
   const byLabel = candidates.filter((c) => c.label && c.label.toLowerCase() === lower);
-  const byPrefix = HEX_PREFIX.test(lower) ? candidates.filter((c) => c.nodeId.startsWith(lower)) : [];
+  const byPrefix = hex && HEX_PREFIX.test(hex) ? candidates.filter((c) => c.nodeId.startsWith(hex)) : [];
   const ids = new Set([...byLabel, ...byPrefix].map((c) => c.nodeId));
   if (ids.size > 1) {
     if (!byPrefix.length) throw new Error(`${byLabel.length} devices are named "${key}": use the device code`);
@@ -257,19 +272,20 @@ function matchOne(candidates, ref, what) {
 export async function approveDevice({ home, now = Date.now() }, ref, label = "") {
   const settings = await readGatewaySettings({ home });
   const name = cleanLabel(label);
-  const lower = String(ref ?? "").trim().toLowerCase();
+  const lower = hexRef(ref) ?? "";
   if (NODE_ID.test(lower) && !isNodeId(lower)) throw new Error("That isn't a valid node id (check for a typo)");
   let nodeId = NODE_ID.test(lower) ? lower : null;
   if (!nodeId) {
-    if (!HEX_PREFIX.test(lower)) throw new Error("Give the device's code (at least 4 characters) or its full node id");
+    if (!HEX_PREFIX.test(lower))
+      throw new Error(`Give the device's code (all ${DEVICE_CODE_LENGTH} characters, like abcd-ef01-2345) or its full node id`);
     const text = await readText(settings.allowFile);
     const approved = new Set(parseAllowFile(text ?? "", settings.allowFile).devices.map((d) => d.nodeId));
     const { pending } = await readPending(settings.pendingFile, approved);
-    const hit = matchOne(pending, lower, "pending device");
+    const hit = matchOne(pending, ref, "pending device");
     if (!hit) {
       const already = [...approved].filter((id) => id.startsWith(lower));
       if (already.length === 1) throw new Error(`Device ${deviceCode(already[0])} is already approved`);
-      throw new Error(`No waiting device has code ${lower}. It shows up here after it tries to connect.`);
+      throw new Error(`No waiting device has code ${deviceCode(lower)}. It shows up here after it tries to connect.`);
     }
     nodeId = hit.nodeId;
   }

@@ -95,12 +95,15 @@ key per install) is approved once by the owner.
   64 ids, is written atomically, at most once a minute per id and at most 20
   times a minute overall; the log lines follow the same schedule. Node ids are
   free to make, so the overall cap is what keeps a caller that uses a new one
-  per connection from flooding the disk or the log; when the list is full,
-  ids seen only once are dropped first, so a real device that keeps retrying
-  stays listed. The same file keeps the last connection time of
+  per connection from flooding the disk or the log. When the list is full,
+  an id seen in more than two distinct minutes outlives every one-burst id;
+  within each group the fewest attempts, then the oldest first sighting, go
+  first (never by recency, which reconnecting would refresh), and the id that
+  just connected is never the one dropped, so a real device that keeps
+  retrying stays listed. The same file keeps the last connection time of
   approved devices (`seen`). Only the gateway writes it.
 - **Approving.** The device's Buzz app shows `This device: <code>` (the first
-  8 characters of its node id) and, while the gateway refuses it, that it's
+  12 characters of its node id, in groups of four: `abcd-ef01-2345`) and, while the gateway refuses it, that it's
   waiting for approval. The owner approves it in Buzz (Machines → this machine
   → Devices) or at a shell:
   ```sh
@@ -110,8 +113,10 @@ key per install) is approved once by the owner.
   buzz-host devices rename <code|name> "Work laptop"
   buzz-host devices remove <code|name>
   ```
-  `approve` takes a device code (or any unique prefix of at least 4
-  characters) of a *pending* device, or a full node id (also for a device
+  `approve` takes the device code (all 12 characters, dashes optional, or a
+  longer unique prefix of the node id; shorter prefixes are refused because
+  node ids are free to make and an 8-character collision is cheap) of a
+  *pending* device, or a full node id (also for a device
   that hasn't connected yet; it must be a real Ed25519 key, since one bad
   line would make the gateway refuse everyone). The app uses the owner-only RPCs
   `gateway.devices.list|approve|remove|rename` (admin sessions only: guest and

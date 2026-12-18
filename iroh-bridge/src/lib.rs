@@ -1250,8 +1250,19 @@ async fn serve_connection(
         Some(Recheck::WouldRevoke) => {
             if !would_revoke_logged {
                 would_revoke_logged = true;
-                eprintln!(
-                    "buzz-host-iroh: would close {remote_id} (not in the allowlist; log-only mode, kept open)"
+                // Rate-limited like the refusals: a caller reconnecting over
+                // and over must not get one line per connection.
+                log_limited(
+                    &refusal_log,
+                    &format!("would-close {remote_id}"),
+                    |suppressed| {
+                        let more = if suppressed > 0 {
+                            format!(" [{suppressed} more like it suppressed since it was last logged or summarized]")
+                        } else {
+                            String::new()
+                        };
+                        format!("buzz-host-iroh: would close {remote_id} (not in the allowlist; log-only mode, kept open){more}")
+                    },
                 );
             }
             true

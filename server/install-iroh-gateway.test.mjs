@@ -12,7 +12,7 @@ const here = path.dirname(new URL(import.meta.url).pathname);
 const installer = path.join(here, "install-iroh-gateway.sh");
 const UNIT = "buzz-host-iroh-gateway.service";
 
-async function sandbox({ gatewayMode = true, perPeerFlag = true } = {}) {
+async function sandbox({ gatewayMode = true, perPeerFlag = true, allowModeFlag = true } = {}) {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "gw-install-"));
   const home = path.join(root, "home");
   const run = path.join(root, "run");
@@ -23,7 +23,7 @@ async function sandbox({ gatewayMode = true, perPeerFlag = true } = {}) {
   await fs.mkdir(run, { recursive: true });
   await fs.mkdir(fakeBin);
   // buzz-host-iroh: just enough of the usage text.
-  const perPeer = perPeerFlag ? " [--max-streams-per-peer <n>]" : "";
+  const perPeer = (perPeerFlag ? " [--max-streams-per-peer <n>]" : "") + (allowModeFlag ? " [--allow-file <path> [--allow-mode log|enforce]]" : "");
   const usage = gatewayMode
     ? `usage:\n  buzz-host-iroh --target x\n  buzz-host-iroh gateway --target x --key-file y --addr-file z${perPeer}\n`
     : "usage:\n  buzz-host-iroh --target x\n";
@@ -131,6 +131,19 @@ test("refuses a buzz-host-iroh without gateway mode", async () => {
     assert.equal(r.code, 1);
     assert.match(r.stderr, /no gateway mode/);
     assert.deepEqual(await s.calls(), []);
+  } finally {
+    await s.cleanup();
+  }
+});
+
+test("refuses --allow-mode on a buzz-host-iroh that lacks it, before changing anything", async () => {
+  const s = await sandbox({ allowModeFlag: false });
+  try {
+    const r = await s.exec("--target", "127.0.0.1:8450", "--allow-mode", "log");
+    assert.equal(r.code, 1);
+    assert.match(r.stderr, /no --allow-mode/);
+    assert.deepEqual(await s.calls(), []);
+    await assert.rejects(fs.access(path.join(s.home, ".config/buzz-host/gateway")), "nothing written");
   } finally {
     await s.cleanup();
   }

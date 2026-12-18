@@ -9,7 +9,8 @@ export const DEVICES_USAGE = `Usage: buzz-host devices <command> [options]
 
 Devices approved to use this machine's iroh gateway (docs/iroh-gateway.md).
 A device that isn't approved yet shows up as pending once it tries to connect;
-its Buzz app shows the same device code (the first 8 characters of its node id).
+its Buzz app shows the same device code (the first 12 characters of its node id,
+like abcd-ef01-2345; the dashes are optional when you type it).
 
 Commands:
   list                       Approved devices and the waiting ones
