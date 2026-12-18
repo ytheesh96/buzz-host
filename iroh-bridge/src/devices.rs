@@ -12,10 +12,14 @@
 //! so the overall cap is what stops a caller minting a new one per connection
 //! from flooding the disk or the log. When the pending list is full, an id
 //! seen in more than `SPREAD_MINUTES` distinct minutes is kept over any
-//! one-burst id; within each group the one with the fewest attempts, then the
-//! oldest first sighting, goes first. Reconnecting can't refresh an entry's
-//! place, and a burst of attempts can't outrank a device that kept trying
-//! over several minutes, so a real device that keeps retrying stays listed.
+//! one-burst id; within each group the one seen in the fewest distinct
+//! minutes (counted up to `MINUTES_RANK_CAP`), then the oldest first sighting,
+//! goes first. The raw attempt count (`refused`) is never used: a caller
+//! controls it, and can raise it as fast as it likes. Reconnecting can't
+//! refresh an entry's place either. This makes it hard, not impossible, to
+//! push a real device off the list: a flooder that keeps many ids retrying
+//! for as many minutes ties with it. Approving by full node id (which the
+//! device's app can copy) doesn't depend on the list at all.
 
 use std::{
     collections::HashMap,
@@ -34,6 +38,9 @@ pub const MAX_PENDING: usize = 64;
 /// A pending id seen in more distinct minutes than this outlives every
 /// one-burst id when the list is full.
 pub const SPREAD_MINUTES: u64 = 2;
+/// Distinct minutes count toward a pending id's rank only up to this many, so
+/// an id kept retrying for hours can't outrank one that tried for ten minutes.
+pub const MINUTES_RANK_CAP: u64 = 10;
 /// Approved devices whose last-seen time is kept.
 pub const MAX_SEEN: usize = 256;
 /// At most one book write (and one log line) per node id per this window.
@@ -183,8 +190,9 @@ impl DeviceBook {
     /// device could never get onto a full list to retry its way up).
     fn trim(&mut self, keep: Option<&str>) {
         // Over the cap: one-burst ids before ones seen across several
-        // minutes, then the fewest attempts, then the oldest first sighting.
-        // Never by recency, which a caller can refresh by reconnecting.
+        // minutes, then the fewest distinct minutes (capped), then the oldest
+        // first sighting. Never by attempt count, which a caller can pump in
+        // one burst, nor by recency, which it can refresh by reconnecting.
         while self.file.pending.len() > MAX_PENDING {
             let victim = self
                 .file
@@ -192,7 +200,13 @@ impl DeviceBook {
                 .iter()
                 .enumerate()
                 .filter(|(_, p)| Some(p.node_id.as_str()) != keep)
-                .min_by_key(|(_, p)| (p.minutes > SPREAD_MINUTES, p.refused, p.first_seen))
+                .min_by_key(|(_, p)| {
+                    (
+                        p.minutes > SPREAD_MINUTES,
+                        p.minutes.min(MINUTES_RANK_CAP),
+                        p.first_seen,
+                    )
+                })
                 .map(|(i, _)| i)
                 .expect("non-empty");
             self.file.pending.swap_remove(victim);
@@ -488,16 +502,62 @@ mod tests {
     }
 
     #[test]
-    fn a_retrying_device_outlives_a_flood_of_one_attempt_ids() {
+    fn a_device_retrying_in_another_minute_outlives_a_flood_of_one_minute_ids() {
         let mut book = DeviceBook::default();
         let t0 = Instant::now();
         book.note_unknown(&id(0xee), 10, t0);
-        book.note_unknown(&id(0xee), 20, t0);
+        book.note_unknown(&id(0xee), 70, t0);
         for n in 0..500u16 {
             book.note_unknown(&format!("{n:04x}").repeat(16), 100 + u64::from(n), t0);
         }
         assert_eq!(book.snapshot().pending.len(), MAX_PENDING);
-        assert_eq!(book.pending(&id(0xee)).map(|p| p.refused), Some(2));
+        assert_eq!(book.pending(&id(0xee)).map(|p| p.minutes), Some(2));
+    }
+
+    #[test]
+    fn hammering_within_a_minute_doesnt_outrank_a_device_seen_as_often() {
+        let mut book = DeviceBook::default();
+        let t0 = Instant::now();
+        // A full list of ids that each hammer the gateway a thousand times
+        // within one minute, then a real device that tries once, same minute.
+        for n in 0..(MAX_PENDING as u16 - 1) {
+            let flood = format!("{n:04x}").repeat(16);
+            for _ in 0..1000 {
+                book.note_unknown(&flood, 100, t0);
+            }
+        }
+        book.note_unknown(&id(0xee), 110, t0);
+        assert_eq!(book.snapshot().pending.len(), MAX_PENDING);
+        // A newcomer makes room: the attempt counts don't count, so the
+        // oldest first sighting (a flood id) goes, not the device.
+        book.note_unknown(&id(0xf0), 115, t0);
+        assert_eq!(book.snapshot().pending.len(), MAX_PENDING);
+        assert!(book.pending(&id(0xee)).is_some());
+        assert!(book.pending(&"0000".repeat(16)).is_none());
+    }
+
+    #[test]
+    fn distinct_minutes_rank_only_up_to_the_cap() {
+        let mut book = DeviceBook::default();
+        let t0 = Instant::now();
+        // A device that tried for exactly MINUTES_RANK_CAP minutes, first seen
+        // after a flooder that has kept every id retrying for far longer.
+        for n in 0..(MAX_PENDING as u16 - 1) {
+            let flood = format!("{n:04x}").repeat(16);
+            for m in 0..(MINUTES_RANK_CAP * 5) {
+                book.note_unknown(&flood, m * 60, t0);
+            }
+        }
+        for m in 0..MINUTES_RANK_CAP {
+            book.note_unknown(&id(0xee), 60_000 + m * 60, t0);
+        }
+        let dev = book.pending(&id(0xee)).expect("listed").minutes;
+        assert_eq!(dev, MINUTES_RANK_CAP);
+        // A newcomer: among the capped ties, the oldest first sighting goes,
+        // which is a flood id, not the later device.
+        book.note_unknown(&id(0xf0), 90_000, t0);
+        assert!(book.pending(&id(0xee)).is_some());
+        assert!(book.pending(&"0000".repeat(16)).is_none());
     }
 
     #[test]
@@ -521,26 +581,27 @@ mod tests {
             book.pending(&id(0xee)).is_some(),
             "the spread-out device stays"
         );
-        // Among one-burst ids with equal attempts, the oldest first sighting
-        // goes, however recently it reconnected.
+        // Among ids seen in the same number of minutes, the oldest first
+        // sighting goes, however recently or often it reconnected.
         let mut book = DeviceBook::default();
         for n in 0..(MAX_PENDING as u8) {
             book.note_unknown(&id(n), 100 + u64::from(n), t0);
-            book.note_unknown(&id(n), 100 + u64::from(n), t0);
         }
-        book.note_unknown(&id(0), 110, t0); // id 0 retries (same minute)...
-        book.note_unknown(&id(1), 111, t0); // ...and id 1
-                                            // A new id always gets on (so it can retry); id 2 (two attempts, the
-                                            // oldest such) makes room.
+        for _ in 0..50 {
+            book.note_unknown(&id(0), 110, t0); // id 0 retries a lot (same minute)
+        }
+        // A new id always gets on (so it can retry); id 0 makes room: its
+        // attempt count doesn't help it.
         book.note_unknown(&id(0xf0), 500, t0);
         assert!(book.pending(&id(0xf0)).is_some());
-        assert!(book.pending(&id(2)).is_none());
-        // The next new id displaces the first one-attempt id, not an older
-        // two-attempt one.
+        assert!(book.pending(&id(0)).is_none());
+        // id 1 retries in a later minute: now it outranks the one-minute ids,
+        // and the next newcomer displaces id 2 (then the previous newcomer).
+        book.note_unknown(&id(1), 170, t0);
         book.note_unknown(&id(0xf1), 501, t0);
-        assert!(book.pending(&id(0xf0)).is_none());
-        assert!(book.pending(&id(3)).is_some());
-        assert!(book.pending(&id(0)).is_some());
+        assert!(book.pending(&id(1)).is_some());
+        assert!(book.pending(&id(2)).is_none());
+        assert!(book.pending(&id(0xf0)).is_some());
     }
 
     #[test]

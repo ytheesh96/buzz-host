@@ -1007,6 +1007,7 @@ back, 2 for a bad command line.
 | `agents` | no | `updated`: one row per activated agent, with `result` `restarted`, `not-running`, `unsupported`, `timeout` or `failed` (plus `error`) |
 | `reason` / `error` | no | Why it was skipped / why it failed. `rolled-back` also has `error`, and `rollbackError` if the rollback failed too |
 | `managed` | no | `false` on `--check` when this host can't update itself (`reason` says why) |
+| `gateway` | no | `updated`, when the optional iroh gateway unit (`buzz-host-iroh-gateway`, [docs/iroh-gateway.md](docs/iroh-gateway.md)) is running but not on the new `buzz-host-iroh`: `{"state":"stale","pid":…}` (restart it when convenient: `systemctl --user restart buzz-host-iroh-gateway`), `{"state":"restarted"}` / `{"state":"restart-failed","error":…}` with `--restart-gateway` or `BUZZ_HOST_RESTART_GATEWAY=1`, or `{"state":"unknown","error":…}`. Never restarted by default: it carries people's live chat |
 
 ### Update status for the app (RPC)
 
@@ -1078,12 +1079,16 @@ exits 2).
 | `desktop install-driver [--force]` | Install cua-driver for this CPU (linux x64 or arm64) for agent desktops; the download must match the pinned sha256 (see [Agent desktops](#agent-desktops)) |
 | `doctor` | Read-only checks: user service manager and linger, installed files, config, buzz-host and its ports, iroh, runtimes installed and signed in (Claude, Hermes, Antigravity; custom runtimes installed and usable), agents still on Codex, Docker, agent desktop packages and cua-driver (Linux), tokens, and the installed version with daily updates on/off, the last release check and the last update (these never fail). Prints a fix for each problem; exit 1 if a check fails |
 
-An `agent` is a name (case-insensitive) or a pubkey prefix of 4+ hex digits. `status --json` looks like:
+An `agent` is a name (case-insensitive) or a pubkey prefix of 4+ hex digits. `status --json` looks like
+the block below. `gateway` is `null` unless the optional iroh gateway unit runs; then it is
+`{"state":"current"|"stale"|"unknown","pid":…}`, and `stale` (it still runs a `buzz-host-iroh` that an
+update or deploy has since replaced) prints "gateway running an old binary — restart when convenient".
 
 ```json
 {"version":"0.1.0","bundleId":"…","platform":"linux","url":"wss://…",
  "server":{"unit":"buzz-host.service","state":"active","listeners":[{"role":"token","port":8467,"healthy":true}]},
  "iroh":{"nodeId":"…"},
+ "gateway":null,
  "discovery":{"enabled":true,"relays":["wss://…"],"machinePubkey":"…","owner":{"pubkey":"…","relays":["wss://…"],"attested":true}},
  "agents":[{"pubkey":"…","name":"…","runtime":"claude","runner":"host","unit":"buzz-agent@….service","state":"active"}]}
 ```
