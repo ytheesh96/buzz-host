@@ -77,7 +77,7 @@ pub const ERR_NOT_ALLOWED: u32 = 3;
 /// removed from it loses its connection (and every stream on it) without a
 /// restart. The list is also re-read before each new stream.
 pub const ALLOW_RECHECK_INTERVAL: Duration = Duration::from_secs(5);
-/// Repetitive log lines (`handshake failed`, refused streams) are limited to one
+/// Repetitive log lines (`handshake failed`, refused streams and connections) are limited to one
 /// per caller per this window, and `LOG_LIMIT_MAX_LINES` across all callers per
 /// window; the rest are counted in one summary line per window.
 pub(crate) const LOG_LIMIT_WINDOW: Duration = Duration::from_secs(60);
@@ -829,6 +829,13 @@ async fn accept_loop(
         LOG_LIMIT_WINDOW,
         LOG_LIMIT_MAX_LINES,
     )));
+    // Connections refused for the per-peer cap: their own limiter, so the
+    // summary names what it counted.
+    let conn_refusal_log = Arc::new(StdMutex::new(LogLimiter::new(
+        "refused connections",
+        LOG_LIMIT_WINDOW,
+        LOG_LIMIT_MAX_LINES,
+    )));
     // Prints the "N more suppressed" summaries when a window ends, even if
     // nothing else is logged after it.
     let mut summary_tick = tokio::time::interval(LOG_SUMMARY_TICK);
@@ -841,7 +848,7 @@ async fn accept_loop(
             },
             _ = summary_tick.tick() => {
                 let now = Instant::now();
-                for log in [&handshake_log, &refusal_log] {
+                for log in [&handshake_log, &refusal_log, &conn_refusal_log] {
                     let summary = log.lock().ok().and_then(|mut l| l.flush(now));
                     if let Some(summary) = summary {
                         eprintln!("{}", summary.line());
@@ -859,6 +866,7 @@ async fn accept_loop(
         let allow = allow.clone();
         let handshake_log = handshake_log.clone();
         let refusal_log = refusal_log.clone();
+        let conn_refusal_log = conn_refusal_log.clone();
         let per_peer_conns = connections.per_peer.clone();
         // Read before awaiting: on failure only the transport path is left to
         // tell callers apart (the TLS client certificate may never arrive).
@@ -891,7 +899,7 @@ async fn accept_loop(
             // connection slot; the node id is only known after the handshake.
             let Some(_peer_permit) = per_peer_conns.try_acquire(conn.remote_id()) else {
                 let peer = conn.remote_id();
-                log_limited(&refusal_log, &format!("conns:{peer}"), |suppressed| {
+                log_limited(&conn_refusal_log, &peer.to_string(), |suppressed| {
                     refused_connection_line(&peer.fmt_short(), suppressed)
                 });
                 conn.close(ERR_BUSY.into(), b"too many connections");
@@ -1019,6 +1027,50 @@ pub(crate) fn refused_connection_line(peer: &dyn std::fmt::Display, suppressed: 
     line
 }
 
+/// Every Unicode format (`Cf`) character, as of Unicode 17 (the same set as
+/// JavaScript's `\p{Cf}`, which `server/gateway-devices.mjs` uses), plus the
+/// unassigned U+2065 inside the invisible-operator block.
+const FORMAT_CHARS: &[(char, char)] = &[
+    ('\u{00AD}', '\u{00AD}'),
+    ('\u{0600}', '\u{0605}'),
+    ('\u{061C}', '\u{061C}'),
+    ('\u{06DD}', '\u{06DD}'),
+    ('\u{070F}', '\u{070F}'),
+    ('\u{0890}', '\u{0891}'),
+    ('\u{08E2}', '\u{08E2}'),
+    ('\u{180E}', '\u{180E}'),
+    ('\u{200B}', '\u{200F}'),
+    ('\u{202A}', '\u{202E}'),
+    ('\u{2060}', '\u{206F}'),
+    ('\u{FEFF}', '\u{FEFF}'),
+    ('\u{FFF9}', '\u{FFFB}'),
+    ('\u{110BD}', '\u{110BD}'),
+    ('\u{110CD}', '\u{110CD}'),
+    ('\u{13430}', '\u{1343F}'),
+    ('\u{1BCA0}', '\u{1BCA3}'),
+    ('\u{1D173}', '\u{1D17A}'),
+    ('\u{E0001}', '\u{E0001}'),
+    ('\u{E0020}', '\u{E007F}'),
+];
+
+/// Not safe in a one-line log entry: a control (`Cc`) or format (`Cf`)
+/// character, or a line or paragraph separator (U+2028, U+2029).
+fn log_unsafe_char(ch: char) -> bool {
+    ch.is_control()
+        || matches!(ch, '\u{2028}' | '\u{2029}')
+        || FORMAT_CHARS
+            .binary_search_by(|&(lo, hi)| {
+                if hi < ch {
+                    std::cmp::Ordering::Less
+                } else if lo > ch {
+                    std::cmp::Ordering::Greater
+                } else {
+                    std::cmp::Ordering::Equal
+                }
+            })
+            .is_ok()
+}
+
 /// `text` made safe for a one-line log entry: control, line-separator and
 /// bidi/format characters become `?` (a peer can put a newline in a QUIC close
 /// reason and forge a journal line), and it is cut to `LOG_TEXT_MAX_CHARS`
@@ -1030,15 +1082,7 @@ pub(crate) fn log_safe(text: &str) -> String {
             out.push_str("...");
             break;
         }
-        let unsafe_char = ch.is_control()
-            || matches!(
-                ch,
-                '\u{200B}'..='\u{200F}'
-                    | '\u{2028}'..='\u{202E}'
-                    | '\u{2060}'..='\u{206F}'
-                    | '\u{FEFF}'
-            );
-        out.push(if unsafe_char { '?' } else { ch });
+        out.push(if log_unsafe_char(ch) { '?' } else { ch });
     }
     out
 }
@@ -1934,6 +1978,81 @@ mod tests {
             log_safe(&"x".repeat(LOG_TEXT_MAX_CHARS)),
             "x".repeat(LOG_TEXT_MAX_CHARS)
         );
+    }
+
+    #[test]
+    fn log_safe_covers_every_control_and_format_character() {
+        // Cc, Cf and the line/paragraph separators, including the ones outside
+        // the bidi blocks: Arabic letter mark, soft hyphen, Mongolian vowel
+        // separator, interlinear annotation and tag characters.
+        for ch in [
+            '\u{0}',
+            '\u{7F}',
+            '\u{9F}',
+            '\u{00AD}',
+            '\u{0600}',
+            '\u{061C}',
+            '\u{06DD}',
+            '\u{070F}',
+            '\u{0890}',
+            '\u{08E2}',
+            '\u{180E}',
+            '\u{200B}',
+            '\u{200E}',
+            '\u{2028}',
+            '\u{2029}',
+            '\u{202A}',
+            '\u{2064}',
+            '\u{2066}',
+            '\u{206F}',
+            '\u{FEFF}',
+            '\u{FFF9}',
+            '\u{FFFA}',
+            '\u{FFFB}',
+            '\u{110BD}',
+            '\u{110CD}',
+            '\u{13430}',
+            '\u{1343F}',
+            '\u{1BCA0}',
+            '\u{1D173}',
+            '\u{1D17A}',
+            '\u{E0001}',
+            '\u{E0020}',
+            '\u{E0041}',
+            '\u{E007F}',
+        ] {
+            assert!(log_unsafe_char(ch), "U+{:04X} is unsafe", ch as u32);
+            assert_eq!(log_safe(&format!("a{ch}b")), "a?b");
+        }
+        // Neighbours of the ranges stay (letters, marks, symbols, space).
+        for ch in [
+            ' ',
+            'a',
+            '\u{00AC}',
+            '\u{00AE}',
+            '\u{0606}',
+            '\u{061B}',
+            '\u{061D}',
+            '\u{180D}',
+            '\u{180F}',
+            '\u{2027}',
+            '\u{202F}',
+            '\u{FFF8}',
+            '\u{FFFC}',
+            '\u{FFFD}',
+            '\u{E0000}',
+            '\u{E0002}',
+            '\u{E0080}',
+            '\u{E0100}',
+            'é',
+            '😀',
+        ] {
+            assert!(!log_unsafe_char(ch), "U+{:04X} is safe", ch as u32);
+        }
+        // The table is sorted and disjoint (binary search depends on it).
+        for pair in FORMAT_CHARS.windows(2) {
+            assert!(pair[0].0 <= pair[0].1 && pair[0].1 < pair[1].0, "{pair:?}");
+        }
     }
 
     #[test]

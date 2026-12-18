@@ -2,7 +2,7 @@
 // for this machine's iroh gateway (server/gateway-devices.mjs). The owner's
 // Buzz app does the same through the admin-only gateway.devices.* RPCs.
 
-import { approveDevice, listDevices, removeDevice, renameDevice } from "../server/gateway-devices.mjs";
+import { approveDevice, displayLabel, listDevices, removeDevice, renameDevice } from "../server/gateway-devices.mjs";
 import { parseArgs, printJson, UsageError } from "./host.mjs";
 
 export const DEVICES_USAGE = `Usage: buzz-host devices <command> [options]
@@ -35,6 +35,10 @@ const MODE_TEXT = {
 };
 
 const when = (secs) => (secs ? new Date(secs * 1000).toISOString().replace("T", " ").slice(0, 16) : "never");
+
+// Names come from the allow file, which can be edited by hand: never print
+// its control or bidi characters to the terminal.
+const name = (label) => displayLabel(label ?? "");
 
 function printPending(io, pending) {
   if (!pending.length) {
@@ -75,7 +79,7 @@ export async function runDevicesCommand(argv, host, io) {
         else {
           io.out("Approved:");
           for (const d of view.devices)
-            io.out(`  ${d.code}  ${d.label || "(no name)"}  added ${d.added ?? "?"}  last seen ${when(d.lastSeen)}  node id ${d.nodeId}`);
+            io.out(`  ${d.code}  ${name(d.label) || "(no name)"}  added ${d.added ?? "?"}  last seen ${when(d.lastSeen)}  node id ${d.nodeId}`);
         }
       }
       printPending(io, view.pending);
@@ -87,7 +91,7 @@ export async function runDevicesCommand(argv, host, io) {
       if (opts.json) printJson(io, result);
       else {
         // The full id too: the 12-character code alone is cheap to imitate.
-        io.out(`Approved ${result.code}${result.label ? ` (${result.label})` : ""}, node id ${result.nodeId}.`);
+        io.out(`Approved ${result.code}${name(result.label) ? ` (${name(result.label)})` : ""}, node id ${result.nodeId}.`);
         if (result.mode !== "enforce" && result.mode !== "log") io.out(MODE_TEXT[result.mode]);
       }
       return 0;
@@ -96,14 +100,14 @@ export async function runDevicesCommand(argv, host, io) {
       if (positional.length !== 1) throw new UsageError("give one device code, node id or name");
       const result = await removeDevice(ctx, positional[0]);
       if (opts.json) printJson(io, result);
-      else io.out(`Removed ${result.code}${result.label ? ` (${result.label})` : ""}.${result.mode === "enforce" ? " Its connection closes within about 5 seconds." : ""}`);
+      else io.out(`Removed ${result.code}${name(result.label) ? ` (${name(result.label)})` : ""}.${result.mode === "enforce" ? " Its connection closes within about 5 seconds." : ""}`);
       return 0;
     }
     case "rename": {
       if (positional.length !== 2) throw new UsageError("give a device and its new name");
       const result = await renameDevice(ctx, positional[0], positional[1]);
       if (opts.json) printJson(io, result);
-      else io.out(`Renamed ${result.code} to ${result.label || "(no name)"}.`);
+      else io.out(`Renamed ${result.code} to ${name(result.label) || "(no name)"}.`);
       return 0;
     }
     default:

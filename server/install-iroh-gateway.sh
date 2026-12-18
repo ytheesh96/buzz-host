@@ -163,6 +163,23 @@ BUZZ_GATEWAY_ARGS=${args[*]}"
 
 if [[ "$mode" == print ]]; then printf '%s\n' "$env_content"; exit 0; fi
 
+# What the gateway would make of an allow file, in its own format: each line
+# up to the first `#`, trimmed; blank ones are skipped and the rest must be a
+# node id (64 lowercase hex, or 52 base32 characters). The gateway doesn't
+# strip a byte order mark, so a line holding one isn't an entry. Prints `ok`
+# (at least one entry, none invalid), `bad:<line>` or `empty`. Whether the
+# key is a valid Ed25519 point is left to the gateway.
+allow_file_status() {
+  LC_ALL=C awk '
+    { sub(/\r$/, "")
+      i = index($0, "#"); e = i ? substr($0, 1, i - 1) : $0
+      gsub(/^[[:space:]]+|[[:space:]]+$/, "", e)
+      if (e == "") next
+      if ((length(e) == 64 && e ~ /^[0-9a-f]+$/) || (length(e) == 52 && e ~ /^[A-Za-z2-7]+$/)) { ok++; next }
+      bad = NR; exit }
+    END { if (bad) print "bad:" bad; else if (ok) print "ok"; else print "empty" }' "$1"
+}
+
 # --- preconditions ---
 [[ -f "$unit_src" ]] || die "missing $unit_src (run this from a buzz-host checkout)"
 [[ -x "$bin" ]] || die "missing $bin: install buzz-host first"
@@ -185,11 +202,20 @@ fi
 if [[ "$default_allow" == 1 && "$allow_mode" == enforce && ! -f "$allow_file" ]]; then
   die "--allow-mode enforce with no approved devices would admit nobody. Start with --allow-mode log, approve devices (buzz-host devices), then switch to enforce."
 fi
-# An existing list with no entries (only comments or blank lines) locks
-# everyone out in enforce mode (the default with --allow-file) just the same.
-if [[ -n "$allow_file" && "$allow_mode" != log && -f "$allow_file" && -r "$allow_file" ]] \
-  && ! grep -Eq '^[[:space:]]*[^#[:space:]]' "$allow_file" 2>/dev/null; then
-  die "$allow_file has no approved devices: enforcing it would admit nobody. Install with --allow-mode log, approve devices (buzz-host devices), then switch to enforce."
+# In enforce mode (the default with --allow-file) an existing list the gateway
+# can't use locks everyone out just the same: unreadable, a line that isn't a
+# node id (the gateway then refuses every peer), or no entries at all.
+if [[ -n "$allow_file" && "$allow_mode" != log && -e "$allow_file" ]]; then
+  [[ -f "$allow_file" && -r "$allow_file" ]] \
+    || die "$allow_file exists but isn't a readable file: enforcing it would admit nobody."
+  allow_status="$(allow_file_status "$allow_file")"
+  case "$allow_status" in
+    ok) ;;
+    bad:*)
+      die "$allow_file line ${allow_status#bad:} isn't a node id (64 lowercase hex characters, or 52 base32 ones): the gateway would refuse every peer. Fix it by hand (a byte order mark counts as part of the line), or install with --allow-mode log." ;;
+    *)
+      die "$allow_file has no approved devices: enforcing it would admit nobody. Install with --allow-mode log, approve devices (buzz-host devices), then switch to enforce." ;;
+  esac
 fi
 if [[ -n "$allow_file" && ! -f "$allow_file" && "$allow_mode" == log ]]; then
   : # created below, once the config dir exists

@@ -175,17 +175,27 @@ function emojiFormatChar(ch, offset, text, flagSpans) {
   return flagSpans.some(([from, to]) => offset >= from && offset < to);
 }
 
-function cleanLabel(label) {
+/**
+ * `label` with C0/C1 controls, line separators and bidi/format characters
+ * (U+200B-U+200F, U+202A-U+202E, U+2060-U+206F, U+FEFF...), which could forge
+ * a line or make one name look like another, turned into spaces (except the
+ * joiners and tags inside an emoji, emojiFormatChar), and whitespace runs
+ * collapsed. For names typed in and for names read back from a hand-edited
+ * allow file before they are printed.
+ */
+export function displayLabel(label) {
   const text = String(label ?? "");
-  if (text.length > MAX_RAW_LABEL) throw new Error(`A device name can be at most ${MAX_LABEL} characters`);
   const flagSpans = [...text.matchAll(TAG_FLAG)].map((m) => [m.index, m.index + m[0].length]);
-  const clean = text
-    // C0/C1 controls, and bidi/format characters (U+200B-U+200F, U+202A-U+202E,
-    // U+2060-U+206F, U+FEFF...) that could make one name look like another,
-    // except the joiners and tags inside an emoji (emojiFormatChar).
+  return text
     .replace(/[\p{Cc}\p{Cf}\u2028\u2029]/gu, (ch, offset) => (emojiFormatChar(ch, offset, text, flagSpans) ? ch : " "))
     .replace(/\s+/g, " ")
     .trim();
+}
+
+function cleanLabel(label) {
+  const text = String(label ?? "");
+  if (text.length > MAX_RAW_LABEL) throw new Error(`A device name can be at most ${MAX_LABEL} characters`);
+  const clean = displayLabel(text);
   if (clean.includes("#")) throw new Error("A device name can't contain #");
   if (clean.length > MAX_LABEL) throw new Error(`A device name can be at most ${MAX_LABEL} characters`);
   return clean;

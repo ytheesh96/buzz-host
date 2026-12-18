@@ -97,17 +97,21 @@ key per install) is approved once by the owner.
   64 ids, is written atomically, at most once a minute per id and at most 20
   times a minute overall; the log lines follow the same schedule. Node ids are
   free to make, so the overall cap is what keeps a caller that uses a new one
-  per connection from flooding the disk or the log. When the list is full,
-  an id seen in more than two distinct minutes outlives every one-burst id;
-  within each group the id seen in the fewest distinct minutes (counted up to
-  10), then the newest first sighting, goes first, so a flood of fresh ids
-  can't push out a device that was already waiting. The number of attempts
-  doesn't count (a caller can pump it in one burst), nor does last-seen recency
-  (reconnecting would refresh it), and the id that just connected is never
-  the one dropped. A real device that keeps retrying over a few minutes is
-  therefore likely to stay listed, but not guaranteed: someone flooding the
-  gateway with many ids that each keep retrying for as long can still push it
-  off. The reliable path doesn't need the list: approve the device by its full
+  per connection from flooding the disk or the log. Ids not seen for 7 days
+  are dropped. When the list is full, the id that just connected is never the
+  one dropped; ids not seen for 15 minutes go first (the longest unseen
+  first), so old one-burst ids make room for devices that are retrying now.
+  Among recently seen ids, one seen in more than two distinct minutes
+  outlives every one-burst id; within each group the id seen in the fewest
+  distinct minutes (counted up to 10), then the newest first sighting, then
+  the latest to arrive, goes first, so a flood of fresh ids (even in the same
+  second) can't push out a device that is waiting and retrying. The number of
+  attempts doesn't count (a caller can pump it in one burst), and among recent
+  ids reconnecting doesn't refresh an id's place. A real device that keeps
+  retrying every few minutes is therefore likely to stay listed, but not
+  guaranteed: someone flooding the gateway with many ids that each keep
+  retrying for as long can still push it off, and a device that stops
+  retrying for 15 minutes can be pushed off by any newcomer. The reliable path doesn't need the list: approve the device by its full
   node id, which its Buzz app can copy (see Approving). The same file keeps
   the last connection time of approved devices (`seen`). Only the gateway
   writes it.
@@ -145,8 +149,9 @@ key per install) is approved once by the owner.
   and friends' connect, approve them from the pending list, and watch the
   `would refuse` lines. When only unknown ids are left, re-run the installer
   with `--allow-mode enforce` (one gateway restart; the installer refuses
-  `enforce` on the default list while it doesn't exist, and on any list that
-  has no entries yet). Apps older than the
+  `enforce` on the default list while it doesn't exist, and on any list it
+  can't read, that has a line that isn't a node id, or that has no entries
+  yet). Apps older than the
   per-install key get a new node id every launch and can't be approved, so
   wait until everyone has updated.
 - **Removing a device** doesn't remove the person from the relay; to cut

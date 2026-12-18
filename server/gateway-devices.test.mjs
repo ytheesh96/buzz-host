@@ -220,6 +220,29 @@ test("buzz-host devices CLI", async (t) => {
   await assert.rejects(runDevicesCommand(["frobnicate"], host, io), /unknown devices command/);
 });
 
+test("buzz-host devices CLI never prints control or bidi characters from a hand-edited allow file", async (t) => {
+  const h = await home(t);
+  const out = [];
+  const io = { out: (s = "") => out.push(s), err: (s = "") => out.push(`ERR ${s}`) };
+  const host = { home: h.dir, env: h.ctx.env, uid: 1000 };
+  const dev = id();
+  const other = id();
+  await writeEnv(h.gw, `--allow-file ${h.allow} --allow-mode enforce`);
+  const evil = "Lap\u001b[2Jtop\u0085buzz-host: approved\u0007\u202Eevil\u00AD\u061C\u180E\uFFF9x\u{E0041}";
+  await fs.writeFile(h.allow, `${dev}  # ${evil} · added 2026-12-01\n${other}  # \u2028\u200B\r\n`);
+  const unsafe = /[\p{Cc}\p{Cf}\u2028\u2029]/u;
+  assert.equal(await runDevicesCommand(["list"], host, io), 0);
+  for (const line of out) assert.doesNotMatch(line, unsafe, JSON.stringify(line));
+  const text = out.join("\n");
+  assert.match(text, new RegExp(`${deviceCode(dev)}  Lap \\[2Jtop buzz-host: approved evil x  added 2026-12-01`));
+  assert.match(text, new RegExp(`${deviceCode(other)}  \\(no name\\)`));
+  out.length = 0;
+  assert.equal(await runDevicesCommand(["remove", deviceCode(dev)], host, io), 0);
+  assert.equal(out.length, 1);
+  assert.doesNotMatch(out[0], unsafe, JSON.stringify(out[0]));
+  assert.match(out[0], /^Removed \S+ \(Lap \[2Jtop buzz-host: approved evil x\)\./);
+});
+
 test("gateway.devices.* are owner-only", () => {
   const admin = { authenticated: true, role: "admin" };
   const guest = { authenticated: true, role: "guest", tokenId: "tok_111111111111", ownerPubkey: "a".repeat(64) };

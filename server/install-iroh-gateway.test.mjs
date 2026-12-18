@@ -335,6 +335,58 @@ test("an empty custom allow file is refused in enforce mode (its default with --
   }
 });
 
+test("enforce mode needs at least one entry the gateway accepts, and no invalid ones", async () => {
+  const s = await sandbox();
+  const dir = await fs.mkdtemp(path.join(os.homedir(), ".gw-allow-test-"));
+  const hex = "ab".repeat(32);
+  const b32 = "a".repeat(51) + "q";
+  try {
+    const allow = path.join(dir, "allow");
+    const refused = [
+      // Any non-comment text used to pass; the gateway would refuse everyone.
+      ["not-a-node-id\n", /line 1 isn't a node id/],
+      [`# header\n${hex.slice(1)}  # one short\n`, /line 2 isn't a node id/],
+      [`${hex.toUpperCase()}\n`, /line 1 isn't a node id/],
+      [`${hex}\nlaptop\n`, /line 2 isn't a node id/],
+      // A byte order mark: Rust's trim keeps it, so the gateway can't parse the line.
+      [`\uFEFF${hex}\n`, /line 1 isn't a node id/],
+      ["# only comments\n\n", /no approved devices/],
+    ];
+    for (const [text, why] of refused) {
+      await fs.writeFile(allow, text);
+      const r = await s.exec("--target", "127.0.0.1:8450", "--allow-file", allow);
+      assert.equal(r.code, 1, JSON.stringify(text));
+      assert.match(r.stderr, why, JSON.stringify(text));
+    }
+    assert.deepEqual(await s.calls(), []);
+    for (const text of [`${hex}\n`, `  ${hex}\t# phone\r\n# old\n`, `${b32} # base32\n`, hex]) {
+      await fs.writeFile(allow, text);
+      const r = await s.exec("--print-env", "--target", "127.0.0.1:8450", "--allow-file", allow);
+      assert.equal(r.code, 0, r.stderr);
+      const i = await s.exec("--target", "127.0.0.1:8450", "--allow-file", allow);
+      assert.equal(i.code, 0, `${JSON.stringify(text)}: ${i.stderr}`);
+    }
+    // Unreadable: refused in enforce mode.
+    if (process.getuid?.() !== 0) {
+      await fs.writeFile(allow, `${hex}\n`);
+      await fs.chmod(allow, 0o000);
+      const r = await s.exec("--target", "127.0.0.1:8450", "--allow-file", allow);
+      assert.equal(r.code, 1);
+      assert.match(r.stderr, /isn't a readable file/);
+      await fs.chmod(allow, 0o600);
+    }
+    // A directory in its place too.
+    const sub = path.join(dir, "sub");
+    await fs.mkdir(sub);
+    const r = await s.exec("--target", "127.0.0.1:8450", "--allow-file", sub);
+    assert.equal(r.code, 1);
+    assert.match(r.stderr, /isn't a readable file/);
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
+    await s.cleanup();
+  }
+});
+
 test("log mode creates a missing custom allow file without re-moding an existing directory", async () => {
   const s = await sandbox();
   const dir = await fs.mkdtemp(path.join(os.homedir(), ".gw-allow-test-"));
