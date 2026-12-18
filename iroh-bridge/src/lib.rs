@@ -14,19 +14,19 @@
 //! allowlist file. It is never started by buzz-host; see docs/iroh-gateway.md.
 
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fs,
     io::Write,
     net::SocketAddr,
     path::{Path, PathBuf},
-    sync::Arc,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    sync::{Arc, Mutex as StdMutex},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{anyhow, bail, Context, Result};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use iroh::{
-    endpoint::{presets, Connection, RecvStream, SendStream},
+    endpoint::{presets, Connection, IncomingAddr, RecvStream, SendStream},
     Endpoint, EndpointAddr, EndpointId, RelayMode, RelayUrl, SecretKey, Watcher,
 };
 use serde::{Deserialize, Serialize};
@@ -55,6 +55,10 @@ pub const ERR_NOT_ALLOWED: u32 = 3;
 /// removed from it loses its connection (and every stream on it) without a
 /// restart. The list is also re-read before each new stream.
 pub const ALLOW_RECHECK_INTERVAL: Duration = Duration::from_secs(5);
+/// At most one `handshake failed` line per caller per this window.
+pub const HANDSHAKE_LOG_WINDOW: Duration = Duration::from_secs(60);
+/// Callers tracked by `HandshakeLogLimiter` before stale ones are pruned.
+const HANDSHAKE_LOG_MAX_CALLERS: usize = 1024;
 
 pub const USAGE: &str = "\
 usage:
@@ -671,6 +675,9 @@ async fn accept_loop(
     streams: Arc<Semaphore>,
     connections: Arc<Semaphore>,
 ) {
+    let handshake_log = Arc::new(StdMutex::new(HandshakeLogLimiter::new(
+        HANDSHAKE_LOG_WINDOW,
+    )));
     while let Some(incoming) = endpoint.accept().await {
         let Ok(permit) = connections.clone().try_acquire_owned() else {
             incoming.refuse();
@@ -679,12 +686,23 @@ async fn accept_loop(
         let streams = streams.clone();
         let alpn = alpn.clone();
         let allow_file = allow_file.clone();
+        let handshake_log = handshake_log.clone();
+        // Read before awaiting: on failure only the transport path is left to
+        // tell callers apart (the TLS client certificate may never arrive).
+        let caller =
+            Caller::from_incoming_addr(&incoming.remote_addr(), incoming.remote_addr_validated());
         tokio::spawn(async move {
             let _permit = permit;
             let conn = match incoming.await {
                 Ok(conn) => conn,
                 Err(e) => {
-                    eprintln!("buzz-host-iroh: handshake failed: {e}");
+                    let decision = handshake_log
+                        .lock()
+                        .map(|mut l| l.check(&caller.key, Instant::now()))
+                        .unwrap_or(LogDecision::Log { suppressed: 0 });
+                    if let LogDecision::Log { suppressed } = decision {
+                        eprintln!("{}", handshake_failed_line(&caller, &e, suppressed));
+                    }
                     return;
                 }
             };
@@ -706,6 +724,109 @@ async fn accept_loop(
             }
             serve_connection(conn, target, streams, allow_file, allow_recheck).await;
         });
+    }
+}
+
+/// Who an incoming connection came from, as far as the transport knows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Caller {
+    /// Rate-limit key: the caller's IP (not port: retries pick new ports) or
+    /// relayed endpoint id.
+    pub key: String,
+    /// Log text, e.g. `direct <ip:port> (unvalidated)` or `relay <host> from <id>`.
+    pub describe: String,
+}
+
+impl Caller {
+    pub fn from_incoming_addr(addr: &IncomingAddr, validated: bool) -> Self {
+        let validated = if validated { "" } else { " (unvalidated)" };
+        match addr {
+            IncomingAddr::Ip(sock) => Self {
+                key: format!("ip:{}", sock.ip()),
+                describe: format!("direct {sock}{validated}"),
+            },
+            // The relay frames each datagram with the sender's endpoint id
+            // (authenticated to the relay), so it is known even if QUIC fails.
+            IncomingAddr::Relay { url, endpoint_id } => {
+                let id = endpoint_id.fmt_short();
+                Self {
+                    key: format!("relay:{id}"),
+                    describe: format!("relay {} from {id}", url.host_str().unwrap_or("?")),
+                }
+            }
+            other => Self {
+                key: format!("other:{other:?}"),
+                describe: format!("{other:?}"),
+            },
+        }
+    }
+}
+
+pub fn handshake_failed_line(
+    caller: &Caller,
+    err: &dyn std::fmt::Display,
+    suppressed: u64,
+) -> String {
+    let mut line = format!(
+        "buzz-host-iroh: handshake failed ({}): {err}",
+        caller.describe
+    );
+    if suppressed > 0 {
+        line.push_str(&format!(
+            " [{suppressed} more from this caller suppressed in the last {}s]",
+            HANDSHAKE_LOG_WINDOW.as_secs()
+        ));
+    }
+    line
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LogDecision {
+    /// Print, noting how many lines were dropped since the last one printed.
+    Log {
+        suppressed: u64,
+    },
+    Suppress,
+}
+
+/// At most one log line per key per `window`; the next printed line carries
+/// the count of dropped ones.
+pub struct HandshakeLogLimiter {
+    window: Duration,
+    seen: HashMap<String, (Instant, u64)>,
+}
+
+impl HandshakeLogLimiter {
+    pub fn new(window: Duration) -> Self {
+        Self {
+            window,
+            seen: HashMap::new(),
+        }
+    }
+
+    pub fn check(&mut self, key: &str, now: Instant) -> LogDecision {
+        if let Some((last, suppressed)) = self.seen.get_mut(key) {
+            if now.saturating_duration_since(*last) < self.window {
+                *suppressed += 1;
+                return LogDecision::Suppress;
+            }
+            let dropped = std::mem::take(suppressed);
+            *last = now;
+            return LogDecision::Log {
+                suppressed: dropped,
+            };
+        }
+        if self.seen.len() >= HANDSHAKE_LOG_MAX_CALLERS {
+            let window = self.window;
+            self.seen
+                .retain(|_, (last, _)| now.saturating_duration_since(*last) < window);
+            if self.seen.len() >= HANDSHAKE_LOG_MAX_CALLERS {
+                // Still full of active callers: forget them all rather than grow.
+                self.seen.clear();
+            }
+        }
+        self.seen.insert(key.to_string(), (now, 0));
+        LogDecision::Log { suppressed: 0 }
     }
 }
 
@@ -958,4 +1079,86 @@ async fn dial_and_proxy(
     let mut quic = tokio::io::join(recv, send);
     tokio::io::copy_bidirectional(&mut tcp, &mut quic).await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn limiter_logs_once_per_window_and_reports_suppressed() {
+        let mut l = HandshakeLogLimiter::new(Duration::from_secs(60));
+        let t0 = Instant::now();
+        assert_eq!(l.check("ip:a", t0), LogDecision::Log { suppressed: 0 });
+        assert_eq!(
+            l.check("ip:a", t0 + Duration::from_secs(1)),
+            LogDecision::Suppress
+        );
+        assert_eq!(
+            l.check("ip:a", t0 + Duration::from_secs(59)),
+            LogDecision::Suppress
+        );
+        // A different caller is not affected.
+        assert_eq!(
+            l.check("ip:b", t0 + Duration::from_secs(2)),
+            LogDecision::Log { suppressed: 0 }
+        );
+        assert_eq!(
+            l.check("ip:a", t0 + Duration::from_secs(60)),
+            LogDecision::Log { suppressed: 2 }
+        );
+        assert_eq!(
+            l.check("ip:a", t0 + Duration::from_secs(200)),
+            LogDecision::Log { suppressed: 0 }
+        );
+    }
+
+    #[test]
+    fn limiter_stays_bounded() {
+        let mut l = HandshakeLogLimiter::new(Duration::from_secs(60));
+        let t0 = Instant::now();
+        for i in 0..(HANDSHAKE_LOG_MAX_CALLERS * 3) {
+            l.check(&format!("ip:{i}"), t0);
+        }
+        assert!(l.seen.len() <= HANDSHAKE_LOG_MAX_CALLERS);
+    }
+
+    #[test]
+    fn caller_and_line_for_direct_and_relay() {
+        let direct =
+            Caller::from_incoming_addr(&IncomingAddr::Ip("127.0.0.1:4433".parse().unwrap()), false);
+        assert_eq!(direct.key, "ip:127.0.0.1");
+        assert_eq!(direct.describe, "direct 127.0.0.1:4433 (unvalidated)");
+
+        let id = SecretKey::generate().public();
+        let relay = Caller::from_incoming_addr(
+            &IncomingAddr::Relay {
+                url: "https://relay.example.org./".parse().unwrap(),
+                endpoint_id: id,
+            },
+            true,
+        );
+        assert_eq!(relay.key, format!("relay:{}", id.fmt_short()));
+        assert_eq!(
+            relay.describe,
+            format!("relay relay.example.org. from {}", id.fmt_short())
+        );
+        assert!(
+            !relay.describe.contains(&id.to_string()),
+            "full endpoint id must not be logged"
+        );
+
+        let line = handshake_failed_line(&relay, &"authentication failed", 3);
+        assert_eq!(
+            line,
+            format!(
+                "buzz-host-iroh: handshake failed (relay relay.example.org. from {}): authentication failed [3 more from this caller suppressed in the last 60s]",
+                id.fmt_short()
+            )
+        );
+        assert_eq!(
+            handshake_failed_line(&direct, &"x", 0),
+            "buzz-host-iroh: handshake failed (direct 127.0.0.1:4433 (unvalidated)): x"
+        );
+    }
 }
