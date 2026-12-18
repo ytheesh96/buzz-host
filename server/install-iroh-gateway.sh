@@ -2,9 +2,15 @@
 # Turn the optional iroh gateway (docs/iroh-gateway.md) on or off as a systemd
 # user unit. No root.
 #   server/install-iroh-gateway.sh --target 127.0.0.1:<port> [--alpn <alpn>]
-#                                  [--allow-file <path>] [--max-streams <n>]   # install / update
+#                                  [--allow-file <path>] [--max-streams <n>]
+#                                  [--max-streams-per-peer <n>]               # install / update
 #   server/install-iroh-gateway.sh --remove [--purge]                          # uninstall
 #   server/install-iroh-gateway.sh --print-env --target ...                    # show the env file, change nothing
+#
+# --max-streams (default 128) caps concurrent connections and streams;
+# --max-streams-per-peer (default 32, at most --max-streams) caps one peer node
+# id's concurrent streams. Both end up in BUZZ_GATEWAY_ARGS in the env file;
+# pass them again on a re-run to keep them (a re-run writes only what it's given).
 #
 # --target is the relay's loopback TLS front door. --alpn defaults to
 # buzz-gateway/tls/1 (what Buzz Desktop's gateway route dials); pass
@@ -48,9 +54,9 @@ need_user_bus() {
     || die "can't reach the systemd user manager (no user bus; over ssh, log in with a session or run loginctl enable-linger $(id -un) and set XDG_RUNTIME_DIR=/run/user/$(id -u)). Nothing was changed."
 }
 
-usage() { sed -n '2,8p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
+usage() { sed -n '2,9p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
 
-mode=install target="" alpn="buzz-gateway/tls/1" allow_file="" max_streams="" purge=0
+mode=install target="" alpn="buzz-gateway/tls/1" allow_file="" max_streams="" max_streams_per_peer="" purge=0
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --remove) mode=remove ;;
@@ -60,6 +66,7 @@ while [[ $# -gt 0 ]]; do
     --alpn) [[ $# -ge 2 ]] || die "$1 needs a value"; alpn="$2"; shift ;;
     --allow-file) [[ $# -ge 2 ]] || die "$1 needs a value"; allow_file="$2"; shift ;;
     --max-streams) [[ $# -ge 2 ]] || die "$1 needs a value"; max_streams="$2"; shift ;;
+    --max-streams-per-peer) [[ $# -ge 2 ]] || die "$1 needs a value"; max_streams_per_peer="$2"; shift ;;
     -h|--help) usage ;;
     *) echo "install-iroh-gateway: unknown argument: $1" >&2; usage ;;
   esac
@@ -111,6 +118,14 @@ if [[ -n "$max_streams" ]]; then
   [[ "$max_streams" =~ ^[1-9][0-9]{0,5}$ ]] || die "--max-streams must be a positive number: $max_streams"
   args+=(--max-streams "$max_streams")
 fi
+if [[ -n "$max_streams_per_peer" ]]; then
+  [[ "$max_streams_per_peer" =~ ^[1-9][0-9]{0,5}$ ]] \
+    || die "--max-streams-per-peer must be a positive number: $max_streams_per_peer"
+  # Checked here too: the binary refuses it and the unit would crash-loop.
+  (( 10#$max_streams_per_peer <= 10#${max_streams:-128} )) \
+    || die "--max-streams-per-peer ($max_streams_per_peer) can't exceed --max-streams (${max_streams:-128})"
+  args+=(--max-streams-per-peer "$max_streams_per_peer")
+fi
 
 # Keep an iroh relay policy the owner set by hand in an earlier env file.
 relays_line=""
@@ -128,6 +143,10 @@ if [[ "$mode" == print ]]; then printf '%s\n' "$env_content"; exit 0; fi
 bin_help="$("$bin" --help 2>&1 || true)"
 grep -q '^ *buzz-host-iroh gateway' <<<"$bin_help" \
   || die "$bin has no gateway mode: update buzz-host (gateway mode shipped in #127)"
+if [[ -n "$max_streams_per_peer" ]]; then
+  grep -q -- '--max-streams-per-peer' <<<"$bin_help" \
+    || die "$bin has no --max-streams-per-peer: update buzz-host"
+fi
 if [[ -n "$allow_file" && ! -f "$allow_file" ]]; then
   echo "warning: $allow_file doesn't exist yet. Until it does, the gateway admits nobody." >&2
 elif [[ -n "$allow_file" ]]; then

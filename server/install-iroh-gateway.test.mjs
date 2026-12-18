@@ -12,7 +12,7 @@ const here = path.dirname(new URL(import.meta.url).pathname);
 const installer = path.join(here, "install-iroh-gateway.sh");
 const UNIT = "buzz-host-iroh-gateway.service";
 
-async function sandbox({ gatewayMode = true } = {}) {
+async function sandbox({ gatewayMode = true, perPeerFlag = true } = {}) {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "gw-install-"));
   const home = path.join(root, "home");
   const run = path.join(root, "run");
@@ -23,8 +23,9 @@ async function sandbox({ gatewayMode = true } = {}) {
   await fs.mkdir(run, { recursive: true });
   await fs.mkdir(fakeBin);
   // buzz-host-iroh: just enough of the usage text.
+  const perPeer = perPeerFlag ? " [--max-streams-per-peer <n>]" : "";
   const usage = gatewayMode
-    ? "usage:\n  buzz-host-iroh --target x\n  buzz-host-iroh gateway --target x --key-file y --addr-file z\n"
+    ? `usage:\n  buzz-host-iroh --target x\n  buzz-host-iroh gateway --target x --key-file y --addr-file z${perPeer}\n`
     : "usage:\n  buzz-host-iroh --target x\n";
   await fs.writeFile(
     path.join(home, ".local/lib/buzz-host/bin/buzz-host-iroh"),
@@ -78,6 +79,13 @@ test("print-env: loopback target, gateway ALPN by default, options in order", as
     assert.equal(r2.code, 0, r2.stderr);
     assert.match(r2.stdout, /^BUZZ_GATEWAY_TARGET=\[::1\]:9$/m);
     assert.match(r2.stdout, /^BUZZ_GATEWAY_ARGS=--alpn buzz-host\/ws\/1 --allow-file \/h\/allow --max-streams 64$/m);
+    const r3 = await s.exec("--print-env", "--target", "127.0.0.1:8450", "--max-streams", "64", "--max-streams-per-peer", "16");
+    assert.equal(r3.code, 0, r3.stderr);
+    assert.match(r3.stdout, /^BUZZ_GATEWAY_ARGS=--alpn buzz-gateway\/tls\/1 --max-streams 64 --max-streams-per-peer 16$/m);
+    // Without --max-streams the per-peer cap is checked against the default 128.
+    const r4 = await s.exec("--print-env", "--target", "127.0.0.1:8450", "--max-streams-per-peer", "128");
+    assert.equal(r4.code, 0, r4.stderr);
+    assert.match(r4.stdout, /^BUZZ_GATEWAY_ARGS=--alpn buzz-gateway\/tls\/1 --max-streams-per-peer 128$/m);
     assert.deepEqual(await s.calls(), [], "print-env changes nothing");
     await assert.rejects(fs.access(cfg(s.home)));
   } finally {
@@ -99,6 +107,10 @@ test("argument checks: non-loopback target, bad port, relative or spaced allow f
       ["--target", "127.0.0.1:8450", "--allow-file", "/a b"],
       ["--target", "127.0.0.1:8450", "--alpn", "a b"],
       ["--target", "127.0.0.1:8450", "--max-streams", "0"],
+      ["--target", "127.0.0.1:8450", "--max-streams-per-peer", "0"],
+      ["--target", "127.0.0.1:8450", "--max-streams-per-peer", "x"],
+      ["--target", "127.0.0.1:8450", "--max-streams-per-peer", "129"],
+      ["--target", "127.0.0.1:8450", "--max-streams", "8", "--max-streams-per-peer", "9"],
       ["--target", "127.0.0.1:8450", "--purge"],
       ["--bogus"],
     ]) {
@@ -118,6 +130,21 @@ test("refuses a buzz-host-iroh without gateway mode", async () => {
     assert.equal(r.code, 1);
     assert.match(r.stderr, /no gateway mode/);
     assert.deepEqual(await s.calls(), []);
+  } finally {
+    await s.cleanup();
+  }
+});
+
+test("refuses --max-streams-per-peer on a buzz-host-iroh that lacks it", async () => {
+  const s = await sandbox({ perPeerFlag: false });
+  try {
+    const r = await s.exec("--target", "127.0.0.1:8450", "--max-streams-per-peer", "8");
+    assert.equal(r.code, 1);
+    assert.match(r.stderr, /no --max-streams-per-peer/);
+    assert.deepEqual(await s.calls(), []);
+    // Without the flag, an older binary is still fine.
+    const ok = await s.exec("--target", "127.0.0.1:8450");
+    assert.equal(ok.code, 0, ok.stderr);
   } finally {
     await s.cleanup();
   }
@@ -201,7 +228,7 @@ test("fails clearly when the gateway never writes its address", async () => {
 test("a flag with no value says so instead of exiting silently", async () => {
   const s = await sandbox();
   try {
-    for (const flag of ["--target", "--alpn", "--allow-file", "--max-streams"]) {
+    for (const flag of ["--target", "--alpn", "--allow-file", "--max-streams", "--max-streams-per-peer"]) {
       const args = flag === "--target" ? [flag] : ["--target", "127.0.0.1:8450", flag];
       const r = await s.exec(...args);
       assert.equal(r.code, 1, args.join(" "));

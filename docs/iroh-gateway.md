@@ -56,13 +56,26 @@ does). It doesn't decrypt or rewrite anything:
   (`buzz-host-iroh connect --alpn buzz-gateway/tls/1`). The default stays
   `buzz-host/ws/1`, because that's what existing dialers speak.
 - **Resource bounds.** `--max-streams` (default 128) caps both concurrent
-  connections and concurrent streams. `--max-streams-per-peer` (default 32,
-  never more than `--max-streams`) caps the concurrent streams of one node id
-  across all its connections, so a single peer can't take every stream.
-  `handshake failed` log lines are limited to one per caller (IPv4 address,
-  IPv6 /64, or relayed node id) and 20 in total per minute; the rest are
-  counted in one summary line per minute. The unit runs with `NoNewPrivileges`,
-  `PrivateTmp` and `UMask=0077`.
+  connections and concurrent streams. `--max-streams-per-peer` (default 32 in
+  gateway mode, never more than `--max-streams`) caps the concurrent streams of
+  one node id across all its connections. Set either with the installer flags of
+  the same names (they land in `BUZZ_GATEWAY_ARGS` in `gateway.env`).
+  The per-peer cap is not a defense against a hostile caller on its own:
+  without `--allow-file`, node ids are free, so a caller can mint a new one per
+  connection and get a fresh share each time. It only keeps one honest or
+  allowlisted peer (a buggy client, a friend's device) from taking every
+  stream; the allowlist is the real protection. Connections have no per-peer
+  share either: one caller can still hold all `--max-streams` connection slots.
+  buzz-host's own bridge (machine links and desktops) keeps the per-peer cap at
+  `--max-streams` by default, so a single `connect` process, which carries up
+  to `--max-streams` local sockets as one node id, isn't limited by it.
+  `handshake failed` and refused-stream log lines are limited to one per
+  caller (IPv4 address, IPv6 /64, or relayed node id for handshakes; node id
+  and reason for refusals) per minute, and 20 in total per minute each; the
+  rest, including counts from callers that went quiet, go into one summary
+  line per kind, at most once a minute (within about 5 seconds of the minute
+  ending). The unit runs with `NoNewPrivileges`, `PrivateTmp` and
+  `UMask=0077`.
 
 ## Why a separate unit
 
@@ -81,7 +94,7 @@ running gateway keeps its old copy until you restart it, at a time you choose.
    server/install-iroh-gateway.sh --target 127.0.0.1:<port>
    # optional: --alpn buzz-host/ws/1 (default buzz-gateway/tls/1)
    #           --allow-file /home/<you>/.config/buzz-host/gateway/allow
-   #           --max-streams <n>
+   #           --max-streams <n> --max-streams-per-peer <n>
    ```
    It copies `server/buzz-host-iroh-gateway.service` to
    `~/.config/systemd/user/`, writes `~/.config/buzz-host/gateway/gateway.env`

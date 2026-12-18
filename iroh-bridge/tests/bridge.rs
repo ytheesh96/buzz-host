@@ -9,7 +9,7 @@ use buzz_host_iroh::{
     decode_endpoint_addr, encode_endpoint_addr, load_or_create_key, parse_args, parse_command,
     parse_connect_args, parse_listen, parse_target, relay_mode_from, write_addr_file, AddrRecord,
     Bridge, BridgeConfig, Command, Dialer, DialerConfig, ALLOW_RECHECK_INTERVAL, ALPN,
-    DEFAULT_MAX_STREAMS, DEFAULT_MAX_STREAMS_PER_PEER,
+    DEFAULT_MAX_STREAMS,
 };
 use iroh::{endpoint::presets, Endpoint, RelayMode, SecretKey};
 use tokio::{
@@ -60,7 +60,8 @@ fn parse_args_valid_and_defaults() {
     assert_eq!(args.key_file, PathBuf::from("/tmp/iroh.key"));
     assert_eq!(args.addr_file, PathBuf::from("/tmp/iroh-addr.json"));
     assert_eq!(args.max_streams, DEFAULT_MAX_STREAMS);
-    assert_eq!(args.max_streams_per_peer, DEFAULT_MAX_STREAMS_PER_PEER);
+    // buzz-host's own bridge: no per-peer share by default (see the gateway test).
+    assert_eq!(args.max_streams_per_peer, DEFAULT_MAX_STREAMS);
 
     let custom = parse_args([
         "--target=[::1]:9000",
@@ -77,7 +78,7 @@ fn parse_args_valid_and_defaults() {
     assert_eq!(custom.max_streams, 32);
     assert_eq!(custom.max_streams_per_peer, 32);
 
-    // The default per-peer cap never exceeds a smaller --max-streams.
+    // The default per-peer cap follows --max-streams.
     let small = parse_args([
         "--target=127.0.0.1:9000",
         "--key-file=/tmp/k",
@@ -163,21 +164,41 @@ fn parse_target_enforces_loopback_only() {
         "localhost:8458",
         "not-an-addr",
     ] {
-        assert!(parse_target(bad).is_err(), "expected {bad:?} to be rejected");
+        assert!(
+            parse_target(bad).is_err(),
+            "expected {bad:?} to be rejected"
+        );
     }
 }
 
 #[test]
 fn relay_mode_policy_matches_contract() {
-    assert!(matches!(relay_mode_from(Some("0")).unwrap(), RelayMode::Disabled));
-    assert!(matches!(relay_mode_from(Some(" 0 ")).unwrap(), RelayMode::Disabled));
+    assert!(matches!(
+        relay_mode_from(Some("0")).unwrap(),
+        RelayMode::Disabled
+    ));
+    assert!(matches!(
+        relay_mode_from(Some(" 0 ")).unwrap(),
+        RelayMode::Disabled
+    ));
     assert!(matches!(relay_mode_from(None).unwrap(), RelayMode::Default));
-    assert!(matches!(relay_mode_from(Some("")).unwrap(), RelayMode::Default));
-    assert!(matches!(relay_mode_from(Some("1")).unwrap(), RelayMode::Default));
-    assert!(matches!(relay_mode_from(Some("default")).unwrap(), RelayMode::Default));
+    assert!(matches!(
+        relay_mode_from(Some("")).unwrap(),
+        RelayMode::Default
+    ));
+    assert!(matches!(
+        relay_mode_from(Some("1")).unwrap(),
+        RelayMode::Default
+    ));
+    assert!(matches!(
+        relay_mode_from(Some("default")).unwrap(),
+        RelayMode::Default
+    ));
 
-    let custom = relay_mode_from(Some("https://relay-a.example.com, https://relay-b.example.com/"))
-        .expect("valid custom https relays");
+    let custom = relay_mode_from(Some(
+        "https://relay-a.example.com, https://relay-b.example.com/",
+    ))
+    .expect("valid custom https relays");
     assert!(matches!(custom, RelayMode::Custom(_)));
 
     let local_http = relay_mode_from(Some("http://127.0.0.1:3340")).expect("loopback http allowed");
@@ -191,7 +212,10 @@ fn relay_mode_policy_matches_contract() {
         "https://relay.example.com/#frag",
         " , ",
     ] {
-        assert!(relay_mode_from(Some(bad)).is_err(), "expected {bad:?} to be rejected");
+        assert!(
+            relay_mode_from(Some(bad)).is_err(),
+            "expected {bad:?} to be rejected"
+        );
     }
 }
 
@@ -363,7 +387,10 @@ async fn bridge_proxies_bi_stream_to_loopback_tcp_and_cleans_up_addr_file() {
         .await
         .expect("bridge shutdown timeout")
         .expect("bridge join");
-    assert!(!addr_file.exists(), "addr_file should be removed on shutdown");
+    assert!(
+        !addr_file.exists(),
+        "addr_file should be removed on shutdown"
+    );
 
     echo_task.abort();
 }
@@ -444,7 +471,10 @@ async fn bridge_enforces_max_streams_cap() {
     let second_res = tokio::time::timeout(Duration::from_secs(3), r2.read(&mut buf))
         .await
         .expect("second stream should terminate promptly");
-    assert!(second_res.is_err(), "expected second stream to be reset/stopped when max_streams=1");
+    assert!(
+        second_res.is_err(),
+        "expected second stream to be reset/stopped when max_streams=1"
+    );
 
     let _ = s1.finish();
     conn.close(0u32.into(), b"done");
@@ -584,16 +614,177 @@ async fn bridge_enforces_per_peer_stream_cap() {
     hold_task.abort();
 }
 
+/// A bridge in front of a TCP server that echoes once, then holds each
+/// connection until the client closes. Dropping it shuts everything down.
+struct HoldBridge {
+    addr: iroh::EndpointAddr,
+    shutdown: Option<oneshot::Sender<()>>,
+    bridge_task: Option<tokio::task::JoinHandle<()>>,
+    hold_task: tokio::task::JoinHandle<()>,
+    _dir: TempDir,
+}
+
+impl HoldBridge {
+    async fn start(name: &str, max_streams: usize, max_streams_per_peer: usize) -> Self {
+        let dir = TempDir::new(name);
+        let addr_file = dir.path().join("iroh-addr.json");
+        let tcp_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind tcp");
+        let tcp_addr = tcp_listener.local_addr().unwrap();
+        let hold_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = tcp_listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 64];
+                    if let Ok(n) = sock.read(&mut buf).await {
+                        if n > 0 {
+                            let _ = sock.write_all(&buf[..n]).await;
+                            let _ = sock.read(&mut buf).await;
+                        }
+                    }
+                });
+            }
+        });
+        let bridge = Bridge::bind(BridgeConfig {
+            target: tcp_addr,
+            secret_key: SecretKey::generate(),
+            relay_mode: RelayMode::Disabled,
+            max_streams,
+            max_streams_per_peer,
+            addr_file: addr_file.clone(),
+            alpn: ALPN.to_vec(),
+            allow_file: None,
+            allow_recheck: ALLOW_RECHECK_INTERVAL,
+        })
+        .await
+        .expect("bind bridge");
+        let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+        let bridge_task = tokio::spawn(async move {
+            bridge
+                .run(async {
+                    let _ = shutdown_rx.await;
+                })
+                .await
+                .expect("bridge run");
+        });
+        let record = wait_for_addr_file(&addr_file).await;
+        let addr = decode_endpoint_addr(&record.endpoint_addr).expect("decode addr");
+        Self {
+            addr,
+            shutdown: Some(shutdown_tx),
+            bridge_task: Some(bridge_task),
+            hold_task,
+            _dir: dir,
+        }
+    }
+
+    async fn client(&self) -> (Endpoint, iroh::endpoint::Connection) {
+        let ep = Endpoint::builder(presets::Minimal)
+            .secret_key(SecretKey::generate())
+            .relay_mode(RelayMode::Disabled)
+            .bind()
+            .await
+            .expect("bind client");
+        let conn = ep.connect(self.addr.clone(), ALPN).await.expect("connect");
+        (ep, conn)
+    }
+
+    async fn stop(mut self) {
+        if let Some(tx) = self.shutdown.take() {
+            let _ = tx.send(());
+        }
+        if let Some(task) = self.bridge_task.take() {
+            let _ = tokio::time::timeout(Duration::from_secs(5), task).await;
+        }
+        self.hold_task.abort();
+    }
+}
+
+/// Retry `try_stream` until one is served (a freed slot is released by a
+/// spawned task, so it can take a moment).
+async fn served_eventually(
+    conn: &iroh::endpoint::Connection,
+) -> Option<iroh::endpoint::SendStream> {
+    for _ in 0..50 {
+        let (ok, s) = try_stream(conn).await;
+        if ok {
+            return Some(s);
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    None
+}
+
+#[tokio::test]
+async fn per_peer_slot_is_released_when_the_global_cap_refuses() {
+    // Two global slots, two per peer: B's second stream passes its own cap
+    // (taking a per-peer slot) and is then refused by the global one.
+    let bridge = HoldBridge::start("peer-cap-global", 2, 2).await;
+    let (ep_a, conn_a) = bridge.client().await;
+    let (ep_b, conn_b) = bridge.client().await;
+    let (ok_a, sa) = try_stream(&conn_a).await;
+    let (ok_b, sb) = try_stream(&conn_b).await;
+    assert!(ok_a && ok_b, "one stream each fills the global cap");
+    for _ in 0..3 {
+        let (refused, _) = try_stream(&conn_b).await;
+        assert!(!refused, "global cap refuses B's second stream");
+    }
+    // A frees the global slot. If the refusals had leaked B's per-peer slots,
+    // B (holding one stream) would now be at its cap of 2 and refused.
+    let mut sa = sa;
+    let _ = sa.finish();
+    drop(sa);
+    let sb2 = served_eventually(&conn_b)
+        .await
+        .expect("B gets its second stream once a global slot is free");
+    drop((sb, sb2));
+    conn_a.close(0u32.into(), b"done");
+    conn_b.close(0u32.into(), b"done");
+    ep_a.close().await;
+    ep_b.close().await;
+    bridge.stop().await;
+}
+
+#[tokio::test]
+async fn per_peer_slots_are_released_when_a_connection_closes_with_streams_open() {
+    let bridge = HoldBridge::start("peer-cap-close", 8, 2).await;
+    let ep = Endpoint::builder(presets::Minimal)
+        .secret_key(SecretKey::generate())
+        .relay_mode(RelayMode::Disabled)
+        .bind()
+        .await
+        .expect("bind client");
+    let conn = ep
+        .connect(bridge.addr.clone(), ALPN)
+        .await
+        .expect("connect");
+    let (ok1, s1) = try_stream(&conn).await;
+    let (ok2, s2) = try_stream(&conn).await;
+    assert!(ok1 && ok2);
+    let (over, _) = try_stream(&conn).await;
+    assert!(!over, "peer is at its cap");
+    // Close the connection with both streams still open (never finished).
+    conn.close(0u32.into(), b"bye");
+    drop((s1, s2));
+    // Same node id, new connection: both slots come back.
+    let conn2 = ep
+        .connect(bridge.addr.clone(), ALPN)
+        .await
+        .expect("reconnect");
+    let a = served_eventually(&conn2).await.expect("first slot freed");
+    let b = served_eventually(&conn2).await.expect("second slot freed");
+    drop((a, b));
+    conn2.close(0u32.into(), b"done");
+    ep.close().await;
+    bridge.stop().await;
+}
+
 #[test]
 fn parse_connect_args_and_loopback_listen() {
-    let cmd = parse_command([
-        "connect",
-        "--addr",
-        "eyJpZCI6ImFiYyJ9",
-        "--node-id=node123",
-    ])
-    .expect("valid connect args")
-    .expect("some command");
+    let cmd = parse_command(["connect", "--addr", "eyJpZCI6ImFiYyJ9", "--node-id=node123"])
+        .expect("valid connect args")
+        .expect("some command");
     match cmd {
         Command::Connect(c) => {
             assert_eq!(c.addr, "eyJpZCI6ImFiYyJ9");
@@ -620,10 +811,19 @@ fn parse_connect_args_and_loopback_listen() {
     assert_eq!(custom.max_streams, 16);
 
     assert_eq!(parse_command(["connect", "--help"]).expect("help"), None);
-    assert!(parse_connect_args(["--addr", "abc"]).is_err(), "missing node-id");
-    assert!(parse_connect_args(["--node-id", "def"]).is_err(), "missing addr");
+    assert!(
+        parse_connect_args(["--addr", "abc"]).is_err(),
+        "missing node-id"
+    );
+    assert!(
+        parse_connect_args(["--node-id", "def"]).is_err(),
+        "missing addr"
+    );
     assert!(parse_listen("0.0.0.0:0").is_err(), "non-loopback rejected");
-    assert!(parse_listen("127.0.0.1:0").is_ok(), "ephemeral loopback allowed");
+    assert!(
+        parse_listen("127.0.0.1:0").is_ok(),
+        "ephemeral loopback allowed"
+    );
 }
 
 #[tokio::test]
@@ -694,7 +894,11 @@ async fn dialer_forwards_loopback_tcp_through_bridge_and_enforces_pinned_node_id
     })
     .await;
     assert!(mismatch.is_err(), "mismatched pinned node id must fail");
-    assert!(mismatch.err().unwrap().to_string().contains("node id mismatch"));
+    assert!(mismatch
+        .err()
+        .unwrap()
+        .to_string()
+        .contains("node id mismatch"));
 
     // 2. Correct pinned node id forwards loopback TCP -> QUIC -> loopback TCP.
     let dialer = Dialer::bind(DialerConfig {

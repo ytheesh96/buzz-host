@@ -10,7 +10,7 @@ use std::{
 use buzz_host_iroh::{
     decode_endpoint_addr, parse_allowlist, parse_args, parse_command, parse_connect_args,
     parse_gateway_args, peer_allowed, AddrRecord, Bridge, BridgeConfig, Command, Dialer,
-    DialerConfig, ALPN, DEFAULT_MAX_STREAMS, GATEWAY_ALPN,
+    DialerConfig, ALPN, DEFAULT_MAX_STREAMS, DEFAULT_MAX_STREAMS_PER_PEER, GATEWAY_ALPN,
 };
 use iroh::{endpoint::presets, Endpoint, RelayMode, SecretKey};
 use tokio::{
@@ -66,6 +66,8 @@ fn gateway_args_parse_with_defaults_and_options() {
             assert_eq!(g.serve.key_file, PathBuf::from("/tmp/gw.key"));
             assert_eq!(g.serve.addr_file, PathBuf::from("/tmp/gateway-addr.json"));
             assert_eq!(g.serve.max_streams, DEFAULT_MAX_STREAMS);
+            // Gateway peers are untrusted: a per-peer share by default.
+            assert_eq!(g.serve.max_streams_per_peer, DEFAULT_MAX_STREAMS_PER_PEER);
             // Off by default: today's ALPN, no allowlist.
             assert_eq!(g.alpn, ALPN.to_vec());
             assert_eq!(g.allow_file, None);
@@ -90,6 +92,16 @@ fn gateway_args_parse_with_defaults_and_options() {
     assert_eq!(g.allow_file, Some(PathBuf::from("/etc/friends")));
     assert_eq!(g.serve.max_streams, 32);
     assert_eq!(g.serve.max_streams_per_peer, 8);
+    // The default share never exceeds a smaller --max-streams.
+    let small = parse_gateway_args([
+        "--target=127.0.0.1:1",
+        "--key-file=/k",
+        "--addr-file=/a",
+        "--max-streams=8",
+    ])
+    .expect("valid")
+    .expect("some");
+    assert_eq!(small.serve.max_streams_per_peer, 8);
 
     let ok = [
         "--target",
