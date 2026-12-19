@@ -117,7 +117,9 @@ key per install) is approved once by the owner.
   writes it.
 - **Device hello.** A gateway with an allowlist also accepts the ALPN
   `buzz-gateway/hello/1`, before the allowlist check: the device opens one
-  unidirectional stream with a JSON object of at most 1 KiB,
+  unidirectional stream (within 3 s; at most 8 hellos are read at once, so
+  a flood of fresh node ids can't hold more connection slots than that)
+  with a JSON object of at most 1 KiB,
   `{"description": "Work laptop — macOS", "app": "1.0.18"}`, and the gateway
   closes the connection. For a device that isn't approved, the description
   (at most 64 characters) and app version (32) are kept on its pending entry,
