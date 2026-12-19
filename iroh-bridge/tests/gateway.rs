@@ -835,20 +835,25 @@ async fn a_hello_describes_a_waiting_device_and_never_admits_it() {
         .await
         .unwrap_err();
     assert!(err.contains("not allowed"), "{err}");
-    // A changed description is written right away, within the id's window.
+    // The hello didn't take the refusal's write: it is counted on disk now.
+    let book = read_book(&pending_file);
+    assert!(book.pending[0].refused >= 1, "{book:?}");
+    // A second change within the window is ignored (one per id per window).
     send_hello(&stranger, addr.clone(), br#"{"description":"Desk"}"#)
         .await
         .expect("hello");
     let book = read_book(&pending_file);
-    assert_eq!(book.pending[0].description.as_deref(), Some("Desk"));
-    assert_eq!(book.pending[0].app, None);
+    assert_eq!(
+        book.pending[0].description.as_deref(),
+        Some("Work laptop — macOS")
+    );
     // Garbage changes nothing.
     send_hello(&stranger, addr.clone(), b"not json")
         .await
         .expect("hello");
     assert_eq!(
         read_book(&pending_file).pending[0].description.as_deref(),
-        Some("Desk")
+        Some("Work laptop — macOS")
     );
     // An approved device's hello isn't recorded.
     let friend = client(friend_key).await;

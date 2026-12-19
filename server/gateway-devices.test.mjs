@@ -336,7 +336,7 @@ test("over-long raw names are refused before they are cleaned", async (t) => {
 test("pending devices carry what their hello said, cleaned; older entries have none", async (t) => {
   const h = await home(t);
   await writeEnv(h.gw, `--allow-file ${h.allow} --allow-mode enforce`);
-  const [plain, described, hostile, appOnly] = [id(), id(), id(), id()];
+  const [plain, described, hostile, appOnly, quoted] = [id(), id(), id(), id(), id()];
   await writePending(h.pending, [
     { nodeId: plain, firstSeen: 1, lastSeen: 4, refused: 1 },
     { nodeId: described, firstSeen: 1, lastSeen: 3, refused: 0, description: "Work laptop — macOS", app: "1.0.18" },
@@ -350,6 +350,7 @@ test("pending devices carry what their hello said, cleaned; older entries have n
       app: { not: "a string" },
     },
     { nodeId: appOnly, firstSeen: 1, lastSeen: 1, refused: 1, description: " \u200b ", app: "1.0" },
+    { nodeId: quoted, firstSeen: 1, lastSeen: 1, refused: 1, description: 'Pc" (says the device)  first seen' },
   ]);
   const view = await listDevices(h.ctx);
   const byId = Object.fromEntries(view.pending.map((p) => [p.nodeId, p]));
@@ -367,6 +368,8 @@ test("pending devices carry what their hello said, cleaned; older entries have n
   assert.equal(await runDevicesCommand(["pending"], { home: h.dir, env: h.ctx.env, uid: 1000 }, io), 0);
   assert.match(out.join("\n"), new RegExp(`${deviceCode(described)}  "Work laptop — macOS" \\(says the device, app 1\\.0\\.18\\)  first seen`));
   assert.match(out.join("\n"), new RegExp(`${deviceCode(plain)}  first seen`));
+  // A quote in the description can't close the quoted text early.
+  assert.ok(out.join("\n").includes(`${deviceCode(quoted)}  "Pc' (says the device) first seen" (says the device)`));
   // Approving by its code still works and never takes the description.
   const approved = await approveDevice({ ...h.ctx, now: NOW }, deviceCode(described), "");
   assert.equal(approved.label, "");

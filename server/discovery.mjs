@@ -684,12 +684,12 @@ export function createDiscoveryPublisher({
     return {
       name: machineName(cfg.machineName, hostname),
       runtimes: Array.isArray(installed) ? installed : [],
-      // gatewayDevices too: apps replace a machine's capabilities with each
-      // status, so leaving out a flag that hello sends hides that feature.
+      // Every flag, always as a boolean: apps merge capabilities, so a flag
+      // left out keeps its old value and could never be turned off.
       capabilities: {
         desktop: caps?.desktop === true,
         docker: caps?.docker === true,
-        ...(caps?.gatewayDevices === true ? { gatewayDevices: true } : {}),
+        gatewayDevices: caps?.gatewayDevices === true,
       },
       routes,
       publicGuestUrl: typeof cfg.publicGuestUrl === "string" && cfg.publicGuestUrl ? cfg.publicGuestUrl : null,

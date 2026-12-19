@@ -67,6 +67,11 @@ pub const MAX_SEEN: usize = 256;
 pub const BOOK_WRITE_INTERVAL: Duration = Duration::from_secs(60);
 /// At most this many book writes (and log lines) per window, all ids together.
 pub const MAX_WRITES_PER_WINDOW: u32 = 20;
+/// Writes a hello (a new or changed description) may cause per
+/// `BOOK_WRITE_INTERVAL`, on top of and apart from `MAX_WRITES_PER_WINDOW`,
+/// so hellos can't use up the budget (or the log lines) of refused and
+/// approved connections.
+pub const MAX_HELLO_WRITES_PER_WINDOW: u32 = 5;
 /// Longest device description kept from a hello, in characters.
 pub const MAX_DESCRIPTION_CHARS: usize = 64;
 /// Longest app version kept from a hello, in characters.
@@ -178,6 +183,11 @@ pub struct DeviceBook {
     last_write: HashMap<String, Instant>,
     window_start: Option<Instant>,
     writes_in_window: u32,
+    /// Ids whose description changed within the hello window: at most one
+    /// change per id per window.
+    last_hello: HashMap<String, Instant>,
+    hello_window_start: Option<Instant>,
+    hello_writes_in_window: u32,
     /// `seq` for the next new pending id.
     next_seq: u64,
 }
@@ -238,6 +248,41 @@ impl DeviceBook {
         self.writes_in_window += 1;
         self.last_write.insert(id.to_string(), now);
         true
+    }
+
+    /// Whether a hello may change `id`'s description now (one change per id
+    /// per window; recorded when it may), and whether that change may be
+    /// written now (`MAX_HELLO_WRITES_PER_WINDOW`). Leaves `last_write` and
+    /// the connection budget alone, so the device's next refusal is still
+    /// logged and written on time.
+    fn hello_change_allowed(&mut self, id: &str, now: Instant) -> Option<bool> {
+        if self
+            .hello_window_start
+            .is_none_or(|start| now.saturating_duration_since(start) >= BOOK_WRITE_INTERVAL)
+        {
+            self.hello_window_start = Some(now);
+            self.hello_writes_in_window = 0;
+            self.last_hello
+                .retain(|_, at| now.saturating_duration_since(*at) < BOOK_WRITE_INTERVAL);
+        }
+        if self
+            .last_hello
+            .get(id)
+            .is_some_and(|at| now.saturating_duration_since(*at) < BOOK_WRITE_INTERVAL)
+        {
+            return None;
+        }
+        // Pruned each window and capped at the pending list's size, so a flood
+        // of fresh ids can't grow it; an id past the cap isn't held to one
+        // change, but its writes still count against the hello budget.
+        if self.last_hello.len() < MAX_PENDING {
+            self.last_hello.insert(id.to_string(), now);
+        }
+        if self.hello_writes_in_window >= MAX_HELLO_WRITES_PER_WINDOW {
+            return Some(false);
+        }
+        self.hello_writes_in_window += 1;
+        Some(true)
     }
 
     /// Eviction rank of a pending entry at `now_secs`: the lowest goes first
@@ -316,10 +361,15 @@ impl DeviceBook {
 
     /// An unknown node id sent its hello: keep what it says it is on its
     /// pending entry (made here if the hello came before its first refused
-    /// connection; no attempt is counted). Returns whether to write now: a
-    /// changed description is written as soon as the overall cap allows,
-    /// even within the id's own window (the device may not connect again
-    /// soon), and otherwise goes out with the next write.
+    /// connection; no attempt is counted). A hello never moves an existing
+    /// entry's last-seen time (that and the distinct-minute count are what a
+    /// refused connection records) and never sets its write window, so the
+    /// device's next refusal is still counted, written and logged. At most
+    /// one change per id per window; a further change in that window is
+    /// ignored (the app resends until one lands). Returns whether to write
+    /// now: a change is written at once within the hellos' own budget
+    /// (`MAX_HELLO_WRITES_PER_WINDOW`), and otherwise goes out with the
+    /// next write.
     pub fn note_hello(
         &mut self,
         id: &str,
@@ -327,14 +377,21 @@ impl DeviceBook {
         now_secs: u64,
         now: Instant,
     ) -> bool {
-        let changed = match self.file.pending.iter_mut().find(|p| p.node_id == id) {
-            Some(p) => {
-                p.last_seen = p.last_seen.max(now_secs);
-                let changed = p.description.as_deref() != Some(hello.description.as_str())
-                    || p.app != hello.app;
+        let existing = self.file.pending.iter().position(|p| p.node_id == id);
+        if let Some(i) = existing {
+            let p = &self.file.pending[i];
+            if p.description.as_deref() == Some(hello.description.as_str()) && p.app == hello.app {
+                return false;
+            }
+        }
+        let Some(write_now) = self.hello_change_allowed(id, now) else {
+            return false;
+        };
+        match existing {
+            Some(i) => {
+                let p = &mut self.file.pending[i];
                 p.description = Some(hello.description.clone());
                 p.app = hello.app.clone();
-                changed
             }
             None => {
                 self.file.pending.push(PendingDevice {
@@ -348,11 +405,10 @@ impl DeviceBook {
                     seq: self.next_seq,
                 });
                 self.next_seq += 1;
-                true
+                self.trim(Some(id), now_secs);
             }
-        };
-        self.trim(Some(id), now_secs);
-        changed && self.due_overall(id, now)
+        }
+        write_now
     }
 
     /// An approved node id connected: it leaves the pending list and its
@@ -695,20 +751,76 @@ mod tests {
         assert!(book.note_hello(&id(1), &hello("Laptop"), 101, t0 + Duration::from_secs(1)));
         let p = book.pending(&id(1)).unwrap();
         assert_eq!((p.description.as_deref(), p.refused), (Some("Laptop"), 1));
+        // The hello doesn't move the entry's last sighting.
+        assert_eq!(p.last_seen, 100);
         // The same again: nothing to write.
         assert!(!book.note_hello(&id(1), &hello("Laptop"), 102, t0 + Duration::from_secs(2)));
+        // A second change in the same window is ignored...
+        assert!(!book.note_hello(&id(1), &hello("Other"), 103, t0 + Duration::from_secs(3)));
+        assert_eq!(
+            book.pending(&id(1)).unwrap().description.as_deref(),
+            Some("Laptop")
+        );
+        // ...and lands in the next one.
+        assert!(book.note_hello(
+            &id(1),
+            &hello("Other"),
+            200,
+            t0 + Duration::from_secs(1) + BOOK_WRITE_INTERVAL
+        ));
+        assert_eq!(
+            book.pending(&id(1)).unwrap().description.as_deref(),
+            Some("Other")
+        );
         // A hello before any connection makes the entry with no attempts.
         assert!(book.note_hello(&id(2), &hello("Phone"), 103, t0 + Duration::from_secs(3)));
         assert_eq!(book.pending(&id(2)).unwrap().refused, 0);
         // Approval drops it with its description.
         book.note_allowed(&id(2), 104, t0 + Duration::from_secs(4));
         assert!(book.pending(&id(2)).is_none());
-        // Descriptions count against the overall write cap.
+    }
+
+    #[test]
+    fn hellos_have_their_own_write_budget() {
         let mut book = DeviceBook::default();
-        let writes = (0..(MAX_WRITES_PER_WINDOW as u8 + 5))
-            .filter(|n| book.note_hello(&id(*n), &hello("x"), 100, t0))
+        let t0 = Instant::now();
+        let hello = DeviceHello {
+            description: "x".into(),
+            app: None,
+        };
+        let writes = (0..(MAX_HELLO_WRITES_PER_WINDOW as u8 + 5))
+            .filter(|n| book.note_hello(&id(*n), &hello, 100, t0))
             .count();
-        assert_eq!(writes, MAX_WRITES_PER_WINDOW as usize);
+        assert_eq!(writes, MAX_HELLO_WRITES_PER_WINDOW as usize);
+        // Every description is kept, even past the cap.
+        assert!(book
+            .pending(&id(MAX_HELLO_WRITES_PER_WINDOW as u8 + 4))
+            .is_some());
+        // Refused connections keep their whole budget...
+        let written = (0..(MAX_WRITES_PER_WINDOW as u8 + 5))
+            .filter(|n| book.note_unknown(&id(100 + n), 100, t0))
+            .count();
+        assert_eq!(written, MAX_WRITES_PER_WINDOW as usize);
+        // ...and a device whose hello came first is still written (and so
+        // logged) on its first refusal.
+        let mut book = DeviceBook::default();
+        assert!(book.note_hello(&id(1), &hello, 100, t0));
+        assert!(book.note_unknown(&id(1), 100, t0 + Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn a_hello_does_not_stop_a_new_minute_from_counting() {
+        let mut book = DeviceBook::default();
+        let t0 = Instant::now();
+        let hello = DeviceHello {
+            description: "Laptop".into(),
+            app: None,
+        };
+        book.note_unknown(&id(1), 100, t0);
+        // A hello early in the next minute, then the refusal in that minute.
+        book.note_hello(&id(1), &hello, 121, t0 + Duration::from_secs(21));
+        book.note_unknown(&id(1), 122, t0 + Duration::from_secs(22));
+        assert_eq!(book.pending(&id(1)).unwrap().minutes, 2);
     }
 
     #[test]

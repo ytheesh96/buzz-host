@@ -466,7 +466,7 @@ test("publisher: NIP-42 login, full payload, heartbeat, notifyChanged, iroh watc
       host: "testbox.local",
       platform: "linux",
       runtimes: ["claude", "codex"],
-      // gatewayDevices too: the app replaces hello's capabilities with these.
+      // Every flag as a boolean, so the app (which merges) can see one turn off.
       capabilities: { desktop: true, docker: false, gatewayDevices: true },
       routes: [{ type: "wss", url: "wss://guest.example/_buzz-host" }],
       agents: [{ pubkey: first.pubkey, name: "First" }],
