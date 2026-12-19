@@ -441,7 +441,7 @@ test("publisher: NIP-42 login, full payload, heartbeat, notifyChanged, iroh watc
     machineId,
     config: () => config,
     runtimes: async () => ["claude", "codex"],
-    capabilities: async () => ({ desktop: true, docker: false }),
+    capabilities: async () => ({ desktop: true, docker: false, gatewayDevices: true }),
     intervalMs: 300,
     debounceMs: 20,
     authWaitMs: 2_000,
@@ -466,7 +466,8 @@ test("publisher: NIP-42 login, full payload, heartbeat, notifyChanged, iroh watc
       host: "testbox.local",
       platform: "linux",
       runtimes: ["claude", "codex"],
-      capabilities: { desktop: true, docker: false },
+      // gatewayDevices too: the app replaces hello's capabilities with these.
+      capabilities: { desktop: true, docker: false, gatewayDevices: true },
       routes: [{ type: "wss", url: "wss://guest.example/_buzz-host" }],
       agents: [{ pubkey: first.pubkey, name: "First" }],
       publicGuestUrl: "wss://guest.example/_buzz-host",

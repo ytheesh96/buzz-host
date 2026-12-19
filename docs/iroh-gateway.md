@@ -115,6 +115,19 @@ key per install) is approved once by the owner.
   node id, which its Buzz app can copy (see Approving). The same file keeps
   the last connection time of approved devices (`seen`). Only the gateway
   writes it.
+- **Device hello.** A gateway with an allowlist also accepts the ALPN
+  `buzz-gateway/hello/1`, before the allowlist check: the device opens one
+  unidirectional stream with a JSON object of at most 1 KiB,
+  `{"description": "Work laptop — macOS", "app": "1.0.18"}`, and the gateway
+  closes the connection. For a device that isn't approved, the description
+  (at most 64 characters) and app version (32) are kept on its pending entry,
+  after control, line-separator and bidi/format characters become spaces; a
+  hello that comes first makes the entry with no attempt counted. The text is
+  what the device *says* it is: it is shown next to the device code (Buzz uses
+  it as the default name when approving) and never decides anything. Approval
+  is always by node id. A changed description is written within the overall
+  20-a-minute cap; approved devices' hellos are ignored. Older apps send no
+  hello, and older gateways refuse the ALPN (the app ignores that).
 - **Approving.** The device's Buzz app shows `This device: <code>` (the first
   12 characters of its node id, in groups of four: `abcd-ef01-2345`) and, while the gateway refuses it, that it's
   waiting for approval. The owner approves it in Buzz (Machines → this machine

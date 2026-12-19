@@ -2520,6 +2520,8 @@ discovery = config.discovery
       capabilities: async () => ({
         desktop: DESKTOP_SUPPORTED,
         docker: (await runnerManager.availableRunners()).some((r) => r.id === "docker" && r.available),
+        // As in hello (owner-only gateway.devices.*).
+        gatewayDevices: true,
       }),
     })
   : null;

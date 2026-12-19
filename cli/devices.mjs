@@ -47,7 +47,9 @@ function printPending(io, pending) {
   }
   io.out("Waiting for approval (newest first):");
   for (const p of pending)
-    io.out(`  ${p.code}  first seen ${when(p.firstSeen)}  last seen ${when(p.lastSeen)}  ${p.refused} attempt${p.refused === 1 ? "" : "s"}  node id ${p.nodeId}`);
+    io.out(
+      `  ${p.code}${p.description ? `  "${p.description}" (says the device${p.app ? `, app ${p.app}` : ""})` : ""}  first seen ${when(p.firstSeen)}  last seen ${when(p.lastSeen)}  ${p.refused} attempt${p.refused === 1 ? "" : "s"}  node id ${p.nodeId}`,
+    );
   io.out("Approve one with: buzz-host devices approve <code> --label <name>");
 }
 

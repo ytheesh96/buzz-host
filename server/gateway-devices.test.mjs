@@ -332,3 +332,42 @@ test("over-long raw names are refused before they are cleaned", async (t) => {
   // Up to 240 raw characters are fine when the cleaned name fits.
   assert.equal((await approveDevice(h.ctx, id(), `a${" ".repeat(200)}b`)).label, "a b");
 });
+
+test("pending devices carry what their hello said, cleaned; older entries have none", async (t) => {
+  const h = await home(t);
+  await writeEnv(h.gw, `--allow-file ${h.allow} --allow-mode enforce`);
+  const [plain, described, hostile, appOnly] = [id(), id(), id(), id()];
+  await writePending(h.pending, [
+    { nodeId: plain, firstSeen: 1, lastSeen: 4, refused: 1 },
+    { nodeId: described, firstSeen: 1, lastSeen: 3, refused: 0, description: "Work laptop — macOS", app: "1.0.18" },
+    {
+      nodeId: hostile,
+      firstSeen: 1,
+      lastSeen: 2,
+      refused: 2,
+      // A hand-edited or older file: cleaned and clamped again here.
+      description: `Evil\u202e\nline${"x".repeat(200)}`,
+      app: { not: "a string" },
+    },
+    { nodeId: appOnly, firstSeen: 1, lastSeen: 1, refused: 1, description: " \u200b ", app: "1.0" },
+  ]);
+  const view = await listDevices(h.ctx);
+  const byId = Object.fromEntries(view.pending.map((p) => [p.nodeId, p]));
+  assert.equal("description" in byId[plain], false);
+  assert.equal(byId[described].description, "Work laptop — macOS");
+  assert.equal(byId[described].app, "1.0.18");
+  assert.match(byId[hostile].description, /^Evil linex+$/);
+  assert.equal(byId[hostile].description.length, 64);
+  assert.equal("app" in byId[hostile], false);
+  assert.equal("description" in byId[appOnly], false);
+  assert.equal("app" in byId[appOnly], false, "an app version alone isn't shown");
+  // Approving by its code still works and never uses the description.
+  const out = [];
+  const io = { out: (s = "") => out.push(s), err: (s = "") => out.push(`ERR ${s}`) };
+  assert.equal(await runDevicesCommand(["pending"], { home: h.dir, env: h.ctx.env, uid: 1000 }, io), 0);
+  assert.match(out.join("\n"), new RegExp(`${deviceCode(described)}  "Work laptop — macOS" \\(says the device, app 1\\.0\\.18\\)  first seen`));
+  assert.match(out.join("\n"), new RegExp(`${deviceCode(plain)}  first seen`));
+  // Approving by its code still works and never takes the description.
+  const approved = await approveDevice({ ...h.ctx, now: NOW }, deviceCode(described), "");
+  assert.equal(approved.label, "");
+});
