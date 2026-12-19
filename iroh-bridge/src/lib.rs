@@ -47,6 +47,19 @@ pub const ALPN: &[u8] = b"buzz-host/ws/1";
 /// Optional, separate ALPN for gateway mode (`--alpn buzz-gateway/tls/1`): the
 /// stream carries a client's TLS connection to the front door, unchanged.
 pub const GATEWAY_ALPN: &[u8] = b"buzz-gateway/tls/1";
+/// ALPN of a gateway device's hello: a peer opens one unidirectional stream,
+/// sends a small JSON object saying what it is (`devices::DeviceHello`) and
+/// the gateway closes the connection. Accepted only by a gateway with an
+/// allowlist, before the allowlist check (the device may not be approved
+/// yet); the text is display-only, shown next to the device code. Apps that
+/// predate it never send one; gateways that predate it refuse the ALPN.
+pub const HELLO_ALPN: &[u8] = b"buzz-gateway/hello/1";
+/// How long a hello connection may take to send its stream.
+const HELLO_TIMEOUT: Duration = Duration::from_secs(3);
+/// Hellos read at once. A hello holds a connection slot until it is read,
+/// while an unknown peer's other connections close at once in enforce mode,
+/// so this bounds how many slots a flood of fresh node ids can hold.
+const MAX_CONCURRENT_HELLOS: usize = 8;
 /// Relay policy, shared with buzz-app's mesh transport.
 pub const RELAYS_ENV: &str = "BUZZ_MESH_IROH_RELAYS";
 pub const DEFAULT_MAX_STREAMS: usize = 128;
@@ -695,9 +708,14 @@ impl Bridge {
     /// published to third-party DNS.
     pub async fn bind(config: BridgeConfig) -> Result<Self> {
         let relay_disabled = matches!(config.relay_mode, RelayMode::Disabled);
+        // A gateway with an allowlist also takes device hellos (HELLO_ALPN).
+        let mut alpns = vec![config.alpn.clone()];
+        if config.allow_file.is_some() {
+            alpns.push(HELLO_ALPN.to_vec());
+        }
         let endpoint = Endpoint::builder(presets::Minimal)
             .secret_key(config.secret_key)
-            .alpns(vec![config.alpn.clone()])
+            .alpns(alpns)
             .relay_mode(config.relay_mode)
             .bind()
             .await
@@ -732,6 +750,7 @@ impl Bridge {
                         .max_conns_per_peer
                         .clamp(1, config.max_streams.max(1)),
                 ),
+                hellos: Arc::new(Semaphore::new(MAX_CONCURRENT_HELLOS)),
             },
         })
     }
@@ -868,6 +887,7 @@ async fn accept_loop(
         let refusal_log = refusal_log.clone();
         let conn_refusal_log = conn_refusal_log.clone();
         let per_peer_conns = connections.per_peer.clone();
+        let hellos = connections.hellos.clone();
         // Read before awaiting: on failure only the transport path is left to
         // tell callers apart (the TLS client certificate may never arrive).
         // The `Caller` text is built only if the handshake fails.
@@ -885,6 +905,21 @@ async fn accept_loop(
                     return;
                 }
             };
+            if conn.alpn() == HELLO_ALPN {
+                // Only offered with an allowlist; counts against the peer's
+                // connection share like any other connection.
+                match (
+                    allow.as_ref(),
+                    per_peer_conns.try_acquire(conn.remote_id()),
+                    hellos.try_acquire_owned(),
+                ) {
+                    (Some(policy), Some(_peer_permit), Ok(_hello_permit)) => {
+                        read_hello(conn, policy).await
+                    }
+                    _ => conn.close(ERR_BUSY.into(), b"busy"),
+                }
+                return;
+            }
             if conn.alpn() != alpn.as_slice() {
                 conn.close(0u32.into(), b"unsupported alpn");
                 return;
@@ -908,6 +943,23 @@ async fn accept_loop(
             serve_connection(conn, target, streams, allow, allow_recheck, refusal_log).await;
         });
     }
+}
+
+/// A device's hello (`HELLO_ALPN`): one unidirectional stream of at most
+/// `devices::MAX_HELLO_BYTES`, within `HELLO_TIMEOUT`. Anything else is
+/// ignored. Then the connection closes.
+async fn read_hello(conn: Connection, policy: &AllowPolicy) {
+    let bytes = tokio::time::timeout(HELLO_TIMEOUT, async {
+        let mut recv = conn.accept_uni().await.ok()?;
+        recv.read_to_end(devices::MAX_HELLO_BYTES).await.ok()
+    })
+    .await
+    .ok()
+    .flatten();
+    if let Some(hello) = bytes.as_deref().and_then(devices::DeviceHello::parse) {
+        policy.describe(&conn.remote_id(), &hello);
+    }
+    conn.close(0u32.into(), b"thanks");
 }
 
 /// Who an incoming connection came from, as far as the transport knows.
@@ -1055,7 +1107,7 @@ const FORMAT_CHARS: &[(char, char)] = &[
 
 /// Not safe in a one-line log entry: a control (`Cc`) or format (`Cf`)
 /// character, or a line or paragraph separator (U+2028, U+2029).
-fn log_unsafe_char(ch: char) -> bool {
+pub(crate) fn log_unsafe_char(ch: char) -> bool {
     ch.is_control()
         || matches!(ch, '\u{2028}' | '\u{2029}')
         || FORMAT_CHARS
@@ -1308,6 +1360,8 @@ struct StreamCaps {
 struct ConnCaps {
     global: Arc<Semaphore>,
     per_peer: PeerSlots,
+    /// Hello connections being read (`MAX_CONCURRENT_HELLOS`).
+    hellos: Arc<Semaphore>,
 }
 
 /// Per-peer counts behind `--max-streams-per-peer` (streams) and

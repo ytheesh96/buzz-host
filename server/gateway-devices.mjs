@@ -23,6 +23,10 @@ export const DEVICE_CODE_LENGTH = 12;
 // A shorter prefix is cheap to collide with on purpose (node ids are free).
 const HEX_PREFIX = new RegExp(`^[0-9a-f]{${DEVICE_CODE_LENGTH},64}$`);
 const MAX_LABEL = 60;
+// What a device said it is in its hello (the gateway keeps at most 64 / 32
+// characters): display text only, cleaned again here.
+const MAX_DESCRIPTION = 64;
+const MAX_APP = 32;
 // Longer raw input is refused before it is cleaned (cleaning looks around
 // every joiner, so its cost grows with the input, not the result).
 const MAX_RAW_LABEL = MAX_LABEL * 4;
@@ -244,6 +248,23 @@ async function updateAllowFile(file, change) {
   });
 }
 
+/** A clean, short single line of `value`, or "" (it came from the device, untrusted). */
+function untrustedText(value, max) {
+  if (typeof value !== "string") return "";
+  return [...displayLabel(value.slice(0, max * 4))].slice(0, max).join("").trim();
+}
+
+/**
+ * What the device said it is in its hello (`description`, such as "Work
+ * laptop — macOS", and `app`, its app version), if it sent one. Display text
+ * only: approving goes by node id, never by this.
+ */
+function helloText(p) {
+  const description = untrustedText(p.description, MAX_DESCRIPTION);
+  const app = untrustedText(p.app, MAX_APP);
+  return { ...(description ? { description } : {}), ...(description && app ? { app } : {}) };
+}
+
 /** Unknown devices from the pending file, newest first, minus any already approved. */
 async function readPending(pendingFile, approved) {
   const book = await readJsonObjectSafe(pendingFile, {});
@@ -258,6 +279,7 @@ async function readPending(pendingFile, approved) {
       firstSeen: num(p.firstSeen),
       lastSeen: num(p.lastSeen),
       refused: num(p.refused),
+      ...helloText(p),
     }))
     .sort((a, b) => b.lastSeen - a.lastSeen);
   return { pending, seen };

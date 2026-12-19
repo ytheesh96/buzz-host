@@ -487,7 +487,7 @@ export function buildStatusEvent({ secretKey, ownerPubkey, authTag, machineId, p
  * @param {string} options.machineId
  * @param {() => object} [options.config]  current config (machineName, publicGuestUrl, publicUrl)
  * @param {() => Promise<string[]>} [options.runtimes]  installed runtime ids
- * @param {() => Promise<object>} [options.capabilities]  { desktop, docker }
+ * @param {() => Promise<object>} [options.capabilities]  { desktop, docker, gatewayDevices }
  * @param {{key: string, pubkey: string}} [options.machineKey]  this machine's
  *   Nostr key; publishes for an attested config owner (see groupByOwner)
  */
@@ -684,7 +684,13 @@ export function createDiscoveryPublisher({
     return {
       name: machineName(cfg.machineName, hostname),
       runtimes: Array.isArray(installed) ? installed : [],
-      capabilities: { desktop: caps?.desktop === true, docker: caps?.docker === true },
+      // Every flag, always as a boolean: apps merge capabilities, so a flag
+      // left out keeps its old value and could never be turned off.
+      capabilities: {
+        desktop: caps?.desktop === true,
+        docker: caps?.docker === true,
+        gatewayDevices: caps?.gatewayDevices === true,
+      },
       routes,
       publicGuestUrl: typeof cfg.publicGuestUrl === "string" && cfg.publicGuestUrl ? cfg.publicGuestUrl : null,
     };

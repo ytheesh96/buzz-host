@@ -11,7 +11,7 @@ use buzz_host_iroh::{
     decode_endpoint_addr, devices::read_book, parse_allowlist, parse_args, parse_command,
     parse_connect_args, parse_gateway_args, peer_allowed, AddrRecord, AllowMode, Bridge,
     BridgeConfig, Command, Dialer, DialerConfig, ALPN, DEFAULT_MAX_CONNS_PER_PEER,
-    DEFAULT_MAX_STREAMS, DEFAULT_MAX_STREAMS_PER_PEER, GATEWAY_ALPN,
+    DEFAULT_MAX_STREAMS, DEFAULT_MAX_STREAMS_PER_PEER, GATEWAY_ALPN, HELLO_ALPN,
 };
 use iroh::{endpoint::presets, Endpoint, RelayMode, SecretKey};
 use tokio::{
@@ -779,6 +779,129 @@ async fn enforce_mode_records_refused_peers_as_pending() {
     // Written at most once a minute per id, so the file may lag the count.
     assert!(book.pending[0].refused >= 1);
     stranger.close().await;
+    let _ = tx.send(());
+    let _ = tokio::time::timeout(Duration::from_secs(5), task).await;
+    echo.abort();
+}
+
+/// Send a device hello and wait for the gateway to close the connection.
+async fn send_hello(
+    endpoint: &Endpoint,
+    addr: iroh::EndpointAddr,
+    body: &[u8],
+) -> Result<(), String> {
+    let conn = endpoint
+        .connect(addr, HELLO_ALPN)
+        .await
+        .map_err(|e| e.to_string())?;
+    let mut send = conn.open_uni().await.map_err(|e| e.to_string())?;
+    send.write_all(body).await.map_err(|e| e.to_string())?;
+    send.finish().map_err(|e| e.to_string())?;
+    let _ = tokio::time::timeout(Duration::from_secs(5), conn.closed()).await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_hello_describes_a_waiting_device_and_never_admits_it() {
+    let dir = TempDir::new("hello");
+    let (target, echo) = echo_server().await;
+    let friend_key = SecretKey::generate();
+    let (addr, allow_file, tx, task) = allowlisted_gateway(
+        &dir,
+        target,
+        &[friend_key.public()],
+        Duration::from_millis(50),
+    )
+    .await;
+    let pending_file = allow_file.with_file_name("pending.json");
+    let stranger = client(SecretKey::generate()).await;
+    // The hello first: it makes the pending entry, counting no attempt.
+    send_hello(
+        &stranger,
+        addr.clone(),
+        "{\"description\":\"Work\\u202e laptop\\n— macOS\",\"app\":\"1.0.18\"}".as_bytes(),
+    )
+    .await
+    .expect("hello");
+    let book = read_book(&pending_file);
+    assert_eq!(book.pending.len(), 1, "{book:?}");
+    let entry = &book.pending[0];
+    assert_eq!(entry.node_id, stranger.id().to_string());
+    assert_eq!(entry.description.as_deref(), Some("Work laptop — macOS"));
+    assert_eq!(entry.app.as_deref(), Some("1.0.18"));
+    assert_eq!(entry.refused, 0);
+    // Still not admitted.
+    let err = round_trip(&stranger, addr.clone(), GATEWAY_ALPN, b"x")
+        .await
+        .unwrap_err();
+    assert!(err.contains("not allowed"), "{err}");
+    // The hello didn't take the refusal's write: it is counted on disk now.
+    let book = read_book(&pending_file);
+    assert!(book.pending[0].refused >= 1, "{book:?}");
+    // A second change within the window is ignored (one per id per window).
+    send_hello(&stranger, addr.clone(), br#"{"description":"Desk"}"#)
+        .await
+        .expect("hello");
+    let book = read_book(&pending_file);
+    assert_eq!(
+        book.pending[0].description.as_deref(),
+        Some("Work laptop — macOS")
+    );
+    // Garbage changes nothing.
+    send_hello(&stranger, addr.clone(), b"not json")
+        .await
+        .expect("hello");
+    assert_eq!(
+        read_book(&pending_file).pending[0].description.as_deref(),
+        Some("Work laptop — macOS")
+    );
+    // An approved device's hello isn't recorded.
+    let friend = client(friend_key).await;
+    send_hello(&friend, addr.clone(), br#"{"description":"Friend"}"#)
+        .await
+        .expect("hello");
+    let book = read_book(&pending_file);
+    assert!(book
+        .pending
+        .iter()
+        .all(|p| p.node_id != friend.id().to_string()));
+    stranger.close().await;
+    friend.close().await;
+    let _ = tx.send(());
+    let _ = tokio::time::timeout(Duration::from_secs(5), task).await;
+    echo.abort();
+}
+
+#[tokio::test]
+async fn a_bridge_without_an_allowlist_refuses_hellos() {
+    let dir = TempDir::new("hello-open");
+    let (target, echo) = echo_server().await;
+    let addr_file = dir.path().join("addr.json");
+    let mut config = BridgeConfig::new(
+        target,
+        SecretKey::generate(),
+        RelayMode::Disabled,
+        8,
+        addr_file.clone(),
+    );
+    config.alpn = GATEWAY_ALPN.to_vec();
+    let bridge = Bridge::bind(config).await.expect("bind gateway");
+    let (tx, rx) = oneshot::channel::<()>();
+    let task = tokio::spawn(async move {
+        bridge
+            .run(async {
+                let _ = rx.await;
+            })
+            .await
+            .expect("run");
+    });
+    let record = wait_for_addr_file(&addr_file).await;
+    let addr = decode_endpoint_addr(&record.endpoint_addr).unwrap();
+    let peer = client(SecretKey::generate()).await;
+    assert!(send_hello(&peer, addr, br#"{"description":"x"}"#)
+        .await
+        .is_err());
+    peer.close().await;
     let _ = tx.send(());
     let _ = tokio::time::timeout(Duration::from_secs(5), task).await;
     echo.abort();
