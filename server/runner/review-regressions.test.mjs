@@ -285,7 +285,8 @@ test("channels: a DM is known by the relay's `t dm` tag; a CLI-sent DM with no p
   // kind:39000 as the relay publishes it for `buzz dms open`: no `type` tag, the type is a `t` tag.
   const dmMeta = { kind: 39000, tags: [["d", DM], ["name", "DM"], ["private"], ["restricted"], ["hidden"], ["p", AGENT_PK], ["p", OWNER_PK], ["closed"], ["t", "dm"], ["P", OWNER_PK], ["join_role", "member"]] };
   const relay = stubRelay({ query: (filter) => (filter.kinds?.includes(39000) ? [dmMeta] : []) });
-  const { runner, driver, done } = await makeRunner(t, { relay, script: [{ text: "pong" }, { text: "pong again" }] });
+  const logged = [];
+  const { runner, driver, done } = await makeRunner(t, { relay, script: [{ text: "pong" }, { text: "pong again" }], options: { log: { warn() {}, error() {}, log: (line) => logged.push(line) } } });
   assert.equal((await runner.channels.ensureChannelInfo(DM)).type, "dm");
 
   // `buzz messages send --channel <dm>` signs a kind:9 with only the `h` tag.
@@ -305,6 +306,9 @@ test("channels: a DM is known by the relay's `t dm` tag; a CLI-sent DM with no p
   // Another sender's DM is still refused: DM hardening is unchanged.
   const decision = await runner.handleEvent(chat(STRANGER_SK, { channel: DM, content: "hi", tags: [["h", DM]] }), { channelId: DM, channelInfo: runner.channels.channelInfo(DM) });
   assert.equal(decision.reason, "dm-not-owner");
+  // The refusal is logged once per DM channel, not once per message.
+  await runner.handleEvent(chat(STRANGER_SK, { channel: DM, content: "hi again", tags: [["h", DM]] }), { channelId: DM, channelInfo: runner.channels.channelInfo(DM) });
+  assert.equal(logged.filter((line) => /ignored DM from .*dm-not-owner/.test(line)).length, 1);
 });
 
 // --- Blocker 5: startup failures and exit codes ----------------------------

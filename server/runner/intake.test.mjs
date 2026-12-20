@@ -527,12 +527,48 @@ test("admission: owner-only no longer admits sibling agents; allowlist/anyone ad
   assert.equal(listed.trust, "owner-agent");
   assert.equal(classify(ev({ pubkey: SIBLING, tags: [["h", CHANNEL]] }), { ...base, respondTo: "anyone", senderIsOwnerSibling: true, agentGuard: ok, channelInfo: { labels: ["buzz.solo"] } }).reason, "agent-not-mentioned");
   const dm = { channelInfo: { type: "dm" } };
-  assert.equal(classify(ev({ pubkey: STRANGER }), { ...base, ...dm, respondTo: "anyone" }).reason, "dm-not-owner");
+  assert.equal(classify(ev({ pubkey: STRANGER }), { ...base, ...dm, respondTo: "anyone" }).reason, "dm-not-owner", "unknown DM members fail closed");
   assert.equal(classify(ev({ pubkey: GUEST }), { ...base, ...dm, respondTo: "allowlist", respondToAllowlist: [GUEST] }).reason, "dm-not-owner");
   assert.equal(classify(ev({ pubkey: SIBLING }), { ...base, ...dm, respondTo: "anyone", senderIsOwnerSibling: true, agentGuard: ok }).reason, "dm-agent");
   assert.equal(classify(ev(), { ...base, ...dm, respondTo: "anyone" }).type, "answer");
   assert.equal(classify(ev({ pubkey: STRANGER }), { ...base, respondTo: "anyone" }).type, "answer", "anyone still applies outside DMs");
   assert.equal(classify(ev(), { ...base, respondTo: "everyone" }).reason, "invalid-policy");
+});
+
+test("admission: a person other than the owner is answered in a 1:1 DM when respondTo admits them; group DMs, agents and owner-only stay refused", () => {
+  const SIBLING = "5".repeat(64);
+  const ok = { ok: true, hop: 1 };
+  const base = { agentPubkey: AGENT, ownerPubkey: OWNER };
+  const dmWith = (...members) => ({ channelInfo: { type: "dm", tags: [["d", CHANNEL], ["t", "dm"], ...members.map((pk) => ["p", pk]), ["P", members[0]]] } });
+  const stranger1to1 = dmWith(STRANGER, AGENT);
+  const app = ev({ pubkey: STRANGER, content: "hi" }); // the app p-tags the other participant
+  const cli = ev({ pubkey: STRANGER, content: "hi", tags: [["h", CHANNEL]] }); // the CLI sends only the h tag
+
+  // anyone + 1:1 DM from a person: admitted, as a DM (no mention needed).
+  const admitted = classify(app, { ...base, ...stranger1to1, respondTo: "anyone" });
+  assert.equal(admitted.type, "answer");
+  assert.equal(admitted.mentioned, true);
+  assert.equal(classify(cli, { ...base, ...stranger1to1, respondTo: "anyone" }).type, "answer");
+
+  // A group DM (a third member, or a message p-tagging a third person) stays refused.
+  assert.equal(classify(app, { ...base, ...dmWith(STRANGER, AGENT, GUEST), respondTo: "anyone" }).reason, "dm-not-owner");
+  assert.equal(classify(ev({ pubkey: STRANGER, tags: [["h", CHANNEL], ["p", AGENT], ["p", GUEST]] }), { ...base, ...stranger1to1, respondTo: "anyone" }).reason, "dm-not-owner");
+  // A DM the agent isn't in, or one between other people, is not this sender's 1:1 with us.
+  assert.equal(classify(app, { ...base, ...dmWith(STRANGER, GUEST), respondTo: "anyone" }).reason, "dm-not-owner");
+  assert.equal(classify(app, { ...base, ...dmWith(GUEST, AGENT), respondTo: "anyone" }).reason, "dm-not-owner");
+
+  // An agent sender stays refused, even in a 1:1 DM.
+  assert.equal(classify(ev({ pubkey: SIBLING }), { ...base, ...dmWith(SIBLING, AGENT), respondTo: "anyone", senderIsOwnerSibling: true, agentGuard: ok }).reason, "dm-agent");
+
+  // owner-only and owner-agents are unchanged.
+  assert.equal(classify(app, { ...base, ...stranger1to1, respondTo: "owner-only" }).reason, "dm-not-owner");
+  assert.equal(classify(app, { ...base, ...stranger1to1, respondTo: "owner-agents" }).reason, "dm-not-owner");
+  assert.equal(classify(ev(), { ...base, ...dmWith(OWNER, AGENT), respondTo: "owner-only" }).type, "answer", "the owner's DM still works");
+
+  // allowlist: the listed sender is admitted; an unlisted one is not.
+  const guest = ev({ pubkey: GUEST });
+  assert.equal(classify(guest, { ...base, ...dmWith(GUEST, AGENT), respondTo: "allowlist", respondToAllowlist: [GUEST] }).type, "answer");
+  assert.equal(classify(app, { ...base, ...stranger1to1, respondTo: "allowlist", respondToAllowlist: [GUEST] }).reason, "dm-not-owner");
 });
 
 function siblingFixture() {

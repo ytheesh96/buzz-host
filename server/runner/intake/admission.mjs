@@ -28,6 +28,22 @@ function hasTextMention(event, pubkey, npub = "") {
   return text.includes(pubkey.toLowerCase()) || (npub && text.includes(npub.toLowerCase()));
 }
 
+function pTagged(tags = []) {
+  return tags.filter((tag) => tag?.[0] === "p" && HEX64.test(String(tag?.[1] ?? ""))).map((tag) => String(tag[1]).toLowerCase());
+}
+
+/**
+ * True when the DM's members are exactly `sender` and `agent`: the `p` tags on the channel's
+ * kind:39000 metadata, as the relay publishes it for a DM. Fails closed when the member list is
+ * unknown. The event must not p-tag anyone else either.
+ */
+function isOneToOneDm(event, channelInfo, sender, agent) {
+  if (!agent || !sender) return false;
+  const members = new Set(pTagged(channelInfo.tags ?? []));
+  if (members.size !== 2 || !members.has(sender) || !members.has(agent)) return false;
+  return pTagged(event?.tags ?? []).every((pk) => pk === sender || pk === agent);
+}
+
 function isDmChannel(channelInfo = {}, context = {}) {
   return channelInfo.type === "dm" || channelInfo.channel_type === "dm" || context.isDm === true;
 }
@@ -143,9 +159,14 @@ export function classify(event, context = {}) {
   const orchestration = sibling && isOrchNudge(event) && context.workerChat === true && !isDm && Boolean(agent) && hasPubkeyMention(event, agent);
   const fromAgent = sibling && !orchestration;
   const ownerSide = isOwner || orchestration;
-  // DM hardening (buzz-acp author_allowed): clients p-tag every DM participant, so in a
-  // DM only the owner side may fire a turn; the allowlist, "anyone" and other agents don't.
-  if (isDm && !ownerSide) return { type: "ignore", reason: fromAgent ? "dm-agent" : "dm-not-owner" };
+  // DM hardening (buzz-acp author_allowed): clients p-tag every DM participant, so a group DM
+  // would wake the agent on every message. Another agent never fires a turn in a DM; a person
+  // other than the owner does only in a 1:1 DM with this agent, and only when respondTo admits them.
+  if (isDm && !ownerSide) {
+    if (fromAgent) return { type: "ignore", reason: "dm-agent" };
+    const admitted = respondTo === "anyone" || (respondTo === "allowlist" && allowlist.has(sender));
+    if (!admitted || !isOneToOneDm(event, channelInfo, sender, agent)) return { type: "ignore", reason: "dm-not-owner" };
+  }
   if (fromAgent) {
     // The owner's other agents are admitted only in modes that let anyone but the owner in.
     if (respondTo === "owner-only") return { type: "ignore", reason: "owner-only" };

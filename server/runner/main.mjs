@@ -51,6 +51,8 @@ export const EXIT_TRANSIENT = 1;
 const CONTEXT_QUERY_TIMEOUT_MS = 5_000;
 /** How long a pick waits to read the message it picks from. */
 const CHOICE_OFFER_TIMEOUT_MS = 5_000;
+/** DM channels whose refused messages were already logged; oldest forgotten past this many. */
+const DM_DROP_LOG_CAP = 256;
 /** Waits before re-asking for the agent's channels when startup's kind:39002 query fails. */
 export const STARTUP_MEMBERSHIP_RETRY_DELAYS_MS = Object.freeze([2_000, 5_000, 10_000]);
 
@@ -308,6 +310,7 @@ export async function createRunner(options = {}) {
   const isOwnerSibling = options.isOwnerSibling ?? createSiblingResolver({ relay, ownerPubkey: identity.ownerPubkey, log: options.log ?? console });
   const settingsProvider = options.settingsProvider ?? (async () => (config.agentDir ? readChatSettings(config.agentDir) : {}));
   const log = options.log ?? console;
+  const loggedDmDrops = new Set();
   // The chat's folders: `/workspace` setting, else the owner-approved Canvas (read as this agent).
   const workspaceProvider = options.workspaceProvider ?? createWorkspaceProvider({
     settingsProvider,
@@ -728,6 +731,12 @@ export async function createRunner(options = {}) {
       steerable: qState?.active?.steerable ?? true,
     });
     if (!["answer", "steer", "wait"].includes(decision.type)) {
+      if (decision.reason === "dm-not-owner" && !loggedDmDrops.has(channelId)) {
+        // Once per DM channel (bounded), so a refused DM is visible without flooding the log.
+        if (loggedDmDrops.size >= DM_DROP_LOG_CAP) loggedDmDrops.delete(loggedDmDrops.values().next().value);
+        loggedDmDrops.add(channelId);
+        log.log?.(`intake: ignored DM from ${sender.slice(0, 8)} in ${String(channelId).slice(0, 8)}: dm-not-owner (respondTo ${config.respondTo ?? "owner-only"}; only 1:1 DMs from people respondTo admits are answered)`);
+      }
       if (senderIsOwnerSibling && String(decision.reason ?? "").startsWith("agent-")) log.log?.(`intake: dropped ${sender.slice(0, 8)}'s message ${String(event.id).slice(0, 8)} in ${String(channelId).slice(0, 8)}: ${decision.reason}${decision.hop ? ` (hop ${decision.hop})` : ""}`);
       return decision;
     }
