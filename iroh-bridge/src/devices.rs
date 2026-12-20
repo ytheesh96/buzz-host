@@ -573,6 +573,11 @@ impl AllowPolicy {
         }
     }
 
+    /// Whether the allow file lists `peer` now (a missing or invalid file lists nobody).
+    pub fn listed(&self, peer: &EndpointId) -> bool {
+        self.lookup(peer).is_some()
+    }
+
     /// Write the whole book. Takes the write lock first and copies the book
     /// under it, so a later write never lands before an earlier one, and
     /// handshakes wait on the book only for the copy, not for the disk.

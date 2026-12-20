@@ -103,6 +103,11 @@ export const ADMIN_ONLY_METHODS = new Set([
   "gateway.devices.approve",
   "gateway.devices.remove",
   "gateway.devices.rename",
+  // Pairing a new device with the gateway (gateway-pairing.mjs).
+  "gateway.pair.start",
+  "gateway.pair.status",
+  "gateway.pair.confirm",
+  "gateway.pair.cancel",
 ]);
 
 export function hashToken(token) {

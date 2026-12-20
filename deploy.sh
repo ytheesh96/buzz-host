@@ -39,6 +39,7 @@ SERVER_FILES=(
   links.mjs
   links-cli.mjs
   gateway-devices.mjs
+  gateway-pairing.mjs
   pairing.mjs
   delegate-executor.mjs
   quota-recovery.mjs

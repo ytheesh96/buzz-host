@@ -127,9 +127,16 @@ key per install) is approved once by the owner.
   hello that comes first makes the entry with no attempt counted. The text is
   what the device *says* it is: it is shown next to the device code (Buzz uses
   it as the default name when approving) and never decides anything. Approval
-  is always by node id. A changed description is written within the overall
+  is always by node id. Each hello gets one journal line
+  (`hello from device <code> (<description>, app <version>)`), limited to one
+  per node id per minute and 20 a minute overall, like the refusal lines. A changed description is written within the overall
   20-a-minute cap; approved devices' hellos are ignored. Older apps send no
   hello, and older gateways refuse the ALPN (the app ignores that).
+- **Pairing a device** (the usual way to add one). In Buzz, Machines → this
+  machine → Your devices → "Add a device" shows a QR code and a link. The new
+  device scans or opens it; both screens show the same 6-digit code; the owner
+  checks they match, names the device and taps "Codes match". See
+  [Pairing a device](#pairing-a-device).
 - **Approving.** The device's Buzz app shows `This device: <code>` (the first
   12 characters of its node id, in groups of four: `abcd-ef01-2345`) and, while the gateway refuses it, that it's
   waiting for approval. The owner approves it in Buzz (Machines → this machine
@@ -171,6 +178,52 @@ key per install) is approved once by the owner.
   wait until everyone has updated.
 - **Removing a device** doesn't remove the person from the relay; to cut
   someone off fully, also remove their relay membership.
+
+## Pairing a device
+
+Approving by device code needs the device to knock first and the owner to
+match 12 characters by eye. Pairing replaces that with a link or QR code and
+a short code both screens show, the way phone pairing works.
+
+1. **Offer** (owner only, `gateway.pair.start`, same auth as
+   `gateway.devices.*`): buzz-host mints 32 random bytes with a 10-minute
+   expiry and adds them to `pair-offers.json` next to the allow file (mode
+   0600, written only by buzz-host, at most 4 open offers). It returns the
+   secret once, the offer id (16 hex characters of
+   `SHA-256("buzz-gateway/pair/1 offer\0" ‖ secret)`), and the gateway's
+   route (node id and home relay, no IP addresses). The app puts the secret,
+   a community invite and the route in one link, so a brand-new install needs
+   nothing else.
+2. **Claim**: the device dials the gateway on the ALPN `buzz-gateway/pair/1`
+   (offered only with an allowlist, and before the allowlist check, so it
+   works in enforce mode), opens one bi-stream and sends
+   `{"offer": <id>, "proof": <base64url>, "description", "app"}` (at most
+   1 KiB, within 5 s), where
+   `proof = HMAC-SHA256(secret, "buzz-gateway/pair/1 proof\0" ‖ gateway id ‖ device id)`
+   (raw 32-byte node ids). The gateway refuses an unknown, expired, used
+   (claimed by or confirmed for another device) or wrong offer, and replies
+   `{"status":"refused","reason":…}`. Otherwise it records the claim in
+   `pair-claims.json` (written only by the gateway) and replies
+   `{"status":"waiting"}`. At most 4 pairings are open at once and 20
+   attempts are read a minute; one journal line per attempt names the device
+   code and the outcome, limited per device like the other lines.
+3. **Compare**: both screens show
+   `HMAC-SHA256(secret, "buzz-gateway/pair/1 code\0" ‖ gateway id ‖ device id)`,
+   its first 8 bytes as a big-endian number mod 1,000,000, as 6 digits. The
+   device computes it from the link and its own key; buzz-host from the offer,
+   the claim and the gateway's address (`gateway.pair.status`). A forged
+   gateway address in the link changes the device's digits; a leaked link
+   used from another device changes the owner's.
+4. **Confirm** (`gateway.pair.confirm {offer, device, label}`): only now is
+   the device added to the allow file (the same locked write as
+   `gateway.devices.approve`), and then the offer is marked used. The waiting
+   gateway stream sees the entry within a second and replies
+   `{"status":"approved"}`; the device saves the route and connects.
+   `gateway.pair.cancel` withdraws an offer, and a waiting device hears
+   `{"status":"refused","reason":"cancelled"}`.
+
+Nothing on the pairing path writes the allow file but the owner's confirm,
+and the gateway never trusts the claim's description: it is display text.
 
 ## Why a separate unit
 

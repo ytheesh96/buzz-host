@@ -487,7 +487,7 @@ export function buildStatusEvent({ secretKey, ownerPubkey, authTag, machineId, p
  * @param {string} options.machineId
  * @param {() => object} [options.config]  current config (machineName, publicGuestUrl, publicUrl)
  * @param {() => Promise<string[]>} [options.runtimes]  installed runtime ids
- * @param {() => Promise<object>} [options.capabilities]  { desktop, docker, gatewayDevices }
+ * @param {() => Promise<object>} [options.capabilities]  { desktop, docker, gatewayDevices, gatewayPairing }
  * @param {{key: string, pubkey: string}} [options.machineKey]  this machine's
  *   Nostr key; publishes for an attested config owner (see groupByOwner)
  */
@@ -690,6 +690,7 @@ export function createDiscoveryPublisher({
         desktop: caps?.desktop === true,
         docker: caps?.docker === true,
         gatewayDevices: caps?.gatewayDevices === true,
+        gatewayPairing: caps?.gatewayPairing === true,
       },
       routes,
       publicGuestUrl: typeof cfg.publicGuestUrl === "string" && cfg.publicGuestUrl ? cfg.publicGuestUrl : null,
