@@ -292,7 +292,10 @@ offer tied to it, and the invite link carries the offer:
    community's relay URL and signing key, and a hash of every current
    member's pubkey (`membersAtMint`). The offer expires with the invite (at
    most 30 days for one that never expires), is single use, and at most 32 are
-   open (counted apart from the others).
+   open (counted apart from the others). buzz-host first reads the
+   community's member list from that relay once: if it can't (no agent of
+   this host there and unsigned reads refused, say), no offer is minted and
+   the app shares the plain invite.
 2. Revoking the invite in the app also calls `gateway.pair.cancel {invite:
    {id}}` (or `{code}`), which drops the offer: its link no longer pairs. The
    app retries a cancel that didn't go through and tells the owner if it
@@ -307,7 +310,8 @@ offer tied to it, and the invite link carries the offer:
    refuses it. The device never sends the member list.
 4. buzz-host reads the community's current member list (kind 13534) from the
    recorded relay itself, over its HTTP API, signed as one of this host's
-   agents in that community. It confirms only if the signature is by
+   agents in that community (the next one when the relay refuses one with
+   401/403). It confirms only if the signature is by
    `signer`, the latest list is signed by `relayAuthor`, its id and signature
    check out, it is no older than the offer, it names `signer` now, and
    `signer` was not a member when the invite was made. The allow file entry
@@ -315,7 +319,9 @@ offer tied to it, and the invite link carries the offer:
    `gateway.devices.list`), and the label is "<profile name>'s Mac" (or PC)
    from the member's profile on that relay, never the name the device sent.
    If the relay can't be read, nothing is decided and it is read again
-   later.
+   10 s later; a claim still unread after 3 minutes is set aside as in 5.
+   Person offers are decided before invite offers' relay reads, which run
+   side by side.
 5. A claim that fails these checks is set aside (`rejected`, by its gateway
    nonce): the gateway drops it and tells that device "wrong", and the offer
    stays open for whoever really joined. After 5 such claims the offer is
