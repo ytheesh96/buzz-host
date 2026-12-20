@@ -2,8 +2,7 @@
 // (block/buzz crates/buzz-acp/src/lib.rs is_owner_or_sibling /
 // check_sibling_via_profile): an author whose kind:0 profile carries a NIP-OA
 // `["auth", <owner>, "", <sig>]` tag that our owner signed for that author.
-// Verified here (never trust the relay) and fail-closed; `known(author)` tells a
-// definitive "not a sibling" from "couldn't tell". Only a definitive
+// Verified here (never trust the relay) and fail-closed. Only a definitive
 // answer is cached (a profile that exists: attested or not). No profile, a
 // relay error or a timeout is indeterminate: answered `false` and retried
 // later, with per-author exponential backoff (5s doubling to 60s, as buzz-acp)
@@ -53,7 +52,7 @@ export function createSiblingResolver({ relay, ownerPubkey, timeoutMs = LOOKUP_T
     return { sibling: (profile.tags ?? []).some((tag) => ownerAttests(key, tag, ownerPubkey)) };
   }
 
-  async function isOwnerSibling(author) {
+  return async function isOwnerSibling(author) {
     const key = String(author ?? "").toLowerCase();
     if (!HEX64.test(key) || !HEX64.test(String(ownerPubkey ?? "")) || typeof relay?.query !== "function") return false;
     if (verdicts.has(key)) return verdicts.get(key);
@@ -74,13 +73,5 @@ export function createSiblingResolver({ relay, ownerPubkey, timeoutMs = LOOKUP_T
     }).finally(() => pending.delete(key));
     pending.set(key, run);
     return run;
-  }
-
-  /**
-   * True when `author` has a definitive answer (sibling or not). False while the lookup is
-   * pending or was indeterminate: the `false` isOwnerSibling gave is then "don't know", and a
-   * caller that would treat an unknown agent as a person (a non-owner DM) must refuse instead.
-   */
-  isOwnerSibling.known = (author) => verdicts.has(String(author ?? "").toLowerCase());
-  return isOwnerSibling;
+  };
 }
