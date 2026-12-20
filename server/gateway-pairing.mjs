@@ -44,7 +44,7 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { gatewayAddrFiles, readGatewayAddr, relayOnlyEndpointAddr } from "./discovery.mjs";
 import { readJsonObjectSafe, withFileLock } from "./file-lock.mjs";
-import { approveDevice, deviceCode, displayLabel, isNodeId, readGatewaySettings } from "./gateway-devices.mjs";
+import { approveDevice, deviceCode, displayLabel, isNodeId, readGatewaySettings, setDevicePerson } from "./gateway-devices.mjs";
 import { bytesToHex, schnorr, sha256 } from "./noble.mjs";
 
 /** How long an offer can be used. */
@@ -399,7 +399,7 @@ async function offerState(offer, claimsFile, { env, home, uid, now }) {
  * device it's in once it sees the allow file entry). `nodeId` must be the
  * device the status showed, so a claim can't change between look and tap.
  */
-export async function confirmPairing({ home, now = Date.now() }, id, nodeId, label = "", { viaSignature = false } = {}) {
+export async function confirmPairing({ home, now = Date.now() }, id, nodeId, label = "", { viaSignature = false, person = null } = {}) {
   const ref = String(id ?? "");
   if (!OFFER_ID.test(ref)) throw new Error("Give the pairing's offer id");
   const settings = await readGatewaySettings({ home });
@@ -418,13 +418,17 @@ export async function confirmPairing({ home, now = Date.now() }, id, nodeId, lab
     const claim = await readClaim(claimsFile, ref);
     if (!claim) throw new Error("No device has opened the link yet");
     if (String(nodeId ?? "").toLowerCase() !== claim.nodeId) throw new Error("A different device holds this pairing now: start a new one");
+    // Whose device it is: only a signature (a person or invite offer) says so.
+    const owner = viaSignature && (offer.person || offer.invite) ? person : null;
     let approved;
     try {
-      approved = await approveDevice({ home, now }, claim.nodeId, label);
+      approved = await approveDevice({ home, now }, claim.nodeId, label, { person: owner });
     } catch (error) {
       // Paired before (the owner re-adds a device that's already listed): still finish the offer.
       if (!/already approved/.test(String(error?.message))) throw error;
-      approved = { nodeId: claim.nodeId, code: claim.code, label: displayLabel(label), mode: settings.mode, already: true };
+      // A signature proves whose it is now.
+      if (owner) await setDevicePerson({ home }, claim.nodeId, owner);
+      approved = { nodeId: claim.nodeId, code: claim.code, label: displayLabel(label), mode: settings.mode, already: true, ...(owner ? { person: owner } : {}) };
     }
     return {
       offers: offers.map((o) => (o.id === ref ? { ...o, confirmed: claim.nodeId, confirmedAt: nowSecs } : o)),
@@ -511,7 +515,7 @@ export async function autoConfirmPersonOffers({ home, env = process.env, uid = p
     if (valid) {
       try {
         const label = personDeviceLabel(offer.personName ?? claim.personName ?? "", claim.description);
-        const result = await confirmPairing({ home, now }, offer.id, claim.nodeId, label, { viaSignature: true });
+        const result = await confirmPairing({ home, now }, offer.id, claim.nodeId, label, { viaSignature: true, person: signer });
         done.push({ offer: offer.id, state: "confirmed", nodeId: result.nodeId, label: result.label });
       } catch (error) {
         done.push({ offer: offer.id, state: "error", error: String(error?.message ?? error) });

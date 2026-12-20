@@ -166,6 +166,13 @@ key per install) is approved once by the owner.
   hand are kept. A list with a line that isn't a node id is never written to:
   fix it by hand first. Changes apply without a restart (the list is re-read
   for every connection).
+- **Whose device it is.** A device confirmed by a person's or invitee's
+  signature (below) is recorded as theirs: its node id → their Nostr pubkey
+  in `device-people.json` next to the allow file (never in the allow file,
+  which the gateway reads). `gateway.devices.list` returns it as `person` on
+  that device; the app shows the person's current name from their profile.
+  Devices without a `person` are the owner's. Removing a device forgets it,
+  and approving one by hand makes it the owner's again.
 - **Rolling it out.** Install with `--allow-mode log` (it creates an empty
   `~/.config/buzz-host/gateway/allow` if there's none), let your own devices
   and friends' connect, approve them from the pending list, and watch the

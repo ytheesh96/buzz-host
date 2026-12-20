@@ -30,6 +30,11 @@ const MAX_APP = 32;
 // Longer raw input is refused before it is cleaned (cleaning looks around
 // every joiner, so its cost grows with the input, not the result).
 const MAX_RAW_LABEL = MAX_LABEL * 4;
+// Whose device each approved node id is (a member's pubkey), for devices
+// paired through a person or invite offer. Kept beside the allow file, never
+// in it: the gateway reads only the allow file. No entry: the owner's own.
+export const DEVICE_PEOPLE_FILE_NAME = "device-people.json";
+const PUBKEY = /^[0-9a-f]{64}$/;
 const ALLOW_HEADER = [
   "# Devices approved for this machine's iroh gateway: one node id per line.",
   "# Change it with `buzz-host devices` (or the Devices list in Buzz) so the gateway never reads a half-written file.",
@@ -285,6 +290,42 @@ async function readPending(pendingFile, approved) {
   return { pending, seen };
 }
 
+const peopleFile = (allowFile) => path.join(path.dirname(allowFile), DEVICE_PEOPLE_FILE_NAME);
+
+async function readPeople(file) {
+  const book = await readJsonObjectSafe(file, {});
+  const people = book.people && typeof book.people === "object" && !Array.isArray(book.people) ? book.people : {};
+  return Object.fromEntries(Object.entries(people).filter(([nodeId, person]) => NODE_ID.test(nodeId) && PUBKEY.test(String(person))));
+}
+
+/** Read-modify-write the people file under its lock; `change(people)` edits it in place. */
+async function updatePeople(file, change) {
+  return withFileLock(file, async () => {
+    const people = await readPeople(file);
+    change(people);
+    await writeAtomic(file, `${JSON.stringify({ version: 1, people }, null, 2)}\n`);
+  });
+}
+
+/**
+ * Record whose device `nodeId` is (`person`, a member's pubkey), or forget it
+ * (`person` null: the owner's own). Only the pubkey is kept; the app shows
+ * the person's current name from their profile.
+ */
+export async function setDevicePerson({ home }, nodeId, person) {
+  const id = String(nodeId ?? "").toLowerCase();
+  if (!NODE_ID.test(id)) throw new Error("Give the device's node id");
+  const who = person === null || person === undefined ? null : String(person).toLowerCase();
+  if (who !== null && !PUBKEY.test(who)) throw new Error("Give the person's pubkey (64 hex characters)");
+  const settings = await readGatewaySettings({ home });
+  const file = peopleFile(settings.allowFile);
+  if (who === null && !(id in (await readPeople(file)))) return;
+  await updatePeople(file, (people) => {
+    if (who) people[id] = who;
+    else delete people[id];
+  });
+}
+
 /** Everything the Devices list shows. */
 export async function listDevices({ home, env = process.env, uid = process.getuid?.() }) {
   const settings = await readGatewaySettings({ home });
@@ -292,6 +333,7 @@ export async function listDevices({ home, env = process.env, uid = process.getui
   const { devices } = parseAllowFile(text ?? "", settings.allowFile);
   const approvedIds = new Set(devices.map((d) => d.nodeId));
   const { pending, seen } = await readPending(settings.pendingFile, approvedIds);
+  const people = await readPeople(peopleFile(settings.allowFile));
   const addr = await readGatewayAddr(gatewayAddrFiles({ env, home, uid })).catch(() => null);
   return {
     gateway: { mode: settings.mode, nodeId: addr?.nodeId ?? null, allowFile: settings.allowFile },
@@ -301,6 +343,7 @@ export async function listDevices({ home, env = process.env, uid = process.getui
       label,
       added,
       lastSeen: Number.isFinite(seen[nodeId]) ? seen[nodeId] : null,
+      ...(people[nodeId] ? { person: people[nodeId] } : {}),
     })),
     pending,
   };
@@ -326,8 +369,10 @@ function matchOne(candidates, ref, what) {
  * Approve a device: a full node id (also for one that hasn't connected yet), or
  * the device code / unique prefix of a pending one.
  */
-export async function approveDevice({ home, now = Date.now() }, ref, label = "") {
+export async function approveDevice({ home, now = Date.now() }, ref, label = "", { person = null } = {}) {
   const settings = await readGatewaySettings({ home });
+  const who = person === null || person === undefined ? null : String(person).toLowerCase();
+  if (who !== null && !PUBKEY.test(who)) throw new Error("Give the person's pubkey (64 hex characters)");
   const name = cleanLabel(label);
   const lower = hexRef(ref) ?? "";
   if (NODE_ID.test(lower) && !isNodeId(lower)) throw new Error("That isn't a valid node id (check for a typo)");
@@ -346,7 +391,7 @@ export async function approveDevice({ home, now = Date.now() }, ref, label = "")
     }
     nodeId = hit.nodeId;
   }
-  return updateAllowFile(settings.allowFile, ({ lines, devices }, created) => {
+  const result = await updateAllowFile(settings.allowFile, ({ lines, devices }, created) => {
     if (devices.some((d) => d.nodeId === nodeId)) throw new Error(`Device ${deviceCode(nodeId)} is already approved`);
     const added = today(now);
     return {
@@ -354,6 +399,9 @@ export async function approveDevice({ home, now = Date.now() }, ref, label = "")
       result: { nodeId, code: deviceCode(nodeId), label: name, added, mode: settings.mode },
     };
   });
+  // A device approved without a person is the owner's, even if it once was someone else's.
+  await setDevicePerson({ home }, nodeId, who);
+  return who ? { ...result, person: who } : result;
 }
 
 /** No approved device matched `ref`: say why a short code can't (as approve does). */
@@ -368,7 +416,7 @@ function noApprovedMatch(ref) {
 /** Remove an approved device (node id, code or name). Its open connection closes within ~5 s in enforce mode. */
 export async function removeDevice({ home }, ref) {
   const settings = await readGatewaySettings({ home });
-  return updateAllowFile(settings.allowFile, ({ lines, devices }) => {
+  const result = await updateAllowFile(settings.allowFile, ({ lines, devices }) => {
     const hit = matchOne(devices, ref, "device");
     if (!hit) throw noApprovedMatch(ref);
     // Every line with that id: the gateway admits it while any one is left.
@@ -378,6 +426,8 @@ export async function removeDevice({ home }, ref) {
       result: { nodeId: hit.nodeId, code: deviceCode(hit.nodeId), label: hit.label, mode: settings.mode },
     };
   });
+  await setDevicePerson({ home }, result.nodeId, null);
+  return result;
 }
 
 /** Rename an approved device (node id, code or name); keeps its approval date. */
