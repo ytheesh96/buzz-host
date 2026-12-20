@@ -287,26 +287,42 @@ When the owner makes a community invite in the app, the app also mints an
 offer tied to it, and the invite link carries the offer:
 `buzz://join?relay=…&code=…&iroh=<endpointAddr>&pair=<secret>&bind=invite`.
 
-1. `gateway.pair.start {invite: {id, code, expiresAt}, relayAuthor, members}`
-   records the relay's invite id, a hash of its code, the community's relay
-   signing key and a hash of every current member's pubkey
-   (`membersAtMint`). The offer expires with the invite (at most 30 days for
-   one that never expires), is single use, and at most 32 are open (counted
-   apart from the others).
+1. `gateway.pair.start {invite: {id, code, expiresAt}, relay, relayAuthor,
+   members}` records the relay's invite id, a hash of its code, the
+   community's relay URL and signing key, and a hash of every current
+   member's pubkey (`membersAtMint`). The offer expires with the invite (at
+   most 30 days for one that never expires), is single use, and at most 32 are
+   open (counted apart from the others).
 2. Revoking the invite in the app also calls `gateway.pair.cancel {invite:
-   {id}}` (or `{code}`), which drops the offer: its link no longer pairs.
-3. The invited person opens the link and joins. Their app sets the pairing
-   aside without asking, and once they are a member it pairs on its own. The
+   {id}}` (or `{code}`), which drops the offer: its link no longer pairs. The
+   app retries a cancel that didn't go through and tells the owner if it
+   still fails.
+3. The invited person opens the link. Their app keeps the pairing aside and
+   arms it only when the join dialog's claim of that link's code returns
+   "joined" in this session (an account that was already a member, a declined
+   join or a failed claim pairs nothing). A community with no saved route to
+   that gateway asks "Pair this device?" before anything is dialed. The
    reveal carries `"sig"` (as for a person offer, by the key that joined),
-   `"signer"` (that pubkey), `"member"` (the relay-signed member list, kind
-   13534, read after joining) and `"name"`. An invite offer's reveal may be up
-   to 256 KiB; without all three the gateway refuses it.
-4. buzz-host confirms only if the signature is by `signer`, the member list is
-   signed by `relayAuthor`, its id and signature check out, it is no older
-   than the offer and names `signer`, and `signer` was not a member when the
-   invite was made. Anything else ends the offer. So only an account that
-   joined after the invite was made, holding the invite link, can pair with
-   it. The device's label is "<name>'s Mac" (or PC).
+   `"signer"` (that pubkey) and `"name"`; without the first two the gateway
+   refuses it. The device never sends the member list.
+4. buzz-host reads the community's current member list (kind 13534) from the
+   recorded relay itself, over its HTTP API, signed as one of this host's
+   agents in that community. It confirms only if the signature is by
+   `signer`, the latest list is signed by `relayAuthor`, its id and signature
+   check out, it is no older than the offer, it names `signer` now, and
+   `signer` was not a member when the invite was made. The allow file entry
+   records the member's pubkey (`· member <hex> ·`, `memberPubkey` in
+   `gateway.devices.list`), and the label is "<profile name>'s Mac" (or PC)
+   from the member's profile on that relay, never the name the device sent.
+   If the relay can't be read, nothing is decided and it is read again
+   later.
+5. A claim that fails these checks is set aside (`rejected`, by its gateway
+   nonce): the gateway drops it and tells that device "wrong", and the offer
+   stays open for whoever really joined. After 5 such claims the offer is
+   refused. A device that proves the secret but never finishes its reveal
+   doesn't hold an invite offer either: its claim is dropped when the
+   handshake ends. A confirmed person or invite offer drops its secret five
+   minutes after confirm.
 
 The relay doesn't say which invite a member redeemed, so an invite meant for
 several people pairs the first new member's device; the others can be sent a

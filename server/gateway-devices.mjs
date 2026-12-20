@@ -135,8 +135,9 @@ export async function readGatewaySettings({ home }) {
 }
 
 function parseComment(comment) {
-  const m = /^(.*?)\s*·\s*added (\d{4}-\d{2}-\d{2})\s*$/.exec(comment);
-  return m ? { label: m[1].trim(), added: m[2] } : { label: comment.trim(), added: null };
+  const m = /^(.*?)\s*·\s*(?:member ([0-9a-f]{64})\s*·\s*)?added (\d{4}-\d{2}-\d{2})\s*$/.exec(comment);
+  if (!m) return { label: comment.trim(), added: null };
+  return { label: m[1].trim(), added: m[3], ...(m[2] ? { memberPubkey: m[2] } : {}) };
 }
 
 /**
@@ -206,7 +207,10 @@ function cleanLabel(label) {
 }
 
 const today = (now) => new Date(now).toISOString().slice(0, 10);
-const deviceLine = (nodeId, label, added) => `${nodeId}  # ${label ? `${label} · ` : ""}added ${added}`;
+// A device paired by a person or invite offer also records the member's
+// Nostr pubkey: `<id>  # <label> · member <64 hex> · added YYYY-MM-DD`.
+const deviceLine = (nodeId, label, added, memberPubkey) =>
+  `${nodeId}  # ${label ? `${label} · ` : ""}${memberPubkey ? `member ${memberPubkey} · ` : ""}added ${added}`;
 
 async function readText(file) {
   try {
@@ -295,11 +299,12 @@ export async function listDevices({ home, env = process.env, uid = process.getui
   const addr = await readGatewayAddr(gatewayAddrFiles({ env, home, uid })).catch(() => null);
   return {
     gateway: { mode: settings.mode, nodeId: addr?.nodeId ?? null, allowFile: settings.allowFile },
-    devices: devices.map(({ nodeId, label, added }) => ({
+    devices: devices.map(({ nodeId, label, added, memberPubkey }) => ({
       nodeId,
       code: deviceCode(nodeId),
       label,
       added,
+      ...(memberPubkey ? { memberPubkey } : {}),
       lastSeen: Number.isFinite(seen[nodeId]) ? seen[nodeId] : null,
     })),
     pending,
@@ -326,9 +331,11 @@ function matchOne(candidates, ref, what) {
  * Approve a device: a full node id (also for one that hasn't connected yet), or
  * the device code / unique prefix of a pending one.
  */
-export async function approveDevice({ home, now = Date.now() }, ref, label = "") {
+export async function approveDevice({ home, now = Date.now() }, ref, label = "", { memberPubkey } = {}) {
   const settings = await readGatewaySettings({ home });
   const name = cleanLabel(label);
+  const member = memberPubkey === undefined || memberPubkey === null ? null : String(memberPubkey).toLowerCase();
+  if (member !== null && !/^[0-9a-f]{64}$/.test(member)) throw new Error("A member pubkey is 64 hex characters");
   const lower = hexRef(ref) ?? "";
   if (NODE_ID.test(lower) && !isNodeId(lower)) throw new Error("That isn't a valid node id (check for a typo)");
   let nodeId = NODE_ID.test(lower) ? lower : null;
@@ -350,8 +357,8 @@ export async function approveDevice({ home, now = Date.now() }, ref, label = "")
     if (devices.some((d) => d.nodeId === nodeId)) throw new Error(`Device ${deviceCode(nodeId)} is already approved`);
     const added = today(now);
     return {
-      lines: [...(created || !lines.length ? ALLOW_HEADER : lines), deviceLine(nodeId, name, added)],
-      result: { nodeId, code: deviceCode(nodeId), label: name, added, mode: settings.mode },
+      lines: [...(created || !lines.length ? ALLOW_HEADER : lines), deviceLine(nodeId, name, added, member)],
+      result: { nodeId, code: deviceCode(nodeId), label: name, added, mode: settings.mode, ...(member ? { memberPubkey: member } : {}) },
     };
   });
 }
@@ -388,7 +395,7 @@ export async function renameDevice({ home, now = Date.now() }, ref, label) {
     const hit = matchOne(devices, ref, "device");
     if (!hit) throw noApprovedMatch(ref);
     const next = [...lines];
-    next[hit.index] = deviceLine(hit.nodeId, name, hit.added ?? today(now));
+    next[hit.index] = deviceLine(hit.nodeId, name, hit.added ?? today(now), hit.memberPubkey);
     return { lines: next, result: { nodeId: hit.nodeId, code: deviceCode(hit.nodeId), label: name } };
   });
 }

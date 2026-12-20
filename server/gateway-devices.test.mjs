@@ -71,6 +71,25 @@ test("parseAllowFile keeps labels and dates and refuses a line that isn't a node
   assert.throws(() => parseAllowFile(a.toUpperCase()), /isn't a node id/);
 });
 
+test("a device paired by a member records their pubkey; rename keeps it", async (t) => {
+  const h = await home(t);
+  const device = id();
+  const pk = "ab".repeat(32);
+  await assert.rejects(approveDevice({ ...h.ctx, now: NOW }, device, "Alex's Mac", { memberPubkey: "nope" }), /64 hex/);
+  const result = await approveDevice({ ...h.ctx, now: NOW }, device, "Alex's Mac", { memberPubkey: pk.toUpperCase() });
+  assert.equal(result.memberPubkey, pk);
+  const text = await fs.readFile(h.allow, "utf8");
+  assert.ok(text.includes(`${device}  # Alex's Mac · member ${pk} · added 2026-12-17`), text);
+  assert.deepEqual(parseAllowFile(text).devices[0], { nodeId: device, index: 2, label: "Alex's Mac", added: "2026-12-17", memberPubkey: pk });
+  await renameDevice({ ...h.ctx, now: NOW }, device, "Work Mac");
+  const [listed] = (await listDevices(h.ctx)).devices;
+  assert.deepEqual([listed.label, listed.memberPubkey, listed.added], ["Work Mac", pk, "2026-12-17"]);
+  // Devices without one list none.
+  const other = id();
+  await approveDevice({ ...h.ctx, now: NOW }, other, "Desk");
+  assert.equal((await listDevices(h.ctx)).devices[1].memberPubkey, undefined);
+});
+
 test("approve by device code from the pending list, then list, rename and remove", async (t) => {
   const h = await home(t);
   await writeEnv(h.gw, `--allow-file ${h.allow} --allow-mode log`);

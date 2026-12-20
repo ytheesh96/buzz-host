@@ -2124,7 +2124,14 @@ const methods = {
     assertOwnerSession(session, "gateway.pair.start");
     const result = await gatewayPairing.startPairing(
       { home: HOME },
-      { person: params?.person, name: params?.name, invite: params?.invite, relayAuthor: params?.relayAuthor, members: params?.members },
+      {
+        person: params?.person,
+        name: params?.name,
+        invite: params?.invite,
+        relay: params?.relay,
+        relayAuthor: params?.relayAuthor,
+        members: params?.members,
+      },
     );
     if (result.person || result.invite) personPairingTick();
     return result;
@@ -2436,16 +2443,20 @@ const pairRenewTimer = setInterval(() => void renewAutoPairedLinks(), PAIR_RENEW
 
 // Offers sent to a person are confirmed by their device's signature, so the
 // owner's list shows the device paired within seconds even with the app closed.
+// Invite offers check the signer against the relay's current member list,
+// read as one of this host's agents in that community.
+const readPairingRelay = gatewayPairing.createRelayReader({ dataDir: DATA });
 let personPairingBusy = false;
 function personPairingTick() {
   if (personPairingBusy) return;
   personPairingBusy = true;
   gatewayPairing
-    .autoConfirmPersonOffers({ home: HOME })
+    .autoConfirmPersonOffers({ home: HOME, readRelay: readPairingRelay })
     .then((done) => {
       for (const d of done) {
         if (d.state === "confirmed") console.log(`gateway pairing: offer ${d.offer} confirmed by its person's signature (${d.label})`);
         else if (d.state === "refused") console.warn(`gateway pairing: offer ${d.offer} refused: the device's signature didn't match the person`);
+        else if (d.state === "rejected") console.warn(`gateway pairing: offer ${d.offer}: a claim was turned down (not a new member); the offer stays open`);
         else console.warn(`gateway pairing: offer ${d.offer}: ${d.error}`);
       }
     })
