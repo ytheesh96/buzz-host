@@ -449,10 +449,6 @@ buzz-host claude-token clear    # back to the interactive login
   the owner's kind:30177 record of each agent in step (its `agent-records.js`:
   at start, after a save, on reconnect and every 3 minutes), which is what other
   members' Buzz reads to list an agent as shared with them.
-  In DMs, a person it answers is answered only in a 1:1 DM with the agent; group DMs
-  and DMs from other agents start no turn. A sender it can't yet tell from one of the
-  owner's agents (profile lookup failed) isn't answered, and each DM sender starts at
-  most 6 turns per 10 minutes and 30 per hour.
 - Agent logs on the server: `buzz-host logs [agent]`, i.e. `journalctl --user -u buzz-agent@<pubkey>` (macOS:
   `~/Library/Logs/buzz-host/agent-<pubkey>.log`, server in `server.log` there)
 - macOS hosts: `./deploy.sh --local` installs the `com.buzz-host.server`

@@ -7,7 +7,6 @@ import path from "node:path";
 import { choiceReaction, choiceTurnEvent, classify, hostsSoloChat, soloCreator, turnRoute } from "./intake/admission.mjs";
 import { commandForOther } from "./session/commands.mjs";
 import { createSiblingResolver, ownerAttests } from "./intake/siblings.mjs";
-import { createDmRateLimiter, DM_RATE_WINDOWS } from "./intake/dm-rate.mjs";
 import { bytesToHex, hexToBytes, schnorr, sha256 } from "../noble.mjs";
 import { consumeFreshMarker, scopeFor, threadRoot, isValidConversation } from "./intake/scope.mjs";
 import { EventQueue } from "./intake/queue.mjs";
@@ -528,128 +527,12 @@ test("admission: owner-only no longer admits sibling agents; allowlist/anyone ad
   assert.equal(listed.trust, "owner-agent");
   assert.equal(classify(ev({ pubkey: SIBLING, tags: [["h", CHANNEL]] }), { ...base, respondTo: "anyone", senderIsOwnerSibling: true, agentGuard: ok, channelInfo: { labels: ["buzz.solo"] } }).reason, "agent-not-mentioned");
   const dm = { channelInfo: { type: "dm" } };
-  assert.equal(classify(ev({ pubkey: STRANGER }), { ...base, ...dm, respondTo: "anyone" }).reason, "dm-not-owner", "unknown DM members fail closed");
+  assert.equal(classify(ev({ pubkey: STRANGER }), { ...base, ...dm, respondTo: "anyone" }).reason, "dm-not-owner");
   assert.equal(classify(ev({ pubkey: GUEST }), { ...base, ...dm, respondTo: "allowlist", respondToAllowlist: [GUEST] }).reason, "dm-not-owner");
   assert.equal(classify(ev({ pubkey: SIBLING }), { ...base, ...dm, respondTo: "anyone", senderIsOwnerSibling: true, agentGuard: ok }).reason, "dm-agent");
   assert.equal(classify(ev(), { ...base, ...dm, respondTo: "anyone" }).type, "answer");
   assert.equal(classify(ev({ pubkey: STRANGER }), { ...base, respondTo: "anyone" }).type, "answer", "anyone still applies outside DMs");
   assert.equal(classify(ev(), { ...base, respondTo: "everyone" }).reason, "invalid-policy");
-});
-
-test("admission: a person other than the owner is answered in a 1:1 DM when respondTo admits them; group DMs, agents and owner-only stay refused", () => {
-  const SIBLING = "5".repeat(64);
-  const ok = { ok: true, hop: 1 };
-  const base = { agentPubkey: AGENT, ownerPubkey: OWNER };
-  const dmWith = (...members) => ({ channelInfo: { type: "dm", tags: [["d", CHANNEL], ["t", "dm"], ...members.map((pk) => ["p", pk]), ["P", members[0]]] } });
-  const stranger1to1 = dmWith(STRANGER, AGENT);
-  const app = ev({ pubkey: STRANGER, content: "hi" }); // the app p-tags the other participant
-  const cli = ev({ pubkey: STRANGER, content: "hi", tags: [["h", CHANNEL]] }); // the CLI sends only the h tag
-
-  // anyone + 1:1 DM from a person: admitted, as a DM (no mention needed).
-  const admitted = classify(app, { ...base, ...stranger1to1, respondTo: "anyone" });
-  assert.equal(admitted.type, "answer");
-  assert.equal(admitted.mentioned, true);
-  assert.equal(classify(cli, { ...base, ...stranger1to1, respondTo: "anyone" }).type, "answer");
-
-  // A group DM (a third member) stays refused.
-  assert.equal(classify(app, { ...base, ...dmWith(STRANGER, AGENT, GUEST), respondTo: "anyone" }).reason, "dm-not-owner");
-  // The member list decides: a 1:1 message that @mentions a third person is still answered.
-  assert.equal(classify(ev({ pubkey: STRANGER, tags: [["h", CHANNEL], ["p", AGENT], ["p", GUEST]] }), { ...base, ...stranger1to1, respondTo: "anyone" }).type, "answer");
-  // A DM the agent isn't in, or one between other people, is not this sender's 1:1 with us.
-  assert.equal(classify(app, { ...base, ...dmWith(STRANGER, GUEST), respondTo: "anyone" }).reason, "dm-not-owner");
-  assert.equal(classify(app, { ...base, ...dmWith(GUEST, AGENT), respondTo: "anyone" }).reason, "dm-not-owner");
-
-  // An agent sender stays refused, even in a 1:1 DM.
-  assert.equal(classify(ev({ pubkey: SIBLING }), { ...base, ...dmWith(SIBLING, AGENT), respondTo: "anyone", senderIsOwnerSibling: true, agentGuard: ok }).reason, "dm-agent");
-
-  // owner-only and owner-agents are unchanged.
-  assert.equal(classify(app, { ...base, ...stranger1to1, respondTo: "owner-only" }).reason, "dm-not-owner");
-  assert.equal(classify(app, { ...base, ...stranger1to1, respondTo: "owner-agents" }).reason, "dm-not-owner");
-  assert.equal(classify(ev(), { ...base, ...dmWith(OWNER, AGENT), respondTo: "owner-only" }).type, "answer", "the owner's DM still works");
-
-  // allowlist: the listed sender is admitted; an unlisted one is not.
-  const guest = ev({ pubkey: GUEST });
-  assert.equal(classify(guest, { ...base, ...dmWith(GUEST, AGENT), respondTo: "allowlist", respondToAllowlist: [GUEST] }).type, "answer");
-  assert.equal(classify(app, { ...base, ...stranger1to1, respondTo: "allowlist", respondToAllowlist: [GUEST] }).reason, "dm-not-owner");
-});
-
-test("admission: a non-owner DM is refused while the sender's sibling lookup is indeterminate, and when the caller's DM rate limit is full", () => {
-  const base = { agentPubkey: AGENT, ownerPubkey: OWNER, respondTo: "anyone", channelInfo: { type: "dm", tags: [["p", STRANGER], ["p", AGENT]] } };
-  const app = ev({ pubkey: STRANGER });
-  const admitted = classify(app, { ...base, senderKnown: true, dmRate: { ok: true } });
-  assert.equal(admitted.type, "answer");
-  assert.equal(admitted.dmGuest, true, "the caller counts it against the DM rate limit");
-  assert.equal(classify(app, { ...base, senderKnown: false }).reason, "dm-sender-unknown");
-  assert.equal(classify(app, { ...base, dmRate: { ok: false } }).reason, "dm-rate-limited");
-  // A refusal for another reason wins: an unadmitted sender isn't told it's unknown or limited.
-  assert.equal(classify(app, { ...base, respondTo: "owner-only", senderKnown: false, dmRate: { ok: false } }).reason, "dm-not-owner");
-  // The owner is never limited or looked up; outside a DM neither applies.
-  const owner = classify(ev(), { ...base, channelInfo: { type: "dm", tags: [["p", OWNER], ["p", AGENT]] }, senderKnown: false, dmRate: { ok: false } });
-  assert.equal(owner.type, "answer");
-  assert.equal(owner.dmGuest, undefined);
-  const channel = classify(app, { ...base, channelInfo: {}, senderKnown: false, dmRate: { ok: false } });
-  assert.equal(channel.type, "answer");
-  assert.equal(channel.dmGuest, undefined);
-});
-
-test("DM rate limit: 6 turns per 10 minutes and 30 per hour per (channel, sender)", () => {
-  assert.deepEqual(DM_RATE_WINDOWS.map((w) => [w.ms, w.max]), [[600_000, 6], [3_600_000, 30]]);
-  const clock = { ms: 1_000_000 };
-  const limiter = createDmRateLimiter({ now: () => clock.ms });
-  for (let i = 0; i < 6; i += 1) {
-    assert.equal(limiter.check(CHANNEL, STRANGER).ok, true);
-    limiter.admit(CHANNEL, STRANGER);
-    clock.ms += 1_000;
-  }
-  const full = limiter.check(CHANNEL, STRANGER);
-  assert.equal(full.ok, false);
-  assert.equal(full.windowMs, 600_000);
-  assert.equal(full.until, 1_000_000 + 600_000, "allowed again when the oldest turn leaves the window");
-  assert.equal(limiter.check(CHANNEL, GUEST).ok, true, "per sender");
-  assert.equal(limiter.check(ROOT_CHANNEL, STRANGER).ok, true, "per channel");
-  clock.ms = full.until;
-  assert.equal(limiter.check(CHANNEL, STRANGER).ok, true);
-  // Spread out to stay under the 10-minute cap, 30 an hour is the limit.
-  const hourly = createDmRateLimiter({ now: () => clock.ms });
-  for (let i = 0; i < 30; i += 1) {
-    assert.equal(hourly.check(CHANNEL, STRANGER).ok, true, `turn ${i + 1}`);
-    hourly.admit(CHANNEL, STRANGER);
-    clock.ms += 110_000;
-  }
-  const hour = hourly.check(CHANNEL, STRANGER);
-  assert.equal(hour.ok, false);
-  assert.equal(hour.windowMs, 3_600_000);
-});
-
-test("DM rate limit: two \"anyone\" agents that can't recognise each other stop answering each other in a DM", () => {
-  // Agents of two different owners: neither is the other's sibling, so each looks like a person,
-  // no mention is needed in a DM, and the agent guards never run. Each reply wakes the other.
-  const A = "1".repeat(64);
-  const B = "2".repeat(64);
-  const clock = { ms: 5_000_000 };
-  const side = (self, peer) => ({ self, peer, owner: self === A ? OWNER : GUEST, limiter: createDmRateLimiter({ now: () => clock.ms }), turns: 0 });
-  const agents = { [A]: side(A, B), [B]: side(B, A) };
-  const channelInfo = { type: "dm", tags: [["p", A], ["p", B]] };
-  const deliver = (to, from) => {
-    const me = agents[to];
-    const dmRate = me.limiter.check(CHANNEL, from);
-    const decision = classify(ev({ pubkey: from, tags: [["h", CHANNEL], ["p", to]] }), { agentPubkey: to, ownerPubkey: me.owner, respondTo: "anyone", channelInfo, senderKnown: true, dmRate });
-    if (decision.dmGuest) me.limiter.admit(CHANNEL, from);
-    return decision;
-  };
-  let from = A;
-  let to = B;
-  let last;
-  for (let hop = 0; hop < 1_000; hop += 1) {
-    clock.ms += 3_000; // a quick reply
-    last = deliver(to, from);
-    if (last.type !== "answer") break;
-    agents[to].turns += 1;
-    [from, to] = [to, from];
-  }
-  assert.equal(last.reason, "dm-rate-limited", "the loop stops");
-  assert.equal(agents[B].turns, 6);
-  assert.equal(agents[A].turns, 6);
 });
 
 function siblingFixture() {
@@ -686,34 +569,6 @@ test("sibling resolver: verifies the owner's NIP-OA tag on the author's kind:0, 
   clock.ms += 5_000;
   assert.equal(await isSibling(fresh), true, "a failed lookup isn't cached");
   assert.equal(await createSiblingResolver({ relay, ownerPubkey: "" })(sibling), false, "no owner, no siblings");
-});
-
-test("sibling resolver: known() tells a definitive answer from a failed, missing or pending lookup", async () => {
-  const { newKey, attest, profiles, relay, clock, resolver } = siblingFixture();
-  const isSibling = resolver();
-  const person = newKey();
-  const agent = newKey();
-  profiles[person] = [{ pubkey: person, kind: 0, tags: [] }];
-  profiles[agent] = [{ pubkey: agent, kind: 0, tags: [attest(agent)] }];
-  assert.equal(isSibling.known(person), false, "not looked up yet");
-  const pending = isSibling(person);
-  assert.equal(isSibling.known(person), false, "still pending");
-  assert.equal(await pending, false);
-  assert.equal(isSibling.known(person), true, "a profile without our attestation: definitively not a sibling");
-  assert.equal(await isSibling(agent), true);
-  assert.equal(isSibling.known(agent), true);
-  const missing = newKey();
-  assert.equal(await isSibling(missing), false);
-  assert.equal(isSibling.known(missing), false, "no profile: unknown");
-  relay.failing = true;
-  const failed = newKey();
-  assert.equal(await isSibling(failed), false);
-  assert.equal(isSibling.known(failed), false, "relay error: unknown");
-  relay.failing = false;
-  profiles[failed] = [{ pubkey: failed, kind: 0, tags: [] }];
-  clock.ms += 5_000;
-  assert.equal(await isSibling(failed), false);
-  assert.equal(isSibling.known(failed.toUpperCase()), true, "known once the retry succeeds");
 });
 
 test("sibling resolver: no profile is indeterminate, so a profile published later is admitted without a restart", async () => {
