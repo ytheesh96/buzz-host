@@ -34,14 +34,14 @@ function pTagged(tags = []) {
 
 /**
  * True when the DM's members are exactly `sender` and `agent`: the `p` tags on the channel's
- * kind:39000 metadata, as the relay publishes it for a DM. Fails closed when the member list is
- * unknown. The event must not p-tag anyone else either.
+ * kind:39000 metadata, as the relay publishes it for a DM. It goes by the metadata the caller has:
+ * no member list gives false, but it can't tell when that list is out of date. The members are the
+ * authority: a message that @mentions a third person is still part of this 1:1 DM.
  */
-function isOneToOneDm(event, channelInfo, sender, agent) {
+function isOneToOneDm(channelInfo, sender, agent) {
   if (!agent || !sender) return false;
   const members = new Set(pTagged(channelInfo.tags ?? []));
-  if (members.size !== 2 || !members.has(sender) || !members.has(agent)) return false;
-  return pTagged(event?.tags ?? []).every((pk) => pk === sender || pk === agent);
+  return members.size === 2 && members.has(sender) && members.has(agent);
 }
 
 function isDmChannel(channelInfo = {}, context = {}) {
@@ -165,8 +165,14 @@ export function classify(event, context = {}) {
   if (isDm && !ownerSide) {
     if (fromAgent) return { type: "ignore", reason: "dm-agent" };
     const admitted = respondTo === "anyone" || (respondTo === "allowlist" && allowlist.has(sender));
-    if (!admitted || !isOneToOneDm(event, channelInfo, sender, agent)) return { type: "ignore", reason: "dm-not-owner" };
+    if (!admitted || !isOneToOneDm(channelInfo, sender, agent)) return { type: "ignore", reason: "dm-not-owner" };
+    // An agent whose sibling lookup failed or is still pending would pass as a person here and
+    // skip the agent guards; refuse until it is known.
+    if (context.senderKnown === false) return { type: "ignore", reason: "dm-sender-unknown" };
+    // The caller's per-(channel, sender) limit (dm-rate.mjs): the only loop guard a DM has.
+    if (context.dmRate && context.dmRate.ok === false) return { type: "ignore", reason: "dm-rate-limited" };
   }
+  const dmGuest = isDm && !ownerSide;
   if (fromAgent) {
     // The owner's other agents are admitted only in modes that let anyone but the owner in.
     if (respondTo === "owner-only") return { type: "ignore", reason: "owner-only" };
@@ -198,16 +204,16 @@ export function classify(event, context = {}) {
   const mentioned = context.noMentionFilter === true || isDm || soloAddressed || directMention;
   const repliesToAgent = Boolean(context.replyToPubkey && String(context.replyToPubkey).toLowerCase() === agent && threadRoot(event));
   if (!mentioned && !repliesToAgent) return { type: "ignore", reason: "not-addressed" };
-  if (context.wakeInFlight) return { type: "wait", reason: "wake-in-flight", channelId, mentioned, directMention };
+  if (context.wakeInFlight) return { type: "wait", reason: "wake-in-flight", channelId, mentioned, directMention, ...(dmGuest ? { dmGuest } : {}) };
   if (context.inFlight) {
     const routeKey = turnRoute(event, channelInfo, context);
     // A nudge is a poke from another agent's key: it starts a turn, never steers one.
     if (!orchestration && context.steerable !== false && context.inFlightRoute === routeKey) {
-      return { type: "steer", reason: "same-route", channelId, mentioned, directMention };
+      return { type: "steer", reason: "same-route", channelId, mentioned, directMention, ...(dmGuest ? { dmGuest } : {}) };
     }
-    return { type: "wait", reason: "different-route", channelId, mentioned, directMention };
+    return { type: "wait", reason: "different-route", channelId, mentioned, directMention, ...(dmGuest ? { dmGuest } : {}) };
   }
-  return { type: "answer", channelId, mentioned, directMention };
+  return { type: "answer", channelId, mentioned, directMention, ...(dmGuest ? { dmGuest } : {}) };
 }
 
 export { hasPubkeyMention };
