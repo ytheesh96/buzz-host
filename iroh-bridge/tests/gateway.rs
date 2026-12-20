@@ -911,7 +911,10 @@ async fn a_bridge_without_an_allowlist_refuses_hellos() {
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use buzz_host_iroh::{
-    pairing::{offer_id, pair_proof, verification_code},
+    pairing::{
+        approval_mac, nonce_commit, offer_id, pair_proof, verification_code,
+        MAX_PAIR_FAILURES_PER_WINDOW, MAX_PAIR_REQUEST_BYTES, PAIR_HANDSHAKE_TIMEOUT,
+    },
     PAIR_ALPN,
 };
 use tokio::io::AsyncBufReadExt;
@@ -946,14 +949,17 @@ fn write_offers(allow_file: &Path, offers: &[([u8; 32], u64, Option<String>)]) {
     .unwrap();
 }
 
+/// The device's first line, committing to `nonce`.
 fn pair_request(
     secret: &[u8; 32],
     gateway: &iroh::EndpointId,
     device: &iroh::EndpointId,
+    nonce: &[u8; 32],
 ) -> Vec<u8> {
     serde_json::json!({
         "offer": offer_id(secret),
         "proof": URL_SAFE_NO_PAD.encode(pair_proof(secret, gateway, device)),
+        "commit": URL_SAFE_NO_PAD.encode(nonce_commit(nonce)),
         "description": "Phone — iOS",
         "app": "1.0.20",
     })
@@ -961,31 +967,55 @@ fn pair_request(
     .into_bytes()
 }
 
-/// Open a pairing stream and send `body`; returns a reader of status lines.
-async fn start_pair(
-    endpoint: &Endpoint,
-    addr: iroh::EndpointAddr,
-    body: &[u8],
-) -> (
-    iroh::endpoint::Connection,
-    tokio::io::Lines<tokio::io::BufReader<iroh::endpoint::RecvStream>>,
-) {
-    let conn = endpoint.connect(addr, PAIR_ALPN).await.expect("dial pair");
-    let (mut send, recv) = conn.open_bi().await.expect("open bi");
-    send.write_all(body).await.expect("write");
-    send.finish().expect("finish");
-    (conn, tokio::io::BufReader::new(recv).lines())
+type StatusLines = tokio::io::Lines<tokio::io::BufReader<iroh::endpoint::RecvStream>>;
+
+struct PairStream {
+    _conn: iroh::endpoint::Connection,
+    send: iroh::endpoint::SendStream,
+    lines: StatusLines,
 }
 
-async fn next_status(
-    lines: &mut tokio::io::Lines<tokio::io::BufReader<iroh::endpoint::RecvStream>>,
-) -> serde_json::Value {
+/// Open a pairing stream and send `line` (plus a newline); the stream stays
+/// open for the reveal.
+async fn start_pair(endpoint: &Endpoint, addr: iroh::EndpointAddr, line: &[u8]) -> PairStream {
+    let conn = endpoint.connect(addr, PAIR_ALPN).await.expect("dial pair");
+    let (mut send, recv) = conn.open_bi().await.expect("open bi");
+    send.write_all(line).await.expect("write");
+    send.write_all(b"\n").await.expect("write");
+    PairStream {
+        _conn: conn,
+        send,
+        lines: tokio::io::BufReader::new(recv).lines(),
+    }
+}
+
+async fn next_status(lines: &mut StatusLines) -> serde_json::Value {
     let line = tokio::time::timeout(Duration::from_secs(10), lines.next_line())
         .await
         .expect("status in time")
         .expect("read status")
         .expect("a status line");
     serde_json::from_str(&line).expect("json status")
+}
+
+/// Read the gateway's nonce, then reveal `nonce`. Returns the gateway's nonce.
+async fn exchange_nonces(stream: &mut PairStream, nonce: &[u8; 32]) -> [u8; 32] {
+    let status = next_status(&mut stream.lines).await;
+    assert_eq!(status["status"], "nonce", "{status}");
+    let theirs: [u8; 32] = URL_SAFE_NO_PAD
+        .decode(status["nonce"].as_str().unwrap())
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let reveal = serde_json::json!({ "reveal": URL_SAFE_NO_PAD.encode(nonce) }).to_string();
+    stream
+        .send
+        .write_all(reveal.as_bytes())
+        .await
+        .expect("reveal");
+    stream.send.write_all(b"\n").await.expect("reveal");
+    stream.send.finish().expect("finish");
+    theirs
 }
 
 /// Enforce mode with an empty allowlist: only pairing gets a device in.
@@ -1001,6 +1031,11 @@ async fn enforce_gateway(
     allowlisted_gateway(dir, target, &[], Duration::from_millis(50)).await
 }
 
+fn read_claims(allow_file: &Path) -> serde_json::Value {
+    serde_json::from_slice(&fs::read(allow_file.with_file_name("pair-claims.json")).unwrap())
+        .unwrap()
+}
+
 #[tokio::test]
 async fn pairing_lists_nothing_until_the_owner_confirms_then_admits_in_enforce_mode() {
     let dir = TempDir::new("pair-ok");
@@ -1010,24 +1045,45 @@ async fn pairing_lists_nothing_until_the_owner_confirms_then_admits_in_enforce_m
     let secret = [42u8; 32];
     write_offers(&allow_file, &[(secret, unix_now() + 600, None)]);
     let device = client(SecretKey::generate()).await;
-    let (_conn, mut lines) = start_pair(
+    let nonce = [11u8; 32];
+    let mut stream = start_pair(
         &device,
         addr.clone(),
-        &pair_request(&secret, &gateway, &device.id()),
+        &pair_request(&secret, &gateway, &device.id(), &nonce),
     )
     .await;
-    assert_eq!(next_status(&mut lines).await["status"], "waiting");
-    // The claim is on disk for buzz-host; the allow file is untouched.
-    let claims: serde_json::Value =
-        serde_json::from_slice(&fs::read(allow_file.with_file_name("pair-claims.json")).unwrap())
+    // Held from the commitment on, but no code for buzz-host until the reveal.
+    let gateway_nonce = {
+        let status = next_status(&mut stream.lines).await;
+        assert_eq!(status["status"], "nonce", "{status}");
+        let claims = read_claims(&allow_file);
+        assert_eq!(claims["claims"][0]["nodeId"], device.id().to_string());
+        assert!(claims["claims"][0].get("deviceNonce").is_none());
+        let n: [u8; 32] = URL_SAFE_NO_PAD
+            .decode(status["nonce"].as_str().unwrap())
+            .unwrap()
+            .try_into()
             .unwrap();
+        let reveal = serde_json::json!({ "reveal": URL_SAFE_NO_PAD.encode(nonce) }).to_string();
+        stream.send.write_all(reveal.as_bytes()).await.unwrap();
+        stream.send.write_all(b"\n").await.unwrap();
+        stream.send.finish().unwrap();
+        n
+    };
+    assert_eq!(next_status(&mut stream.lines).await["status"], "waiting");
+    // The claim is on disk for buzz-host; the allow file is untouched.
+    let claims = read_claims(&allow_file);
     assert_eq!(claims["claims"][0]["offer"], offer_id(&secret));
-    assert_eq!(claims["claims"][0]["nodeId"], device.id().to_string());
     assert_eq!(claims["claims"][0]["description"], "Phone — iOS");
+    assert_eq!(
+        claims["claims"][0]["gatewayNonce"],
+        URL_SAFE_NO_PAD.encode(gateway_nonce)
+    );
+    assert_eq!(
+        claims["claims"][0]["deviceNonce"],
+        URL_SAFE_NO_PAD.encode(nonce)
+    );
     assert_eq!(fs::read_to_string(&allow_file).unwrap(), "");
-    // Both sides derive the same digits from what each one knows.
-    let code = verification_code(&secret, &gateway, &device.id());
-    assert_eq!(code.len(), 6);
     // Not admitted yet (enforce).
     let err = round_trip(&device, addr.clone(), GATEWAY_ALPN, b"x")
         .await
@@ -1043,21 +1099,31 @@ async fn pairing_lists_nothing_until_the_owner_confirms_then_admits_in_enforce_m
         &allow_file,
         &[(secret, unix_now() + 600, Some(device.id().to_string()))],
     );
-    assert_eq!(next_status(&mut lines).await["status"], "approved");
+    let approved = next_status(&mut stream.lines).await;
+    assert_eq!(approved["status"], "approved");
+    // The gateway shows it knows the secret and both nonces.
+    assert_eq!(
+        approved["mac"],
+        URL_SAFE_NO_PAD.encode(approval_mac(
+            &secret,
+            &gateway,
+            &device.id(),
+            &gateway_nonce,
+            &nonce
+        ))
+    );
+    let _ = verification_code(&secret, &gateway, &device.id(), &gateway_nonce, &nonce);
     round_trip(&device, addr.clone(), GATEWAY_ALPN, b"in")
         .await
         .expect("admitted after pairing");
-    // The used offer can't pair another device.
+    // The used offer can't pair another device: with no offer open, the
+    // gateway turns it away before reading anything.
     let other = client(SecretKey::generate()).await;
-    let (_c, mut l) = start_pair(
-        &other,
-        addr.clone(),
-        &pair_request(&secret, &gateway, &other.id()),
-    )
-    .await;
-    let refused = next_status(&mut l).await;
-    assert_eq!(refused["status"], "refused");
-    assert_eq!(refused["reason"], "used");
+    let conn = other.connect(addr.clone(), PAIR_ALPN).await.expect("dial");
+    let closed = tokio::time::timeout(Duration::from_secs(3), conn.closed())
+        .await
+        .expect("closed at once");
+    assert!(closed.to_string().contains("unknown"), "{closed}");
     device.close().await;
     other.close().await;
     let _ = tx.send(());
@@ -1073,6 +1139,7 @@ async fn pairing_refuses_wrong_expired_unknown_and_claimed_offers() {
     let gateway = addr.id;
     let live = [1u8; 32];
     let old = [2u8; 32];
+    let nonce = [12u8; 32];
     write_offers(
         &allow_file,
         &[(live, unix_now() + 600, None), (old, unix_now() - 1, None)],
@@ -1082,15 +1149,15 @@ async fn pairing_refuses_wrong_expired_unknown_and_claimed_offers() {
         let device = &device;
         let addr = addr.clone();
         async move {
-            let (_c, mut l) = start_pair(device, addr, &body).await;
-            let status = next_status(&mut l).await;
+            let mut s = start_pair(device, addr, &body).await;
+            let status = next_status(&mut s.lines).await;
             assert_eq!(status["status"], "refused", "{status}");
             status["reason"].as_str().unwrap().to_string()
         }
     };
     // A proof made with another secret (someone who guessed the offer id).
     let mut wrong: serde_json::Value =
-        serde_json::from_slice(&pair_request(&live, &gateway, &device.id())).unwrap();
+        serde_json::from_slice(&pair_request(&live, &gateway, &device.id(), &nonce)).unwrap();
     wrong["proof"] = URL_SAFE_NO_PAD
         .encode(pair_proof(&[9u8; 32], &gateway, &device.id()))
         .into();
@@ -1098,49 +1165,163 @@ async fn pairing_refuses_wrong_expired_unknown_and_claimed_offers() {
     // A proof bound to another gateway (a forged address in the link).
     let forged = SecretKey::generate().public();
     let mut relayed: serde_json::Value =
-        serde_json::from_slice(&pair_request(&live, &gateway, &device.id())).unwrap();
+        serde_json::from_slice(&pair_request(&live, &gateway, &device.id(), &nonce)).unwrap();
     relayed["proof"] = URL_SAFE_NO_PAD
         .encode(pair_proof(&live, &forged, &device.id()))
         .into();
     assert_eq!(refusal(relayed.to_string().into_bytes()).await, "wrong");
     assert_eq!(
-        refusal(pair_request(&old, &gateway, &device.id())).await,
+        refusal(pair_request(&old, &gateway, &device.id(), &nonce)).await,
         "expired"
     );
     assert_eq!(
-        refusal(pair_request(&[3u8; 32], &gateway, &device.id())).await,
+        refusal(pair_request(&[3u8; 32], &gateway, &device.id(), &nonce)).await,
         "unknown"
     );
     assert_eq!(refusal(b"not json".to_vec()).await, "wrong");
+    // An oversized request is refused, not read on.
+    assert_eq!(
+        refusal(vec![b'a'; MAX_PAIR_REQUEST_BYTES + 10]).await,
+        "wrong"
+    );
     // Nothing was claimed or listed by any of that.
     assert!(!allow_file.with_file_name("pair-claims.json").exists());
-    // A claimed offer is single use: a second device is refused.
-    let (_c, mut l) = start_pair(
+    // A reveal that doesn't match the commitment is refused.
+    let liar = client(SecretKey::generate()).await;
+    let mut s = start_pair(
+        &liar,
+        addr.clone(),
+        &pair_request(&live, &gateway, &liar.id(), &nonce),
+    )
+    .await;
+    exchange_nonces(&mut s, &[13u8; 32]).await;
+    let status = next_status(&mut s.lines).await;
+    assert_eq!(status["reason"], "wrong", "{status}");
+    // ... and the liar's commitment still holds the offer: nobody else gets it.
+    let mut s = start_pair(
         &device,
         addr.clone(),
-        &pair_request(&live, &gateway, &device.id()),
+        &pair_request(&live, &gateway, &device.id(), &nonce),
     )
     .await;
-    assert_eq!(next_status(&mut l).await["status"], "waiting");
-    let thief = client(SecretKey::generate()).await;
-    let (_t, mut tl) = start_pair(
-        &thief,
+    assert_eq!(next_status(&mut s.lines).await["reason"], "used");
+    liar.close().await;
+    device.close().await;
+    let _ = tx.send(());
+    let _ = tokio::time::timeout(Duration::from_secs(5), task).await;
+    echo.abort();
+}
+
+/// The first claim owns the offer. A second key (say, one ground to hit the
+/// first device's digits) is refused, and the same device can come back only
+/// with the same commitment, which gets the same gateway nonce.
+#[tokio::test]
+async fn an_offer_takes_one_claim_and_a_retry_gets_the_same_nonce() {
+    let dir = TempDir::new("pair-one");
+    let (target, echo) = echo_server().await;
+    let (addr, allow_file, tx, task) = enforce_gateway(&dir, target).await;
+    let gateway = addr.id;
+    let secret = [21u8; 32];
+    write_offers(&allow_file, &[(secret, unix_now() + 600, None)]);
+    let device = client(SecretKey::generate()).await;
+    let nonce = [14u8; 32];
+    let request = pair_request(&secret, &gateway, &device.id(), &nonce);
+    let mut first = start_pair(&device, addr.clone(), &request).await;
+    let gateway_nonce = exchange_nonces(&mut first, &nonce).await;
+    assert_eq!(next_status(&mut first.lines).await["status"], "waiting");
+    // A second key can't claim the offer.
+    let ground = client(SecretKey::generate()).await;
+    let mut s = start_pair(
+        &ground,
         addr.clone(),
-        &pair_request(&live, &gateway, &thief.id()),
+        &pair_request(&secret, &gateway, &ground.id(), &[15u8; 32]),
     )
     .await;
-    let status = next_status(&mut tl).await;
-    assert_eq!(status["reason"], "used", "{status}");
+    assert_eq!(next_status(&mut s.lines).await["reason"], "used");
+    // The same device with another commitment can't draw a new nonce.
+    let mut s = start_pair(
+        &device,
+        addr.clone(),
+        &pair_request(&secret, &gateway, &device.id(), &[16u8; 32]),
+    )
+    .await;
+    assert_eq!(next_status(&mut s.lines).await["reason"], "used");
+    // The same commitment again (a dropped connection): the same nonce, and
+    // this stream takes over the wait.
+    let mut again = start_pair(&device, addr.clone(), &request).await;
+    assert_eq!(exchange_nonces(&mut again, &nonce).await, gateway_nonce);
+    assert_eq!(next_status(&mut again.lines).await["status"], "waiting");
     // The owner cancels (buzz-host drops the offer): the waiting device hears it.
     write_offers(&allow_file, &[]);
-    let status = next_status(&mut l).await;
+    let status = next_status(&mut again.lines).await;
     assert_eq!(
         (status["status"].as_str(), status["reason"].as_str()),
         (Some("refused"), Some("cancelled"))
     );
     assert_eq!(fs::read_to_string(&allow_file).unwrap(), "");
     device.close().await;
-    thief.close().await;
+    ground.close().await;
+    let _ = tx.send(());
+    let _ = tokio::time::timeout(Duration::from_secs(5), task).await;
+    echo.abort();
+}
+
+/// Silent connections give their slot back after the handshake deadline,
+/// a dial with no offer open is turned away at once, and spent failure
+/// budget doesn't stop a valid request.
+#[tokio::test]
+async fn pairing_cant_be_blocked_by_silent_or_junk_connections() {
+    let dir = TempDir::new("pair-busy");
+    let (target, echo) = echo_server().await;
+    let (addr, allow_file, tx, task) = enforce_gateway(&dir, target).await;
+    let gateway = addr.id;
+    // No offer open: refused right away, before any request.
+    let early = client(SecretKey::generate()).await;
+    let conn = early.connect(addr.clone(), PAIR_ALPN).await.expect("dial");
+    let closed = tokio::time::timeout(Duration::from_secs(3), conn.closed())
+        .await
+        .expect("closed at once");
+    assert!(closed.to_string().contains("unknown"), "{closed}");
+    early.close().await;
+    let secret = [31u8; 32];
+    write_offers(&allow_file, &[(secret, unix_now() + 600, None)]);
+    // A connection that sends nothing is closed after the deadline.
+    let silent = client(SecretKey::generate()).await;
+    let conn = silent.connect(addr.clone(), PAIR_ALPN).await.expect("dial");
+    let started = std::time::Instant::now();
+    tokio::time::timeout(
+        PAIR_HANDSHAKE_TIMEOUT + Duration::from_secs(3),
+        conn.closed(),
+    )
+    .await
+    .expect("a silent connection is closed");
+    assert!(started.elapsed() >= PAIR_HANDSHAKE_TIMEOUT - Duration::from_millis(500));
+    silent.close().await;
+    // Junk spends the whole failure budget...
+    for _ in 0..MAX_PAIR_FAILURES_PER_WINDOW + 2 {
+        let junk = client(SecretKey::generate()).await;
+        if let Ok(conn) = junk.connect(addr.clone(), PAIR_ALPN).await {
+            if let Ok((mut send, recv)) = conn.open_bi().await {
+                let _ = send.write_all(b"junk\n").await;
+                let _ = send.finish();
+                let mut recv = recv;
+                let _ = tokio::time::timeout(Duration::from_secs(5), recv.read_to_end(1024)).await;
+            }
+        }
+        junk.close().await;
+    }
+    // ...but a valid request is never counted or refused for it.
+    let device = client(SecretKey::generate()).await;
+    let nonce = [17u8; 32];
+    let mut s = start_pair(
+        &device,
+        addr.clone(),
+        &pair_request(&secret, &gateway, &device.id(), &nonce),
+    )
+    .await;
+    exchange_nonces(&mut s, &nonce).await;
+    assert_eq!(next_status(&mut s.lines).await["status"], "waiting");
+    device.close().await;
     let _ = tx.send(());
     let _ = tokio::time::timeout(Duration::from_secs(5), task).await;
     echo.abort();
@@ -1178,15 +1359,21 @@ async fn pairing_works_in_log_mode_too() {
     let secret = [5u8; 32];
     write_offers(&allow_file, &[(secret, unix_now() + 600, None)]);
     let device = client(SecretKey::generate()).await;
-    let (_c, mut l) = start_pair(
+    let nonce = [18u8; 32];
+    let mut s = start_pair(
         &device,
         addr.clone(),
-        &pair_request(&secret, &addr.id, &device.id()),
+        &pair_request(&secret, &addr.id, &device.id(), &nonce),
     )
     .await;
-    assert_eq!(next_status(&mut l).await["status"], "waiting");
+    exchange_nonces(&mut s, &nonce).await;
+    assert_eq!(next_status(&mut s.lines).await["status"], "waiting");
     fs::write(&allow_file, format!("{}\n", device.id())).unwrap();
-    assert_eq!(next_status(&mut l).await["status"], "approved");
+    write_offers(
+        &allow_file,
+        &[(secret, unix_now() + 600, Some(device.id().to_string()))],
+    );
+    assert_eq!(next_status(&mut s.lines).await["status"], "approved");
     device.close().await;
     let _ = tx.send(());
     let _ = tokio::time::timeout(Duration::from_secs(5), task).await;

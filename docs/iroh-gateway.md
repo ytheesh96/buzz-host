@@ -196,31 +196,53 @@ a short code both screens show, the way phone pairing works.
    nothing else.
 2. **Claim**: the device dials the gateway on the ALPN `buzz-gateway/pair/1`
    (offered only with an allowlist, and before the allowlist check, so it
-   works in enforce mode), opens one bi-stream and sends
-   `{"offer": <id>, "proof": <base64url>, "description", "app"}` (at most
-   1 KiB, within 5 s), where
+   works in enforce mode) and opens one bi-stream of newline-separated JSON.
+   It picks a fresh 32-byte nonce and sends
+   `{"offer": <id>, "proof": <base64url>, "commit": <base64url>, "description", "app"}`
+   (at most 1 KiB), where
    `proof = HMAC-SHA256(secret, "buzz-gateway/pair/1 proof\0" ‖ gateway id ‖ device id)`
-   (raw 32-byte node ids). The gateway refuses an unknown, expired, used
-   (claimed by or confirmed for another device) or wrong offer, and replies
-   `{"status":"refused","reason":…}`. Otherwise it records the claim in
-   `pair-claims.json` (written only by the gateway) and replies
-   `{"status":"waiting"}`. At most 4 pairings are open at once and 20
-   attempts are read a minute; one journal line per attempt names the device
-   code and the outcome, limited per device like the other lines.
+   (raw 32-byte node ids) and
+   `commit = SHA-256("buzz-gateway/pair/1 commit\0" ‖ device nonce)`. The
+   gateway refuses an unknown, expired, used (claimed by or confirmed for
+   another device) or wrong offer with `{"status":"refused","reason":…}`.
+   Otherwise it records the claim (device, commitment and its own fresh
+   nonce) in `pair-claims.json` (written only by the gateway) and answers
+   `{"status":"nonce","nonce":<base64url>}`. From then on the offer belongs to
+   that device and commitment: the same device can come back with the same
+   commitment (a dropped connection) and gets the same nonce; anything else
+   is "used". The device then sends `{"reveal": <its nonce>}`; the gateway
+   checks it against the commitment, stores it, and answers
+   `{"status":"waiting"}`.
 3. **Compare**: both screens show
-   `HMAC-SHA256(secret, "buzz-gateway/pair/1 code\0" ‖ gateway id ‖ device id)`,
+   `HMAC-SHA256(secret, "buzz-gateway/pair/1 code\0" ‖ gateway id ‖ device id ‖ gateway nonce ‖ device nonce)`,
    its first 8 bytes as a big-endian number mod 1,000,000, as 6 digits. The
-   device computes it from the link and its own key; buzz-host from the offer,
-   the claim and the gateway's address (`gateway.pair.status`). A forged
-   gateway address in the link changes the device's digits; a leaked link
-   used from another device changes the owner's.
-4. **Confirm** (`gateway.pair.confirm {offer, device, label}`): only now is
-   the device added to the allow file (the same locked write as
-   `gateway.devices.approve`), and then the offer is marked used. The waiting
-   gateway stream sees the entry within a second and replies
-   `{"status":"approved"}`; the device saves the route and connects.
+   device computes it once it has the gateway's nonce; buzz-host from the
+   offer, the claim and the gateway's address (`gateway.pair.status`, which
+   shows a claim only once its nonce is revealed). Each side's nonce is
+   fixed before it sees the other's, so someone in the middle who holds the
+   link can't search for keys that make the two codes match: each try is one
+   in a million, and an offer takes one claim.
+4. **Confirm** (`gateway.pair.confirm {offer, device, label}`): under the
+   offers lock, buzz-host checks the offer is still open and held by that
+   device, adds it to the allow file (the same locked write as
+   `gateway.devices.approve`) and marks the offer used. Once the waiting
+   gateway stream sees both, it replies
+   `{"status":"approved","mac":<base64url>}` with
+   `HMAC-SHA256(secret, "buzz-gateway/pair/1 approved\0" ‖ gateway id ‖ device id ‖ gateway nonce ‖ device nonce)`;
+   the device saves the route only if the MAC checks out, so a node that
+   merely appears in a link can't claim to have approved it.
    `gateway.pair.cancel` withdraws an offer, and a waiting device hears
-   `{"status":"refused","reason":"cancelled"}`.
+   `{"status":"refused","reason":"cancelled"}`. Once an offer is confirmed or
+   expired, buzz-host drops its secret and keeps only the id and state.
+
+Limits: a dial while no offer is open is closed at once (reason `unknown`).
+A connection must send its request and reveal within 4 s; until then it
+holds one of 16 shared slots. A proven device waits in its offer's own slot
+(a newer stream for the same offer replaces an older one). Only failures
+spend the budget of 20 answered refusals a minute (past it, failures are
+dropped unanswered); a valid request is never counted or refused for it.
+One journal line per attempt names the device code and the outcome, limited
+per device like the other lines.
 
 Nothing on the pairing path writes the allow file but the owner's confirm,
 and the gateway never trusts the claim's description: it is display text.

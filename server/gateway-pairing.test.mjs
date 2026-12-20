@@ -36,9 +36,13 @@ async function home(t, { mode = "log" } = {}) {
   return { dir, gw, allow, ctx, gatewayId, claims: path.join(gw, "pair-claims.json"), offers: path.join(gw, "pair-offers.json") };
 }
 
-/** What the gateway writes once a device proves it holds the offer's secret. */
+const GATEWAY_NONCE = Buffer.alloc(32, 4);
+const DEVICE_NONCE = Buffer.alloc(32, 5);
+
+/** What the gateway writes once a device proved it holds the offer's secret and revealed its nonce. */
 async function claim(h, offer, nodeId, extra = {}) {
-  await fs.writeFile(h.claims, JSON.stringify({ version: 1, claims: [{ offer, nodeId, claimedAt: 1, ...extra }] }));
+  const nonces = { commit: "c", gatewayNonce: GATEWAY_NONCE.toString("base64url"), deviceNonce: DEVICE_NONCE.toString("base64url") };
+  await fs.writeFile(h.claims, JSON.stringify({ version: 1, claims: [{ offer, nodeId, claimedAt: 1, ...nonces, ...extra }] }));
 }
 
 test("derivations match the gateway's known vectors (iroh-bridge/src/pairing.rs)", () => {
@@ -47,16 +51,19 @@ test("derivations match the gateway's known vectors (iroh-bridge/src/pairing.rs)
   const device = "8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394";
   assert.equal(offerId(secret), "38de6d2888e4df6b");
   assert.equal(pairProof(secret, gateway, device), "2HwHREUZQasTaxBZahZ-iFvmXO6qIG_NFNryVIiPWvc");
-  assert.equal(verificationCode(secret, gateway, device), "532231");
+  assert.equal(verificationCode(secret, gateway, device, GATEWAY_NONCE, DEVICE_NONCE), "917783");
 });
 
-test("a man in the middle gets different digits", () => {
+test("the digits move with every input, nonces included", () => {
   const secret = Buffer.alloc(32, 9);
   const [gateway, device, mitm] = [id(), id(), id()];
-  const code = verificationCode(secret, gateway, device);
+  const [a, b] = [Buffer.alloc(32, 1), Buffer.alloc(32, 2)];
+  const code = verificationCode(secret, gateway, device, a, b);
   assert.match(code, /^\d{6}$/);
-  assert.notEqual(verificationCode(secret, mitm, device), code, "forged gateway address in the link");
-  assert.notEqual(verificationCode(secret, gateway, mitm), code, "leaked link used from another device");
+  assert.notEqual(verificationCode(secret, mitm, device, a, b), code, "forged gateway address in the link");
+  assert.notEqual(verificationCode(secret, gateway, mitm, a, b), code, "leaked link used from another device");
+  assert.notEqual(verificationCode(secret, gateway, device, b, b), code, "another gateway nonce");
+  assert.notEqual(verificationCode(secret, gateway, device, a, a), code, "another device nonce");
 });
 
 test("happy path: start, claim, same digits, confirm writes the allow file and marks the offer used", async (t) => {
@@ -80,15 +87,30 @@ test("happy path: start, claim, same digits, confirm writes the allow file and m
   assert.equal(status.device.description, "Phone — iOS");
   // The owner's screen shows exactly what the device computes on its own.
   const secret = Buffer.from(started.secret, "base64url");
-  assert.equal(status.verificationCode, verificationCode(secret, h.gatewayId, device));
+  assert.equal(status.verificationCode, verificationCode(secret, h.gatewayId, device, GATEWAY_NONCE, DEVICE_NONCE));
+  assert.equal(status.device.gatewayNonce, undefined);
   await assert.rejects(confirmPairing(h.ctx, started.offer, id(), "Phone"), /different device/);
   const done = await confirmPairing(h.ctx, started.offer, device, "Sam's phone");
   assert.equal(done.nodeId, device);
   const { devices } = parseAllowFile(await fs.readFile(h.allow, "utf8"));
   assert.deepEqual(devices.map((d) => [d.nodeId, d.label]), [[device, "Sam's phone"]]);
   assert.equal((await pairingStatus(h.ctx, started.offer)).state, "confirmed");
+  // The used offer keeps only its id and state, not the secret.
+  const kept = JSON.parse(await fs.readFile(h.offers, "utf8")).offers.find((o) => o.id === started.offer);
+  assert.equal(kept.secret, undefined);
+  assert.equal(kept.confirmed, device);
   // Reused: a used offer can't be confirmed again.
   await assert.rejects(confirmPairing(h.ctx, started.offer, device, "again"), /already confirmed/);
+});
+
+test("a claim the device hasn't revealed its nonce for shows no code yet", async (t) => {
+  const h = await home(t);
+  const started = await startPairing(h.ctx);
+  const device = id();
+  await claim(h, started.offer, device, { deviceNonce: undefined });
+  assert.equal((await pairingStatus(h.ctx, started.offer)).state, "waiting");
+  await assert.rejects(confirmPairing(h.ctx, started.offer, device, "x"), /No device has opened the link/);
+  await assert.rejects(fs.readFile(h.allow, "utf8"), { code: "ENOENT" });
 });
 
 test("expired offers can't be confirmed; cancelled ones are gone", async (t) => {
@@ -100,6 +122,11 @@ test("expired offers can't be confirmed; cancelled ones are gone", async (t) => 
   assert.equal((await pairingStatus(later, started.offer)).state, "expired");
   await assert.rejects(confirmPairing(later, started.offer, device, "late"), /expired/);
   await assert.rejects(fs.readFile(h.allow, "utf8"), { code: "ENOENT" });
+  // Any later write drops an expired offer's secret.
+  await startPairing(later);
+  const kept = JSON.parse(await fs.readFile(h.offers, "utf8")).offers.find((o) => o.id === started.offer);
+  assert.equal(kept.secret, undefined);
+  assert.equal((await pairingStatus(later, started.offer)).state, "expired");
   const second = await startPairing(h.ctx);
   assert.deepEqual(await cancelPairing(h.ctx, second.offer), { offer: second.offer, cancelled: true });
   assert.equal((await pairingStatus(h.ctx, second.offer)).state, "unknown");

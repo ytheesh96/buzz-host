@@ -5,11 +5,15 @@
 // the owner confirms. Only then is the device added to the allow file.
 //
 // Files, next to the allow file:
-// - pair-offers.json: written here only. `{version, offers: [{id, secret,
+// - pair-offers.json: written here only. `{version, offers: [{id, secret?,
 //   createdAt, expiresAt, confirmed?, confirmedAt?}]}`, mode 0600. The secret
 //   is the 32 random bytes (base64url); the gateway reads it to check proofs.
+//   Once an offer is confirmed or expired its secret is dropped and only the
+//   id and state are kept (so the gateway can still say "used" or "expired").
 // - pair-claims.json: written by the gateway only. `{claims: [{offer, nodeId,
-//   description?, app?, claimedAt}]}`: which device proved it holds an offer.
+//   commit, gatewayNonce, deviceNonce?, description?, app?, claimedAt}]}`:
+//   which device proved it holds an offer. The code exists only once the
+//   device revealed its nonce (`deviceNonce`).
 //
 // The verification code and offer id are derived exactly as the gateway
 // derives them (iroh-bridge/src/pairing.rs; known vectors in the tests).
@@ -42,19 +46,32 @@ export function offerId(secret) {
   return createHash("sha256").update(OFFER_ID_LABEL).update(secret).digest().subarray(0, 8).toString("hex");
 }
 
-const mac = (secret, label, gatewayId, deviceId) =>
-  createHmac("sha256", secret).update(label).update(Buffer.from(gatewayId, "hex")).update(Buffer.from(deviceId, "hex")).digest();
+const mac = (secret, label, gatewayId, deviceId, ...nonces) => {
+  const h = createHmac("sha256", secret).update(label).update(Buffer.from(gatewayId, "hex")).update(Buffer.from(deviceId, "hex"));
+  for (const nonce of nonces) h.update(nonce);
+  return h.digest();
+};
 
 /** What a device sends to prove it holds `secret` (base64url), bound to both node ids. */
 export function pairProof(secret, gatewayId, deviceId) {
   return mac(secret, PROOF_LABEL, gatewayId, deviceId).toString("base64url");
 }
 
-/** The 6 digits both screens show. A different gateway or device id gives different digits. */
-export function verificationCode(secret, gatewayId, deviceId) {
-  const n = mac(secret, CODE_LABEL, gatewayId, deviceId).readBigUInt64BE(0) % 1_000_000n;
+/**
+ * The 6 digits both screens show, from the secret, both node ids and both
+ * nonces (32 bytes each). The device commits to its nonce before it sees the
+ * gateway's, so nobody in the middle can steer the digits.
+ */
+export function verificationCode(secret, gatewayId, deviceId, gatewayNonce, deviceNonce) {
+  const n = mac(secret, CODE_LABEL, gatewayId, deviceId, gatewayNonce, deviceNonce).readBigUInt64BE(0) % 1_000_000n;
   return n.toString().padStart(6, "0");
 }
+
+const nonce = (value) => {
+  if (typeof value !== "string" || !/^[A-Za-z0-9_-]{43}$/.test(value)) return null;
+  const bytes = Buffer.from(value, "base64url");
+  return bytes.length === 32 ? bytes : null;
+};
 
 function pairingFiles(allowFile) {
   const dir = path.dirname(allowFile);
@@ -80,15 +97,15 @@ async function writeAtomic(file, text) {
 }
 
 function validOffer(o) {
-  return (
-    o &&
-    typeof o.secret === "string" &&
-    Buffer.from(o.secret, "base64url").length === 32 &&
-    Number.isFinite(o.expiresAt) &&
-    OFFER_ID.test(o.id ?? "") &&
-    o.id === offerId(Buffer.from(o.secret, "base64url"))
-  );
+  if (!o || !Number.isFinite(o.expiresAt) || !OFFER_ID.test(o.id ?? "")) return false;
+  // An ended offer keeps only its id and state.
+  if (o.secret === undefined) return true;
+  return typeof o.secret === "string" && Buffer.from(o.secret, "base64url").length === 32 && o.id === offerId(Buffer.from(o.secret, "base64url"));
 }
+
+/** Confirmed or expired: its secret has no more use. */
+const ended = (o, nowSecs) => Boolean(o.confirmed) || o.expiresAt <= nowSecs;
+const withoutSecret = ({ secret: _secret, ...rest }) => rest;
 
 async function readOffers(offersFile) {
   const book = await readJsonObjectSafe(offersFile, {});
@@ -102,7 +119,8 @@ async function updateOffers(offersFile, now, change) {
     const keep = Math.floor(KEEP_ENDED_MS / 1000);
     const offers = (await readOffers(offersFile)).filter((o) => o.expiresAt + keep > nowSecs);
     const { offers: next, result } = await change(offers, nowSecs);
-    await writeAtomic(offersFile, `${JSON.stringify({ version: 1, offers: next }, null, 2)}\n`);
+    const kept = next.map((o) => (ended(o, nowSecs) ? withoutSecret(o) : o));
+    await writeAtomic(offersFile, `${JSON.stringify({ version: 1, offers: kept }, null, 2)}\n`);
     return result;
   });
 }
@@ -111,6 +129,10 @@ async function readClaim(claimsFile, id) {
   const book = await readJsonObjectSafe(claimsFile, {});
   const claim = (Array.isArray(book.claims) ? book.claims : []).find((c) => c?.offer === id);
   if (!claim || !isNodeId(claim.nodeId)) return null;
+  // Held but not revealed yet: no code to show.
+  const gatewayNonce = nonce(claim.gatewayNonce);
+  const deviceNonce = nonce(claim.deviceNonce);
+  if (!gatewayNonce || !deviceNonce) return null;
   const text = (value, max) => (typeof value === "string" ? [...displayLabel(value.slice(0, max * 4))].slice(0, max).join("").trim() : "");
   const description = text(claim.description, MAX_DESCRIPTION);
   const app = text(claim.app, MAX_APP);
@@ -120,6 +142,8 @@ async function readClaim(claimsFile, id) {
     ...(description ? { description } : {}),
     ...(app ? { app } : {}),
     claimedAt: Number.isFinite(claim.claimedAt) ? claim.claimedAt : null,
+    gatewayNonce,
+    deviceNonce,
   };
 }
 
@@ -170,13 +194,19 @@ export async function pairingStatus({ home, env = process.env, uid = process.get
   if (!offer) return { offer: ref, state: "unknown" };
   const base = { offer: ref, expiresAt: offer.expiresAt };
   if (offer.confirmed) return { ...base, state: "confirmed", device: { nodeId: offer.confirmed, code: deviceCode(offer.confirmed) } };
-  if (offer.expiresAt <= Math.floor(now / 1000)) return { ...base, state: "expired" };
+  if (offer.expiresAt <= Math.floor(now / 1000) || !offer.secret) return { ...base, state: "expired" };
   const claim = await readClaim(claimsFile, ref);
   if (!claim) return { ...base, state: "waiting" };
   const addr = await readGatewayAddr(gatewayAddrFiles({ env, home, uid })).catch(() => null);
   if (!addr) return { ...base, state: "waiting" };
   const secret = Buffer.from(offer.secret, "base64url");
-  return { ...base, state: "claimed", device: claim, verificationCode: verificationCode(secret, addr.nodeId.toLowerCase(), claim.nodeId) };
+  const { gatewayNonce, deviceNonce, ...device } = claim;
+  return {
+    ...base,
+    state: "claimed",
+    device,
+    verificationCode: verificationCode(secret, addr.nodeId.toLowerCase(), claim.nodeId, gatewayNonce, deviceNonce),
+  };
 }
 
 /**
@@ -185,27 +215,34 @@ export async function pairingStatus({ home, env = process.env, uid = process.get
  * device it's in once it sees the allow file entry). `nodeId` must be the
  * device the status showed, so a claim can't change between look and tap.
  */
-export async function confirmPairing({ home, env = process.env, uid = process.getuid?.(), now = Date.now() }, id, nodeId, label = "") {
-  const status = await pairingStatus({ home, env, uid, now }, id);
-  if (status.state === "confirmed") throw new Error("This pairing was already confirmed");
-  if (status.state === "expired") throw new Error("This pairing expired: start a new one");
-  if (status.state !== "claimed") throw new Error(status.state === "waiting" ? "No device has opened the link yet" : "This pairing was cancelled");
-  if (String(nodeId ?? "").toLowerCase() !== status.device.nodeId) throw new Error("A different device holds this pairing now: start a new one");
+export async function confirmPairing({ home, now = Date.now() }, id, nodeId, label = "") {
+  const ref = String(id ?? "");
+  if (!OFFER_ID.test(ref)) throw new Error("Give the pairing's offer id");
   const settings = await readGatewaySettings({ home });
-  const { offersFile } = pairingFiles(settings.allowFile);
-  let approved;
-  try {
-    approved = await approveDevice({ home, now }, status.device.nodeId, label);
-  } catch (error) {
-    // Paired before (the owner re-adds a device that's already listed): still finish the offer.
-    if (!/already approved/.test(String(error?.message))) throw error;
-    approved = { nodeId: status.device.nodeId, code: status.device.code, label: displayLabel(label), mode: settings.mode, already: true };
-  }
-  await updateOffers(offersFile, now, (offers, nowSecs) => ({
-    offers: offers.map((o) => (o.id === id ? { ...o, confirmed: status.device.nodeId, confirmedAt: nowSecs } : o)),
-    result: null,
-  }));
-  return { ...approved, offer: id };
+  const { offersFile, claimsFile } = pairingFiles(settings.allowFile);
+  // The state check, the approval and the mark happen under the offers lock,
+  // so a cancel or expiry can't slip in between.
+  return updateOffers(offersFile, now, async (offers, nowSecs) => {
+    const offer = offers.find((o) => o.id === ref);
+    if (!offer) throw new Error("This pairing was cancelled");
+    if (offer.confirmed) throw new Error("This pairing was already confirmed");
+    if (offer.expiresAt <= nowSecs || !offer.secret) throw new Error("This pairing expired: start a new one");
+    const claim = await readClaim(claimsFile, ref);
+    if (!claim) throw new Error("No device has opened the link yet");
+    if (String(nodeId ?? "").toLowerCase() !== claim.nodeId) throw new Error("A different device holds this pairing now: start a new one");
+    let approved;
+    try {
+      approved = await approveDevice({ home, now }, claim.nodeId, label);
+    } catch (error) {
+      // Paired before (the owner re-adds a device that's already listed): still finish the offer.
+      if (!/already approved/.test(String(error?.message))) throw error;
+      approved = { nodeId: claim.nodeId, code: claim.code, label: displayLabel(label), mode: settings.mode, already: true };
+    }
+    return {
+      offers: offers.map((o) => (o.id === ref ? { ...o, confirmed: claim.nodeId, confirmedAt: nowSecs } : o)),
+      result: { ...approved, offer: ref },
+    };
+  });
 }
 
 /** Withdraw an offer: its link stops working, and a waiting device is told so. */
