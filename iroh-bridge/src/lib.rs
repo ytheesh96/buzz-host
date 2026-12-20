@@ -760,7 +760,6 @@ impl Bridge {
                         .clamp(1, config.max_streams.max(1)),
                 ),
                 hellos: Arc::new(Semaphore::new(MAX_CONCURRENT_HELLOS)),
-                pairs: Arc::new(Semaphore::new(pairing::MAX_UNPROVEN_PAIRS)),
                 pairing,
             },
         })
@@ -911,7 +910,6 @@ async fn accept_loop(
         let conn_refusal_log = conn_refusal_log.clone();
         let per_peer_conns = connections.per_peer.clone();
         let hellos = connections.hellos.clone();
-        let pairs = connections.pairs.clone();
         let pairing = connections.pairing.clone();
         let hello_log = hello_log.clone();
         let pair_log = pair_log.clone();
@@ -950,20 +948,18 @@ async fn accept_loop(
             if conn.alpn() == PAIR_ALPN {
                 // Before the allowlist check: an unlisted device pairs to get
                 // listed, in enforce mode too. Until it proves it holds an
-                // offer it takes one of the shared unproven slots, briefly.
+                // offer it sits in the pairing's unproven pool, briefly.
                 match (
                     allow.as_ref(),
                     pairing.as_ref(),
                     per_peer_conns.try_acquire(conn.remote_id()),
-                    pairs.try_acquire_owned(),
                 ) {
-                    (Some(policy), Some(pairing), Some(_peer_permit), Ok(unproven)) => {
+                    (Some(policy), Some(pairing), Some(_peer_permit)) => {
                         pairing::serve_pair(
                             conn,
                             gateway_id,
                             pairing,
                             policy,
-                            unproven,
                             |key: String, line: String| {
                                 log_limited(&pair_log, &key, |suppressed| {
                                     suppressed_suffix(line, suppressed)
@@ -1459,8 +1455,6 @@ struct ConnCaps {
     per_peer: PeerSlots,
     /// Hello connections being read (`MAX_CONCURRENT_HELLOS`).
     hellos: Arc<Semaphore>,
-    /// Pairing connections not yet proven (`pairing::MAX_UNPROVEN_PAIRS`).
-    pairs: Arc<Semaphore>,
     /// Pairing offers and claims (only with an allowlist).
     pairing: Option<Arc<Pairing>>,
 }

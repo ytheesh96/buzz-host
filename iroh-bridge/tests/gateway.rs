@@ -443,6 +443,22 @@ async fn allowlisted_gateway(
     oneshot::Sender<()>,
     tokio::task::JoinHandle<()>,
 ) {
+    sized_allowlisted_gateway(dir, target, allowed, recheck, 8).await
+}
+
+/// `allowlisted_gateway` with `max` connections and streams overall.
+async fn sized_allowlisted_gateway(
+    dir: &TempDir,
+    target: SocketAddr,
+    allowed: &[iroh::EndpointId],
+    recheck: Duration,
+    max: usize,
+) -> (
+    iroh::EndpointAddr,
+    PathBuf,
+    oneshot::Sender<()>,
+    tokio::task::JoinHandle<()>,
+) {
     let addr_file = dir.path().join("gateway-addr.json");
     let allow_file = dir.path().join("allow");
     let list: String = allowed.iter().map(|id| format!("{id}\n")).collect();
@@ -451,7 +467,7 @@ async fn allowlisted_gateway(
         target,
         SecretKey::generate(),
         RelayMode::Disabled,
-        8,
+        max,
         addr_file.clone(),
     );
     config.alpn = GATEWAY_ALPN.to_vec();
@@ -913,7 +929,8 @@ use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use buzz_host_iroh::{
     pairing::{
         approval_mac, nonce_commit, offer_id, pair_proof, verification_code,
-        MAX_PAIR_FAILURES_PER_WINDOW, MAX_PAIR_REQUEST_BYTES, PAIR_HANDSHAKE_TIMEOUT,
+        MAX_PAIR_FAILURES_PER_WINDOW, MAX_PAIR_REQUEST_BYTES, MAX_UNPROVEN_PAIRS,
+        PAIR_HANDSHAKE_TIMEOUT,
     },
     PAIR_ALPN,
 };
@@ -1116,14 +1133,39 @@ async fn pairing_lists_nothing_until_the_owner_confirms_then_admits_in_enforce_m
     round_trip(&device, addr.clone(), GATEWAY_ALPN, b"in")
         .await
         .expect("admitted after pairing");
-    // The used offer can't pair another device: with no offer open, the
-    // gateway turns it away before reading anything.
+    // The device's connection dropped right at approval: it comes back with
+    // the same commitment and still gets the approval and its MAC.
+    let mut again = start_pair(
+        &device,
+        addr.clone(),
+        &pair_request(&secret, &gateway, &device.id(), &nonce),
+    )
+    .await;
+    assert_eq!(exchange_nonces(&mut again, &nonce).await, gateway_nonce);
+    assert_eq!(next_status(&mut again.lines).await["status"], "waiting");
+    let approved = next_status(&mut again.lines).await;
+    assert_eq!(approved["status"], "approved");
+    assert_eq!(
+        approved["mac"],
+        URL_SAFE_NO_PAD.encode(approval_mac(
+            &secret,
+            &gateway,
+            &device.id(),
+            &gateway_nonce,
+            &nonce
+        ))
+    );
+    // The used offer can't pair another device.
     let other = client(SecretKey::generate()).await;
-    let conn = other.connect(addr.clone(), PAIR_ALPN).await.expect("dial");
-    let closed = tokio::time::timeout(Duration::from_secs(3), conn.closed())
-        .await
-        .expect("closed at once");
-    assert!(closed.to_string().contains("unknown"), "{closed}");
+    let mut s = start_pair(
+        &other,
+        addr.clone(),
+        &pair_request(&secret, &gateway, &other.id(), &nonce),
+    )
+    .await;
+    let refused = next_status(&mut s.lines).await;
+    assert_eq!(refused["status"], "refused");
+    assert_eq!(refused["reason"], "used");
     device.close().await;
     other.close().await;
     let _ = tx.send(());
@@ -1273,7 +1315,9 @@ async fn an_offer_takes_one_claim_and_a_retry_gets_the_same_nonce() {
 async fn pairing_cant_be_blocked_by_silent_or_junk_connections() {
     let dir = TempDir::new("pair-busy");
     let (target, echo) = echo_server().await;
-    let (addr, allow_file, tx, task) = enforce_gateway(&dir, target).await;
+    // Room for more connections than the unproven pool holds.
+    let (addr, allow_file, tx, task) =
+        sized_allowlisted_gateway(&dir, target, &[], Duration::from_millis(50), 64).await;
     let gateway = addr.id;
     // No offer open: refused right away, before any request.
     let early = client(SecretKey::generate()).await;
@@ -1284,6 +1328,39 @@ async fn pairing_cant_be_blocked_by_silent_or_junk_connections() {
     assert!(closed.to_string().contains("unknown"), "{closed}");
     early.close().await;
     let secret = [31u8; 32];
+    write_offers(&allow_file, &[(secret, unix_now() + 600, None)]);
+    // Silent connections from throwaway keys fill every unproven slot: the
+    // oldest make room, so a real device still gets in.
+    let mut squatters = Vec::new();
+    for _ in 0..MAX_UNPROVEN_PAIRS {
+        let squatter = client(SecretKey::generate()).await;
+        let conn = squatter
+            .connect(addr.clone(), PAIR_ALPN)
+            .await
+            .expect("dial");
+        squatters.push((squatter, conn));
+    }
+    let first = client(SecretKey::generate()).await;
+    let first_nonce = [19u8; 32];
+    let mut s = start_pair(
+        &first,
+        addr.clone(),
+        &pair_request(&secret, &gateway, &first.id(), &first_nonce),
+    )
+    .await;
+    exchange_nonces(&mut s, &first_nonce).await;
+    assert_eq!(next_status(&mut s.lines).await["status"], "waiting");
+    let (_, oldest) = &squatters[0];
+    let closed = tokio::time::timeout(Duration::from_secs(3), oldest.closed())
+        .await
+        .expect("the oldest squatter is dropped");
+    assert!(closed.to_string().contains("busy"), "{closed}");
+    for (squatter, _) in squatters {
+        squatter.close().await;
+    }
+    first.close().await;
+    // A fresh offer for the rest of the test.
+    let secret = [32u8; 32];
     write_offers(&allow_file, &[(secret, unix_now() + 600, None)]);
     // A connection that sends nothing is closed after the deadline.
     let silent = client(SecretKey::generate()).await;

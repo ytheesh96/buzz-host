@@ -8,8 +8,10 @@
 // - pair-offers.json: written here only. `{version, offers: [{id, secret?,
 //   createdAt, expiresAt, confirmed?, confirmedAt?}]}`, mode 0600. The secret
 //   is the 32 random bytes (base64url); the gateway reads it to check proofs.
-//   Once an offer is confirmed or expired its secret is dropped and only the
-//   id and state are kept (so the gateway can still say "used" or "expired").
+//   Once an offer expires its secret is dropped and only the id and state are
+//   kept (so the gateway can still say "used" or "expired"). A confirmed offer
+//   keeps it until then, so the confirmed device can reconnect and still get
+//   the gateway's approval MAC.
 // - pair-claims.json: written by the gateway only. `{claims: [{offer, nodeId,
 //   commit, gatewayNonce, deviceNonce?, description?, app?, claimedAt}]}`:
 //   which device proved it holds an offer. The code exists only once the
@@ -103,8 +105,8 @@ function validOffer(o) {
   return typeof o.secret === "string" && Buffer.from(o.secret, "base64url").length === 32 && o.id === offerId(Buffer.from(o.secret, "base64url"));
 }
 
-/** Confirmed or expired: its secret has no more use. */
-const ended = (o, nowSecs) => Boolean(o.confirmed) || o.expiresAt <= nowSecs;
+/** Expired: its secret has no more use. */
+const ended = (o, nowSecs) => o.expiresAt <= nowSecs;
 const withoutSecret = ({ secret: _secret, ...rest }) => rest;
 
 async function readOffers(offersFile) {

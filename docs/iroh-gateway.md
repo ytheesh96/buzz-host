@@ -232,12 +232,15 @@ a short code both screens show, the way phone pairing works.
    the device saves the route only if the MAC checks out, so a node that
    merely appears in a link can't claim to have approved it.
    `gateway.pair.cancel` withdraws an offer, and a waiting device hears
-   `{"status":"refused","reason":"cancelled"}`. Once an offer is confirmed or
-   expired, buzz-host drops its secret and keeps only the id and state.
+   `{"status":"refused","reason":"cancelled"}`. A confirmed offer stays live
+   until it would have expired, so a device whose connection dropped can
+   come back with the same commitment and still get its approval; once an
+   offer expires, buzz-host drops its secret and keeps only the id and state.
 
 Limits: a dial while no offer is open is closed at once (reason `unknown`).
 A connection must send its request and reveal within 4 s; until then it
-holds one of 16 shared slots. A proven device waits in its offer's own slot
+holds one of 16 shared slots, and when all are taken the oldest is dropped
+to make room, so silent connections can't keep a real device out. A proven device waits in its offer's own slot
 (a newer stream for the same offer replaces an older one). Only failures
 spend the budget of 20 answered refusals a minute (past it, failures are
 dropped unanswered); a valid request is never counted or refused for it.

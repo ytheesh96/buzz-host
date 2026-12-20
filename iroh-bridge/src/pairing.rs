@@ -19,7 +19,7 @@
 //! secret. Nothing here ever writes the allow file.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     fs,
     path::{Path, PathBuf},
     sync::Mutex as StdMutex,
@@ -33,10 +33,7 @@ use iroh::{
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use tokio::{
-    io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, BufReader},
-    sync::OwnedSemaphorePermit,
-};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, BufReader};
 
 use crate::devices::{self, AllowPolicy};
 
@@ -57,9 +54,10 @@ pub const PAIR_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(4);
 pub const PAIR_POLL_INTERVAL: Duration = Duration::from_secs(1);
 /// Longest a pairing stream stays open (an offer lives 10 minutes).
 pub const MAX_PAIR_WAIT: Duration = Duration::from_secs(11 * 60);
-/// Pairing connections that haven't proven they hold an offer yet; more are
-/// told "busy". A proven one leaves this pool and waits in its offer's slot
-/// (one per offer, and buzz-host keeps at most 4 open).
+/// Pairing connections that haven't proven they hold an offer yet. When all
+/// are taken, the oldest is dropped to make room, so silent connections
+/// can't keep a real device out. A proven one leaves this pool and waits in
+/// its offer's slot (one per offer, and buzz-host keeps at most 4 open).
 pub const MAX_UNPROVEN_PAIRS: usize = 16;
 /// Failed pairing attempts answered per minute across all callers; past
 /// that, failures are dropped without an answer. A valid request is never
@@ -383,6 +381,8 @@ pub struct Pairing {
     failures: StdMutex<(Instant, u32)>,
     /// Offer id → the ticket of the stream waiting for it (one per offer).
     waiting: StdMutex<(u64, HashMap<String, u64>)>,
+    /// Connections not proven yet, oldest first.
+    unproven: StdMutex<(u64, VecDeque<(u64, Connection)>)>,
 }
 
 impl Pairing {
@@ -395,7 +395,28 @@ impl Pairing {
             claims_lock: StdMutex::new(()),
             failures: StdMutex::new((Instant::now(), 0)),
             waiting: StdMutex::new((0, HashMap::new())),
+            unproven: StdMutex::new((0, VecDeque::new())),
         }
+    }
+
+    /// Count `conn` as unproven, dropping the oldest unproven connection when
+    /// all `MAX_UNPROVEN_PAIRS` are taken.
+    fn admit(&self, conn: &Connection) -> u64 {
+        let mut slot = self.unproven.lock().unwrap_or_else(|p| p.into_inner());
+        slot.0 += 1;
+        let ticket = slot.0;
+        while slot.1.len() >= MAX_UNPROVEN_PAIRS {
+            if let Some((_, oldest)) = slot.1.pop_front() {
+                oldest.close(0u32.into(), b"busy");
+            }
+        }
+        slot.1.push_back((ticket, conn.clone()));
+        ticket
+    }
+
+    fn leave_unproven(&self, ticket: u64) {
+        let mut slot = self.unproven.lock().unwrap_or_else(|p| p.into_inner());
+        slot.1.retain(|(t, _)| *t != ticket);
     }
 
     pub fn claims_file(&self) -> &Path {
@@ -447,13 +468,14 @@ impl Pairing {
             .unwrap_or_default()
     }
 
-    /// Whether any offer can still be claimed (so a dial with none open is
-    /// turned away before it holds a slot).
+    /// Whether any offer is still live (so a dial with none is turned away
+    /// before it holds a slot). A confirmed offer stays live until it would
+    /// have expired, so its device can reconnect for the approval.
     pub fn has_open_offer(&self, now_secs: u64) -> bool {
         self.read_offers()
             .offers
             .iter()
-            .any(|o| o.confirmed.is_none() && o.expires_at > now_secs && o.secret_bytes().is_some())
+            .any(|o| o.expires_at > now_secs && o.secret_bytes().is_some())
     }
 
     fn find_offer(&self, id: &str) -> Option<Offer> {
@@ -704,6 +726,18 @@ async fn handshake(
     })
 }
 
+/// Leaves the unproven pool when the handshake ends.
+struct Unproven<'a> {
+    pairing: &'a Pairing,
+    ticket: u64,
+}
+
+impl Drop for Unproven<'_> {
+    fn drop(&mut self) {
+        self.pairing.leave_unproven(self.ticket);
+    }
+}
+
 /// Lets go of an offer's waiting slot when the stream ends.
 struct Held<'a> {
     pairing: &'a Pairing,
@@ -718,7 +752,7 @@ impl Drop for Held<'_> {
 }
 
 /// Serve one pairing connection: request, nonce exchange and claim within
-/// `PAIR_HANDSHAKE_TIMEOUT` (holding `unproven`, one of the shared slots),
+/// `PAIR_HANDSHAKE_TIMEOUT` (in the shared unproven pool meanwhile),
 /// then report until the owner confirms, the offer goes away, it expires, or
 /// a newer stream for the same offer takes over.
 /// `log(key, line)` writes one (rate-limited) line; the key is the device
@@ -728,7 +762,6 @@ pub(crate) async fn serve_pair(
     gateway: EndpointId,
     pairing: &Pairing,
     policy: &AllowPolicy,
-    unproven: OwnedSemaphorePermit,
     log: impl Fn(String, String),
 ) {
     let device = conn.remote_id();
@@ -737,6 +770,10 @@ pub(crate) async fn serve_pair(
         conn.close(0u32.into(), Refusal::Unknown.as_str().as_bytes());
         return;
     }
+    let unproven = Unproven {
+        pairing,
+        ticket: pairing.admit(&conn),
+    };
     let deadline = tokio::time::Instant::now() + PAIR_HANDSHAKE_TIMEOUT;
     let Ok(Ok((mut send, recv))) = tokio::time::timeout_at(deadline, conn.accept_bi()).await else {
         let _ = pairing.take_failure(Instant::now());

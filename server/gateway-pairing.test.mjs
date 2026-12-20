@@ -95,8 +95,12 @@ test("happy path: start, claim, same digits, confirm writes the allow file and m
   const { devices } = parseAllowFile(await fs.readFile(h.allow, "utf8"));
   assert.deepEqual(devices.map((d) => [d.nodeId, d.label]), [[device, "Sam's phone"]]);
   assert.equal((await pairingStatus(h.ctx, started.offer)).state, "confirmed");
-  // The used offer keeps only its id and state, not the secret.
-  const kept = JSON.parse(await fs.readFile(h.offers, "utf8")).offers.find((o) => o.id === started.offer);
+  // The used offer keeps its secret only until it would have expired (so the
+  // device can reconnect for the approval), then only its id and state.
+  const offers = async () => JSON.parse(await fs.readFile(h.offers, "utf8")).offers.find((o) => o.id === started.offer);
+  assert.equal((await offers()).confirmed, device);
+  await startPairing({ ...h.ctx, now: NOW + PAIR_TTL_MS + 1000 });
+  const kept = await offers();
   assert.equal(kept.secret, undefined);
   assert.equal(kept.confirmed, device);
   // Reused: a used offer can't be confirmed again.
