@@ -12,6 +12,7 @@ import { ChannelDirectory } from "./relay/channels.mjs";
 import { choiceReaction, choiceTurnEvent, classify, hostsSoloChat, isOrchNudge, KIND_EDIT, KIND_REACTION, MENTION_KINDS, turnRoute } from "./intake/admission.mjs";
 import { createSiblingResolver } from "./intake/siblings.mjs";
 import { createAgentGuard } from "./intake/agent-guard.mjs";
+import { createDmRateLimiter } from "./intake/dm-rate.mjs";
 import { scopeFor, threadRoot } from "./intake/scope.mjs";
 import { EventQueue } from "./intake/queue.mjs";
 import { formatPrompt, formatSteerMessage, formatTimestamp, bech32Npub } from "./prompt/format.mjs";
@@ -51,6 +52,8 @@ export const EXIT_TRANSIENT = 1;
 const CONTEXT_QUERY_TIMEOUT_MS = 5_000;
 /** How long a pick waits to read the message it picks from. */
 const CHOICE_OFFER_TIMEOUT_MS = 5_000;
+/** DM channels whose refused messages were already logged; oldest forgotten past this many. */
+const DM_DROP_LOG_CAP = 256;
 /** Waits before re-asking for the agent's channels when startup's kind:39002 query fails. */
 export const STARTUP_MEMBERSHIP_RETRY_DELAYS_MS = Object.freeze([2_000, 5_000, 10_000]);
 
@@ -297,6 +300,8 @@ export async function createRunner(options = {}) {
   });
   // Same-owner agents: admitted (with agentGuard's limits) only under owner-agents/allowlist/anyone.
   const agentGuard = options.agentGuard ?? createAgentGuard({ hopCap: config.agentHopCap });
+  // Turns a person other than the owner starts in a 1:1 DM, per (channel, sender).
+  const dmRateLimiter = options.dmRateLimiter ?? createDmRateLimiter();
   const channelOrder = new Map(); // channelId -> tail of its guard bookkeeping chain
   const inChannelOrder = (channelId, fn) => {
     const run = (channelOrder.get(channelId) ?? Promise.resolve()).then(fn, fn);
@@ -308,6 +313,9 @@ export async function createRunner(options = {}) {
   const isOwnerSibling = options.isOwnerSibling ?? createSiblingResolver({ relay, ownerPubkey: identity.ownerPubkey, log: options.log ?? console });
   const settingsProvider = options.settingsProvider ?? (async () => (config.agentDir ? readChatSettings(config.agentDir) : {}));
   const log = options.log ?? console;
+  const loggedDmDrops = new Set();
+  const loggedDmUnknown = new Set(); // `${channel}:${sender}` whose dm-sender-unknown was logged
+  const loggedDmRateDrops = new Map(); // `${channel}:${sender}` -> the window end already logged
   // The chat's folders: `/workspace` setting, else the owner-approved Canvas (read as this agent).
   const workspaceProvider = options.workspaceProvider ?? createWorkspaceProvider({
     settingsProvider,
@@ -693,13 +701,15 @@ export async function createRunner(options = {}) {
     // Agent-to-agent guards (hop cap, ping-pong, cooldown): in arrival order per channel (the
     // NIP-OA lookup is async), each event is checked before it is counted, and every chat event
     // in the channel is counted, addressed to us or not.
-    const { senderIsOwnerSibling, agentGuardVerdict } = await inChannelOrder(channelId, async () => {
+    const { senderIsOwnerSibling, senderKnown, agentGuardVerdict } = await inChannelOrder(channelId, async () => {
       const owner = String(identity.ownerPubkey ?? "").toLowerCase();
       const isChat = MENTION_KINDS.includes(Number(event.kind)) || Boolean(event.choice);
       const sibling = isChat && sender !== owner && sender !== String(identity.agentPubkey ?? "").toLowerCase() && await isOwnerSibling(sender);
       const verdict = sibling ? agentGuard.check(event, { channelId, agentPubkey: identity.agentPubkey }) : undefined;
       if (isChat) agentGuard.observe(event, { channelId, role: sender === owner ? "owner" : "agent" });
-      return { senderIsOwnerSibling: sibling, agentGuardVerdict: verdict };
+      // A `false` from a failed or pending lookup is "don't know", not "a person".
+      const known = sibling || !isChat || sender === owner || typeof isOwnerSibling.known !== "function" || isOwnerSibling.known(sender);
+      return { senderIsOwnerSibling: sibling, senderKnown: known, agentGuardVerdict: verdict };
     });
     // The orchestrator's nudge counts only in a delegated worker chat.
     const workerChat = senderIsOwnerSibling && isOrchNudge(event)
@@ -710,8 +720,12 @@ export async function createRunner(options = {}) {
     const ownWorkerChat = hostsSoloChat(channelInfo, { agentPubkey: identity.agentPubkey })
       ? config.noOrchestrate || wantedFor(await settingsProvider(scope), scope.key, channelId).noOrchestrate === true
       : false;
+    // Checked and counted with no await in between, so concurrent events can't both take the last turn.
+    const dmRate = dmRateLimiter.check(channelId, sender);
     const decision = classify(event, {
       senderIsOwnerSibling,
+      senderKnown,
+      dmRate,
       ownWorkerChat,
       agentGuard: agentGuardVerdict,
       workerChat,
@@ -728,10 +742,36 @@ export async function createRunner(options = {}) {
       steerable: qState?.active?.steerable ?? true,
     });
     if (!["answer", "steer", "wait"].includes(decision.type)) {
+      if (decision.reason === "dm-not-owner" && !loggedDmDrops.has(channelId)) {
+        // Once per DM channel (bounded), so a refused DM is visible without flooding the log.
+        if (loggedDmDrops.size >= DM_DROP_LOG_CAP) loggedDmDrops.delete(loggedDmDrops.values().next().value);
+        loggedDmDrops.add(channelId);
+        log.log?.(`intake: ignored DM from ${sender.slice(0, 8)} in ${String(channelId).slice(0, 8)}: dm-not-owner (respondTo ${config.respondTo ?? "owner-only"}; only 1:1 DMs from people respondTo admits are answered)`);
+      }
+      if (decision.reason === "dm-sender-unknown" && !loggedDmUnknown.has(`${channelId}:${sender}`)) {
+        // Once per (channel, sender) until it is admitted, bounded: an outage can last many messages.
+        if (loggedDmUnknown.size >= DM_DROP_LOG_CAP) loggedDmUnknown.delete(loggedDmUnknown.values().next().value);
+        loggedDmUnknown.add(`${channelId}:${sender}`);
+        log.log?.(`intake: ignored DM from ${sender.slice(0, 8)} in ${String(channelId).slice(0, 8)}: dm-sender-unknown (couldn't tell whether the sender is one of the owner's agents; retried on its next message)`);
+      }
+      if (decision.reason === "dm-rate-limited") {
+        const key = `${channelId}:${sender}`;
+        if (loggedDmRateDrops.get(key) !== dmRate.until) {
+          // Once per full window per (channel, sender), bounded.
+          loggedDmRateDrops.delete(key);
+          if (loggedDmRateDrops.size >= DM_DROP_LOG_CAP) loggedDmRateDrops.delete(loggedDmRateDrops.keys().next().value);
+          loggedDmRateDrops.set(key, dmRate.until);
+          log.log?.(`intake: dropping DMs from ${sender.slice(0, 8)} in ${String(channelId).slice(0, 8)}: dm-rate-limited (${dmRate.max} turns per ${Math.round(dmRate.windowMs / 60_000)} min; next allowed ${new Date(dmRate.until).toISOString()})`);
+        }
+      }
       if (senderIsOwnerSibling && String(decision.reason ?? "").startsWith("agent-")) log.log?.(`intake: dropped ${sender.slice(0, 8)}'s message ${String(event.id).slice(0, 8)} in ${String(channelId).slice(0, 8)}: ${decision.reason}${decision.hop ? ` (hop ${decision.hop})` : ""}`);
       return decision;
     }
     if (decision.fromAgent) agentGuard.admit(event, { channelId });
+    if (decision.dmGuest) {
+      dmRateLimiter.admit(channelId, sender);
+      loggedDmUnknown.delete(`${channelId}:${sender}`);
+    }
     // Quota recovery: a new message to this conversation cancels its armed auto-resume
     // (and an explicit runtime/model pick ends a failover).
     if (recovery.enabled && !decision.fromAgent) await recovery.onOwnerMessage(scope.key, { picked: picksOf([event], identity.agentPubkey, identity.ownerPubkey) }).catch((error) => log.warn?.(`recovery: ${error.message}`));

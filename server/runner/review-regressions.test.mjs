@@ -17,6 +17,8 @@ import { createMockDriver } from "./drivers/mock/driver.mjs";
 import { RelayClient, CHAT_KINDS, rateLimitRetryHintMs } from "./relay/client.mjs";
 import { ChannelDirectory, METADATA_RETRY_MS } from "./relay/channels.mjs";
 import { EventQueue, MAX_DELIVERED_IDS } from "./intake/queue.mjs";
+import { createSiblingResolver } from "./intake/siblings.mjs";
+import { createDmRateLimiter } from "./intake/dm-rate.mjs";
 import { SessionPool } from "./session/pool.mjs";
 import { applyModelEffortToSession, picksOf } from "./session/picks.mjs";
 import { readModelRestore } from "./session/chat-settings.mjs";
@@ -285,7 +287,8 @@ test("channels: a DM is known by the relay's `t dm` tag; a CLI-sent DM with no p
   // kind:39000 as the relay publishes it for `buzz dms open`: no `type` tag, the type is a `t` tag.
   const dmMeta = { kind: 39000, tags: [["d", DM], ["name", "DM"], ["private"], ["restricted"], ["hidden"], ["p", AGENT_PK], ["p", OWNER_PK], ["closed"], ["t", "dm"], ["P", OWNER_PK], ["join_role", "member"]] };
   const relay = stubRelay({ query: (filter) => (filter.kinds?.includes(39000) ? [dmMeta] : []) });
-  const { runner, driver, done } = await makeRunner(t, { relay, script: [{ text: "pong" }, { text: "pong again" }] });
+  const logged = [];
+  const { runner, driver, done } = await makeRunner(t, { relay, script: [{ text: "pong" }, { text: "pong again" }], options: { log: { warn() {}, error() {}, log: (line) => logged.push(line) } } });
   assert.equal((await runner.channels.ensureChannelInfo(DM)).type, "dm");
 
   // `buzz messages send --channel <dm>` signs a kind:9 with only the `h` tag.
@@ -305,6 +308,59 @@ test("channels: a DM is known by the relay's `t dm` tag; a CLI-sent DM with no p
   // Another sender's DM is still refused: DM hardening is unchanged.
   const decision = await runner.handleEvent(chat(STRANGER_SK, { channel: DM, content: "hi", tags: [["h", DM]] }), { channelId: DM, channelInfo: runner.channels.channelInfo(DM) });
   assert.equal(decision.reason, "dm-not-owner");
+  // The refusal is logged once per DM channel, not once per message.
+  await runner.handleEvent(chat(STRANGER_SK, { channel: DM, content: "hi again", tags: [["h", DM]] }), { channelId: DM, channelInfo: runner.channels.channelInfo(DM) });
+  assert.equal(logged.filter((line) => /ignored DM from .*dm-not-owner/.test(line)).length, 1);
+});
+
+test("respondTo anyone: a 1:1 DM from a sender whose sibling lookup is indeterminate is refused; a person is rate-limited per (channel, sender) with one log line per window", async (t) => {
+  const DM = "66666666-6666-4666-8666-666666666666";
+  const STRANGER_PK = bytesToHex(schnorr.getPublicKey(hexToBytes(STRANGER_SK)));
+  const dmMeta = { kind: 39000, tags: [["d", DM], ["p", AGENT_PK], ["p", STRANGER_PK], ["t", "dm"], ["P", STRANGER_PK]] };
+  const lookup = { failing: true };
+  const relay = stubRelay({
+    query: (filter) => {
+      if (filter.kinds?.includes(39000)) return [dmMeta];
+      if (filter.kinds?.includes(0)) {
+        if (lookup.failing) throw new Error("relay read timed out");
+        return [{ kind: 0, pubkey: STRANGER_PK, tags: [] }]; // a profile with no owner attestation: a person
+      }
+      return [];
+    },
+  });
+  const logged = [];
+  const clock = { ms: Date.now() };
+  const { runner } = await makeRunner(t, {
+    relay,
+    env: { BUZZ_ACP_RESPOND_TO: "anyone" },
+    script: Array.from({ length: 6 }, (_, i) => ({ text: `reply ${i}` })),
+    options: {
+      log: { warn() {}, error() {}, log: (line) => logged.push(line) },
+      isOwnerSibling: createSiblingResolver({ relay, ownerPubkey: OWNER_PK, log: {}, now: () => clock.ms }),
+      dmRateLimiter: createDmRateLimiter({ now: () => clock.ms }),
+    },
+  });
+  const info = await runner.channels.ensureChannelInfo(DM);
+  const send = (content) => runner.handleEvent(chat(STRANGER_SK, { channel: DM, content, tags: [["h", DM]] }), { channelId: DM, channelInfo: info });
+
+  // (a) The lookup fails: the sender could be one of the owner's agents, so it isn't answered.
+  assert.equal((await send("hi")).reason, "dm-sender-unknown");
+  assert.equal((await send("hi again")).reason, "dm-sender-unknown", "still in backoff: still unknown");
+  assert.equal(logged.filter((line) => /dm-sender-unknown/.test(line)).length, 1, "logged once");
+
+  // The relay recovers: a definitive "not one of our agents" admits the person.
+  lookup.failing = false;
+  clock.ms += 5_000;
+  const types = [];
+  for (let i = 0; i < 6; i += 1) types.push((await send(`message ${i}`)).type);
+  assert.ok(types.every((type) => ["answer", "steer", "wait"].includes(type)), types.join(","));
+
+  // (b) The seventh in 10 minutes is dropped, and the drop is logged once for the window.
+  assert.equal((await send("seven")).reason, "dm-rate-limited");
+  assert.equal((await send("eight")).reason, "dm-rate-limited");
+  assert.equal(logged.filter((line) => /dm-rate-limited/.test(line)).length, 1);
+  clock.ms += 10 * 60_000;
+  assert.notEqual((await send("later")).reason, "dm-rate-limited", "a new window admits again");
 });
 
 // --- Blocker 5: startup failures and exit codes ----------------------------
