@@ -428,7 +428,7 @@ export async function confirmPairing({ home, now = Date.now() }, id, nodeId, lab
       if (!/already approved/.test(String(error?.message))) throw error;
       // A signature proves whose it is now.
       if (owner) await setDevicePerson({ home }, claim.nodeId, owner);
-      approved = { nodeId: claim.nodeId, code: claim.code, label: displayLabel(label), mode: settings.mode, already: true, ...(owner ? { person: owner } : {}) };
+      approved = { nodeId: claim.nodeId, code: claim.code, label: displayLabel(label), mode: settings.mode, already: true, ...(owner ? { memberPubkey: owner } : {}) };
     }
     return {
       offers: offers.map((o) => (o.id === ref ? { ...o, confirmed: claim.nodeId, confirmedAt: nowSecs } : o)),

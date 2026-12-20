@@ -343,7 +343,7 @@ export async function listDevices({ home, env = process.env, uid = process.getui
       label,
       added,
       lastSeen: Number.isFinite(seen[nodeId]) ? seen[nodeId] : null,
-      ...(people[nodeId] ? { person: people[nodeId] } : {}),
+      ...(people[nodeId] ? { memberPubkey: people[nodeId] } : {}),
     })),
     pending,
   };
@@ -401,7 +401,7 @@ export async function approveDevice({ home, now = Date.now() }, ref, label = "",
   });
   // A device approved without a person is the owner's, even if it once was someone else's.
   await setDevicePerson({ home }, nodeId, who);
-  return who ? { ...result, person: who } : result;
+  return who ? { ...result, memberPubkey: who } : result;
 }
 
 /** No approved device matched `ref`: say why a short code can't (as approve does). */

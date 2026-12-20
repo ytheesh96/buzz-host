@@ -105,7 +105,7 @@ test("happy path: start, claim, same digits, confirm writes the allow file and m
   const { devices } = parseAllowFile(await fs.readFile(h.allow, "utf8"));
   assert.deepEqual(devices.map((d) => [d.nodeId, d.label]), [[device, "Sam's phone"]]);
   // Paired by digits on the owner's own screens: the owner's device (no person).
-  assert.equal((await listDevices(h.ctx)).devices[0].person, undefined);
+  assert.equal((await listDevices(h.ctx)).devices[0].memberPubkey, undefined);
   assert.equal((await pairingStatus(h.ctx, started.offer)).state, "confirmed");
   // The used offer keeps its secret only until it would have expired (so the
   // device can reconnect for the approval), then only its id and state.
@@ -232,7 +232,7 @@ test("a person offer lives 24 hours, is confirmed by the person's signature, and
   const { devices } = parseAllowFile(await fs.readFile(h.allow, "utf8"));
   assert.deepEqual(devices.map((d) => [d.nodeId, d.label]), [[device, "Alex's Mac"]]);
   // The device list says whose it is (by pubkey; the app shows their name).
-  assert.deepEqual((await listDevices(later)).devices.map((d) => [d.nodeId, d.person]), [[device, ALEX.pubkey]]);
+  assert.deepEqual((await listDevices(later)).devices.map((d) => [d.nodeId, d.memberPubkey]), [[device, ALEX.pubkey]]);
   assert.equal((await listPersonPairings(later)).pairings[0].state, "confirmed");
   // Single use: nothing more to do, and it can't be confirmed again.
   assert.deepEqual(await autoConfirmPersonOffers(later), []);
@@ -370,7 +370,7 @@ test("an invite offer expires with its invite and is confirmed by the account th
   const { devices } = parseAllowFile(await fs.readFile(h.allow, "utf8"));
   assert.deepEqual(devices.map((d) => [d.nodeId, d.label]), [[device, "Alex's Mac"]]);
   // The account that joined owns the device.
-  assert.deepEqual((await listDevices(h.ctx)).devices.map((d) => [d.nodeId, d.person]), [[device, ALEX.pubkey]]);
+  assert.deepEqual((await listDevices(h.ctx)).devices.map((d) => [d.nodeId, d.memberPubkey]), [[device, ALEX.pubkey]]);
   // Single use.
   assert.deepEqual(await autoConfirmPersonOffers(h.ctx), []);
   // Past the invite's expiry the other one is over.

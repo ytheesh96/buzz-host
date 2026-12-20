@@ -194,27 +194,27 @@ test("whose device it is: stored as a pubkey beside the allow file, listed, and 
   const hers = id();
   await approveDevice(h.ctx, mine, "Laptop");
   const approved = await approveDevice(h.ctx, hers, "Anu's phone", { person: ANU.toUpperCase() });
-  assert.equal(approved.person, ANU);
+  assert.equal(approved.memberPubkey, ANU);
   await assert.rejects(approveDevice(h.ctx, id(), "x", { person: "nope" }), /pubkey/);
   // The gateway's file holds node ids and names only.
   assert.doesNotMatch(await fs.readFile(h.allow, "utf8"), new RegExp(ANU));
   const people = JSON.parse(await fs.readFile(path.join(h.gw, "device-people.json"), "utf8"));
   assert.deepEqual(people, { version: 1, people: { [hers]: ANU } });
   const listed = (await listDevices(h.ctx)).devices;
-  assert.equal(listed.find((d) => d.nodeId === mine).person, undefined);
-  assert.equal(listed.find((d) => d.nodeId === hers).person, ANU);
+  assert.equal(listed.find((d) => d.nodeId === mine).memberPubkey, undefined);
+  assert.equal(listed.find((d) => d.nodeId === hers).memberPubkey, ANU);
   // Removed, then added back by the owner: it's the owner's now.
   await removeDevice(h.ctx, hers);
   assert.deepEqual(JSON.parse(await fs.readFile(path.join(h.gw, "device-people.json"), "utf8")).people, {});
   await approveDevice(h.ctx, hers, "Spare");
-  assert.equal((await listDevices(h.ctx)).devices.find((d) => d.nodeId === hers).person, undefined);
+  assert.equal((await listDevices(h.ctx)).devices.find((d) => d.nodeId === hers).memberPubkey, undefined);
   // A hand-edited people file with junk is ignored line by line.
   await fs.writeFile(path.join(h.gw, "device-people.json"), JSON.stringify({ people: { [mine]: "nope", [hers]: ANU, x: ANU } }));
   const again = (await listDevices(h.ctx)).devices;
-  assert.equal(again.find((d) => d.nodeId === mine).person, undefined);
-  assert.equal(again.find((d) => d.nodeId === hers).person, ANU);
+  assert.equal(again.find((d) => d.nodeId === mine).memberPubkey, undefined);
+  assert.equal(again.find((d) => d.nodeId === hers).memberPubkey, ANU);
   await setDevicePerson(h.ctx, hers, null);
-  assert.equal((await listDevices(h.ctx)).devices.find((d) => d.nodeId === hers).person, undefined);
+  assert.equal((await listDevices(h.ctx)).devices.find((d) => d.nodeId === hers).memberPubkey, undefined);
   await assert.rejects(setDevicePerson(h.ctx, "x", ANU), /node id/);
 });
 
