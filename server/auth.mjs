@@ -108,6 +108,7 @@ export const ADMIN_ONLY_METHODS = new Set([
   "gateway.pair.status",
   "gateway.pair.confirm",
   "gateway.pair.cancel",
+  "gateway.pair.list",
 ]);
 
 export function hashToken(token) {

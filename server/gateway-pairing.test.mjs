@@ -6,10 +6,17 @@ import path from "node:path";
 import test from "node:test";
 import { ADMIN_ONLY_METHODS, assertMethodAllowed } from "./auth.mjs";
 import { parseAllowFile } from "./gateway-devices.mjs";
+import { bytesToHex, schnorr } from "./noble.mjs";
 import {
+  autoConfirmPersonOffers,
   cancelPairing,
   confirmPairing,
+  listPersonPairings,
   MAX_OPEN_OFFERS,
+  MAX_OPEN_PERSON_OFFERS,
+  PERSON_TTL_MS,
+  personChallenge,
+  personDeviceLabel,
   offerId,
   PAIR_TTL_MS,
   pairingStatus,
@@ -162,4 +169,136 @@ test("pairing RPCs are owner only", () => {
     assert.ok(ADMIN_ONLY_METHODS.has(method), method);
     assert.throws(() => assertMethodAllowed({ role: "guest" }, method));
   }
+});
+
+// --- Person offers ("Send to a person"): no digits, the member's signature confirms.
+
+const member = (fill) => {
+  const secretKey = new Uint8Array(32).fill(fill);
+  return { secretKey, pubkey: bytesToHex(schnorr.getPublicKey(secretKey)) };
+};
+const ALEX = member(3);
+const MALLORY = member(8);
+const signFor = (who, offer, gatewayId, deviceId, gn = GATEWAY_NONCE, dn = DEVICE_NONCE) =>
+  bytesToHex(schnorr.sign(new Uint8Array(personChallenge(offer, gatewayId, deviceId, gn, dn)), who.secretKey));
+
+test("person challenge matches the shared known vector (buzz-app iroh_tunnel.rs)", () => {
+  const challenge = personChallenge(
+    "38de6d2888e4df6b",
+    "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c",
+    "8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394",
+    GATEWAY_NONCE,
+    DEVICE_NONCE,
+  );
+  assert.equal(challenge.toString("hex"), "d05e785f16b81485a9c709a4e834b198a11507384d2c2a16bd82293384ffa569");
+  assert.equal(ALEX.pubkey, "531fe6068134503d2723133227c867ac8fa6c83c537e9a44c3c5bdbdcb1fe337");
+});
+
+test("labels: <name>'s Mac / PC", () => {
+  assert.equal(personDeviceLabel("Alex", "Mac — macOS 15"), "Alex's Mac");
+  assert.equal(personDeviceLabel("Alex", "PC — Windows 11"), "Alex's PC");
+  assert.equal(personDeviceLabel("Alex", "Linux"), "Alex's PC");
+  assert.equal(personDeviceLabel("", "Mac"), "Mac");
+});
+
+test("a person offer lives 24 hours, is confirmed by the person's signature, and labels the device", async (t) => {
+  const h = await home(t);
+  await assert.rejects(startPairing(h.ctx, { person: "nope" }), /pubkey/);
+  const started = await startPairing(h.ctx, { person: ALEX.pubkey.toUpperCase(), name: "Alex\u202e" });
+  assert.equal(started.person, ALEX.pubkey);
+  assert.equal(started.personName, "Alex");
+  assert.equal(started.expiresAt, Math.floor((NOW + PERSON_TTL_MS) / 1000));
+  assert.deepEqual((await listPersonPairings(h.ctx)).pairings, [
+    { offer: started.offer, expiresAt: started.expiresAt, person: ALEX.pubkey, personName: "Alex", state: "waiting" },
+  ]);
+  // The owner can't wave it through by hand: there are no digits to compare.
+  const device = id();
+  await claim(h, started.offer, device, { description: "Mac — macOS", personSig: signFor(ALEX, started.offer, h.gatewayId, device) });
+  const status = await pairingStatus(h.ctx, started.offer);
+  assert.equal(status.state, "claimed");
+  assert.equal(status.verificationCode, undefined);
+  assert.equal(status.device.personSig, undefined);
+  await assert.rejects(confirmPairing(h.ctx, started.offer, device, "x"), /sent to a person/);
+  // Still valid nearly a day later.
+  const later = { ...h.ctx, now: NOW + PERSON_TTL_MS - 60_000 };
+  assert.deepEqual(await autoConfirmPersonOffers(later), [
+    { offer: started.offer, state: "confirmed", nodeId: device, label: "Alex's Mac" },
+  ]);
+  const { devices } = parseAllowFile(await fs.readFile(h.allow, "utf8"));
+  assert.deepEqual(devices.map((d) => [d.nodeId, d.label]), [[device, "Alex's Mac"]]);
+  assert.equal((await listPersonPairings(later)).pairings[0].state, "confirmed");
+  // Single use: nothing more to do, and it can't be confirmed again.
+  assert.deepEqual(await autoConfirmPersonOffers(later), []);
+  await assert.rejects(confirmPairing(later, started.offer, device, "again", { viaSignature: true }), /already confirmed/);
+});
+
+for (const [name, make] of [
+  ["wrong key", (h, offer, device) => signFor(MALLORY, offer, h.gatewayId, device)],
+  ["wrong offer", (h, _offer, device) => signFor(ALEX, "0123456789abcdef", h.gatewayId, device)],
+  ["another device", (h, offer) => signFor(ALEX, offer, h.gatewayId, id())],
+  ["replayed from another session", (h, offer, device) => signFor(ALEX, offer, h.gatewayId, device, Buffer.alloc(32, 9))],
+  ["garbage", () => "00".repeat(64)],
+]) {
+  test(`a person offer with a bad signature (${name}) is refused and spent`, async (t) => {
+    const h = await home(t);
+    const started = await startPairing(h.ctx, { person: ALEX.pubkey, name: "Alex" });
+    const device = id();
+    await claim(h, started.offer, device, { personSig: make(h, started.offer, device) });
+    assert.deepEqual(await autoConfirmPersonOffers(h.ctx), [{ offer: started.offer, state: "refused", reason: "signature" }]);
+    await assert.rejects(fs.readFile(h.allow, "utf8"), { code: "ENOENT" });
+    const status = await pairingStatus(h.ctx, started.offer);
+    assert.equal(status.state, "refused");
+    // Its secret is gone, so the gateway stops the waiting device ("expired").
+    const kept = JSON.parse(await fs.readFile(h.offers, "utf8")).offers.find((o) => o.id === started.offer);
+    assert.equal(kept.secret, undefined);
+    assert.ok(kept.expiresAt <= Math.floor(NOW / 1000));
+    // A correct signature arriving later doesn't revive it.
+    await claim(h, started.offer, device, { personSig: signFor(ALEX, started.offer, h.gatewayId, device) });
+    assert.deepEqual(await autoConfirmPersonOffers(h.ctx), []);
+    await assert.rejects(confirmPairing(h.ctx, started.offer, device, "x", { viaSignature: true }), /refused/);
+  });
+}
+
+test("a person offer without a signature waits; expiry and cancel end it", async (t) => {
+  const h = await home(t);
+  const first = await startPairing(h.ctx, { person: ALEX.pubkey, name: "Alex" });
+  const device = id();
+  await claim(h, first.offer, device);
+  assert.deepEqual(await autoConfirmPersonOffers(h.ctx), []);
+  // Expired: a valid signature is too late.
+  await claim(h, first.offer, device, { personSig: signFor(ALEX, first.offer, h.gatewayId, device) });
+  const tooLate = { ...h.ctx, now: NOW + PERSON_TTL_MS + 1000 };
+  assert.deepEqual(await autoConfirmPersonOffers(tooLate), []);
+  assert.equal((await pairingStatus(tooLate, first.offer)).state, "expired");
+  // Cancelled: gone from the list, and its link no longer exists.
+  const second = await startPairing(h.ctx, { person: MALLORY.pubkey, name: "Sam" });
+  assert.deepEqual(await cancelPairing(h.ctx, second.offer), { offer: second.offer, cancelled: true });
+  await claim(h, second.offer, device, { personSig: signFor(MALLORY, second.offer, h.gatewayId, device) });
+  assert.deepEqual(await autoConfirmPersonOffers(h.ctx), []);
+  assert.equal((await pairingStatus(h.ctx, second.offer)).state, "unknown");
+  assert.deepEqual(
+    (await listPersonPairings(h.ctx)).pairings.map((p) => p.offer),
+    [first.offer],
+  );
+  await assert.rejects(fs.readFile(h.allow, "utf8"), { code: "ENOENT" });
+});
+
+test("sending to the same person again replaces their open offer; person offers don't use up link offers", async (t) => {
+  const h = await home(t);
+  const first = await startPairing(h.ctx, { person: ALEX.pubkey, name: "Alex" });
+  const second = await startPairing(h.ctx, { person: ALEX.pubkey, name: "Alex" });
+  assert.deepEqual(
+    (await listPersonPairings(h.ctx)).pairings.map((p) => p.offer),
+    [second.offer],
+  );
+  assert.equal((await pairingStatus(h.ctx, first.offer)).state, "unknown");
+  for (let i = 0; i < MAX_OPEN_OFFERS; i++) await startPairing(h.ctx);
+  for (let i = 1; i < MAX_OPEN_PERSON_OFFERS; i++) await startPairing(h.ctx, { person: member(20 + i).pubkey });
+  await assert.rejects(startPairing(h.ctx, { person: member(99).pubkey }), /offers to people are already open/);
+  await assert.rejects(startPairing(h.ctx), /pairings are already open/);
+});
+
+test("gateway.pair.list is owner only", () => {
+  assert.ok(ADMIN_ONLY_METHODS.has("gateway.pair.list"));
+  assert.throws(() => assertMethodAllowed({ role: "guest" }, "gateway.pair.list"));
 });

@@ -250,6 +250,37 @@ per device like the other lines.
 Nothing on the pairing path writes the allow file but the owner's confirm,
 and the gateway never trusts the claim's description: it is display text.
 
+### Sending a pairing to a person
+
+The owner can also pair a community member's device without a link: Add a
+device → Send to a person.
+
+1. `gateway.pair.start {person, name}` binds the offer to the member's Nostr
+   pubkey (`person` in `pair-offers.json`). A person offer lives 24 hours, is
+   single use and can be cancelled; at most 16 are open (counted apart from
+   link offers), and sending to the same person again replaces their open
+   one. `gateway.pair.list` (owner only) lists these offers and their state
+   for the owner's "Waiting for <name>…" rows.
+2. The owner's app seals `{t: "buzz-person-pair/1", community, offer, secret,
+   endpointAddr, expiresAt, recipient}` to the member with NIP-44 v2 (owner
+   key → member key) and posts only the ciphertext in their DM. Buzz DMs are
+   relay channels the relay can read, so the secret is never there in
+   plaintext. The member's app shows its popup only when the sender is the
+   community's owner or an admin and the ciphertext opens as one sealed by
+   that sender, to this member, for this community.
+3. On Allow the device runs the same exchange as above, but its reveal
+   carries `"sig"`: a BIP-340 signature (hex) by the member's Nostr key over
+   `SHA-256("buzz-gateway/pair/1 person\0" ‖ offer id (16 ASCII hex) ‖ gateway id ‖ device id ‖ gateway nonce ‖ device nonce)`.
+   The gateway refuses a person offer's reveal without one and stores it in
+   the claim (`personSig`); it doesn't check it.
+4. buzz-host checks it every second against the offer's `person` (the
+   gateway's nonce is fresh per claim, so a signature can't be replayed for
+   another offer, device or session). A valid one confirms the offer with the
+   label "<name>'s Mac" (or PC, from the device's description) the same way
+   as `gateway.pair.confirm`, and the gateway sends `approved` with its MAC.
+   A wrong one ends the offer (`refused`); the waiting device hears `expired`.
+   A person offer is never confirmed by hand: there are no digits to compare.
+
 ## Why a separate unit
 
 buzz-host restarts on every deploy. The gateway carries people's live chat

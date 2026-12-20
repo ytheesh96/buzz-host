@@ -869,6 +869,7 @@ const UNSERIALIZED = new Set([
   "gateway.pair.status",
   "gateway.pair.confirm",
   "gateway.pair.cancel",
+  "gateway.pair.list",
   "pair.challenge",
   "pairing.status",
   "delegate.hello",
@@ -1222,7 +1223,17 @@ const methods = {
       // events: the version of events.subscribe (server push), so clients stop polling.
       // gatewayDevices: the owner can list and approve iroh gateway devices (gateway.devices.*).
       // gatewayPairing: the owner can pair a new device by link / QR code (gateway.pair.*).
-      capabilities: { desktop: DESKTOP_SUPPORTED, sandboxDesktop: DESKTOP_SUPPORTED, fs: true, fsWrite: true, events: EVENTS_VERSION, gatewayDevices: true, gatewayPairing: true },
+      // gatewayPersonPairing: gateway.pair.start takes a person (offer sent to a member, confirmed by their signature) and gateway.pair.list lists those offers.
+      capabilities: {
+        desktop: DESKTOP_SUPPORTED,
+        sandboxDesktop: DESKTOP_SUPPORTED,
+        fs: true,
+        fsWrite: true,
+        events: EVENTS_VERSION,
+        gatewayDevices: true,
+        gatewayPairing: true,
+        gatewayPersonPairing: true,
+      },
       // Which access token this connection uses (never the secret).
       ...(session?.tokenId ? { tokenId: session.tokenId } : {}),
       ...(isGuest
@@ -2107,9 +2118,17 @@ const methods = {
   // Pairing a new device by link / QR code (gateway-pairing.mjs): start mints a
   // one-time offer, status shows the claiming device and the code to compare,
   // confirm adds it to the allow file, cancel withdraws the offer.
-  async "gateway.pair.start"(_config, _params, session) {
+  // With `person` (a member's pubkey) and `name`, the offer is for that
+  // person: it lives 24 hours and their device's signature confirms it.
+  async "gateway.pair.start"(_config, params, session) {
     assertOwnerSession(session, "gateway.pair.start");
-    return gatewayPairing.startPairing({ home: HOME });
+    const result = await gatewayPairing.startPairing({ home: HOME }, { person: params?.person, name: params?.name });
+    if (result.person) personPairingTick();
+    return result;
+  },
+  async "gateway.pair.list"(_config, _params, session) {
+    assertOwnerSession(session, "gateway.pair.list");
+    return gatewayPairing.listPersonPairings({ home: HOME });
   },
   async "gateway.pair.status"(_config, params, session) {
     assertOwnerSession(session, "gateway.pair.status");
@@ -2409,6 +2428,29 @@ async function renewAutoPairedLinks() {
 const pairRenewStart = setTimeout(() => void renewAutoPairedLinks(), 120_000);
 pairRenewStart.unref?.();
 const pairRenewTimer = setInterval(() => void renewAutoPairedLinks(), PAIR_RENEW_MS);
+
+// Offers sent to a person are confirmed by their device's signature, so the
+// owner's list shows the device paired within seconds even with the app closed.
+let personPairingBusy = false;
+function personPairingTick() {
+  if (personPairingBusy) return;
+  personPairingBusy = true;
+  gatewayPairing
+    .autoConfirmPersonOffers({ home: HOME })
+    .then((done) => {
+      for (const d of done) {
+        if (d.state === "confirmed") console.log(`gateway pairing: offer ${d.offer} confirmed by its person's signature (${d.label})`);
+        else if (d.state === "refused") console.warn(`gateway pairing: offer ${d.offer} refused: the device's signature didn't match the person`);
+        else console.warn(`gateway pairing: offer ${d.offer}: ${d.error}`);
+      }
+    })
+    .catch(() => {})
+    .finally(() => {
+      personPairingBusy = false;
+    });
+}
+const personPairingTimer = setInterval(personPairingTick, 1000);
+personPairingTimer.unref?.();
 pairRenewTimer.unref?.();
 const sidebarWorkspaces = createSidebarWorkspaces({
   dataDir: DATA,
@@ -2548,6 +2590,7 @@ discovery = config.discovery
         // As in hello (owner-only gateway.devices.* and gateway.pair.*).
         gatewayDevices: true,
         gatewayPairing: true,
+        gatewayPersonPairing: true,
       }),
     })
   : null;
@@ -2946,6 +2989,7 @@ async function shutdown(signal) {
   clearInterval(revokeSweepTimer);
   clearTimeout(pairRenewStart);
   clearInterval(pairRenewTimer);
+  clearInterval(personPairingTimer);
   await discovery?.stop().catch(() => {});
   await irohSupervisor?.stop().catch(() => {});
   server?.close();

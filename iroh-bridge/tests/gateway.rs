@@ -1456,3 +1456,83 @@ async fn pairing_works_in_log_mode_too() {
     let _ = tokio::time::timeout(Duration::from_secs(5), task).await;
     echo.abort();
 }
+
+/// A person offer (buzz-host writes `person`): the reveal must carry the
+/// member's signature, which the gateway stores for buzz-host to check.
+#[tokio::test]
+async fn person_offer_needs_a_signature_in_the_reveal() {
+    let dir = TempDir::new("pair-person");
+    let (target, echo) = echo_server().await;
+    let (addr, allow_file, tx, task) = enforce_gateway(&dir, target).await;
+    let gateway = addr.id;
+    let unsigned = [51u8; 32];
+    let signed = [52u8; 32];
+    let person = "a".repeat(64);
+    let offers: Vec<serde_json::Value> = [unsigned, signed]
+        .iter()
+        .map(|secret| {
+            serde_json::json!({
+                "id": offer_id(secret),
+                "secret": URL_SAFE_NO_PAD.encode(secret),
+                "expiresAt": unix_now() + 600,
+                "person": person,
+            })
+        })
+        .collect();
+    fs::write(
+        allow_file.with_file_name("pair-offers.json"),
+        serde_json::json!({ "version": 1, "offers": offers }).to_string(),
+    )
+    .unwrap();
+
+    // No signature: refused, and nothing for buzz-host to confirm.
+    let device = client(SecretKey::generate()).await;
+    let nonce = [12u8; 32];
+    let mut stream = start_pair(
+        &device,
+        addr.clone(),
+        &pair_request(&unsigned, &gateway, &device.id(), &nonce),
+    )
+    .await;
+    exchange_nonces(&mut stream, &nonce).await;
+    let status = next_status(&mut stream.lines).await;
+    assert_eq!(status["status"], "refused", "{status}");
+    assert_eq!(status["reason"], "wrong");
+
+    // With one: claimed and waiting, the signature on disk with the nonces.
+    let device = client(SecretKey::generate()).await;
+    let nonce = [13u8; 32];
+    let mut stream = start_pair(
+        &device,
+        addr.clone(),
+        &pair_request(&signed, &gateway, &device.id(), &nonce),
+    )
+    .await;
+    let status = next_status(&mut stream.lines).await;
+    assert_eq!(status["status"], "nonce", "{status}");
+    let sig = "0f".repeat(64);
+    let reveal =
+        serde_json::json!({ "reveal": URL_SAFE_NO_PAD.encode(nonce), "sig": sig }).to_string();
+    stream.send.write_all(reveal.as_bytes()).await.unwrap();
+    stream.send.write_all(b"\n").await.unwrap();
+    stream.send.finish().unwrap();
+    assert_eq!(next_status(&mut stream.lines).await["status"], "waiting");
+    let claims = read_claims(&allow_file);
+    let claim = claims["claims"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["offer"] == offer_id(&signed))
+        .expect("claim")
+        .clone();
+    assert_eq!(claim["personSig"], sig);
+    assert_eq!(claim["deviceNonce"], URL_SAFE_NO_PAD.encode(nonce));
+    // The gateway never writes the allow file itself.
+    assert!(!fs::read_to_string(&allow_file)
+        .unwrap_or_default()
+        .contains(&device.id().to_string()));
+    device.close().await;
+    let _ = tx.send(());
+    let _ = tokio::time::timeout(Duration::from_secs(5), task).await;
+    echo.abort();
+}
