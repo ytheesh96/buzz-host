@@ -55,8 +55,10 @@ pub const PAIR_POLL_INTERVAL: Duration = Duration::from_secs(1);
 /// Longest a pairing stream stays open (an offer lives 10 minutes).
 pub const MAX_PAIR_WAIT: Duration = Duration::from_secs(11 * 60);
 /// Pairing connections that haven't proven they hold an offer yet. When all
-/// are taken, the oldest is dropped to make room, so silent connections
-/// can't keep a real device out. A proven one leaves this pool and waits in
+/// are taken, the oldest that hasn't sent its request is dropped to make
+/// room, so silent connections can't keep a real device out (and a flood of
+/// silent ones can't push out a device mid-handshake); with none silent, the
+/// newcomer is turned away. A proven one leaves this pool and waits in
 /// its offer's slot (one per offer, and buzz-host keeps at most 4 open).
 pub const MAX_UNPROVEN_PAIRS: usize = 16;
 /// Failed pairing attempts answered per minute across all callers; past
@@ -222,9 +224,47 @@ pub struct Offer {
     /// The node id the owner confirmed; the offer can't be used again.
     #[serde(default)]
     pub confirmed: Option<String>,
+    /// A person offer (sent to one community member in an encrypted
+    /// message): the member's Nostr pubkey (hex). The device must sign the
+    /// session with that key in its reveal, and buzz-host confirms on a valid
+    /// signature instead of the owner comparing digits.
+    #[serde(default)]
+    pub person: Option<String>,
+    /// An invite offer (minted with a community invite): the relay's invite
+    /// id. Whoever joins through the invite signs the session with the key
+    /// that joined; buzz-host checks it against the relay's current member
+    /// list.
+    #[serde(default)]
+    pub invite: Option<String>,
+    /// Claims buzz-host turned down for this offer, by gateway nonce
+    /// (base64url). The claim is dropped and its device told "wrong"; the
+    /// offer stays open for someone else.
+    #[serde(default)]
+    pub rejected: Vec<String>,
+}
+
+/// How an offer is confirmed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OfferKind {
+    /// The owner compares digits.
+    Link,
+    /// The named person's signature.
+    Person,
+    /// The signature of the key that joined through the invite.
+    Invite,
 }
 
 impl Offer {
+    fn kind(&self) -> OfferKind {
+        if self.invite.is_some() {
+            OfferKind::Invite
+        } else if self.person.is_some() {
+            OfferKind::Person
+        } else {
+            OfferKind::Link
+        }
+    }
+
     fn secret_bytes(&self) -> Option<[u8; 32]> {
         decode32(self.secret.as_deref()?)
     }
@@ -267,6 +307,17 @@ pub struct Claim {
     /// only then.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device_nonce: Option<String>,
+    /// For a person offer: the device's BIP-340 signature (hex) over the
+    /// person challenge, sent with its reveal. buzz-host checks it against
+    /// the offer's pubkey; the gateway only carries it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub person_sig: Option<String>,
+    /// For an invite offer: the pubkey (hex) that signed, and the name it
+    /// goes by.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub person_signer: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub person_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -319,14 +370,52 @@ impl PairRequest {
     }
 }
 
-/// The device's second line: `{"reveal": <base64url nonce>}`.
-pub fn parse_reveal(bytes: &[u8]) -> Option<[u8; 32]> {
+/// The device's second line: `{"reveal": <base64url nonce>}`, plus
+/// `"sig": <128 hex>` for a person offer, and for an invite offer also
+/// `"signer": <64 hex>` and `"name"`. Other fields are ignored.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Reveal {
+    pub nonce: [u8; 32],
+    /// Lowercase hex of a 64-byte BIP-340 signature (shape checked only).
+    pub sig: Option<String>,
+    /// Lowercase hex pubkey that made `sig` (invite offers).
+    pub signer: Option<String>,
+    pub name: Option<String>,
+}
+
+pub fn parse_reveal(bytes: &[u8]) -> Option<Reveal> {
     #[derive(Deserialize)]
     struct Raw {
         reveal: String,
+        #[serde(default)]
+        sig: Option<String>,
+        #[serde(default)]
+        signer: Option<String>,
+        #[serde(default)]
+        name: Option<String>,
     }
+    let hex = |value: Option<String>, len: usize| -> Result<Option<String>, ()> {
+        match value {
+            None => Ok(None),
+            Some(v) if v.len() == len && v.bytes().all(|b| b.is_ascii_hexdigit()) => {
+                Ok(Some(v.to_ascii_lowercase()))
+            }
+            Some(_) => Err(()),
+        }
+    };
     let raw: Raw = serde_json::from_slice(bytes).ok()?;
-    URL_SAFE_NO_PAD.decode(&raw.reveal).ok()?.try_into().ok()
+    let nonce = URL_SAFE_NO_PAD.decode(&raw.reveal).ok()?.try_into().ok()?;
+    let sig = hex(raw.sig, 128).ok()?;
+    let signer = hex(raw.signer, 64).ok()?;
+    Some(Reveal {
+        nonce,
+        sig,
+        signer,
+        name: raw
+            .name
+            .map(|s| devices::clean_display_text(&s, 48))
+            .filter(|s| !s.is_empty()),
+    })
 }
 
 /// Why a pairing was turned down (the reason the device sees).
@@ -362,6 +451,9 @@ pub enum Progress {
     Approved,
     /// The offer was withdrawn or confirmed for someone else.
     Cancelled,
+    /// buzz-host turned this claim down (an invite offer's signer isn't a
+    /// new member); the offer stays open for others.
+    Rejected,
     Expired,
 }
 
@@ -371,6 +463,10 @@ fn unix_now() -> u64 {
         .unwrap_or_default()
         .as_secs()
 }
+
+/// An unproven pairing connection: its ticket, the connection, and whether
+/// it has sent its request.
+type UnprovenConn = (u64, Connection, bool);
 
 /// Pairing state shared by every connection: file paths, the claims file
 /// lock, the failure budget and which stream waits for each offer.
@@ -382,7 +478,7 @@ pub struct Pairing {
     /// Offer id → the ticket of the stream waiting for it (one per offer).
     waiting: StdMutex<(u64, HashMap<String, u64>)>,
     /// Connections not proven yet, oldest first.
-    unproven: StdMutex<(u64, VecDeque<(u64, Connection)>)>,
+    unproven: StdMutex<(u64, VecDeque<UnprovenConn>)>,
 }
 
 impl Pairing {
@@ -399,24 +495,36 @@ impl Pairing {
         }
     }
 
-    /// Count `conn` as unproven, dropping the oldest unproven connection when
-    /// all `MAX_UNPROVEN_PAIRS` are taken.
-    fn admit(&self, conn: &Connection) -> u64 {
+    /// Count `conn` as unproven. When all `MAX_UNPROVEN_PAIRS` are taken,
+    /// the oldest that hasn't sent its request is dropped; if every one has,
+    /// `None`: turn the newcomer away (each is gone within the handshake
+    /// timeout).
+    fn admit(&self, conn: &Connection) -> Option<u64> {
         let mut slot = self.unproven.lock().unwrap_or_else(|p| p.into_inner());
-        slot.0 += 1;
-        let ticket = slot.0;
         while slot.1.len() >= MAX_UNPROVEN_PAIRS {
-            if let Some((_, oldest)) = slot.1.pop_front() {
+            let silent = slot.1.iter().position(|(_, _, sent)| !sent)?;
+            if let Some((_, oldest, _)) = slot.1.remove(silent) {
                 oldest.close(0u32.into(), b"busy");
             }
         }
-        slot.1.push_back((ticket, conn.clone()));
-        ticket
+        slot.0 += 1;
+        let ticket = slot.0;
+        slot.1.push_back((ticket, conn.clone(), false));
+        Some(ticket)
+    }
+
+    /// The unproven connection `ticket` sent its request: it is no longer
+    /// dropped to make room.
+    fn mark_sent(&self, ticket: u64) {
+        let mut slot = self.unproven.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(entry) = slot.1.iter_mut().find(|(t, _, _)| *t == ticket) {
+            entry.2 = true;
+        }
     }
 
     fn leave_unproven(&self, ticket: u64) {
         let mut slot = self.unproven.lock().unwrap_or_else(|p| p.into_inner());
-        slot.1.retain(|(t, _)| *t != ticket);
+        slot.1.retain(|(t, _, _)| *t != ticket);
     }
 
     pub fn claims_file(&self) -> &Path {
@@ -493,14 +601,16 @@ impl Pairing {
             .unwrap_or_default()
     }
 
-    /// Check a request against its offer. Returns the secret and expiry.
+    /// Check a request against its offer. Returns the secret, the expiry and
+    /// how it is confirmed (a person or invite offer's reveal must carry a
+    /// signature).
     pub fn check(
         &self,
         gateway: &EndpointId,
         device: &EndpointId,
         req: &PairRequest,
         now_secs: u64,
-    ) -> Result<([u8; 32], u64), Refusal> {
+    ) -> Result<([u8; 32], u64, OfferKind), Refusal> {
         let offer = self.find_offer(&req.offer).ok_or(Refusal::Unknown)?;
         let me = device.to_string();
         if offer.confirmed.as_deref().is_some_and(|c| c != me) {
@@ -520,24 +630,27 @@ impl Pairing {
         if !constant_time_eq(&pair_proof(&secret, gateway, device), &req.proof) {
             return Err(Refusal::Wrong);
         }
-        Ok((secret, offer.expires_at))
+        Ok((secret, offer.expires_at, offer.kind()))
     }
 
     /// Read-modify-write the claims under their lock. Claims of offers
-    /// buzz-host dropped go with them.
+    /// buzz-host dropped go with them, and so do claims it turned down.
     fn update_claims<T>(
         &self,
         change: impl FnOnce(&mut Vec<Claim>) -> Result<T, Refusal>,
     ) -> Result<T, Refusal> {
         let _guard = self.claims_lock.lock().unwrap_or_else(|p| p.into_inner());
-        let live: Vec<String> = self
+        let live: HashMap<String, Vec<String>> = self
             .read_offers()
             .offers
-            .iter()
-            .filter_map(Offer::id)
+            .into_iter()
+            .filter_map(|o| o.id().map(|id| (id, o.rejected)))
             .collect();
         let mut book = self.read_claims();
-        book.claims.retain(|c| live.contains(&c.offer));
+        book.claims.retain(|c| {
+            live.get(&c.offer)
+                .is_some_and(|rejected| !rejected.contains(&c.gateway_nonce))
+        });
         let result = change(&mut book.claims)?;
         book.version = 1;
         let mut json = serde_json::to_vec_pretty(&book).map_err(|_| Refusal::Busy)?;
@@ -581,6 +694,9 @@ impl Pairing {
                 commit,
                 gateway_nonce: URL_SAFE_NO_PAD.encode(fresh_nonce),
                 device_nonce: None,
+                person_sig: None,
+                person_signer: None,
+                person_name: None,
                 description: req.description.clone(),
                 app: req.app.clone(),
                 claimed_at: now_secs,
@@ -590,12 +706,14 @@ impl Pairing {
     }
 
     /// Record the device's revealed nonce (already checked against its
-    /// commitment): buzz-host can now show the code.
+    /// commitment), and for a person offer its signature: buzz-host can now
+    /// show the code, or check the signature and confirm.
     pub fn reveal(
         &self,
         device: &EndpointId,
         offer: &str,
         device_nonce: &[u8; 32],
+        reveal: &Reveal,
     ) -> Result<(), Refusal> {
         let me = device.to_string();
         let nonce = URL_SAFE_NO_PAD.encode(device_nonce);
@@ -605,8 +723,21 @@ impl Pairing {
                 .find(|c| c.offer == offer && c.node_id == me)
                 .ok_or(Refusal::Unknown)?;
             claim.device_nonce = Some(nonce);
+            claim.person_sig = reveal.sig.clone();
+            claim.person_signer = reveal.signer.clone();
+            claim.person_name = reveal.name.clone();
             Ok(())
         })
+    }
+
+    /// Drop `device`'s claim on `offer` if it never revealed its nonce (an
+    /// invite offer isn't held by a device that didn't finish).
+    fn drop_unrevealed(&self, device: &EndpointId, offer: &str) {
+        let me = device.to_string();
+        let _ = self.update_claims(|claims| {
+            claims.retain(|c| !(c.offer == offer && c.node_id == me && c.device_nonce.is_none()));
+            Ok(())
+        });
     }
 
     /// Where a claimed pairing stands now. Approved only once the owner
@@ -616,12 +747,21 @@ impl Pairing {
         policy: &AllowPolicy,
         device: &EndpointId,
         offer_id: &str,
+        gateway_nonce: &[u8; 32],
         expires_at: u64,
         now_secs: u64,
     ) -> Progress {
         let me = device.to_string();
         match self.find_offer(offer_id) {
             None => Progress::Cancelled,
+            Some(offer)
+                if offer.confirmed.is_none()
+                    && offer
+                        .rejected
+                        .contains(&URL_SAFE_NO_PAD.encode(gateway_nonce)) =>
+            {
+                Progress::Rejected
+            }
             Some(offer) => match offer.confirmed.as_deref() {
                 Some(c) if c != me => Progress::Cancelled,
                 Some(_) if policy.listed(device) => Progress::Approved,
@@ -690,18 +830,28 @@ async fn handshake(
     gateway: &EndpointId,
     device: &EndpointId,
     pairing: &Pairing,
+    ticket: u64,
 ) -> Result<Proven, Option<Refusal>> {
     let mut recv = BufReader::new(recv);
     let line = read_line(&mut recv, MAX_PAIR_REQUEST_BYTES)
         .await
         .ok_or(None)?
         .map_err(|()| Some(Refusal::Wrong))?;
+    pairing.mark_sent(ticket);
     let req = PairRequest::parse(&line).ok_or(Some(Refusal::Wrong))?;
     let now = unix_now();
-    let (secret, expires_at) = pairing.check(gateway, device, &req, now).map_err(Some)?;
+    let (secret, expires_at, kind) = pairing.check(gateway, device, &req, now).map_err(Some)?;
     let gateway_nonce = pairing
         .claim(device, &req, random_nonce(), now)
         .map_err(Some)?;
+    // Anyone holding an invite link can get this far: if the device doesn't
+    // finish (no reveal, a bad one, or it times out), its claim goes, so it
+    // can't keep the offer from whoever really joins.
+    let mut unfinished = (kind == OfferKind::Invite).then(|| Unrevealed {
+        pairing,
+        device: *device,
+        offer: req.offer.clone(),
+    });
     let nonce = URL_SAFE_NO_PAD.encode(gateway_nonce);
     send.write_all(&status_line("nonce", Some(("nonce", &nonce))))
         .await
@@ -710,13 +860,29 @@ async fn handshake(
         .await
         .ok_or(None)?
         .map_err(|()| Some(Refusal::Wrong))?;
-    let device_nonce = parse_reveal(&line).ok_or(Some(Refusal::Wrong))?;
+    let reveal = parse_reveal(&line).ok_or(Some(Refusal::Wrong))?;
+    let device_nonce = reveal.nonce;
     if !constant_time_eq(&nonce_commit(&device_nonce), &req.commit) {
         return Err(Some(Refusal::Wrong));
     }
+    // A person offer is confirmed by the member's signature, not by digits:
+    // without one there is nothing for buzz-host to check.
+    // An invite offer also needs the signer (buzz-host reads the relay's
+    // member list itself).
+    let complete = match kind {
+        OfferKind::Link => true,
+        OfferKind::Person => reveal.sig.is_some(),
+        OfferKind::Invite => reveal.sig.is_some() && reveal.signer.is_some(),
+    };
+    if !complete {
+        return Err(Some(Refusal::Wrong));
+    }
     pairing
-        .reveal(device, &req.offer, &device_nonce)
+        .reveal(device, &req.offer, &device_nonce, &reveal)
         .map_err(Some)?;
+    if let Some(guard) = unfinished.as_mut() {
+        guard.disarm();
+    }
     Ok(Proven {
         offer: req.offer,
         secret,
@@ -724,6 +890,28 @@ async fn handshake(
         gateway_nonce,
         device_nonce,
     })
+}
+
+/// Drops an invite claim that never got its reveal when the handshake ends
+/// (also when it times out), unless disarmed.
+struct Unrevealed<'a> {
+    pairing: &'a Pairing,
+    device: EndpointId,
+    offer: String,
+}
+
+impl Unrevealed<'_> {
+    fn disarm(&mut self) {
+        self.offer.clear();
+    }
+}
+
+impl Drop for Unrevealed<'_> {
+    fn drop(&mut self) {
+        if !self.offer.is_empty() {
+            self.pairing.drop_unrevealed(&self.device, &self.offer);
+        }
+    }
 }
 
 /// Leaves the unproven pool when the handshake ends.
@@ -770,10 +958,11 @@ pub(crate) async fn serve_pair(
         conn.close(0u32.into(), Refusal::Unknown.as_str().as_bytes());
         return;
     }
-    let unproven = Unproven {
-        pairing,
-        ticket: pairing.admit(&conn),
+    let Some(ticket) = pairing.admit(&conn) else {
+        conn.close(0u32.into(), Refusal::Busy.as_str().as_bytes());
+        return;
     };
+    let unproven = Unproven { pairing, ticket };
     let deadline = tokio::time::Instant::now() + PAIR_HANDSHAKE_TIMEOUT;
     let Ok(Ok((mut send, recv))) = tokio::time::timeout_at(deadline, conn.accept_bi()).await else {
         let _ = pairing.take_failure(Instant::now());
@@ -782,7 +971,7 @@ pub(crate) async fn serve_pair(
     };
     let result = tokio::time::timeout_at(
         deadline,
-        handshake(&mut send, recv, &gateway, &device, pairing),
+        handshake(&mut send, recv, &gateway, &device, pairing, ticket),
     )
     .await
     .unwrap_or(Err(None));
@@ -843,6 +1032,7 @@ pub(crate) async fn serve_pair(
             policy,
             &device,
             &proven.offer,
+            &proven.gateway_nonce,
             proven.expires_at,
             unix_now(),
         );
@@ -865,6 +1055,7 @@ pub(crate) async fn serve_pair(
             status_line("approved", Some(("mac", &mac)))
         }
         Progress::Cancelled => status_line("refused", Some(("reason", "cancelled"))),
+        Progress::Rejected => refused_line(Refusal::Wrong),
         Progress::Expired | Progress::Waiting => {
             status_line("refused", Some(("reason", "expired")))
         }
@@ -876,6 +1067,7 @@ pub(crate) async fn serve_pair(
             match outcome {
                 Progress::Approved => "approved",
                 Progress::Cancelled => "cancelled",
+                Progress::Rejected => "turned down",
                 Progress::Expired | Progress::Waiting => "expired",
             }
         ),
@@ -1018,9 +1210,39 @@ mod tests {
         assert!(PairRequest::parse(big.as_bytes()).is_none());
         assert_eq!(
             parse_reveal(format!(r#"{{"reveal":"{commit}"}}"#).as_bytes()),
-            Some([6u8; 32])
+            Some(Reveal {
+                nonce: [6u8; 32],
+                ..Reveal::default()
+            })
         );
         assert_eq!(parse_reveal(br#"{"reveal":"short"}"#), None);
+        let sig = "AB".repeat(64);
+        assert_eq!(
+            parse_reveal(format!(r#"{{"reveal":"{commit}","sig":"{sig}"}}"#).as_bytes())
+                .and_then(|r| r.sig),
+            Some("ab".repeat(64))
+        );
+        // A signature of the wrong shape refuses the reveal.
+        assert_eq!(
+            parse_reveal(format!(r#"{{"reveal":"{commit}","sig":"abcd"}}"#).as_bytes()),
+            None
+        );
+        // An invite reveal: the signer and a name (anything else is ignored).
+        let signer = "CD".repeat(32);
+        let invite = parse_reveal(
+            format!(
+                r#"{{"reveal":"{commit}","sig":"{sig}","signer":"{signer}","member":{{"kind":13534}},"name":" Alex "}}"#
+            )
+            .as_bytes(),
+        )
+        .expect("invite reveal");
+        assert_eq!(invite.signer, Some("cd".repeat(32)));
+        assert_eq!(invite.name.as_deref(), Some("Alex"));
+        // A signer of the wrong shape refuses it.
+        assert_eq!(
+            parse_reveal(format!(r#"{{"reveal":"{commit}","signer":"abcd"}}"#).as_bytes()),
+            None
+        );
     }
 
     #[test]

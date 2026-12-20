@@ -6,10 +6,24 @@ import path from "node:path";
 import test from "node:test";
 import { ADMIN_ONLY_METHODS, assertMethodAllowed } from "./auth.mjs";
 import { parseAllowFile } from "./gateway-devices.mjs";
+import { bytesToHex, schnorr, sha256 } from "./noble.mjs";
 import {
+  autoConfirmPersonOffers,
+  cancelInvitePairing,
   cancelPairing,
+  CONFIRMED_SECRET_MS,
   confirmPairing,
+  createRelayReader,
+  listPersonPairings,
+  MAX_INVITE_FAILURES,
+  MAX_INVITE_PAIR_MS,
+  MAX_OPEN_INVITE_OFFERS,
   MAX_OPEN_OFFERS,
+  MAX_OPEN_PERSON_OFFERS,
+  PERSON_TTL_MS,
+  RELAY_RETRY_MS,
+  personChallenge,
+  personDeviceLabel,
   offerId,
   PAIR_TTL_MS,
   pairingStatus,
@@ -162,4 +176,398 @@ test("pairing RPCs are owner only", () => {
     assert.ok(ADMIN_ONLY_METHODS.has(method), method);
     assert.throws(() => assertMethodAllowed({ role: "guest" }, method));
   }
+});
+
+// --- Person offers ("Send to a person"): no digits, the member's signature confirms.
+
+const member = (fill) => {
+  const secretKey = new Uint8Array(32).fill(fill);
+  return { secretKey, pubkey: bytesToHex(schnorr.getPublicKey(secretKey)) };
+};
+const ALEX = member(3);
+const BEA = member(4);
+const MALLORY = member(8);
+const signFor = (who, offer, gatewayId, deviceId, gn = GATEWAY_NONCE, dn = DEVICE_NONCE) =>
+  bytesToHex(schnorr.sign(new Uint8Array(personChallenge(offer, gatewayId, deviceId, gn, dn)), who.secretKey));
+
+test("person challenge matches the shared known vector (buzz-app iroh_tunnel.rs)", () => {
+  const challenge = personChallenge(
+    "38de6d2888e4df6b",
+    "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c",
+    "8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394",
+    GATEWAY_NONCE,
+    DEVICE_NONCE,
+  );
+  assert.equal(challenge.toString("hex"), "d05e785f16b81485a9c709a4e834b198a11507384d2c2a16bd82293384ffa569");
+  assert.equal(ALEX.pubkey, "531fe6068134503d2723133227c867ac8fa6c83c537e9a44c3c5bdbdcb1fe337");
+});
+
+test("labels: <name>'s Mac / PC", () => {
+  assert.equal(personDeviceLabel("Alex", "Mac — macOS 15"), "Alex's Mac");
+  assert.equal(personDeviceLabel("Alex", "PC — Windows 11"), "Alex's PC");
+  assert.equal(personDeviceLabel("Alex", "Linux"), "Alex's PC");
+  assert.equal(personDeviceLabel("", "Mac"), "Mac");
+});
+
+test("a person offer lives 24 hours, is confirmed by the person's signature, and labels the device", async (t) => {
+  const h = await home(t);
+  await assert.rejects(startPairing(h.ctx, { person: "nope" }), /pubkey/);
+  const started = await startPairing(h.ctx, { person: ALEX.pubkey.toUpperCase(), name: "Alex\u202e" });
+  assert.equal(started.person, ALEX.pubkey);
+  assert.equal(started.personName, "Alex");
+  assert.equal(started.expiresAt, Math.floor((NOW + PERSON_TTL_MS) / 1000));
+  assert.deepEqual((await listPersonPairings(h.ctx)).pairings, [
+    { offer: started.offer, expiresAt: started.expiresAt, person: ALEX.pubkey, personName: "Alex", state: "waiting" },
+  ]);
+  // The owner can't wave it through by hand: there are no digits to compare.
+  const device = id();
+  await claim(h, started.offer, device, { description: "Mac — macOS", personSig: signFor(ALEX, started.offer, h.gatewayId, device) });
+  const status = await pairingStatus(h.ctx, started.offer);
+  assert.equal(status.state, "claimed");
+  assert.equal(status.verificationCode, undefined);
+  assert.equal(status.device.personSig, undefined);
+  await assert.rejects(confirmPairing(h.ctx, started.offer, device, "x"), /sent to a person/);
+  // Still valid nearly a day later.
+  const later = { ...h.ctx, now: NOW + PERSON_TTL_MS - 60_000 };
+  assert.deepEqual(await autoConfirmPersonOffers(later), [
+    { offer: started.offer, state: "confirmed", nodeId: device, label: "Alex's Mac" },
+  ]);
+  const { devices } = parseAllowFile(await fs.readFile(h.allow, "utf8"));
+  assert.deepEqual(devices.map((d) => [d.nodeId, d.label]), [[device, "Alex's Mac"]]);
+  assert.equal((await listPersonPairings(later)).pairings[0].state, "confirmed");
+  // Single use: nothing more to do, and it can't be confirmed again.
+  assert.deepEqual(await autoConfirmPersonOffers(later), []);
+  await assert.rejects(confirmPairing(later, started.offer, device, "again", { viaSignature: true }), /already confirmed/);
+});
+
+for (const [name, make] of [
+  ["wrong key", (h, offer, device) => signFor(MALLORY, offer, h.gatewayId, device)],
+  ["wrong offer", (h, _offer, device) => signFor(ALEX, "0123456789abcdef", h.gatewayId, device)],
+  ["another device", (h, offer) => signFor(ALEX, offer, h.gatewayId, id())],
+  ["replayed from another session", (h, offer, device) => signFor(ALEX, offer, h.gatewayId, device, Buffer.alloc(32, 9))],
+  ["garbage", () => "00".repeat(64)],
+]) {
+  test(`a person offer with a bad signature (${name}) is refused and spent`, async (t) => {
+    const h = await home(t);
+    const started = await startPairing(h.ctx, { person: ALEX.pubkey, name: "Alex" });
+    const device = id();
+    await claim(h, started.offer, device, { personSig: make(h, started.offer, device) });
+    assert.deepEqual(await autoConfirmPersonOffers(h.ctx), [{ offer: started.offer, state: "refused", reason: "signature" }]);
+    await assert.rejects(fs.readFile(h.allow, "utf8"), { code: "ENOENT" });
+    const status = await pairingStatus(h.ctx, started.offer);
+    assert.equal(status.state, "refused");
+    // Its secret is gone, so the gateway stops the waiting device ("expired").
+    const kept = JSON.parse(await fs.readFile(h.offers, "utf8")).offers.find((o) => o.id === started.offer);
+    assert.equal(kept.secret, undefined);
+    assert.ok(kept.expiresAt <= Math.floor(NOW / 1000));
+    // A correct signature arriving later doesn't revive it.
+    await claim(h, started.offer, device, { personSig: signFor(ALEX, started.offer, h.gatewayId, device) });
+    assert.deepEqual(await autoConfirmPersonOffers(h.ctx), []);
+    await assert.rejects(confirmPairing(h.ctx, started.offer, device, "x", { viaSignature: true }), /refused/);
+  });
+}
+
+test("a person offer without a signature waits; expiry and cancel end it", async (t) => {
+  const h = await home(t);
+  const first = await startPairing(h.ctx, { person: ALEX.pubkey, name: "Alex" });
+  const device = id();
+  await claim(h, first.offer, device);
+  assert.deepEqual(await autoConfirmPersonOffers(h.ctx), []);
+  // Expired: a valid signature is too late.
+  await claim(h, first.offer, device, { personSig: signFor(ALEX, first.offer, h.gatewayId, device) });
+  const tooLate = { ...h.ctx, now: NOW + PERSON_TTL_MS + 1000 };
+  assert.deepEqual(await autoConfirmPersonOffers(tooLate), []);
+  assert.equal((await pairingStatus(tooLate, first.offer)).state, "expired");
+  // Cancelled: gone from the list, and its link no longer exists.
+  const second = await startPairing(h.ctx, { person: MALLORY.pubkey, name: "Sam" });
+  assert.deepEqual(await cancelPairing(h.ctx, second.offer), { offer: second.offer, cancelled: true });
+  await claim(h, second.offer, device, { personSig: signFor(MALLORY, second.offer, h.gatewayId, device) });
+  assert.deepEqual(await autoConfirmPersonOffers(h.ctx), []);
+  assert.equal((await pairingStatus(h.ctx, second.offer)).state, "unknown");
+  assert.deepEqual(
+    (await listPersonPairings(h.ctx)).pairings.map((p) => p.offer),
+    [first.offer],
+  );
+  await assert.rejects(fs.readFile(h.allow, "utf8"), { code: "ENOENT" });
+});
+
+test("sending to the same person again replaces their open offer; person offers don't use up link offers", async (t) => {
+  const h = await home(t);
+  const first = await startPairing(h.ctx, { person: ALEX.pubkey, name: "Alex" });
+  const second = await startPairing(h.ctx, { person: ALEX.pubkey, name: "Alex" });
+  assert.deepEqual(
+    (await listPersonPairings(h.ctx)).pairings.map((p) => p.offer),
+    [second.offer],
+  );
+  assert.equal((await pairingStatus(h.ctx, first.offer)).state, "unknown");
+  for (let i = 0; i < MAX_OPEN_OFFERS; i++) await startPairing(h.ctx);
+  for (let i = 1; i < MAX_OPEN_PERSON_OFFERS; i++) await startPairing(h.ctx, { person: member(20 + i).pubkey });
+  await assert.rejects(startPairing(h.ctx, { person: member(99).pubkey }), /offers to people are already open/);
+  await assert.rejects(startPairing(h.ctx), /pairings are already open/);
+});
+
+test("gateway.pair.list is owner only", () => {
+  assert.ok(ADMIN_ONLY_METHODS.has("gateway.pair.list"));
+  assert.throws(() => assertMethodAllowed({ role: "guest" }, "gateway.pair.list"));
+});
+
+// Invite offers: whoever joins through the invite pairs by signature, proven
+// by the relay's own current member list (buzz-host reads it, never the device).
+const RELAY = member(11);
+const OWNER = member(12);
+const NOW_SECS = Math.floor(NOW / 1000);
+const INVITE = { id: "inv_7", code: "code-abc", expiresAt: NOW_SECS + 7 * 86400 };
+const RELAY_URL = "wss://community.example";
+
+const signed = (by, fields) => {
+  const event = { pubkey: by.pubkey, ...fields };
+  event.id = bytesToHex(sha256(new TextEncoder().encode(JSON.stringify([0, event.pubkey, event.created_at, event.kind, event.tags, event.content]))));
+  event.sig = bytesToHex(schnorr.sign(Buffer.from(event.id, "hex"), by.secretKey));
+  return event;
+};
+
+/** The relay-signed member list (kind 13534) naming `pubkeys`. */
+function roster(pubkeys, { by = RELAY, at = NOW_SECS + 30, kind = 13534 } = {}) {
+  return signed(by, {
+    created_at: at,
+    kind,
+    tags: pubkeys.map((pk) => ["member", pk, pk === OWNER.pubkey ? "owner" : "member"]),
+    content: "",
+  });
+}
+const profileOf = (who, name, by = who) => signed(by, { created_at: NOW_SECS + 40, kind: 0, tags: [], content: JSON.stringify({ name }) });
+
+/** A relay that answers reads with `events` (or throws `error`), and records them. */
+function fakeRelay(events, { error } = {}) {
+  const reads = [];
+  const readRelay = async (relay, filters) => {
+    reads.push({ relay, filters });
+    if (error) throw new Error(error);
+    return typeof events === "function" ? events() : events;
+  };
+  return { reads, readRelay };
+}
+
+// The app sends the community's https origin; it names the same relay.
+const startInvite = (h, invite = INVITE, members = [OWNER.pubkey]) =>
+  startPairing(h.ctx, { invite, relay: "https://community.example/", relayAuthor: RELAY.pubkey, members });
+
+/** The claim an invited device writes: its signature, signer and a name of its choosing. */
+const inviteClaim = (h, offer, device, who, extra = {}, gatewayNonce = GATEWAY_NONCE) =>
+  claim(h, offer, device, {
+    description: "Mac — macOS",
+    gatewayNonce: gatewayNonce.toString("base64url"),
+    personSig: signFor(who, offer, h.gatewayId, device, gatewayNonce),
+    personSigner: who.pubkey,
+    personName: "Owner",
+    ...extra,
+  });
+
+test("an invite offer expires with its invite and is confirmed by the account that joined", async (t) => {
+  const h = await home(t);
+  await assert.rejects(startPairing(h.ctx, { invite: { id: "inv 7" }, relay: RELAY_URL, relayAuthor: RELAY.pubkey, members: [] }), /invite's id/);
+  await assert.rejects(startPairing(h.ctx, { invite: INVITE, relayAuthor: RELAY.pubkey, members: [] }), /relay URL/);
+  await assert.rejects(startPairing(h.ctx, { invite: INVITE, relay: "ftp://x.example", relayAuthor: RELAY.pubkey, members: [] }), /relay URL/);
+  await assert.rejects(startPairing(h.ctx, { invite: INVITE, relay: RELAY_URL, relayAuthor: "nope", members: [] }), /relay key/);
+  await assert.rejects(startPairing(h.ctx, { invite: INVITE, relay: RELAY_URL, relayAuthor: RELAY.pubkey, members: ["x"] }), /members/);
+  await assert.rejects(startInvite(h, { ...INVITE, expiresAt: NOW_SECS - 1 }), /expired/);
+  const started = await startInvite(h);
+  assert.equal(started.invite, "inv_7");
+  assert.equal(started.expiresAt, INVITE.expiresAt);
+  // An invite that never expires still gives its pairing at most 30 days.
+  const forever = await startInvite(h, { id: "inv_8", expiresAt: null });
+  assert.equal(forever.expiresAt, Math.floor((NOW + MAX_INVITE_PAIR_MS) / 1000));
+  const device = id();
+  await inviteClaim(h, started.offer, device, ALEX);
+  const status = await pairingStatus(h.ctx, started.offer);
+  assert.equal(status.state, "claimed");
+  assert.equal(status.verificationCode, undefined);
+  // No digits, so the owner can't confirm it by hand either.
+  await assert.rejects(confirmPairing(h.ctx, started.offer, device, "x"), /belongs to an invite/);
+  // Without a way to read the relay nothing is decided.
+  assert.deepEqual(await autoConfirmPersonOffers(h.ctx), []);
+  // The relay's current list names Alex; the label comes from Alex's profile
+  // there, not from the name the device sent.
+  const relay = fakeRelay([roster([OWNER.pubkey, ALEX.pubkey]), profileOf(ALEX, "Alex")]);
+  assert.deepEqual(await autoConfirmPersonOffers({ ...h.ctx, readRelay: relay.readRelay }), [
+    { offer: started.offer, state: "confirmed", nodeId: device, label: "Alex's Mac" },
+  ]);
+  assert.equal(relay.reads[0].relay, RELAY_URL);
+  assert.deepEqual(relay.reads[0].filters, [
+    { kinds: [13534], authors: [RELAY.pubkey], limit: 1 },
+    { kinds: [0], authors: [ALEX.pubkey], limit: 1 },
+  ]);
+  // The allow file entry records whose device it is.
+  const text = await fs.readFile(h.allow, "utf8");
+  const { devices } = parseAllowFile(text);
+  assert.deepEqual(devices.map((d) => [d.nodeId, d.label, d.memberPubkey]), [[device, "Alex's Mac", ALEX.pubkey]]);
+  // Single use.
+  assert.deepEqual(await autoConfirmPersonOffers({ ...h.ctx, readRelay: relay.readRelay }), []);
+  // Its secret is dropped a few minutes after confirm; the record stays.
+  const soon = { ...h.ctx, now: NOW + CONFIRMED_SECRET_MS - 1000 };
+  await startPairing(soon); // any write prunes
+  let kept = JSON.parse(await fs.readFile(h.offers, "utf8")).offers.find((o) => o.id === started.offer);
+  assert.ok(kept.secret);
+  const after = { ...h.ctx, now: NOW + CONFIRMED_SECRET_MS + 1000 };
+  await cancelPairing(after, "0123456789abcdef");
+  kept = JSON.parse(await fs.readFile(h.offers, "utf8")).offers.find((o) => o.id === started.offer);
+  assert.equal(kept.secret, undefined);
+  assert.equal(kept.confirmed, device);
+  assert.equal((await pairingStatus(after, started.offer)).state, "confirmed");
+  // Past the invite's expiry the other one is over.
+  const late = { ...h.ctx, now: (forever.expiresAt + 1) * 1000 };
+  assert.equal((await pairingStatus(late, forever.offer)).state, "expired");
+});
+
+test("an invite device with no profile on the relay gets a neutral label", async (t) => {
+  const h = await home(t);
+  const started = await startInvite(h);
+  const device = id();
+  await inviteClaim(h, started.offer, device, ALEX);
+  // A profile signed by someone else is ignored too.
+  const relay = fakeRelay([roster([OWNER.pubkey, ALEX.pubkey]), profileOf(ALEX, "Owner", MALLORY)]);
+  const [done] = await autoConfirmPersonOffers({ ...h.ctx, readRelay: relay.readRelay });
+  assert.equal(done.label, `Member ${ALEX.pubkey.slice(0, 8)}'s Mac`);
+});
+
+for (const [name, make, list] of [
+  ["signed by another key than it names", (h, offer, device) => ({ personSig: signFor(MALLORY, offer, h.gatewayId, device) })],
+  ["signer not on the relay's current list", null, () => roster([OWNER.pubkey])],
+  ["signer was removed since (an older list named them)", null, () => roster([OWNER.pubkey], { at: NOW_SECS + 600 })],
+  ["signer was already a member when the invite was made", "member-at-mint"],
+  ["list signed by someone else", null, () => roster([OWNER.pubkey, ALEX.pubkey], { by: MALLORY })],
+  ["list from before the invite", null, () => roster([OWNER.pubkey, ALEX.pubkey], { at: NOW_SECS - 3600 })],
+  [
+    "list edited after signing",
+    null,
+    () => {
+      const event = roster([OWNER.pubkey]);
+      return { ...event, tags: [...event.tags, ["member", ALEX.pubkey, "member"]] };
+    },
+  ],
+  ["no signer", () => ({ personSigner: undefined })],
+]) {
+  test(`an invite claim is turned down but the offer stays open: ${name}`, async (t) => {
+    const h = await home(t);
+    const started = await startInvite(h, INVITE, make === "member-at-mint" ? [OWNER.pubkey, ALEX.pubkey] : [OWNER.pubkey]);
+    const device = id();
+    const extra = typeof make === "function" ? make(h, started.offer, device) : {};
+    await inviteClaim(h, started.offer, device, ALEX, extra);
+    const events = list ? [list()] : [roster([OWNER.pubkey, ALEX.pubkey])];
+    // The relay may also return an older list that still names the signer:
+    // only the latest counts.
+    if (name.startsWith("signer was removed")) events.push(roster([OWNER.pubkey, ALEX.pubkey], { at: NOW_SECS + 30 }));
+    const relay = fakeRelay(events);
+    const ctx = { ...h.ctx, readRelay: relay.readRelay };
+    assert.deepEqual(await autoConfirmPersonOffers(ctx), [{ offer: started.offer, state: "rejected", reason: "signature" }]);
+    await assert.rejects(fs.readFile(h.allow, "utf8"), { code: "ENOENT" });
+    // That claim no longer counts, and the offer is still open.
+    assert.equal((await pairingStatus(h.ctx, started.offer)).state, "waiting");
+    assert.deepEqual(await autoConfirmPersonOffers(ctx), []);
+    // Whoever really joined still pairs through the same link.
+    const real = id();
+    await inviteClaim(h, started.offer, real, BEA, {}, Buffer.alloc(32, 6));
+    const good = fakeRelay([roster([OWNER.pubkey, BEA.pubkey]), profileOf(BEA, "Bea")]);
+    assert.deepEqual(await autoConfirmPersonOffers({ ...h.ctx, readRelay: good.readRelay }), [
+      { offer: started.offer, state: "confirmed", nodeId: real, label: "Bea's Mac" },
+    ]);
+  });
+}
+
+test(`an invite offer is refused after ${MAX_INVITE_FAILURES} turned-down claims`, async (t) => {
+  const h = await home(t);
+  const started = await startInvite(h);
+  const relay = fakeRelay([roster([OWNER.pubkey])]);
+  const ctx = { ...h.ctx, readRelay: relay.readRelay };
+  for (let i = 1; i <= MAX_INVITE_FAILURES; i++) {
+    await inviteClaim(h, started.offer, id(), MALLORY, {}, Buffer.alloc(32, 20 + i));
+    const expected = i < MAX_INVITE_FAILURES ? "rejected" : "refused";
+    assert.deepEqual(await autoConfirmPersonOffers(ctx), [{ offer: started.offer, state: expected, reason: "signature" }]);
+  }
+  assert.equal((await pairingStatus(h.ctx, started.offer)).state, "refused");
+  const kept = JSON.parse(await fs.readFile(h.offers, "utf8")).offers.find((o) => o.id === started.offer);
+  assert.equal(kept.secret, undefined);
+});
+
+test("an unreadable relay decides nothing: the claim waits and is read again later", async (t) => {
+  const h = await home(t);
+  const started = await startInvite(h);
+  const device = id();
+  await inviteClaim(h, started.offer, device, ALEX);
+  const down = fakeRelay([], { error: "502" });
+  const [first] = await autoConfirmPersonOffers({ ...h.ctx, readRelay: down.readRelay });
+  assert.equal(first.state, "error");
+  assert.match(first.error, /member list not read/);
+  // Not read again right away.
+  assert.deepEqual(await autoConfirmPersonOffers({ ...h.ctx, now: NOW + 1000, readRelay: down.readRelay }), []);
+  assert.equal(down.reads.length, 1);
+  assert.equal((await pairingStatus(h.ctx, started.offer)).state, "claimed");
+  const up = fakeRelay([roster([OWNER.pubkey, ALEX.pubkey]), profileOf(ALEX, "Alex")]);
+  assert.deepEqual(await autoConfirmPersonOffers({ ...h.ctx, now: NOW + RELAY_RETRY_MS + 1000, readRelay: up.readRelay }), [
+    { offer: started.offer, state: "confirmed", nodeId: device, label: "Alex's Mac" },
+  ]);
+});
+
+test("the relay reader signs as this host's agent in that community", async (t) => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "bh-relay-read-"));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const agent = member(31);
+  const other = member(32);
+  for (const [who, community] of [
+    [other, "wss://elsewhere.example"],
+    [agent, "wss://community.example/"],
+  ]) {
+    await fs.mkdir(path.join(dir, who.pubkey));
+    await fs.writeFile(path.join(dir, who.pubkey, "meta.json"), JSON.stringify({ community }));
+    await fs.writeFile(path.join(dir, who.pubkey, "key"), `${bytesToHex(who.secretKey)}\n`);
+  }
+  await fs.writeFile(path.join(dir, agent.pubkey, "auth.json"), '["auth","x"]\n');
+  const calls = [];
+  const fetch = async (url, init) => {
+    calls.push({ url, init });
+    return { ok: true, text: async () => JSON.stringify([{ kind: 13534 }]) };
+  };
+  const read = createRelayReader({ dataDir: dir, fetch });
+  assert.deepEqual(await read("wss://community.example", [{ kinds: [13534] }]), [{ kind: 13534 }]);
+  assert.equal(calls[0].url, "https://community.example/query");
+  const auth = JSON.parse(Buffer.from(calls[0].init.headers.authorization.replace(/^Nostr /, ""), "base64").toString());
+  assert.equal(auth.pubkey, agent.pubkey);
+  assert.equal(auth.kind, 27235);
+  assert.equal(calls[0].init.headers["x-auth-tag"], '["auth","x"]');
+  // No agent there: unsigned.
+  await read("wss://third.example", []);
+  assert.equal(calls[1].init.headers.authorization, undefined);
+  // The https origin finds the same agent.
+  await read("https://community.example", []);
+  assert.equal(JSON.parse(Buffer.from(calls[2].init.headers.authorization.replace(/^Nostr /, ""), "base64").toString()).pubkey, agent.pubkey);
+  await assert.rejects(read("ftp://x.example", []), /Not a relay URL/);
+  const failing = createRelayReader({ dataDir: dir, fetch: async () => ({ ok: false, status: 401, text: async () => "no" }) });
+  await assert.rejects(failing("wss://community.example", []), /401/);
+});
+
+test("revoking the invite cancels its pairing, by id or by code", async (t) => {
+  const h = await home(t);
+  const a = await startInvite(h);
+  const b = await startInvite(h, { id: "inv_9", code: "code-xyz", expiresAt: null });
+  const link = await startPairing(h.ctx);
+  await assert.rejects(cancelInvitePairing(h.ctx, {}), /id or code/);
+  assert.deepEqual(await cancelInvitePairing(h.ctx, { id: "inv_7" }), { cancelled: [a.offer] });
+  assert.deepEqual(await cancelInvitePairing(h.ctx, { code: "code-xyz" }), { cancelled: [b.offer] });
+  assert.deepEqual(await cancelInvitePairing(h.ctx, { id: "inv_7" }), { cancelled: [] });
+  // The gateway no longer finds them; other offers are untouched.
+  const left = JSON.parse(await fs.readFile(h.offers, "utf8")).offers.map((o) => o.id);
+  assert.deepEqual(left, [link.offer]);
+  const device = id();
+  await inviteClaim(h, a.offer, device, ALEX);
+  assert.deepEqual(await autoConfirmPersonOffers({ ...h.ctx, readRelay: fakeRelay([roster([OWNER.pubkey, ALEX.pubkey])]).readRelay }), []);
+});
+
+test("invite offers have their own cap and don't use up link or person offers", async (t) => {
+  const h = await home(t);
+  for (let i = 0; i < MAX_OPEN_INVITE_OFFERS; i++) await startInvite(h, { id: `inv_${i}`, expiresAt: null });
+  await assert.rejects(startInvite(h, { id: "inv_x", expiresAt: null }), /invite pairings are already open/);
+  await startPairing(h.ctx);
+  await startPairing(h.ctx, { person: ALEX.pubkey, name: "Alex" });
+  await cancelInvitePairing(h.ctx, { id: "inv_0" });
+  await startInvite(h, { id: "inv_x", expiresAt: null });
 });

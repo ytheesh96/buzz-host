@@ -1456,3 +1456,212 @@ async fn pairing_works_in_log_mode_too() {
     let _ = tokio::time::timeout(Duration::from_secs(5), task).await;
     echo.abort();
 }
+
+/// A person offer (buzz-host writes `person`): the reveal must carry the
+/// member's signature, which the gateway stores for buzz-host to check.
+#[tokio::test]
+async fn person_offer_needs_a_signature_in_the_reveal() {
+    let dir = TempDir::new("pair-person");
+    let (target, echo) = echo_server().await;
+    let (addr, allow_file, tx, task) = enforce_gateway(&dir, target).await;
+    let gateway = addr.id;
+    let unsigned = [51u8; 32];
+    let signed = [52u8; 32];
+    let person = "a".repeat(64);
+    let offers: Vec<serde_json::Value> = [unsigned, signed]
+        .iter()
+        .map(|secret| {
+            serde_json::json!({
+                "id": offer_id(secret),
+                "secret": URL_SAFE_NO_PAD.encode(secret),
+                "expiresAt": unix_now() + 600,
+                "person": person,
+            })
+        })
+        .collect();
+    fs::write(
+        allow_file.with_file_name("pair-offers.json"),
+        serde_json::json!({ "version": 1, "offers": offers }).to_string(),
+    )
+    .unwrap();
+
+    // No signature: refused, and nothing for buzz-host to confirm.
+    let device = client(SecretKey::generate()).await;
+    let nonce = [12u8; 32];
+    let mut stream = start_pair(
+        &device,
+        addr.clone(),
+        &pair_request(&unsigned, &gateway, &device.id(), &nonce),
+    )
+    .await;
+    exchange_nonces(&mut stream, &nonce).await;
+    let status = next_status(&mut stream.lines).await;
+    assert_eq!(status["status"], "refused", "{status}");
+    assert_eq!(status["reason"], "wrong");
+
+    // With one: claimed and waiting, the signature on disk with the nonces.
+    let device = client(SecretKey::generate()).await;
+    let nonce = [13u8; 32];
+    let mut stream = start_pair(
+        &device,
+        addr.clone(),
+        &pair_request(&signed, &gateway, &device.id(), &nonce),
+    )
+    .await;
+    let status = next_status(&mut stream.lines).await;
+    assert_eq!(status["status"], "nonce", "{status}");
+    let sig = "0f".repeat(64);
+    let reveal =
+        serde_json::json!({ "reveal": URL_SAFE_NO_PAD.encode(nonce), "sig": sig }).to_string();
+    stream.send.write_all(reveal.as_bytes()).await.unwrap();
+    stream.send.write_all(b"\n").await.unwrap();
+    stream.send.finish().unwrap();
+    assert_eq!(next_status(&mut stream.lines).await["status"], "waiting");
+    let claims = read_claims(&allow_file);
+    let claim = claims["claims"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["offer"] == offer_id(&signed))
+        .expect("claim")
+        .clone();
+    assert_eq!(claim["personSig"], sig);
+    assert_eq!(claim["deviceNonce"], URL_SAFE_NO_PAD.encode(nonce));
+    // The gateway never writes the allow file itself.
+    assert!(!fs::read_to_string(&allow_file)
+        .unwrap_or_default()
+        .contains(&device.id().to_string()));
+    device.close().await;
+    let _ = tx.send(());
+    let _ = tokio::time::timeout(Duration::from_secs(5), task).await;
+    echo.abort();
+}
+
+/// An invite offer's reveal must carry the signer (buzz-host reads the
+/// member list from the relay itself); the gateway only stores it. A device
+/// that doesn't finish its reveal doesn't keep the offer, and a claim
+/// buzz-host turns down is dropped while the offer stays open.
+#[tokio::test]
+async fn invite_offer_needs_the_signer_and_is_not_held_by_an_unfinished_claim() {
+    let dir = TempDir::new("pair-invite");
+    let (target, echo) = echo_server().await;
+    let (addr, allow_file, tx, task) = enforce_gateway(&dir, target).await;
+    let gateway = addr.id;
+    let secret = [62u8; 32];
+    let offers_file = allow_file.with_file_name("pair-offers.json");
+    let write_offer = |rejected: &[String]| {
+        fs::write(
+            &offers_file,
+            serde_json::json!({ "version": 1, "offers": [{
+                "id": offer_id(&secret),
+                "secret": URL_SAFE_NO_PAD.encode(secret),
+                "expiresAt": unix_now() + 600,
+                "invite": "inv_1",
+                "rejected": rejected,
+            }] })
+            .to_string(),
+        )
+        .unwrap();
+    };
+    write_offer(&[]);
+    let sig = "0f".repeat(64);
+    let signer = "b".repeat(64);
+    let claims_for = |offer: &str| -> Vec<serde_json::Value> {
+        read_claims(&allow_file)["claims"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|c| c["offer"] == offer)
+            .collect()
+    };
+
+    // A signature alone isn't enough, and the refused claim doesn't hold it.
+    let device = client(SecretKey::generate()).await;
+    let nonce = [14u8; 32];
+    let mut stream = start_pair(
+        &device,
+        addr.clone(),
+        &pair_request(&secret, &gateway, &device.id(), &nonce),
+    )
+    .await;
+    assert_eq!(next_status(&mut stream.lines).await["status"], "nonce");
+    let reveal =
+        serde_json::json!({ "reveal": URL_SAFE_NO_PAD.encode(nonce), "sig": sig }).to_string();
+    stream.send.write_all(reveal.as_bytes()).await.unwrap();
+    stream.send.write_all(b"\n").await.unwrap();
+    let status = next_status(&mut stream.lines).await;
+    assert_eq!(status["status"], "refused", "{status}");
+    assert_eq!(status["reason"], "wrong");
+    assert!(claims_for(&offer_id(&secret)).is_empty());
+    device.close().await;
+
+    // A device that proves the secret and then goes quiet doesn't hold it
+    // either: its claim goes when the handshake times out.
+    let quiet = client(SecretKey::generate()).await;
+    let nonce = [16u8; 32];
+    let mut stream = start_pair(
+        &quiet,
+        addr.clone(),
+        &pair_request(&secret, &gateway, &quiet.id(), &nonce),
+    )
+    .await;
+    assert_eq!(next_status(&mut stream.lines).await["status"], "nonce");
+    assert_eq!(claims_for(&offer_id(&secret)).len(), 1);
+    tokio::time::sleep(PAIR_HANDSHAKE_TIMEOUT + Duration::from_millis(500)).await;
+    assert!(claims_for(&offer_id(&secret)).is_empty());
+    quiet.close().await;
+
+    // With the signer: claimed and waiting, on disk.
+    let device = client(SecretKey::generate()).await;
+    let nonce = [15u8; 32];
+    let mut stream = start_pair(
+        &device,
+        addr.clone(),
+        &pair_request(&secret, &gateway, &device.id(), &nonce),
+    )
+    .await;
+    let status = next_status(&mut stream.lines).await;
+    assert_eq!(status["status"], "nonce");
+    let gateway_nonce = status["nonce"].as_str().unwrap().to_owned();
+    let reveal = serde_json::json!({
+        "reveal": URL_SAFE_NO_PAD.encode(nonce),
+        "sig": sig,
+        "signer": signer,
+        "name": "Alex",
+    })
+    .to_string();
+    stream.send.write_all(reveal.as_bytes()).await.unwrap();
+    stream.send.write_all(b"\n").await.unwrap();
+    stream.send.finish().unwrap();
+    assert_eq!(next_status(&mut stream.lines).await["status"], "waiting");
+    let claim = claims_for(&offer_id(&secret)).pop().expect("claim");
+    assert_eq!(claim["personSig"], sig);
+    assert_eq!(claim["personSigner"], signer);
+    assert_eq!(claim["personName"], "Alex");
+    assert!(claim.get("membership").is_none());
+
+    // buzz-host turns it down: the device hears "wrong", its claim goes, and
+    // the offer is still open for the next device.
+    write_offer(&[gateway_nonce]);
+    let status = next_status(&mut stream.lines).await;
+    assert_eq!(status["status"], "refused", "{status}");
+    assert_eq!(status["reason"], "wrong");
+    device.close().await;
+    let next = client(SecretKey::generate()).await;
+    let nonce = [19u8; 32];
+    let mut stream = start_pair(
+        &next,
+        addr.clone(),
+        &pair_request(&secret, &gateway, &next.id(), &nonce),
+    )
+    .await;
+    assert_eq!(next_status(&mut stream.lines).await["status"], "nonce");
+    let claims = claims_for(&offer_id(&secret));
+    assert_eq!(claims.len(), 1);
+    assert_eq!(claims[0]["nodeId"], next.id().to_string());
+    next.close().await;
+    let _ = tx.send(());
+    let _ = tokio::time::timeout(Duration::from_secs(5), task).await;
+    echo.abort();
+}

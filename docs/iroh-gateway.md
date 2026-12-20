@@ -250,6 +250,85 @@ per device like the other lines.
 Nothing on the pairing path writes the allow file but the owner's confirm,
 and the gateway never trusts the claim's description: it is display text.
 
+### Sending a pairing to a person
+
+The owner can also pair a community member's device without a link: Add a
+device → Send to a person.
+
+1. `gateway.pair.start {person, name}` binds the offer to the member's Nostr
+   pubkey (`person` in `pair-offers.json`). A person offer lives 24 hours, is
+   single use and can be cancelled; at most 16 are open (counted apart from
+   link offers), and sending to the same person again replaces their open
+   one. `gateway.pair.list` (owner only) lists these offers and their state
+   for the owner's "Waiting for <name>…" rows.
+2. The owner's app seals `{t: "buzz-person-pair/1", community, offer, secret,
+   endpointAddr, expiresAt, recipient}` to the member with NIP-44 v2 (owner
+   key → member key) and posts only the ciphertext in their DM. Buzz DMs are
+   relay channels the relay can read, so the secret is never there in
+   plaintext. The member's app shows its popup only when the sender is the
+   community's owner or an admin and the ciphertext opens as one sealed by
+   that sender, to this member, for this community.
+3. On Allow the device runs the same exchange as above, but its reveal
+   carries `"sig"`: a BIP-340 signature (hex) by the member's Nostr key over
+   `SHA-256("buzz-gateway/pair/1 person\0" ‖ offer id (16 ASCII hex) ‖ gateway id ‖ device id ‖ gateway nonce ‖ device nonce)`.
+   The gateway refuses a person offer's reveal without one and stores it in
+   the claim (`personSig`); it doesn't check it.
+4. buzz-host checks it every second against the offer's `person` (the
+   gateway's nonce is fresh per claim, so a signature can't be replayed for
+   another offer, device or session). A valid one confirms the offer with the
+   label "<name>'s Mac" (or PC, from the device's description) the same way
+   as `gateway.pair.confirm`, and the gateway sends `approved` with its MAC.
+   A wrong one ends the offer (`refused`); the waiting device hears `expired`.
+   A person offer is never confirmed by hand: there are no digits to compare.
+
+### Invites that pair
+
+When the owner makes a community invite in the app, the app also mints an
+offer tied to it, and the invite link carries the offer:
+`buzz://join?relay=…&code=…&iroh=<endpointAddr>&pair=<secret>&bind=invite`.
+
+1. `gateway.pair.start {invite: {id, code, expiresAt}, relay, relayAuthor,
+   members}` records the relay's invite id, a hash of its code, the
+   community's relay URL and signing key, and a hash of every current
+   member's pubkey (`membersAtMint`). The offer expires with the invite (at
+   most 30 days for one that never expires), is single use, and at most 32 are
+   open (counted apart from the others).
+2. Revoking the invite in the app also calls `gateway.pair.cancel {invite:
+   {id}}` (or `{code}`), which drops the offer: its link no longer pairs. The
+   app retries a cancel that didn't go through and tells the owner if it
+   still fails.
+3. The invited person opens the link. Their app keeps the pairing aside and
+   arms it only when the join dialog's claim of that link's code returns
+   "joined" in this session (an account that was already a member, a declined
+   join or a failed claim pairs nothing). A community with no saved route to
+   that gateway asks "Pair this device?" before anything is dialed. The
+   reveal carries `"sig"` (as for a person offer, by the key that joined),
+   `"signer"` (that pubkey) and `"name"`; without the first two the gateway
+   refuses it. The device never sends the member list.
+4. buzz-host reads the community's current member list (kind 13534) from the
+   recorded relay itself, over its HTTP API, signed as one of this host's
+   agents in that community. It confirms only if the signature is by
+   `signer`, the latest list is signed by `relayAuthor`, its id and signature
+   check out, it is no older than the offer, it names `signer` now, and
+   `signer` was not a member when the invite was made. The allow file entry
+   records the member's pubkey (`· member <hex> ·`, `memberPubkey` in
+   `gateway.devices.list`), and the label is "<profile name>'s Mac" (or PC)
+   from the member's profile on that relay, never the name the device sent.
+   If the relay can't be read, nothing is decided and it is read again
+   later.
+5. A claim that fails these checks is set aside (`rejected`, by its gateway
+   nonce): the gateway drops it and tells that device "wrong", and the offer
+   stays open for whoever really joined. After 5 such claims the offer is
+   refused. A device that proves the secret but never finishes its reveal
+   doesn't hold an invite offer either: its claim is dropped when the
+   handshake ends. A confirmed person or invite offer drops its secret five
+   minutes after confirm.
+
+The relay doesn't say which invite a member redeemed, so an invite meant for
+several people pairs the first new member's device; the others can be sent a
+pairing (above). `buzz-host invite-link` is unchanged: its links carry no
+pairing offer.
+
 ## Why a separate unit
 
 buzz-host restarts on every deploy. The gateway carries people's live chat
