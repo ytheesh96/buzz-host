@@ -17,6 +17,7 @@
 //! docs/iroh-gateway.md.
 
 pub mod devices;
+pub mod pairing;
 
 use std::{
     collections::{HashMap, HashSet},
@@ -36,6 +37,8 @@ use iroh::{
     endpoint::{presets, Connection, IncomingAddr, RecvStream, SendStream},
     Endpoint, EndpointAddr, EndpointId, RelayMode, RelayUrl, SecretKey, Watcher,
 };
+use pairing::Pairing;
+pub use pairing::PAIR_ALPN;
 use serde::{Deserialize, Serialize};
 use tokio::{
     net::{TcpListener, TcpStream},
@@ -708,10 +711,16 @@ impl Bridge {
     /// published to third-party DNS.
     pub async fn bind(config: BridgeConfig) -> Result<Self> {
         let relay_disabled = matches!(config.relay_mode, RelayMode::Disabled);
-        // A gateway with an allowlist also takes device hellos (HELLO_ALPN).
+        let pairing = config
+            .allow_file
+            .as_deref()
+            .map(|file| Arc::new(Pairing::new(file)));
+        // A gateway with an allowlist also takes device hellos (HELLO_ALPN)
+        // and pairings (PAIR_ALPN).
         let mut alpns = vec![config.alpn.clone()];
         if config.allow_file.is_some() {
             alpns.push(HELLO_ALPN.to_vec());
+            alpns.push(PAIR_ALPN.to_vec());
         }
         let endpoint = Endpoint::builder(presets::Minimal)
             .secret_key(config.secret_key)
@@ -751,6 +760,7 @@ impl Bridge {
                         .clamp(1, config.max_streams.max(1)),
                 ),
                 hellos: Arc::new(Semaphore::new(MAX_CONCURRENT_HELLOS)),
+                pairing,
             },
         })
     }
@@ -837,6 +847,7 @@ async fn accept_loop(
     streams: StreamCaps,
     connections: ConnCaps,
 ) {
+    let gateway_id = endpoint.id();
     let handshake_log = Arc::new(StdMutex::new(LogLimiter::new(
         "handshake failures",
         LOG_LIMIT_WINDOW,
@@ -855,6 +866,17 @@ async fn accept_loop(
         LOG_LIMIT_WINDOW,
         LOG_LIMIT_MAX_LINES,
     )));
+    // One line per device hello (L11) and per pairing attempt, by node id.
+    let hello_log = Arc::new(StdMutex::new(LogLimiter::new(
+        "device hellos",
+        LOG_LIMIT_WINDOW,
+        LOG_LIMIT_MAX_LINES,
+    )));
+    let pair_log = Arc::new(StdMutex::new(LogLimiter::new(
+        "pairing attempts",
+        LOG_LIMIT_WINDOW,
+        LOG_LIMIT_MAX_LINES,
+    )));
     // Prints the "N more suppressed" summaries when a window ends, even if
     // nothing else is logged after it.
     let mut summary_tick = tokio::time::interval(LOG_SUMMARY_TICK);
@@ -867,7 +889,7 @@ async fn accept_loop(
             },
             _ = summary_tick.tick() => {
                 let now = Instant::now();
-                for log in [&handshake_log, &refusal_log, &conn_refusal_log] {
+                for log in [&handshake_log, &refusal_log, &conn_refusal_log, &hello_log, &pair_log] {
                     let summary = log.lock().ok().and_then(|mut l| l.flush(now));
                     if let Some(summary) = summary {
                         eprintln!("{}", summary.line());
@@ -888,6 +910,9 @@ async fn accept_loop(
         let conn_refusal_log = conn_refusal_log.clone();
         let per_peer_conns = connections.per_peer.clone();
         let hellos = connections.hellos.clone();
+        let pairing = connections.pairing.clone();
+        let hello_log = hello_log.clone();
+        let pair_log = pair_log.clone();
         // Read before awaiting: on failure only the transport path is left to
         // tell callers apart (the TLS client certificate may never arrive).
         // The `Caller` text is built only if the handshake fails.
@@ -914,7 +939,34 @@ async fn accept_loop(
                     hellos.try_acquire_owned(),
                 ) {
                     (Some(policy), Some(_peer_permit), Ok(_hello_permit)) => {
-                        read_hello(conn, policy).await
+                        read_hello(conn, policy, &hello_log).await
+                    }
+                    _ => conn.close(ERR_BUSY.into(), b"busy"),
+                }
+                return;
+            }
+            if conn.alpn() == PAIR_ALPN {
+                // Before the allowlist check: an unlisted device pairs to get
+                // listed, in enforce mode too. Until it proves it holds an
+                // offer it sits in the pairing's unproven pool, briefly.
+                match (
+                    allow.as_ref(),
+                    pairing.as_ref(),
+                    per_peer_conns.try_acquire(conn.remote_id()),
+                ) {
+                    (Some(policy), Some(pairing), Some(_peer_permit)) => {
+                        pairing::serve_pair(
+                            conn,
+                            gateway_id,
+                            pairing,
+                            policy,
+                            |key: String, line: String| {
+                                log_limited(&pair_log, &key, |suppressed| {
+                                    suppressed_suffix(line, suppressed)
+                                })
+                            },
+                        )
+                        .await
                     }
                     _ => conn.close(ERR_BUSY.into(), b"busy"),
                 }
@@ -948,7 +1000,7 @@ async fn accept_loop(
 /// A device's hello (`HELLO_ALPN`): one unidirectional stream of at most
 /// `devices::MAX_HELLO_BYTES`, within `HELLO_TIMEOUT`. Anything else is
 /// ignored. Then the connection closes.
-async fn read_hello(conn: Connection, policy: &AllowPolicy) {
+async fn read_hello(conn: Connection, policy: &AllowPolicy, log: &StdMutex<LogLimiter>) {
     let bytes = tokio::time::timeout(HELLO_TIMEOUT, async {
         let mut recv = conn.accept_uni().await.ok()?;
         recv.read_to_end(devices::MAX_HELLO_BYTES).await.ok()
@@ -956,8 +1008,14 @@ async fn read_hello(conn: Connection, policy: &AllowPolicy) {
     .await
     .ok()
     .flatten();
-    if let Some(hello) = bytes.as_deref().and_then(devices::DeviceHello::parse) {
-        policy.describe(&conn.remote_id(), &hello);
+    let hello = bytes.as_deref().and_then(devices::DeviceHello::parse);
+    let peer = conn.remote_id();
+    // One journal line per hello, limited per node id and overall (L11).
+    log_limited(log, &peer.to_string(), |suppressed| {
+        suppressed_suffix(hello_line(&peer, hello.as_ref()), suppressed)
+    });
+    if let Some(hello) = hello {
+        policy.describe(&peer, &hello);
     }
     conn.close(0u32.into(), b"thanks");
 }
@@ -1065,6 +1123,41 @@ pub(crate) fn refused_stream_line(
         ));
     }
     line
+}
+
+/// `line` plus the count of lines like it that were suppressed.
+pub(crate) fn suppressed_suffix(mut line: String, suppressed: u64) -> String {
+    if suppressed > 0 {
+        line.push_str(&format!(
+            " [{suppressed} more like it suppressed since it was last logged or summarized]"
+        ));
+    }
+    line
+}
+
+/// The journal line for a device hello: its device code and what it says it
+/// is (cleaned like the pending entry), never more.
+pub(crate) fn hello_line(peer: &EndpointId, hello: Option<&devices::DeviceHello>) -> String {
+    let code = devices::device_code(&peer.to_string());
+    match hello {
+        Some(h) => {
+            let what = if h.description.is_empty() {
+                "no description"
+            } else {
+                &h.description
+            };
+            let app = h
+                .app
+                .as_deref()
+                .map(|a| format!(", app {}", log_safe(a)))
+                .unwrap_or_default();
+            format!(
+                "buzz-host-iroh: hello from device {code} ({}{app})",
+                log_safe(what)
+            )
+        }
+        None => format!("buzz-host-iroh: hello from device {code} (unreadable)"),
+    }
 }
 
 pub(crate) fn refused_connection_line(peer: &dyn std::fmt::Display, suppressed: u64) -> String {
@@ -1362,6 +1455,8 @@ struct ConnCaps {
     per_peer: PeerSlots,
     /// Hello connections being read (`MAX_CONCURRENT_HELLOS`).
     hellos: Arc<Semaphore>,
+    /// Pairing offers and claims (only with an allowlist).
+    pairing: Option<Arc<Pairing>>,
 }
 
 /// Per-peer counts behind `--max-streams-per-peer` (streams) and

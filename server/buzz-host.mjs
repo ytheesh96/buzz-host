@@ -47,6 +47,7 @@ import {
 } from "./discovery.mjs";
 import { createLinkManager } from "./links.mjs";
 import { approveDevice, listDevices, removeDevice, renameDevice } from "./gateway-devices.mjs";
+import * as gatewayPairing from "./gateway-pairing.mjs";
 import {
   autoPairPolicy,
   createPairingService,
@@ -864,6 +865,10 @@ const UNSERIALIZED = new Set([
   "gateway.devices.approve",
   "gateway.devices.remove",
   "gateway.devices.rename",
+  "gateway.pair.start",
+  "gateway.pair.status",
+  "gateway.pair.confirm",
+  "gateway.pair.cancel",
   "pair.challenge",
   "pairing.status",
   "delegate.hello",
@@ -1216,7 +1221,8 @@ const methods = {
       // (~/buzz-sandboxes/<tokenId>, shown as /workspace).
       // events: the version of events.subscribe (server push), so clients stop polling.
       // gatewayDevices: the owner can list and approve iroh gateway devices (gateway.devices.*).
-      capabilities: { desktop: DESKTOP_SUPPORTED, sandboxDesktop: DESKTOP_SUPPORTED, fs: true, fsWrite: true, events: EVENTS_VERSION, gatewayDevices: true },
+      // gatewayPairing: the owner can pair a new device by link / QR code (gateway.pair.*).
+      capabilities: { desktop: DESKTOP_SUPPORTED, sandboxDesktop: DESKTOP_SUPPORTED, fs: true, fsWrite: true, events: EVENTS_VERSION, gatewayDevices: true, gatewayPairing: true },
       // Which access token this connection uses (never the secret).
       ...(session?.tokenId ? { tokenId: session.tokenId } : {}),
       ...(isGuest
@@ -2098,6 +2104,25 @@ const methods = {
     assertOwnerSession(session, "gateway.devices.rename");
     return renameDevice({ home: HOME }, params?.device, params?.label ?? "");
   },
+  // Pairing a new device by link / QR code (gateway-pairing.mjs): start mints a
+  // one-time offer, status shows the claiming device and the code to compare,
+  // confirm adds it to the allow file, cancel withdraws the offer.
+  async "gateway.pair.start"(_config, _params, session) {
+    assertOwnerSession(session, "gateway.pair.start");
+    return gatewayPairing.startPairing({ home: HOME });
+  },
+  async "gateway.pair.status"(_config, params, session) {
+    assertOwnerSession(session, "gateway.pair.status");
+    return gatewayPairing.pairingStatus({ home: HOME }, params?.offer);
+  },
+  async "gateway.pair.confirm"(_config, params, session) {
+    assertOwnerSession(session, "gateway.pair.confirm");
+    return gatewayPairing.confirmPairing({ home: HOME }, params?.offer, params?.device, params?.label ?? "");
+  },
+  async "gateway.pair.cancel"(_config, params, session) {
+    assertOwnerSession(session, "gateway.pair.cancel");
+    return gatewayPairing.cancelPairing({ home: HOME }, params?.offer);
+  },
 
   // Remote files for Buzz Desktop (fs.mjs): admins work in this host's home,
   // guests only inside their jailed sandbox folder (fsOptionsFor). All are
@@ -2520,8 +2545,9 @@ discovery = config.discovery
       capabilities: async () => ({
         desktop: DESKTOP_SUPPORTED,
         docker: (await runnerManager.availableRunners()).some((r) => r.id === "docker" && r.available),
-        // As in hello (owner-only gateway.devices.*).
+        // As in hello (owner-only gateway.devices.* and gateway.pair.*).
         gatewayDevices: true,
+        gatewayPairing: true,
       }),
     })
   : null;
