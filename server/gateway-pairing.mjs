@@ -81,6 +81,10 @@ export const MAX_INVITE_FAILURES = 5;
 export const CONFIRMED_SECRET_MS = 5 * 60 * 1000;
 /** After a relay read fails, how long an invite offer waits before reading again. */
 export const RELAY_RETRY_MS = 10 * 1000;
+/** The read at mint gives up after this long (the app waits 8 s for gateway.pair.start). */
+const MINT_READ_TIMEOUT_MS = 4000;
+/** How long a claim may wait on an unreadable relay before it is set aside (counted as a failed claim). */
+export const RELAY_GIVE_UP_MS = 3 * 60 * 1000;
 /** Expired or used offers are kept this long (so the gateway can say "expired" or "used"), then dropped. */
 const KEEP_ENDED_MS = 60 * 60 * 1000;
 export const OFFERS_FILE_NAME = "pair-offers.json";
@@ -173,14 +177,19 @@ function eventId(event) {
  * from the relay itself (`currentMemberList`).
  */
 export function provesMembership(event, relayAuthor, member, sinceSecs) {
+  if (!isMemberList(event, relayAuthor) || event.created_at < sinceSecs) return false;
+  return event.tags.some((t) => Array.isArray(t) && t[0] === "member" && t[1] === member);
+}
+
+/** Whether `event` is a member list (kind 13534) signed by `relayAuthor`, with a valid id and signature. */
+export function isMemberList(event, relayAuthor) {
   try {
     if (!event || typeof event !== "object" || event.kind !== MEMBERSHIP_KIND) return false;
     if (event.pubkey !== relayAuthor || !PUBKEY.test(relayAuthor ?? "")) return false;
-    if (!Number.isInteger(event.created_at) || event.created_at < sinceSecs) return false;
+    if (!Number.isInteger(event.created_at)) return false;
     if (!Array.isArray(event.tags) || typeof event.content !== "string" || !SIG.test(event.sig ?? "")) return false;
     if (event.id !== eventId(event)) return false;
-    if (!schnorr.verify(Buffer.from(event.sig, "hex"), Buffer.from(event.id, "hex"), Buffer.from(relayAuthor, "hex"))) return false;
-    return event.tags.some((t) => Array.isArray(t) && t[0] === "member" && t[1] === member);
+    return schnorr.verify(Buffer.from(event.sig, "hex"), Buffer.from(event.id, "hex"), Buffer.from(relayAuthor, "hex"));
   } catch {
     return false;
   }
@@ -292,10 +301,10 @@ async function gatewaySetup({ home, env, uid }) {
  * the gateway's route (node id and home relay only, like invite-link).
  */
 export async function startPairing(
-  { home, env = process.env, uid = process.getuid?.(), now = Date.now() },
+  { home, env = process.env, uid = process.getuid?.(), now = Date.now(), readRelay },
   { person, name, invite, relay, relayAuthor, members } = {},
 ) {
-  if (invite !== undefined && invite !== null) return startInvitePairing({ home, env, uid, now }, { invite, relay, relayAuthor, members });
+  if (invite !== undefined && invite !== null) return startInvitePairing({ home, env, uid, now, readRelay }, { invite, relay, relayAuthor, members });
   const who = person === undefined || person === null || person === "" ? null : String(person).toLowerCase();
   if (who !== null && !PUBKEY.test(who)) throw new Error("Give the person's pubkey (64 hex characters)");
   const personName = who ? [...displayLabel(String(name ?? "").slice(0, MAX_PERSON_NAME * 4))].slice(0, MAX_PERSON_NAME).join("").trim() : "";
@@ -332,8 +341,12 @@ export async function startPairing(
  * seconds or null), `relay` (the community's relay URL, read at confirm),
  * `relayAuthor` (the community's relay signing key) and `members` (who is a
  * member now). Returns the secret once, for the link.
+ *
+ * The relay's member list is read once here with `readRelay`: when this host
+ * can't read it, no joiner's device could ever be confirmed, so no offer is
+ * minted (the app then shares the plain invite).
  */
-async function startInvitePairing({ home, env, uid, now }, { invite, relay, relayAuthor, members }) {
+async function startInvitePairing({ home, env, uid, now, readRelay }, { invite, relay, relayAuthor, members }) {
   const inviteId = String(invite?.id ?? "");
   if (!INVITE_ID.test(inviteId)) throw new Error("Give the invite's id");
   const relayUrl = relayOrigin(relay);
@@ -350,6 +363,7 @@ async function startInvitePairing({ home, env, uid, now }, { invite, relay, rela
   const { offersFile, gateway } = await gatewaySetup({ home, env, uid });
   const endpointAddr = relayOnlyEndpointAddr(gateway.endpointAddr);
   if (!endpointAddr) throw new Error("The gateway's address names no home relay, so a new device can't reach it");
+  await assertMemberListReadable(readRelay, relayUrl, author);
   const secret = randomBytes(32);
   const id = offerId(secret);
   await updateOffers(offersFile, now, (offers) => {
@@ -370,6 +384,20 @@ async function startInvitePairing({ home, env, uid, now }, { invite, relay, rela
     return { offers: [...offers, offer], result: null };
   });
   return { offer: id, secret: secret.toString("base64url"), expiresAt, gateway: { nodeId: gateway.nodeId, endpointAddr }, invite: inviteId };
+}
+
+/** Throws unless `readRelay` returns the community's member list from `relay`. */
+async function assertMemberListReadable(readRelay, relay, relayAuthor) {
+  if (typeof readRelay !== "function") throw new Error("This host can't read the community's relay");
+  let events;
+  try {
+    // Well inside the app's call timeout, so the app never gives up on an offer that is minted after all.
+    events = await readRelay(relay, [{ kinds: [MEMBERSHIP_KIND], authors: [relayAuthor], limit: 1 }], { signal: AbortSignal.timeout(MINT_READ_TIMEOUT_MS) });
+  } catch (error) {
+    throw new Error(`This host can't read the community's member list: ${String(error?.message ?? error)}`);
+  }
+  if (!(Array.isArray(events) ? events : []).some((e) => isMemberList(e, relayAuthor)))
+    throw new Error("This host can't read the community's member list: the relay returned none");
 }
 
 /**
@@ -531,6 +559,8 @@ export async function currentMemberList(readRelay, relay, relayAuthor, member) {
 
 /** Offer id → when its next relay read may run (after a failed one). */
 const relayRetryAt = new Map();
+/** Offer id → `{ nonce, since }`: the claim whose relay reads keep failing, and since when. */
+const relayFailingSince = new Map();
 
 /** Set a failed invite claim aside (by its gateway nonce); the offer is refused after `MAX_INVITE_FAILURES`. */
 async function rejectInviteClaim(offersFile, now, offerRef, gatewayNonce) {
@@ -553,8 +583,12 @@ async function rejectInviteClaim(offersFile, now, offerRef, gatewayNonce) {
  * wrong. An invite offer confirms when the signer is on the relay's current
  * member list (read with `readRelay`) and wasn't a member at mint; a claim
  * that fails is set aside, and the offer ends only after
- * `MAX_INVITE_FAILURES`. Cheap when nothing waits (one read of the offers
- * file), so buzz-host runs it every second. Returns what it did.
+ * `MAX_INVITE_FAILURES`. A claim whose relay reads keep failing for
+ * `RELAY_GIVE_UP_MS` is set aside the same way, so it can't hold the offer.
+ * Person offers are decided first and invite offers' relay reads run side by
+ * side, so a slow relay doesn't hold up the rest. Cheap when nothing waits
+ * (one read of the offers file), so buzz-host runs it every second. Returns
+ * what it did.
  */
 export async function autoConfirmPersonOffers({ home, env = process.env, uid = process.getuid?.(), now = Date.now(), readRelay }) {
   const settings = await readGatewaySettings({ home });
@@ -564,60 +598,79 @@ export async function autoConfirmPersonOffers({ home, env = process.env, uid = p
   const waiting = (await readOffers(offersFile)).filter(
     (o) => (PUBKEY.test(o.person ?? "") || o.invite) && o.secret && !o.confirmed && !o.refused && o.expiresAt > nowSecs,
   );
+  const open = new Set(waiting.map((o) => o.id));
+  for (const map of [relayRetryAt, relayFailingSince]) for (const key of map.keys()) if (!open.has(key)) map.delete(key);
   const done = [];
   if (!waiting.length) return done;
   const addr = await readGatewayAddr(gatewayAddrFiles({ env, home, uid })).catch(() => null);
   if (!addr) return done;
-  for (const offer of waiting) {
+  const gatewayId = addr.nodeId.toLowerCase();
+  for (const offer of waiting.filter((o) => !o.invite)) {
     const claim = await readClaim(claimsFile, offer.id, offer.rejected);
     if (!claim?.personSig) continue;
-    const challenge = personChallenge(offer.id, addr.nodeId.toLowerCase(), claim.nodeId, claim.gatewayNonce, claim.deviceNonce);
-    if (!offer.invite) {
-      if (verifyPersonSig(claim.personSig, offer.person, challenge)) {
-        const label = personDeviceLabel(offer.personName ?? claim.personName ?? "", claim.description);
-        done.push(await confirmBySignature({ home, now }, offer.id, claim.nodeId, label, offer.person));
-        continue;
-      }
-      // Wrong key, wrong offer or a replayed signature: the offer is spent.
-      await updateOffers(offersFile, now, (offers) => ({
-        offers: offers.map((o) => (o.id === offer.id && !o.confirmed ? { ...o, refused: "signature", expiresAt: Math.min(o.expiresAt, nowSecs) } : o)),
-        result: null,
-      }));
-      done.push({ offer: offer.id, state: "refused", reason: "signature" });
+    const challenge = personChallenge(offer.id, gatewayId, claim.nodeId, claim.gatewayNonce, claim.deviceNonce);
+    if (verifyPersonSig(claim.personSig, offer.person, challenge)) {
+      const label = personDeviceLabel(offer.personName ?? claim.personName ?? "", claim.description);
+      done.push(await confirmBySignature({ home, now }, offer.id, claim.nodeId, label, offer.person));
       continue;
     }
-    // An invite offer takes the key that joined, proven by the relay's own
-    // current member list (never one the device sends).
-    const signer = claim.personSigner;
-    let ok = !!signer && verifyPersonSig(claim.personSig, signer, challenge) && Array.isArray(offer.membersAtMint) && !offer.membersAtMint.includes(memberMark(signer));
-    let name = "";
-    if (ok) {
-      if (!readRelay || !relayOrigin(offer.relay)) continue;
-      if ((relayRetryAt.get(offer.id) ?? 0) > now) continue;
-      let read;
-      try {
-        read = await currentMemberList(readRelay, offer.relay, offer.relayAuthor, signer);
-        relayRetryAt.delete(offer.id);
-      } catch (error) {
-        // The relay can't be read now: try again later, the claim still holds.
-        relayRetryAt.set(offer.id, now + RELAY_RETRY_MS);
-        done.push({ offer: offer.id, state: "error", error: `member list not read: ${String(error?.message ?? error)}` });
-        continue;
-      }
-      ok = provesMembership(read.list, offer.relayAuthor, signer, (offer.createdAt ?? 0) - 60);
-      name = read.name;
+    // Wrong key, wrong offer or a replayed signature: the offer is spent.
+    await updateOffers(offersFile, now, (offers) => ({
+      offers: offers.map((o) => (o.id === offer.id && !o.confirmed ? { ...o, refused: "signature", expiresAt: Math.min(o.expiresAt, nowSecs) } : o)),
+      result: null,
+    }));
+    done.push({ offer: offer.id, state: "refused", reason: "signature" });
+  }
+  const decisions = await Promise.all(waiting.filter((o) => o.invite).map((offer) => decideInviteClaim(offer, { claimsFile, gatewayId, now, readRelay })));
+  for (const d of decisions) {
+    if (!d) continue;
+    if (d.state === "error") done.push({ offer: d.offer, state: "error", error: d.error });
+    else if (d.state === "confirm") done.push(await confirmBySignature({ home, now }, d.offer, d.nodeId, d.label, d.signer));
+    else {
+      // Not the key that joined through this invite (or not a member now), or
+      // its relay reads kept failing: set this claim aside so the link still
+      // pairs whoever really joins.
+      const refused = await rejectInviteClaim(offersFile, now, d.offer, d.nonce);
+      done.push({ offer: d.offer, state: refused ? "refused" : "rejected", reason: d.reason });
     }
-    if (ok) {
-      const label = personDeviceLabel(name || `Member ${signer.slice(0, 8)}`, claim.description);
-      done.push(await confirmBySignature({ home, now }, offer.id, claim.nodeId, label, signer));
-      continue;
-    }
-    // Not the key that joined through this invite (or not a member now): set
-    // this claim aside so the link still pairs whoever really joins.
-    const refused = await rejectInviteClaim(offersFile, now, offer.id, Buffer.from(claim.gatewayNonce).toString("base64url"));
-    done.push({ offer: offer.id, state: refused ? "refused" : "rejected", reason: "signature" });
   }
   return done;
+}
+
+/** What to do with an invite offer's claim: nothing (null), `confirm`, `reject` or `error` (relay not read). */
+async function decideInviteClaim(offer, { claimsFile, gatewayId, now, readRelay }) {
+  const claim = await readClaim(claimsFile, offer.id, offer.rejected);
+  if (!claim?.personSig) return null;
+  const nonce = Buffer.from(claim.gatewayNonce).toString("base64url");
+  // An invite offer takes the key that joined, proven by the relay's own
+  // current member list (never one the device sends).
+  const signer = claim.personSigner;
+  const challenge = personChallenge(offer.id, gatewayId, claim.nodeId, claim.gatewayNonce, claim.deviceNonce);
+  const ok = !!signer && verifyPersonSig(claim.personSig, signer, challenge) && Array.isArray(offer.membersAtMint) && !offer.membersAtMint.includes(memberMark(signer));
+  if (!ok) return { offer: offer.id, state: "reject", nonce, reason: "signature" };
+  if (!readRelay || !relayOrigin(offer.relay)) return null;
+  if ((relayRetryAt.get(offer.id) ?? 0) > now) return null;
+  let read;
+  try {
+    read = await currentMemberList(readRelay, offer.relay, offer.relayAuthor, signer);
+    relayRetryAt.delete(offer.id);
+    relayFailingSince.delete(offer.id);
+  } catch (error) {
+    // The relay can't be read now: try again later. The claim holds the offer
+    // only for so long, then it is set aside like a failed one.
+    const failing = relayFailingSince.get(offer.id);
+    const since = failing?.nonce === nonce ? failing.since : now;
+    if (now - since >= RELAY_GIVE_UP_MS) {
+      relayRetryAt.delete(offer.id);
+      relayFailingSince.delete(offer.id);
+      return { offer: offer.id, state: "reject", nonce, reason: "relay" };
+    }
+    relayFailingSince.set(offer.id, { nonce, since });
+    relayRetryAt.set(offer.id, now + RELAY_RETRY_MS);
+    return { offer: offer.id, state: "error", error: `member list not read: ${String(error?.message ?? error)}` };
+  }
+  if (!provesMembership(read.list, offer.relayAuthor, signer, (offer.createdAt ?? 0) - 60)) return { offer: offer.id, state: "reject", nonce, reason: "signature" };
+  return { offer: offer.id, state: "confirm", nodeId: claim.nodeId, signer, label: personDeviceLabel(read.name || `Member ${signer.slice(0, 8)}`, claim.description) };
 }
 
 async function confirmBySignature(ctx, offerRef, nodeId, label, memberPubkey) {
@@ -662,15 +715,16 @@ export function relayOrigin(relay) {
   }
 }
 
-/** The key and NIP-OA tag of an agent of this host whose community is `relay`. */
-async function agentFor(dataDir, relay) {
+/** The keys and NIP-OA tags of this host's agents whose community is `relay` (sorted by pubkey). */
+async function agentsFor(dataDir, relay) {
   const want = relayOrigin(relay);
   let names;
   try {
     names = await fs.readdir(dataDir);
   } catch {
-    return null;
+    return [];
   }
+  const agents = [];
   for (const name of names.filter((n) => HEX64.test(n)).sort()) {
     try {
       const dir = path.join(dataDir, name);
@@ -682,40 +736,54 @@ async function agentFor(dataDir, relay) {
       try {
         authTag = (await fs.readFile(path.join(dir, "auth.json"), "utf8")).trim();
       } catch {}
-      return { secret, authTag };
+      agents.push({ secret, authTag });
     } catch {}
   }
-  return null;
+  return agents;
 }
 
-/** `readRelay(relay, filters)` → the events the relay returns. Throws when it can't be read. */
+/**
+ * `readRelay(relay, filters, {signal}?)` → the events the relay returns. Throws when it
+ * can't be read. Tries each of this host's agents in that community in turn
+ * while the relay refuses them (401/403: say, one was removed), unsigned when
+ * there is none.
+ */
 export function createRelayReader({ dataDir, fetch = globalThis.fetch, timeoutMs = RELAY_READ_TIMEOUT_MS }) {
-  return async function readRelay(relay, filters) {
+  return async function readRelay(relay, filters, { signal } = {}) {
     const base = relayHttpBase(relay);
     if (!base) throw new Error("Not a relay URL");
     const url = `${base}/query`;
     const body = JSON.stringify(filters);
-    const agent = await agentFor(dataDir, relay);
-    const headers = { "content-type": "application/json" };
-    if (agent) {
-      const nip98 = signEvent(agent.secret, {
-        kind: 27235,
-        content: "",
-        tags: [
-          ["u", url],
-          ["method", "POST"],
-          ["payload", createHash("sha256").update(body).digest("hex")],
-          ["nonce", randomUUID()],
-        ],
-      });
-      headers.authorization = `Nostr ${Buffer.from(JSON.stringify(nip98)).toString("base64")}`;
-      if (agent.authTag) headers["x-auth-tag"] = agent.authTag;
+    const agents = await agentsFor(dataDir, relay);
+    const signers = agents.length ? agents : [null];
+    let status = 0;
+    for (const agent of signers) {
+      const headers = { "content-type": "application/json" };
+      if (agent) {
+        const nip98 = signEvent(agent.secret, {
+          kind: 27235,
+          content: "",
+          tags: [
+            ["u", url],
+            ["method", "POST"],
+            ["payload", createHash("sha256").update(body).digest("hex")],
+            ["nonce", randomUUID()],
+          ],
+        });
+        headers.authorization = `Nostr ${Buffer.from(JSON.stringify(nip98)).toString("base64")}`;
+        if (agent.authTag) headers["x-auth-tag"] = agent.authTag;
+      }
+      // Never follow a redirect: the auth headers are for this relay only.
+      const timeout = AbortSignal.timeout(timeoutMs);
+      const response = await fetch(url, { method: "POST", headers, body, redirect: "error", signal: signal ? AbortSignal.any([signal, timeout]) : timeout });
+      const reply = await response.text();
+      status = response.status;
+      if (status === 401 || status === 403) continue;
+      if (!response.ok) throw new Error(`relay read: ${status}`);
+      const events = JSON.parse(reply);
+      if (!Array.isArray(events)) throw new Error("relay read: not a list of events");
+      return events;
     }
-    const response = await fetch(url, { method: "POST", headers, body, signal: AbortSignal.timeout(timeoutMs) });
-    const reply = await response.text();
-    if (!response.ok) throw new Error(`relay read: ${response.status}`);
-    const events = JSON.parse(reply);
-    if (!Array.isArray(events)) throw new Error("relay read: not a list of events");
-    return events;
+    throw new Error(`relay read: ${status}`);
   };
 }

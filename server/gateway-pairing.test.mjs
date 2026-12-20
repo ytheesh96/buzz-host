@@ -21,6 +21,7 @@ import {
   MAX_OPEN_OFFERS,
   MAX_OPEN_PERSON_OFFERS,
   PERSON_TTL_MS,
+  RELAY_GIVE_UP_MS,
   RELAY_RETRY_MS,
   personChallenge,
   personDeviceLabel,
@@ -349,8 +350,9 @@ function fakeRelay(events, { error } = {}) {
 }
 
 // The app sends the community's https origin; it names the same relay.
-const startInvite = (h, invite = INVITE, members = [OWNER.pubkey]) =>
-  startPairing(h.ctx, { invite, relay: "https://community.example/", relayAuthor: RELAY.pubkey, members });
+// buzz-host reads the member list once at mint.
+const startInvite = (h, invite = INVITE, members = [OWNER.pubkey], readRelay = fakeRelay([roster([OWNER.pubkey])]).readRelay) =>
+  startPairing({ ...h.ctx, readRelay }, { invite, relay: "https://community.example/", relayAuthor: RELAY.pubkey, members });
 
 /** The claim an invited device writes: its signature, signer and a name of its choosing. */
 const inviteClaim = (h, offer, device, who, extra = {}, gatewayNonce = GATEWAY_NONCE) =>
@@ -508,6 +510,86 @@ test("an unreadable relay decides nothing: the claim waits and is read again lat
   ]);
 });
 
+test("no invite offer is minted when this host can't read the community's member list", async (t) => {
+  const h = await home(t);
+  const cases = [
+    [null, /can't read the community's relay/],
+    [fakeRelay([], { error: "relay read: 401" }).readRelay, /member list: relay read: 401/],
+    [fakeRelay([]).readRelay, /returned none/],
+    [fakeRelay([roster([OWNER.pubkey], { by: MALLORY })]).readRelay, /returned none/],
+  ];
+  for (const [readRelay, error] of cases) await assert.rejects(startInvite(h, INVITE, [OWNER.pubkey], readRelay), error);
+  await assert.rejects(fs.readFile(h.offers, "utf8"), { code: "ENOENT" });
+  const relay = fakeRelay([roster([OWNER.pubkey])]);
+  await startInvite(h, INVITE, [OWNER.pubkey], relay.readRelay);
+  assert.deepEqual(relay.reads, [{ relay: RELAY_URL, filters: [{ kinds: [13534], authors: [RELAY.pubkey], limit: 1 }] }]);
+  // The read is bounded so the app's call doesn't time out first.
+  let signal;
+  await startInvite(h, { id: "inv_9", expiresAt: null }, [OWNER.pubkey], async (_relay, _filters, opts) => {
+    signal = opts?.signal;
+    return [roster([OWNER.pubkey])];
+  });
+  assert.ok(signal instanceof AbortSignal);
+});
+
+test("a claim whose relay reads keep failing is set aside after a while, so it can't hold the offer", async (t) => {
+  const h = await home(t);
+  const started = await startInvite(h);
+  await inviteClaim(h, started.offer, id(), MALLORY);
+  const down = fakeRelay([], { error: "502" });
+  const at = (ms) => ({ ...h.ctx, now: NOW + ms, readRelay: down.readRelay });
+  assert.equal((await autoConfirmPersonOffers(at(0)))[0].state, "error");
+  assert.equal((await autoConfirmPersonOffers(at(RELAY_GIVE_UP_MS - 1000)))[0].state, "error");
+  assert.deepEqual(await autoConfirmPersonOffers(at(RELAY_GIVE_UP_MS + RELAY_RETRY_MS)), [{ offer: started.offer, state: "rejected", reason: "relay" }]);
+  assert.equal((await pairingStatus(at(RELAY_GIVE_UP_MS + RELAY_RETRY_MS), started.offer)).state, "waiting");
+  // A new claim starts its own clock and still pairs once the relay answers.
+  const real = id();
+  await inviteClaim(h, started.offer, real, ALEX, {}, Buffer.alloc(32, 6));
+  const later = NOW + RELAY_GIVE_UP_MS + 2 * RELAY_RETRY_MS;
+  assert.equal((await autoConfirmPersonOffers({ ...h.ctx, now: later, readRelay: down.readRelay }))[0].state, "error");
+  const up = fakeRelay([roster([OWNER.pubkey, ALEX.pubkey]), profileOf(ALEX, "Alex")]);
+  assert.deepEqual(await autoConfirmPersonOffers({ ...h.ctx, now: later + RELAY_RETRY_MS, readRelay: up.readRelay }), [
+    { offer: started.offer, state: "confirmed", nodeId: real, label: "Alex's Mac" },
+  ]);
+});
+
+test("person offers don't wait on invite offers' relay reads, which run side by side", async (t) => {
+  const h = await home(t);
+  const a = await startInvite(h);
+  const b = await startInvite(h, { id: "inv_9", expiresAt: null });
+  const person = await startPairing(h.ctx, { person: ALEX.pubkey, name: "Alex" });
+  // One claims file holds all three claims.
+  const nonces = { commit: "c", gatewayNonce: GATEWAY_NONCE.toString("base64url"), deviceNonce: DEVICE_NONCE.toString("base64url") };
+  const [da, db, dp] = [id(), id(), id()];
+  const entry = (offer, nodeId, who) => ({
+    offer,
+    nodeId,
+    claimedAt: 1,
+    ...nonces,
+    personSig: signFor(who, offer, h.gatewayId, nodeId),
+    personSigner: who.pubkey,
+  });
+  await fs.writeFile(h.claims, JSON.stringify({ version: 1, claims: [entry(a.offer, da, BEA), entry(b.offer, db, MALLORY), entry(person.offer, dp, ALEX)] }));
+  // Each read waits until both have started: reading one after another would never finish.
+  let started = 0;
+  let release;
+  const both = new Promise((resolve) => (release = resolve));
+  const readRelay = async () => {
+    if (++started === 2) release();
+    await Promise.race([both, new Promise((_, reject) => setTimeout(() => reject(new Error("reads ran one after another")), 2000))]);
+    return [roster([OWNER.pubkey, BEA.pubkey, MALLORY.pubkey])];
+  };
+  const done = await autoConfirmPersonOffers({ ...h.ctx, readRelay });
+  assert.deepEqual(
+    done.map((d) => [d.offer, d.state]),
+    [
+      [person.offer, "confirmed"],
+      [a.offer, "confirmed"],
+      [b.offer, "confirmed"],
+    ],
+  );
+});
+
 test("the relay reader signs as this host's agent in that community", async (t) => {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), "bh-relay-read-"));
   t.after(() => fs.rm(dir, { recursive: true, force: true }));
@@ -541,8 +623,52 @@ test("the relay reader signs as this host's agent in that community", async (t) 
   await read("https://community.example", []);
   assert.equal(JSON.parse(Buffer.from(calls[2].init.headers.authorization.replace(/^Nostr /, ""), "base64").toString()).pubkey, agent.pubkey);
   await assert.rejects(read("ftp://x.example", []), /Not a relay URL/);
+  assert.equal(calls[0].init.redirect, "error");
   const failing = createRelayReader({ dataDir: dir, fetch: async () => ({ ok: false, status: 401, text: async () => "no" }) });
   await assert.rejects(failing("wss://community.example", []), /401/);
+  const broken = createRelayReader({ dataDir: dir, fetch: async () => ({ ok: false, status: 500, text: async () => "no" }) });
+  await assert.rejects(broken("wss://third.example", []), /500/);
+});
+
+test("the relay reader tries the next agent in that community when the relay refuses one", async (t) => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "bh-relay-read-"));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const agents = [member(33), member(34), member(35)].sort((x, y) => x.pubkey.localeCompare(y.pubkey));
+  for (const who of agents) {
+    await fs.mkdir(path.join(dir, who.pubkey));
+    await fs.writeFile(path.join(dir, who.pubkey, "meta.json"), JSON.stringify({ community: "wss://community.example" }));
+    await fs.writeFile(path.join(dir, who.pubkey, "key"), `${bytesToHex(who.secretKey)}\n`);
+  }
+  const signer = (init) => JSON.parse(Buffer.from(init.headers.authorization.replace(/^Nostr /, ""), "base64").toString()).pubkey;
+  const tried = [];
+  // The first agent was removed (401), the second is refused (403), the third reads.
+  const statuses = [401, 403, 200];
+  const read = createRelayReader({
+    dataDir: dir,
+    fetch: async (_url, init) => {
+      const status = statuses[tried.length];
+      tried.push(signer(init));
+      return { ok: status === 200, status, text: async () => (status === 200 ? "[]" : "no") };
+    },
+  });
+  assert.deepEqual(await read("wss://community.example", []), []);
+  assert.deepEqual(
+    tried,
+    agents.map((a) => a.pubkey),
+  );
+  // All refused: the read fails. Other errors don't move on.
+  const all = createRelayReader({ dataDir: dir, fetch: async () => ({ ok: false, status: 403, text: async () => "no" }) });
+  await assert.rejects(all("wss://community.example", []), /403/);
+  let calls = 0;
+  const down = createRelayReader({
+    dataDir: dir,
+    fetch: async () => {
+      calls++;
+      return { ok: false, status: 502, text: async () => "no" };
+    },
+  });
+  await assert.rejects(down("wss://community.example", []), /502/);
+  assert.equal(calls, 1);
 });
 
 test("revoking the invite cancels its pairing, by id or by code", async (t) => {

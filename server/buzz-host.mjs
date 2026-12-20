@@ -2123,7 +2123,7 @@ const methods = {
   async "gateway.pair.start"(_config, params, session) {
     assertOwnerSession(session, "gateway.pair.start");
     const result = await gatewayPairing.startPairing(
-      { home: HOME },
+      { home: HOME, readRelay: readPairingRelay },
       {
         person: params?.person,
         name: params?.name,
@@ -2456,7 +2456,10 @@ function personPairingTick() {
       for (const d of done) {
         if (d.state === "confirmed") console.log(`gateway pairing: offer ${d.offer} confirmed by its person's signature (${d.label})`);
         else if (d.state === "refused") console.warn(`gateway pairing: offer ${d.offer} refused: the device's signature didn't match the person`);
-        else if (d.state === "rejected") console.warn(`gateway pairing: offer ${d.offer}: a claim was turned down (not a new member); the offer stays open`);
+        else if (d.state === "rejected")
+          console.warn(
+            `gateway pairing: offer ${d.offer}: a claim was turned down (${d.reason === "relay" ? "the member list couldn't be read" : "not a new member"}); the offer stays open`,
+          );
         else console.warn(`gateway pairing: offer ${d.offer}: ${d.error}`);
       }
     })
