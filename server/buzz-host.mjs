@@ -2122,8 +2122,11 @@ const methods = {
   // person: it lives 24 hours and their device's signature confirms it.
   async "gateway.pair.start"(_config, params, session) {
     assertOwnerSession(session, "gateway.pair.start");
-    const result = await gatewayPairing.startPairing({ home: HOME }, { person: params?.person, name: params?.name });
-    if (result.person) personPairingTick();
+    const result = await gatewayPairing.startPairing(
+      { home: HOME },
+      { person: params?.person, name: params?.name, invite: params?.invite, relayAuthor: params?.relayAuthor, members: params?.members },
+    );
+    if (result.person || result.invite) personPairingTick();
     return result;
   },
   async "gateway.pair.list"(_config, _params, session) {
@@ -2138,8 +2141,10 @@ const methods = {
     assertOwnerSession(session, "gateway.pair.confirm");
     return gatewayPairing.confirmPairing({ home: HOME }, params?.offer, params?.device, params?.label ?? "");
   },
+  // With `invite: {id}` or `{code}` (a revoked invite): cancels the pairing tied to it.
   async "gateway.pair.cancel"(_config, params, session) {
     assertOwnerSession(session, "gateway.pair.cancel");
+    if (params?.invite) return gatewayPairing.cancelInvitePairing({ home: HOME }, params.invite);
     return gatewayPairing.cancelPairing({ home: HOME }, params?.offer);
   },
 

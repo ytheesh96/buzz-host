@@ -281,6 +281,38 @@ device → Send to a person.
    A wrong one ends the offer (`refused`); the waiting device hears `expired`.
    A person offer is never confirmed by hand: there are no digits to compare.
 
+### Invites that pair
+
+When the owner makes a community invite in the app, the app also mints an
+offer tied to it, and the invite link carries the offer:
+`buzz://join?relay=…&code=…&iroh=<endpointAddr>&pair=<secret>&bind=invite`.
+
+1. `gateway.pair.start {invite: {id, code, expiresAt}, relayAuthor, members}`
+   records the relay's invite id, a hash of its code, the community's relay
+   signing key and a hash of every current member's pubkey
+   (`membersAtMint`). The offer expires with the invite (at most 30 days for
+   one that never expires), is single use, and at most 32 are open (counted
+   apart from the others).
+2. Revoking the invite in the app also calls `gateway.pair.cancel {invite:
+   {id}}` (or `{code}`), which drops the offer: its link no longer pairs.
+3. The invited person opens the link and joins. Their app sets the pairing
+   aside without asking, and once they are a member it pairs on its own. The
+   reveal carries `"sig"` (as for a person offer, by the key that joined),
+   `"signer"` (that pubkey), `"member"` (the relay-signed member list, kind
+   13534, read after joining) and `"name"`. An invite offer's reveal may be up
+   to 256 KiB; without all three the gateway refuses it.
+4. buzz-host confirms only if the signature is by `signer`, the member list is
+   signed by `relayAuthor`, its id and signature check out, it is no older
+   than the offer and names `signer`, and `signer` was not a member when the
+   invite was made. Anything else ends the offer. So only an account that
+   joined after the invite was made, holding the invite link, can pair with
+   it. The device's label is "<name>'s Mac" (or PC).
+
+The relay doesn't say which invite a member redeemed, so an invite meant for
+several people pairs the first new member's device; the others can be sent a
+pairing (above). `buzz-host invite-link` is unchanged: its links carry no
+pairing offer.
+
 ## Why a separate unit
 
 buzz-host restarts on every deploy. The gateway carries people's live chat

@@ -47,6 +47,9 @@ pub const OFFERS_FILE_NAME: &str = "pair-offers.json";
 pub const CLAIMS_FILE_NAME: &str = "pair-claims.json";
 /// Largest line read from the device (its request, then its reveal).
 pub const MAX_PAIR_REQUEST_BYTES: usize = 1024;
+/// The largest reveal for an invite offer: it carries the relay-signed
+/// member list (kind 13534) that proves the device's key joined.
+pub const MAX_INVITE_REVEAL_BYTES: usize = 256 * 1024;
 /// How long the device has to send its request and reveal its nonce. Until
 /// then it holds one of the `MAX_UNPROVEN_PAIRS` slots.
 pub const PAIR_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(4);
@@ -228,9 +231,35 @@ pub struct Offer {
     /// signature instead of the owner comparing digits.
     #[serde(default)]
     pub person: Option<String>,
+    /// An invite offer (minted with a community invite): the relay's invite
+    /// id. Whoever joins through the invite signs the session with the key
+    /// that joined and sends the relay's member list; buzz-host checks both.
+    #[serde(default)]
+    pub invite: Option<String>,
+}
+
+/// How an offer is confirmed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OfferKind {
+    /// The owner compares digits.
+    Link,
+    /// The named person's signature.
+    Person,
+    /// The signature of the key that joined through the invite, with proof.
+    Invite,
 }
 
 impl Offer {
+    fn kind(&self) -> OfferKind {
+        if self.invite.is_some() {
+            OfferKind::Invite
+        } else if self.person.is_some() {
+            OfferKind::Person
+        } else {
+            OfferKind::Link
+        }
+    }
+
     fn secret_bytes(&self) -> Option<[u8; 32]> {
         decode32(self.secret.as_deref()?)
     }
@@ -278,6 +307,14 @@ pub struct Claim {
     /// the offer's pubkey; the gateway only carries it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub person_sig: Option<String>,
+    /// For an invite offer: the pubkey (hex) that signed, the relay's member
+    /// list event the device read after joining, and the name it goes by.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub person_signer: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub membership: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub person_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -331,12 +368,18 @@ impl PairRequest {
 }
 
 /// The device's second line: `{"reveal": <base64url nonce>}`, plus
-/// `"sig": <128 hex>` for a person offer.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// `"sig": <128 hex>` for a person offer, and for an invite offer also
+/// `"signer": <64 hex>`, `"member": <event>` and `"name"`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Reveal {
     pub nonce: [u8; 32],
     /// Lowercase hex of a 64-byte BIP-340 signature (shape checked only).
     pub sig: Option<String>,
+    /// Lowercase hex pubkey that made `sig` (invite offers).
+    pub signer: Option<String>,
+    /// The relay-signed member list (a JSON object; buzz-host verifies it).
+    pub member: Option<serde_json::Value>,
+    pub name: Option<String>,
 }
 
 pub fn parse_reveal(bytes: &[u8]) -> Option<Reveal> {
@@ -345,17 +388,39 @@ pub fn parse_reveal(bytes: &[u8]) -> Option<Reveal> {
         reveal: String,
         #[serde(default)]
         sig: Option<String>,
+        #[serde(default)]
+        signer: Option<String>,
+        #[serde(default)]
+        member: Option<serde_json::Value>,
+        #[serde(default)]
+        name: Option<String>,
     }
+    let hex = |value: Option<String>, len: usize| -> Result<Option<String>, ()> {
+        match value {
+            None => Ok(None),
+            Some(v) if v.len() == len && v.bytes().all(|b| b.is_ascii_hexdigit()) => {
+                Ok(Some(v.to_ascii_lowercase()))
+            }
+            Some(_) => Err(()),
+        }
+    };
     let raw: Raw = serde_json::from_slice(bytes).ok()?;
     let nonce = URL_SAFE_NO_PAD.decode(&raw.reveal).ok()?.try_into().ok()?;
-    let sig = match raw.sig {
-        None => None,
-        Some(sig) if sig.len() == 128 && sig.bytes().all(|b| b.is_ascii_hexdigit()) => {
-            Some(sig.to_ascii_lowercase())
-        }
-        Some(_) => return None,
-    };
-    Some(Reveal { nonce, sig })
+    let sig = hex(raw.sig, 128).ok()?;
+    let signer = hex(raw.signer, 64).ok()?;
+    if raw.member.as_ref().is_some_and(|m| !m.is_object()) {
+        return None;
+    }
+    Some(Reveal {
+        nonce,
+        sig,
+        signer,
+        member: raw.member,
+        name: raw
+            .name
+            .map(|s| devices::clean_display_text(&s, 48))
+            .filter(|s| !s.is_empty()),
+    })
 }
 
 /// Why a pairing was turned down (the reason the device sees).
@@ -523,14 +588,15 @@ impl Pairing {
     }
 
     /// Check a request against its offer. Returns the secret, the expiry and
-    /// whether it is a person offer (its reveal must carry a signature).
+    /// how it is confirmed (a person or invite offer's reveal must carry a
+    /// signature).
     pub fn check(
         &self,
         gateway: &EndpointId,
         device: &EndpointId,
         req: &PairRequest,
         now_secs: u64,
-    ) -> Result<([u8; 32], u64, bool), Refusal> {
+    ) -> Result<([u8; 32], u64, OfferKind), Refusal> {
         let offer = self.find_offer(&req.offer).ok_or(Refusal::Unknown)?;
         let me = device.to_string();
         if offer.confirmed.as_deref().is_some_and(|c| c != me) {
@@ -550,7 +616,7 @@ impl Pairing {
         if !constant_time_eq(&pair_proof(&secret, gateway, device), &req.proof) {
             return Err(Refusal::Wrong);
         }
-        Ok((secret, offer.expires_at, offer.person.is_some()))
+        Ok((secret, offer.expires_at, offer.kind()))
     }
 
     /// Read-modify-write the claims under their lock. Claims of offers
@@ -612,6 +678,9 @@ impl Pairing {
                 gateway_nonce: URL_SAFE_NO_PAD.encode(fresh_nonce),
                 device_nonce: None,
                 person_sig: None,
+                person_signer: None,
+                membership: None,
+                person_name: None,
                 description: req.description.clone(),
                 app: req.app.clone(),
                 claimed_at: now_secs,
@@ -628,7 +697,7 @@ impl Pairing {
         device: &EndpointId,
         offer: &str,
         device_nonce: &[u8; 32],
-        person_sig: Option<&str>,
+        reveal: &Reveal,
     ) -> Result<(), Refusal> {
         let me = device.to_string();
         let nonce = URL_SAFE_NO_PAD.encode(device_nonce);
@@ -638,7 +707,10 @@ impl Pairing {
                 .find(|c| c.offer == offer && c.node_id == me)
                 .ok_or(Refusal::Unknown)?;
             claim.device_nonce = Some(nonce);
-            claim.person_sig = person_sig.map(str::to_owned);
+            claim.person_sig = reveal.sig.clone();
+            claim.person_signer = reveal.signer.clone();
+            claim.membership = reveal.member.clone();
+            claim.person_name = reveal.name.clone();
             Ok(())
         })
     }
@@ -732,7 +804,7 @@ async fn handshake(
         .map_err(|()| Some(Refusal::Wrong))?;
     let req = PairRequest::parse(&line).ok_or(Some(Refusal::Wrong))?;
     let now = unix_now();
-    let (secret, expires_at, person) = pairing.check(gateway, device, &req, now).map_err(Some)?;
+    let (secret, expires_at, kind) = pairing.check(gateway, device, &req, now).map_err(Some)?;
     let gateway_nonce = pairing
         .claim(device, &req, random_nonce(), now)
         .map_err(Some)?;
@@ -740,7 +812,12 @@ async fn handshake(
     send.write_all(&status_line("nonce", Some(("nonce", &nonce))))
         .await
         .map_err(|_| None)?;
-    let line = read_line(&mut recv, MAX_PAIR_REQUEST_BYTES)
+    let reveal_max = if kind == OfferKind::Invite {
+        MAX_INVITE_REVEAL_BYTES
+    } else {
+        MAX_PAIR_REQUEST_BYTES
+    };
+    let line = read_line(&mut recv, reveal_max)
         .await
         .ok_or(None)?
         .map_err(|()| Some(Refusal::Wrong))?;
@@ -751,11 +828,19 @@ async fn handshake(
     }
     // A person offer is confirmed by the member's signature, not by digits:
     // without one there is nothing for buzz-host to check.
-    if person && reveal.sig.is_none() {
+    // An invite offer also needs the signer and the relay's member list.
+    let complete = match kind {
+        OfferKind::Link => true,
+        OfferKind::Person => reveal.sig.is_some(),
+        OfferKind::Invite => {
+            reveal.sig.is_some() && reveal.signer.is_some() && reveal.member.is_some()
+        }
+    };
+    if !complete {
         return Err(Some(Refusal::Wrong));
     }
     pairing
-        .reveal(device, &req.offer, &device_nonce, reveal.sig.as_deref())
+        .reveal(device, &req.offer, &device_nonce, &reveal)
         .map_err(Some)?;
     Ok(Proven {
         offer: req.offer,
@@ -1060,7 +1145,7 @@ mod tests {
             parse_reveal(format!(r#"{{"reveal":"{commit}"}}"#).as_bytes()),
             Some(Reveal {
                 nonce: [6u8; 32],
-                sig: None
+                ..Reveal::default()
             })
         );
         assert_eq!(parse_reveal(br#"{"reveal":"short"}"#), None);
@@ -1075,6 +1160,26 @@ mod tests {
             parse_reveal(format!(r#"{{"reveal":"{commit}","sig":"abcd"}}"#).as_bytes()),
             None
         );
+        // An invite reveal: the signer, the member list and a name.
+        let signer = "CD".repeat(32);
+        let invite = parse_reveal(
+            format!(
+                r#"{{"reveal":"{commit}","sig":"{sig}","signer":"{signer}","member":{{"kind":13534}},"name":" Alex "}}"#
+            )
+            .as_bytes(),
+        )
+        .expect("invite reveal");
+        assert_eq!(invite.signer, Some("cd".repeat(32)));
+        assert_eq!(invite.member, Some(serde_json::json!({ "kind": 13534 })));
+        assert_eq!(invite.name.as_deref(), Some("Alex"));
+        // A signer or member list of the wrong shape refuses it.
+        for bad in [r#""signer":"abcd""#, r#""member":"not an event""#] {
+            assert_eq!(
+                parse_reveal(format!(r#"{{"reveal":"{commit}",{bad}}}"#).as_bytes()),
+                None,
+                "{bad}"
+            );
+        }
     }
 
     #[test]

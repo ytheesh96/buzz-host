@@ -1536,3 +1536,96 @@ async fn person_offer_needs_a_signature_in_the_reveal() {
     let _ = tokio::time::timeout(Duration::from_secs(5), task).await;
     echo.abort();
 }
+
+/// An invite offer's reveal must carry the signer and the relay's member
+/// list too (bigger than a link reveal may be); the gateway only stores them.
+#[tokio::test]
+async fn invite_offer_needs_the_signer_and_member_list_in_the_reveal() {
+    let dir = TempDir::new("pair-invite");
+    let (target, echo) = echo_server().await;
+    let (addr, allow_file, tx, task) = enforce_gateway(&dir, target).await;
+    let gateway = addr.id;
+    let bare = [61u8; 32];
+    let full = [62u8; 32];
+    let offers: Vec<serde_json::Value> = [bare, full]
+        .iter()
+        .map(|secret| {
+            serde_json::json!({
+                "id": offer_id(secret),
+                "secret": URL_SAFE_NO_PAD.encode(secret),
+                "expiresAt": unix_now() + 600,
+                "invite": "inv_1",
+            })
+        })
+        .collect();
+    fs::write(
+        allow_file.with_file_name("pair-offers.json"),
+        serde_json::json!({ "version": 1, "offers": offers }).to_string(),
+    )
+    .unwrap();
+    let sig = "0f".repeat(64);
+    let signer = "b".repeat(64);
+    // A big member list: more than a link reveal may carry.
+    let members: Vec<serde_json::Value> = (0..3000)
+        .map(|i| serde_json::json!(["member", format!("{i:064x}"), "member"]))
+        .collect();
+    let member = serde_json::json!({ "kind": 13534, "tags": members, "content": "" });
+
+    // A signature alone isn't enough for an invite offer.
+    let device = client(SecretKey::generate()).await;
+    let nonce = [14u8; 32];
+    let mut stream = start_pair(
+        &device,
+        addr.clone(),
+        &pair_request(&bare, &gateway, &device.id(), &nonce),
+    )
+    .await;
+    assert_eq!(next_status(&mut stream.lines).await["status"], "nonce");
+    let reveal =
+        serde_json::json!({ "reveal": URL_SAFE_NO_PAD.encode(nonce), "sig": sig }).to_string();
+    stream.send.write_all(reveal.as_bytes()).await.unwrap();
+    stream.send.write_all(b"\n").await.unwrap();
+    let status = next_status(&mut stream.lines).await;
+    assert_eq!(status["status"], "refused", "{status}");
+    assert_eq!(status["reason"], "wrong");
+
+    // With the signer and the member list: claimed and waiting, all on disk.
+    let device = client(SecretKey::generate()).await;
+    let nonce = [15u8; 32];
+    let mut stream = start_pair(
+        &device,
+        addr.clone(),
+        &pair_request(&full, &gateway, &device.id(), &nonce),
+    )
+    .await;
+    assert_eq!(next_status(&mut stream.lines).await["status"], "nonce");
+    let reveal = serde_json::json!({
+        "reveal": URL_SAFE_NO_PAD.encode(nonce),
+        "sig": sig,
+        "signer": signer,
+        "member": member,
+        "name": "Alex",
+    })
+    .to_string();
+    assert!(reveal.len() > 1024 * 64);
+    stream.send.write_all(reveal.as_bytes()).await.unwrap();
+    stream.send.write_all(b"\n").await.unwrap();
+    stream.send.finish().unwrap();
+    assert_eq!(next_status(&mut stream.lines).await["status"], "waiting");
+    let claims = read_claims(&allow_file);
+    let claim = claims["claims"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["offer"] == offer_id(&full))
+        .expect("claim")
+        .clone();
+    assert_eq!(claim["personSig"], sig);
+    assert_eq!(claim["personSigner"], signer);
+    assert_eq!(claim["personName"], "Alex");
+    assert_eq!(claim["membership"], member);
+    device.close().await;
+    let _ = tx.send(());
+    let _ = tokio::time::timeout(Duration::from_secs(5), task).await;
+    echo.abort();
+}

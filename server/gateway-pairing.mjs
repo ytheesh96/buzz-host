@@ -28,6 +28,16 @@
 // reveal; the gateway stores it in the claim (`personSig`), and
 // `autoConfirmPersonOffers` checks it against `person` and confirms. A bad
 // signature ends the offer (single use).
+//
+// Invite offers: the owner's app mints a community invite and an offer tied to
+// it (`invite`: the relay's invite id and a hash of its code). It lives as
+// long as the invite (at most 30 days), is single use, and revoking the invite
+// cancels it. Whoever joins through the link pairs on their own: the device
+// signs the challenge with the key that joined (`personSigner`) and sends the
+// relay-signed member list (kind 13534) it read after joining
+// (`membership`). It confirms only if that list is signed by the relay key
+// recorded when the invite was made (`relayAuthor`), names the signer, and the
+// signer wasn't a member then (`membersAtMint`, hashed).
 
 import { createHash, createHmac, randomBytes } from "node:crypto";
 import fs from "node:fs/promises";
@@ -35,7 +45,7 @@ import path from "node:path";
 import { gatewayAddrFiles, readGatewayAddr, relayOnlyEndpointAddr } from "./discovery.mjs";
 import { readJsonObjectSafe, withFileLock } from "./file-lock.mjs";
 import { approveDevice, deviceCode, displayLabel, isNodeId, readGatewaySettings } from "./gateway-devices.mjs";
-import { schnorr } from "./noble.mjs";
+import { bytesToHex, schnorr, sha256 } from "./noble.mjs";
 
 /** How long an offer can be used. */
 export const PAIR_TTL_MS = 10 * 60 * 1000;
@@ -48,6 +58,14 @@ export const MAX_OPEN_PERSON_OFFERS = 16;
 const PUBKEY = /^[0-9a-f]{64}$/;
 const SIG = /^[0-9a-f]{128}$/;
 const MAX_PERSON_NAME = 48;
+/** An invite that never expires still gives its pairing at most this long. */
+export const MAX_INVITE_PAIR_MS = 30 * 24 * 60 * 60 * 1000;
+/** Unconfirmed, unexpired invite offers at once (counted apart from the others). */
+export const MAX_OPEN_INVITE_OFFERS = 32;
+/** Members recorded per invite offer (larger communities record none and refuse). */
+const MAX_MEMBERS_AT_MINT = 20_000;
+export const MEMBERSHIP_KIND = 13534;
+const INVITE_ID = /^[A-Za-z0-9_-]{1,128}$/;
 /** Expired or used offers are kept this long (so the gateway can say "expired" or "used"), then dropped. */
 const KEEP_ENDED_MS = 60 * 60 * 1000;
 export const OFFERS_FILE_NAME = "pair-offers.json";
@@ -123,6 +141,34 @@ export function personDeviceLabel(name, description = "") {
   return who ? `${who}'s ${word}` : word;
 }
 
+/** How a member is recorded at mint: 16 hex characters of SHA-256 of the pubkey. */
+export const memberMark = (pubkey) => bytesToHex(sha256(new TextEncoder().encode(String(pubkey).toLowerCase()))).slice(0, 16);
+export const inviteCodeHash = (code) => bytesToHex(sha256(new TextEncoder().encode(String(code)))).slice(0, 32);
+
+function eventId(event) {
+  return bytesToHex(
+    sha256(new TextEncoder().encode(JSON.stringify([0, event.pubkey, event.created_at, event.kind, event.tags, event.content]))),
+  );
+}
+
+/**
+ * Whether `event` is the relay-signed member list (signed by `relayAuthor`),
+ * made at or after `sinceSecs`, that names `member`.
+ */
+export function provesMembership(event, relayAuthor, member, sinceSecs) {
+  try {
+    if (!event || typeof event !== "object" || event.kind !== MEMBERSHIP_KIND) return false;
+    if (event.pubkey !== relayAuthor || !PUBKEY.test(relayAuthor ?? "")) return false;
+    if (!Number.isInteger(event.created_at) || event.created_at < sinceSecs) return false;
+    if (!Array.isArray(event.tags) || typeof event.content !== "string" || !SIG.test(event.sig ?? "")) return false;
+    if (event.id !== eventId(event)) return false;
+    if (!schnorr.verify(Buffer.from(event.sig, "hex"), Buffer.from(event.id, "hex"), Buffer.from(relayAuthor, "hex"))) return false;
+    return event.tags.some((t) => Array.isArray(t) && t[0] === "member" && t[1] === member);
+  } catch {
+    return false;
+  }
+}
+
 const nonce = (value) => {
   if (typeof value !== "string" || !/^[A-Za-z0-9_-]{43}$/.test(value)) return null;
   const bytes = Buffer.from(value, "base64url");
@@ -193,6 +239,9 @@ async function readClaim(claimsFile, id) {
   const description = text(claim.description, MAX_DESCRIPTION);
   const app = text(claim.app, MAX_APP);
   const personSig = typeof claim.personSig === "string" && SIG.test(claim.personSig) ? claim.personSig : null;
+  const personSigner = typeof claim.personSigner === "string" && PUBKEY.test(claim.personSigner) ? claim.personSigner : null;
+  const personName = text(claim.personName, MAX_PERSON_NAME);
+  const membership = claim.membership && typeof claim.membership === "object" ? claim.membership : null;
   return {
     nodeId: claim.nodeId,
     code: deviceCode(claim.nodeId),
@@ -202,6 +251,9 @@ async function readClaim(claimsFile, id) {
     gatewayNonce,
     deviceNonce,
     personSig,
+    personSigner,
+    personName,
+    membership,
   };
 }
 
@@ -219,7 +271,11 @@ async function gatewaySetup({ home, env, uid }) {
  * link / QR code and is never shown again), the offer id for status calls, and
  * the gateway's route (node id and home relay only, like invite-link).
  */
-export async function startPairing({ home, env = process.env, uid = process.getuid?.(), now = Date.now() }, { person, name } = {}) {
+export async function startPairing(
+  { home, env = process.env, uid = process.getuid?.(), now = Date.now() },
+  { person, name, invite, relayAuthor, members } = {},
+) {
+  if (invite !== undefined && invite !== null) return startInvitePairing({ home, env, uid, now }, { invite, relayAuthor, members });
   const who = person === undefined || person === null || person === "" ? null : String(person).toLowerCase();
   if (who !== null && !PUBKEY.test(who)) throw new Error("Give the person's pubkey (64 hex characters)");
   const personName = who ? [...displayLabel(String(name ?? "").slice(0, MAX_PERSON_NAME * 4))].slice(0, MAX_PERSON_NAME).join("").trim() : "";
@@ -233,7 +289,7 @@ export async function startPairing({ home, env = process.env, uid = process.getu
     const isOpen = (o) => !o.confirmed && !o.refused && o.expiresAt > nowSecs;
     // Sending to the same person again replaces their open offer.
     const kept = who ? offers.filter((o) => !(o.person === who && isOpen(o))) : offers;
-    const open = kept.filter((o) => isOpen(o) && Boolean(o.person) === Boolean(who));
+    const open = kept.filter((o) => isOpen(o) && !o.invite && Boolean(o.person) === Boolean(who));
     const max = who ? MAX_OPEN_PERSON_OFFERS : MAX_OPEN_OFFERS;
     if (open.length >= max)
       throw new Error(`${open.length} ${who ? "offers to people" : "pairings"} are already open: finish or cancel one, or wait for it to expire`);
@@ -248,6 +304,48 @@ export async function startPairing({ home, env = process.env, uid = process.getu
     gateway: { nodeId: gateway.nodeId, endpointAddr },
     ...(who ? { person: who, ...(personName ? { personName } : {}) } : {}),
   };
+}
+
+/**
+ * Mint an offer tied to a community invite: `invite = {id, code?, expiresAt}`
+ * (the relay's invite id, its code to cancel by, and its expiry in Unix
+ * seconds or null), `relayAuthor` (the community's relay signing key) and
+ * `members` (who is a member now). Returns the secret once, for the link.
+ */
+async function startInvitePairing({ home, env, uid, now }, { invite, relayAuthor, members }) {
+  const inviteId = String(invite?.id ?? "");
+  if (!INVITE_ID.test(inviteId)) throw new Error("Give the invite's id");
+  const author = String(relayAuthor ?? "").toLowerCase();
+  if (!PUBKEY.test(author)) throw new Error("Give the community's relay key (64 hex characters)");
+  if (!Array.isArray(members) || members.length > MAX_MEMBERS_AT_MINT || !members.every((m) => PUBKEY.test(String(m))))
+    throw new Error("Give the community's current members (pubkeys)");
+  const nowSecs = Math.floor(now / 1000);
+  const cap = Math.floor((now + MAX_INVITE_PAIR_MS) / 1000);
+  const inviteExpiry = invite.expiresAt === null || invite.expiresAt === undefined ? cap : Number(invite.expiresAt);
+  if (!Number.isFinite(inviteExpiry) || inviteExpiry <= nowSecs) throw new Error("This invite already expired");
+  const expiresAt = Math.min(Math.floor(inviteExpiry), cap);
+  const { offersFile, gateway } = await gatewaySetup({ home, env, uid });
+  const endpointAddr = relayOnlyEndpointAddr(gateway.endpointAddr);
+  if (!endpointAddr) throw new Error("The gateway's address names no home relay, so a new device can't reach it");
+  const secret = randomBytes(32);
+  const id = offerId(secret);
+  await updateOffers(offersFile, now, (offers) => {
+    const open = offers.filter((o) => o.invite && !o.confirmed && !o.refused && o.expiresAt > nowSecs);
+    if (open.length >= MAX_OPEN_INVITE_OFFERS)
+      throw new Error(`${open.length} invite pairings are already open: revoke an invite or wait for one to expire`);
+    const offer = {
+      id,
+      secret: secret.toString("base64url"),
+      createdAt: nowSecs,
+      expiresAt,
+      invite: inviteId,
+      ...(typeof invite.code === "string" && invite.code ? { inviteCode: inviteCodeHash(invite.code) } : {}),
+      relayAuthor: author,
+      membersAtMint: [...new Set(members.map(memberMark))],
+    };
+    return { offers: [...offers, offer], result: null };
+  });
+  return { offer: id, secret: secret.toString("base64url"), expiresAt, gateway: { nodeId: gateway.nodeId, endpointAddr }, invite: inviteId };
 }
 
 /**
@@ -271,21 +369,22 @@ async function offerState(offer, claimsFile, { env, home, uid, now }) {
     offer: ref,
     expiresAt: offer.expiresAt,
     ...(offer.person ? { person: offer.person, ...(offer.personName ? { personName: offer.personName } : {}) } : {}),
+    ...(offer.invite ? { invite: offer.invite } : {}),
   };
   if (offer.confirmed) return { ...base, state: "confirmed", device: { nodeId: offer.confirmed, code: deviceCode(offer.confirmed) } };
   if (offer.refused) return { ...base, state: "refused", reason: offer.refused };
   if (offer.expiresAt <= Math.floor(now / 1000) || !offer.secret) return { ...base, state: "expired" };
   const claim = await readClaim(claimsFile, ref);
   if (!claim) return { ...base, state: "waiting" };
-  // A person's device is confirmed by its signature (autoConfirmPersonOffers), never by digits.
-  if (offer.person) {
-    const { gatewayNonce: _g, deviceNonce: _d, personSig: _s, ...device } = claim;
+  // A person's or invitee's device is confirmed by its signature (autoConfirmPersonOffers), never by digits.
+  if (offer.person || offer.invite) {
+    const { gatewayNonce: _g, deviceNonce: _d, personSig: _s, membership: _m, ...device } = claim;
     return { ...base, state: "claimed", device };
   }
   const addr = await readGatewayAddr(gatewayAddrFiles({ env, home, uid })).catch(() => null);
   if (!addr) return { ...base, state: "waiting" };
   const secret = Buffer.from(offer.secret, "base64url");
-  const { gatewayNonce, deviceNonce, personSig: _s, ...device } = claim;
+  const { gatewayNonce, deviceNonce, personSig: _s, personSigner: _p, personName: _n, membership: _m, ...device } = claim;
   return {
     ...base,
     state: "claimed",
@@ -314,7 +413,8 @@ export async function confirmPairing({ home, now = Date.now() }, id, nodeId, lab
     if (offer.refused) throw new Error("This pairing was refused: start a new one");
     if (offer.expiresAt <= nowSecs || !offer.secret) throw new Error("This pairing expired: start a new one");
     // Without digits on a person's screen, only their signature confirms (autoConfirmPersonOffers).
-    if (offer.person && !viaSignature) throw new Error("This pairing was sent to a person: their device confirms it");
+    if ((offer.person || offer.invite) && !viaSignature)
+      throw new Error(offer.invite ? "This pairing belongs to an invite: the device that joins confirms it" : "This pairing was sent to a person: their device confirms it");
     const claim = await readClaim(claimsFile, ref);
     if (!claim) throw new Error("No device has opened the link yet");
     if (String(nodeId ?? "").toLowerCase() !== claim.nodeId) throw new Error("A different device holds this pairing now: start a new one");
@@ -346,6 +446,23 @@ export async function cancelPairing({ home, now = Date.now() }, id) {
 }
 
 /**
+ * The invite was revoked (by its id, or by its code when only the link was
+ * pasted): cancel the pairing tied to it, so its link no longer pairs.
+ */
+export async function cancelInvitePairing({ home, now = Date.now() }, { id, code } = {}) {
+  const inviteId = id === undefined || id === null ? null : String(id);
+  const codeHash = typeof code === "string" && code ? inviteCodeHash(code) : null;
+  if ((inviteId === null || !INVITE_ID.test(inviteId)) && !codeHash) throw new Error("Give the invite's id or code");
+  const settings = await readGatewaySettings({ home });
+  const { offersFile } = pairingFiles(settings.allowFile);
+  const matches = (o) => o.invite && !o.confirmed && ((inviteId !== null && o.invite === inviteId) || (codeHash !== null && o.inviteCode === codeHash));
+  return updateOffers(offersFile, now, (offers) => ({
+    offers: offers.filter((o) => !matches(o)),
+    result: { cancelled: offers.filter(matches).map((o) => o.id) },
+  }));
+}
+
+/**
  * The owner's list of offers sent to people: open, claimed, confirmed,
  * refused or expired (until ended offers are dropped an hour later).
  */
@@ -371,7 +488,7 @@ export async function autoConfirmPersonOffers({ home, env = process.env, uid = p
   const { offersFile, claimsFile } = pairingFiles(settings.allowFile);
   const nowSecs = Math.floor(now / 1000);
   const waiting = (await readOffers(offersFile)).filter(
-    (o) => PUBKEY.test(o.person ?? "") && o.secret && !o.confirmed && !o.refused && o.expiresAt > nowSecs,
+    (o) => (PUBKEY.test(o.person ?? "") || o.invite) && o.secret && !o.confirmed && !o.refused && o.expiresAt > nowSecs,
   );
   const done = [];
   if (!waiting.length) return done;
@@ -381,9 +498,19 @@ export async function autoConfirmPersonOffers({ home, env = process.env, uid = p
     const claim = await readClaim(claimsFile, offer.id);
     if (!claim?.personSig) continue;
     const challenge = personChallenge(offer.id, addr.nodeId.toLowerCase(), claim.nodeId, claim.gatewayNonce, claim.deviceNonce);
-    if (verifyPersonSig(claim.personSig, offer.person, challenge)) {
+    // A person offer names its signer; an invite offer takes the key that
+    // joined, proven by the relay's own member list.
+    const signer = offer.invite ? claim.personSigner : offer.person;
+    const valid =
+      !!signer &&
+      verifyPersonSig(claim.personSig, signer, challenge) &&
+      (!offer.invite ||
+        (Array.isArray(offer.membersAtMint) &&
+          !offer.membersAtMint.includes(memberMark(signer)) &&
+          provesMembership(claim.membership, offer.relayAuthor, signer, (offer.createdAt ?? 0) - 60)));
+    if (valid) {
       try {
-        const label = personDeviceLabel(offer.personName ?? "", claim.description);
+        const label = personDeviceLabel(offer.personName ?? claim.personName ?? "", claim.description);
         const result = await confirmPairing({ home, now }, offer.id, claim.nodeId, label, { viaSignature: true });
         done.push({ offer: offer.id, state: "confirmed", nodeId: result.nodeId, label: result.label });
       } catch (error) {
@@ -391,7 +518,8 @@ export async function autoConfirmPersonOffers({ home, env = process.env, uid = p
       }
       continue;
     }
-    // Wrong key, wrong offer or a replayed signature: the offer is spent.
+    // Wrong key, wrong offer, a replayed signature, or (invite) no proof that
+    // this key joined through the invite: the offer is spent.
     await updateOffers(offersFile, now, (offers) => ({
       offers: offers.map((o) => (o.id === offer.id && !o.confirmed ? { ...o, refused: "signature", expiresAt: Math.min(o.expiresAt, nowSecs) } : o)),
       result: null,
