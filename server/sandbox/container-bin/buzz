@@ -54,13 +54,23 @@ Tap-to-choose options (buzz-host; the Buzz app shows them as buttons):
                                  The tap is a reaction to your message, not a reply: content is
                                  the label, tagged ["choice", ID]. It wakes you like a message.
       --option-style <ID=STYLE>  primary or danger
-  With --option, only --channel, --content, --reply-to, --mention and --relay are accepted.
+      --draft-field <NAME=TEXT>  With --option: an editable draft shown above the buttons, up to
+                                 4 fields in order (e.g. subject, then body; body takes several
+                                 lines). The person edits it in place; the tap carries the text as
+                                 they left it, tagged ["draft", NAME, TEXT], and your wake message
+                                 reads "With draft NAME: TEXT". Older clients show it as a quote.
+      --draft-file <NAME=PATH>   The same, reading the field's text from a file.
+  With --option, only --channel, --content, --reply-to, --mention, --relay and the draft flags
+  are accepted.
   Example: buzz messages send --channel <UUID> --content "Ready to ship?" \
              --option "ship=Ship it" --option "hold=Hold" --option-style ship=primary
+  Draft:   buzz messages send --channel <UUID> --content "Here's a reply to Sam:" \
+             --draft-field "subject=Re: Friday lunch" --draft-file body=/tmp/reply.txt \
+             --option send=Send --option discard=Discard --option-style send=primary
 HELP
         exit 0
       fi
-      if [[ "${args[j]}" == --option || "${args[j]}" == --option=* ]]; then
+      if [[ "${args[j]}" == --option || "${args[j]}" == --option=* || "${args[j]}" == --draft-field || "${args[j]}" == --draft-field=* || "${args[j]}" == --draft-file || "${args[j]}" == --draft-file=* ]]; then
         # The image's node (the one the runner runs on); the lib's bundled
         # node is built for the host, which may not be this container's OS.
         node_bin="$(command -v node || true)"

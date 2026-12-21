@@ -741,3 +741,30 @@ test("admission: a kind:7 with a choice tag naming the agent is a pick; it route
   assert.equal(threadRoot(choiceTurnEvent(reaction([["choice", "ship"]]), choice, null, {})), OFFER);
   assert.equal(threadRoot(choiceTurnEvent(reaction([["choice", "ship"]]), choice, null, solo)), "");
 });
+
+test("admission: a pick on a draft wakes the agent with the text as the person left it", () => {
+  const OFFER = "f".repeat(64);
+  const pick = ev({
+    kind: 7,
+    content: "Send",
+    tags: [
+      ["e", OFFER], ["p", AGENT], ["h", CHANNEL], ["choice", "send"],
+      ["draft", "subject", "Re: Friday lunch"],
+      ["draft", "body", "Hi Sam,\n\nFriday is great.\n"],
+      ["draft", "cc", "not offered"],
+    ],
+  });
+  const choice = choiceReaction(pick, AGENT);
+  const offer = ev({ id: OFFER, pubkey: AGENT, tags: [["h", CHANNEL], ["option", "send", "Send"], ["draft", "subject", "Re: lunch"], ["draft", "body", "Hi"]] });
+  const solo = { id: CHANNEL, labels: ["buzz.solo"] };
+  assert.equal(
+    choiceTurnEvent(pick, choice, offer, solo).content,
+    `Chose "Send" (option send) on your message ${OFFER}. This is a tap on one of your message's options: a reaction, not a reply.\n` +
+      "It carries your draft as they left it, edited or not; use this text, not your original:\n" +
+      "With draft subject: Re: Friday lunch\n" +
+      "With draft body: Hi Sam,\n\nFriday is great.",
+  );
+  // A pick from a client without drafts reads as before.
+  const plain = ev({ kind: 7, content: "Send", tags: [["e", OFFER], ["p", AGENT], ["h", CHANNEL], ["choice", "send"]] });
+  assert.doesNotMatch(choiceTurnEvent(plain, choiceReaction(plain, AGENT), offer, solo).content, /draft/);
+});

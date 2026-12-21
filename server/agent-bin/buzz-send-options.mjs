@@ -9,6 +9,13 @@
 // ["choice", "<id>"]. The runner wakes the agent with it (admission.mjs
 // choiceReaction).
 //
+// `--draft-field <name>=<text>` (or `--draft-file <name>=<path>`) adds an
+// editable draft the app shows above the buttons, one tag per field:
+//   ["draft", "<name>", "<text>"]                 up to 4, in order
+// and appends draftFallback to the content, so a client without drafts still
+// shows the text (the app takes it back out). A tap then also carries the
+// text as the person left it: ["draft", "<name>", "<edited text>"].
+//
 // It supports the send flags agents use with options: --channel, --content
 // (or - for stdin), --reply-to, --mention, --relay. Anything else is refused,
 // so nothing is silently dropped. @Name in the text notifies a channel member
@@ -19,6 +26,8 @@ import { pathToFileURL } from "node:url";
 
 export const MAX_OPTIONS = 4;
 export const MAX_LABEL = 40;
+export const MAX_DRAFT_FIELDS = 4;
+export const MAX_DRAFT_TEXT = 8000;
 const OPTION_ID = /^[A-Za-z0-9_-]{1,32}$/;
 const HEX64 = /^[0-9a-f]{64}$/;
 
@@ -26,7 +35,7 @@ export class UsageError extends Error {}
 
 /** The send's flags. Throws UsageError on anything the helper can't honor. */
 export function parseSendArgs(argv) {
-  const out = { mentions: [], options: [], styles: new Map() };
+  const out = { mentions: [], options: [], styles: new Map(), draft: [] };
   for (let i = 0; i < argv.length; i++) {
     let flag = argv[i];
     let value;
@@ -58,6 +67,16 @@ export function parseSendArgs(argv) {
         const at = raw.indexOf("=");
         if (at < 1) throw new UsageError(`--option-style must be <id>=primary|danger, got "${raw}"`);
         out.styles.set(raw.slice(0, at), raw.slice(at + 1));
+        break;
+      }
+      case "--draft-field":
+      case "--draft-file": {
+        const raw = take();
+        const at = raw.indexOf("=");
+        if (at < 1) throw new UsageError(`${flag} must be <name>=<${flag === "--draft-file" ? "path" : "text"}>, got "${raw}"`);
+        const name = raw.slice(0, at);
+        const value = raw.slice(at + 1);
+        out.draft.push(flag === "--draft-file" ? { name, path: value } : { name, text: value });
         break;
       }
       default:
@@ -95,6 +114,32 @@ export function optionTags(options, styles = new Map()) {
   for (const id of styles.keys())
     if (!seen.has(id)) throw new UsageError(`--option-style names no option "${id}"`);
   return tags;
+}
+
+/** The draft's tags, checked as the app checks them, so the card never fails to show. */
+export function draftTags(fields) {
+  if (fields.length > MAX_DRAFT_FIELDS) throw new UsageError(`give at most ${MAX_DRAFT_FIELDS} draft fields`);
+  const seen = new Set();
+  return fields.map(({ name, text: raw }) => {
+    if (!OPTION_ID.test(name)) throw new UsageError(`draft field "${name}" must be 1-32 letters, digits, - or _`);
+    if (seen.has(name)) throw new UsageError(`draft field "${name}" is repeated`);
+    seen.add(name);
+    const text = raw.replace(/\r\n?/g, "\n").replace(/\s+$/, "");
+    if (Array.from(text).length > MAX_DRAFT_TEXT)
+      throw new UsageError(`draft field "${name}" is longer than ${MAX_DRAFT_TEXT} characters`);
+    return ["draft", name, text];
+  });
+}
+
+/**
+ * What the content ends with, so a client without drafts shows the draft as a quote: the `body`
+ * field as is, any other as `**name:** text`. Keep in step with the Buzz app's draftFallback
+ * (src/features/relay/message-choices.ts), which removes exactly this text again.
+ */
+export function draftFallback(tags) {
+  if (!tags.length) return "";
+  const quoted = (text) => text.split("\n").map((line) => (line ? `> ${line}` : ">")).join("\n");
+  return `\n\n${tags.map(([, name, text]) => quoted(name === "body" ? text : `**${name}:** ${text}`)).join("\n>\n")}`;
 }
 
 /** Members whose name the text tags as @Name. Longest names first, so
@@ -149,9 +194,13 @@ async function main(argv) {
   if (!real) throw new Error("BUZZ_REAL_CLI is not set");
   if (!HEX64.test(key)) throw new UsageError("--option needs this agent's hex private key in BUZZ_PRIVATE_KEY");
   const args = parseSendArgs(argv);
-  const content = args.content === "-" ? readFileSync(0, "utf8") : args.content;
-  if (!content.trim()) throw new UsageError("refusing to send an empty message");
+  const text = args.content === "-" ? readFileSync(0, "utf8") : args.content;
+  if (!text.trim()) throw new UsageError("refusing to send an empty message");
   const options = optionTags(args.options, args.styles);
+  const draft = draftTags(
+    args.draft.map(({ name, text, path }) => ({ name, text: path === undefined ? text : readFileSync(path, "utf8") })),
+  );
+  const content = draft.length ? `${text.replace(/\s+$/, "")}${draftFallback(draft)}` : text;
   const relayArgs = args.relay ? ["--relay", args.relay] : [];
   const relay = (args.relay ?? process.env.BUZZ_RELAY_URL ?? "").replace(/^http/, "ws");
   if (!relay) throw new UsageError("no relay: set BUZZ_RELAY_URL or pass --relay");
@@ -166,7 +215,7 @@ async function main(argv) {
     ? cli(real, ["users", "get", ...members.flatMap((pubkey) => ["--pubkey", pubkey]), ...relayArgs])
     : [];
   const mentions = [
-    ...new Set([...args.mentions.map(decodePubkey), ...namedMembers(content, profiles, self)]),
+    ...new Set([...args.mentions.map(decodePubkey), ...namedMembers(text, profiles, self)]),
   ].filter((pubkey) => pubkey !== self);
 
   const client = new RelayClient({
@@ -198,6 +247,7 @@ async function main(argv) {
         ...threadTags(target),
         ...mentions.map((pubkey) => ["p", pubkey]),
         ...options,
+        ...draft,
         ...auth,
       ],
     });

@@ -89,7 +89,36 @@ export function choiceReaction(event, agentPubkey) {
   // NIP-25: the last event reference is the reaction's target.
   const target = (event.tags ?? []).filter((tag) => tag?.[0] === "e" && HEX64.test(String(tag?.[1] ?? ""))).at(-1)?.[1];
   if (!target) return null;
-  return { optionId, messageId: target.toLowerCase(), label: String(event.content ?? "").trim() };
+  const choice = { optionId, messageId: target.toLowerCase(), label: String(event.content ?? "").trim() };
+  const draft = choiceDraft(event);
+  return draft.length ? { ...choice, draft } : choice;
+}
+
+/** Most draft fields a pick carries, and the longest text read from one (the Buzz app's limits). */
+const MAX_DRAFT_FIELDS = 4;
+const MAX_DRAFT_TEXT = 8000;
+
+/**
+ * The draft a pick sends (`buzz messages send --draft-field`): `["draft", "<field>", "<text>"]`
+ * per field, as the person left it in the app, edited or not. The first of each field, in order.
+ */
+export function choiceDraft(event) {
+  const fields = [];
+  for (const tag of event?.tags ?? []) {
+    if (fields.length >= MAX_DRAFT_FIELDS) break;
+    if (tag?.[0] !== "draft" || !OPTION_ID.test(String(tag[1] ?? "")) || typeof tag[2] !== "string") continue;
+    if (Array.from(tag[2]).length > MAX_DRAFT_TEXT || fields.some((field) => field.name === tag[1])) continue;
+    fields.push({ name: tag[1], text: tag[2].replace(/\s+$/, "") });
+  }
+  return fields;
+}
+
+/** What a turn reads of a pick's draft: one line per field, after the pick. */
+function draftLines(draft) {
+  if (!draft?.length) return "";
+  return `\nIt carries your draft as they left it, edited or not; use this text, not your original:\n${draft
+    .map(({ name, text }) => `With draft ${name}: ${text}`)
+    .join("\n")}`;
 }
 
 /**
@@ -104,9 +133,12 @@ export function choiceTurnEvent(event, choice, offer, channelInfo = {}, context 
   const conversational = isDmChannel(channelInfo, context) || isSoloChannel(channelInfo);
   const root = offerRoot || (conversational ? "" : choice.messageId);
   const channelTags = (event.tags ?? []).filter((tag) => tag?.[0] === "h" || tag?.[0] === "p");
+  // Only the fields the offer has, when it could be read.
+  const offered = offer ? new Set((offer.tags ?? []).filter((tag) => tag?.[0] === "draft").map((tag) => tag[1])) : null;
+  const draft = (choice.draft ?? []).filter(({ name }) => !offered || offered.has(name));
   return {
     ...event,
-    content: `Chose "${choice.label}" (option ${choice.optionId}) on your message ${choice.messageId}. This is a tap on one of your message's options: a reaction, not a reply.`,
+    content: `Chose "${choice.label}" (option ${choice.optionId}) on your message ${choice.messageId}. This is a tap on one of your message's options: a reaction, not a reply.${draftLines(draft)}`,
     tags: [...channelTags, ...(root ? [["e", root, "", "root"]] : [])],
     reactionTags: event.tags ?? [],
     choice,
