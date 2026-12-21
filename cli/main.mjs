@@ -60,7 +60,7 @@ export const COMMANDS = {
   links: managed("Manage peer host links for cross-machine delegation: add | list | test | update | remove", runLinksCommand),
   runtimes: managed("Custom runtimes (any ACP CLI): add | list | show | rm | enable | disable | secret | test", runRuntimesCommand),
   logs: managed("Show buzz-host's log, or one agent's", runLogs),
-  mounts: managed("Extra read-write folders for a Docker-sandboxed agent: list | add | rm", runMounts),
+  mounts: managed("Extra folders (read-write or --ro) for a Docker-sandboxed agent: list | add | rm", runMounts),
   "claude-token": managed("Store the long-lived `claude setup-token` sign-in for Claude agents: set | clear | status", runClaudeToken),
   desktop: managed("Agent desktops: install-driver (cua-driver for this CPU, checksum-pinned)", runDesktop),
   doctor: managed("Check runtimes, sign-ins, ports, linger and install state", runDoctor),

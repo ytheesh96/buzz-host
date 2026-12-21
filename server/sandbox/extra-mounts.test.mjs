@@ -6,7 +6,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
-import { checkMount, checkMounts, MAX_MOUNTS, MountError, parseMountsFile, readMountsFile, within } from "./extra-mounts.mjs";
+import { checkMount, checkMounts, formatMountsFile, MAX_MOUNTS, MountError, mountPlan, parseMountsFile, readMountsFile, within } from "./extra-mounts.mjs";
 
 const here = path.dirname(new URL(import.meta.url).pathname);
 const PUBKEY = "a".repeat(64);
@@ -30,8 +30,20 @@ test("extra mounts: within() compares whole path segments", () => {
   assert.ok(within("/a", "/"));
 });
 
-test("extra mounts: parseMountsFile drops blanks and comments", () => {
-  assert.deepEqual(parseMountsFile("# mine\n/a/b\n\n  /c # wiki\n#/d\n"), ["/a/b", "/c"]);
+const rw = (p) => ({ path: p, readonly: false });
+const ro = (p) => ({ path: p, readonly: true });
+
+test("extra mounts: parseMountsFile drops blanks and line-start comments, reads ro/rw", () => {
+  // A '#' later in a line is part of the path (a hand-edited "~/Notes #2" is not ~/Notes).
+  assert.deepEqual(parseMountsFile("# mine\n/a/b\n\n  /c #2\n#/d\n  # indented\nro /e\nrw  /f\nro/g\n"), [
+    rw("/a/b"),
+    rw("/c #2"),
+    ro("/e"),
+    rw("/f"),
+    rw("ro/g"),
+  ]);
+  assert.equal(formatMountsFile([rw("/a"), ro("/a/.b")]), "/a\nro /a/.b\n");
+  assert.deepEqual(parseMountsFile(formatMountsFile([rw("/a"), ro("/a/.b")])), [rw("/a"), ro("/a/.b")]);
 });
 
 test("extra mounts: a plain folder in HOME is accepted, canonicalized", async (t) => {
@@ -43,7 +55,9 @@ test("extra mounts: a plain folder in HOME is accepted, canonicalized", async (t
   await fs.symlink(path.join(home, "Notes/sub"), path.join(home, "wiki"));
   assert.equal(checkMount(path.join(home, "wiki"), { home, env }), path.join(home, "Notes/sub"));
   // Duplicates (by canonical path) collapse.
-  assert.deepEqual(checkMounts([path.join(home, "Notes"), `${home}/Notes/`], { home, env }), [path.join(home, "Notes")]);
+  assert.deepEqual(checkMounts([path.join(home, "Notes"), `${home}/Notes/`], { home, env }), [rw(path.join(home, "Notes"))]);
+  // The same folder both read-write and read-only is refused.
+  refuse(() => checkMounts([path.join(home, "Notes"), ro(path.join(home, "Notes"))], { home, env }), /both read-write and read-only/);
 });
 
 test("extra mounts: refuses relative, missing, non-directory and odd paths", async (t) => {
@@ -55,6 +69,12 @@ test("extra mounts: refuses relative, missing, non-directory and odd paths", asy
   refuse(() => checkMount(path.join(home, "file.txt"), o), /not a directory/);
   refuse(() => checkMount(`${home}/No:tes`, o), /contains ':'/);
   refuse(() => checkMount(`${home}/Notes\n/etc`, o), /control character/);
+  // '#' (a comment to an older reader), '"' (--mount is CSV) and edge whitespace (the file trims lines).
+  await fs.mkdir(path.join(home, "Notes #2"));
+  refuse(() => checkMount(`${home}/Notes #2`, o), /contains .*'#'/);
+  refuse(() => checkMount(`${home}/No"tes`, o), /contains .*'"'/);
+  refuse(() => checkMount(`${home}/Notes `, o), /whitespace/);
+  refuse(() => checkMount(` ${home}/Notes`, o), /not an absolute path/);
   await fs.mkdir(path.join(home, "a:b"));
   await fs.symlink(path.join(home, "a:b"), path.join(home, "colon-link"));
   refuse(() => checkMount(path.join(home, "colon-link"), o), /resolves to .*contains ':'/);
@@ -138,7 +158,14 @@ test("extra mounts: the CLI prints canonical paths, or fails with exit 78", asyn
       (e) => ({ code: e.code, stdout: e.stdout, stderr: e.stderr }),
     );
   await fs.writeFile(file, `# wiki\n${home}/Notes/sub/..\n`);
-  assert.deepEqual(await run(), { code: 0, stdout: `${home}/Notes\n# checked\n`, stderr: "" });
+  assert.deepEqual(await run(), { code: 0, stdout: `rw ${home}/Notes\n# checked\n`, stderr: "" });
+  await fs.mkdir(path.join(home, "Notes/sub/deep/.obsidian"), { recursive: true });
+  await fs.writeFile(file, `ro ${home}/Notes/sub/deep/.obsidian\n${home}/Notes\n`);
+  assert.deepEqual(await run(), {
+    code: 0,
+    stdout: `rw ${home}/Notes\npin ${home}/Notes/sub\npin ${home}/Notes/sub/deep\nro ${home}/Notes/sub/deep/.obsidian\n# checked\n`,
+    stderr: "",
+  });
   await fs.writeFile(file, `${home}/Notes\n${home}/.ssh\n`);
   const bad = await run();
   assert.equal(bad.code, 78);
@@ -183,16 +210,50 @@ async function dockerRun(t, { mounts, runtimeEnv = { BUZZ_SANDBOX_OWNER_MOUNTS: 
   return { ...r, args, home };
 }
 
-const volumes = (args) => args.flatMap((a, i) => (a === "-v" ? [args[i + 1]] : []));
+const volumes = (args) => args.flatMap((a, i) => (a === "-v" || a === "--mount" ? [args[i + 1]] : []));
+const bind = (p, extra = "") => `type=bind,source=${p},target=${p},bind-propagation=rprivate${extra}`;
 
-test("docker-run mounts the owner's extra folders read-write at the same path", async (t) => {
-  const { code, args, home } = await dockerRun(t, { mounts: (h) => `# wiki\n${h}/Notes\n${h}/Notes/sub\n` });
+test("docker-run mounts the owner's extra folders at the same path, read-only ones after their parent", async (t) => {
+  const { code, args, home } = await dockerRun(t, {
+    mounts: (h) => {
+      fsSync.mkdirSync(`${h}/Notes/sub/wiki/.obsidian`, { recursive: true });
+      fsSync.mkdirSync(`${h}/Papers`);
+      return `# wiki\nro ${h}/Notes/sub/wiki/.obsidian\n${h}/Notes\nro ${h}/Papers\n`;
+    },
+  });
   assert.equal(code, 0);
   const v = volumes(args);
-  assert.ok(v.includes(`${home}/Notes:${home}/Notes:rw`));
-  assert.ok(v.includes(`${home}/Notes/sub:${home}/Notes/sub:rw`));
-  assert.ok(args.includes(`BUZZ_SANDBOX_EXTRA_MOUNTS=${home}/Notes:${home}/Notes/sub`));
-  assert.ok(args.indexOf(`${home}/Notes:${home}/Notes:rw`) < args.indexOf("buzz-host-sandbox:latest"));
+  const at = (m) => v.indexOf(m);
+  // --mount, never -v (a missing source must fail, not be created as root).
+  assert.ok(!v.some((m) => m.includes("/Notes") && !m.startsWith("type=bind,")));
+  assert.ok(at(bind(`${home}/Notes`)) >= 0);
+  assert.ok(at(bind(`${home}/Papers`, ",readonly")) >= 0);
+  // The folders between the read-write parent and the read-only child are pinned (bound onto themselves).
+  assert.ok(at(bind(`${home}/Notes/sub`)) > at(bind(`${home}/Notes`)));
+  assert.ok(at(bind(`${home}/Notes/sub/wiki`)) > at(bind(`${home}/Notes/sub`)));
+  assert.ok(at(bind(`${home}/Notes/sub/wiki/.obsidian`, ",readonly")) > at(bind(`${home}/Notes/sub/wiki`)));
+  assert.ok(!v.includes(bind(`${home}/Notes/sub/wiki/.obsidian`)), "the child is never read-write");
+  assert.ok(args.includes(`BUZZ_SANDBOX_EXTRA_MOUNTS=${home}/Notes:${home}/Papers:${home}/Notes/sub/wiki/.obsidian`));
+  assert.ok(args.includes(`BUZZ_SANDBOX_EXTRA_MOUNTS_RO=${home}/Papers:${home}/Notes/sub/wiki/.obsidian`));
+  assert.ok(args.indexOf(bind(`${home}/Notes`)) < args.indexOf("buzz-host-sandbox:latest"));
+});
+
+test("docker-run refuses a read-write folder inside another, and a swapped read-only child (H1)", async (t) => {
+  const nested = await dockerRun(t, { mounts: (h) => `${h}/Notes\n${h}/Notes/sub\n` });
+  assert.equal(nested.code, 78);
+  assert.match(nested.stderr, /is inside/);
+  assert.equal(nested.args, null);
+  const swapped = await dockerRun(t, {
+    mounts: (h) => {
+      fsSync.mkdirSync(`${h}/Documents`);
+      fsSync.rmSync(`${h}/Notes/sub`, { recursive: true });
+      fsSync.symlinkSync(`${h}/Documents`, `${h}/Notes/sub`);
+      return `${h}/Notes\nro ${h}/Notes/sub\n`;
+    },
+  });
+  assert.equal(swapped.code, 78);
+  assert.match(swapped.stderr, /now resolves to/);
+  assert.equal(swapped.args, null);
 });
 
 test("docker-run without sandbox-mounts (or with an empty one) adds nothing", async (t) => {
@@ -200,7 +261,7 @@ test("docker-run without sandbox-mounts (or with an empty one) adds nothing", as
     const { code, args } = await dockerRun(t, { mounts });
     assert.equal(code, 0);
     assert.ok(!volumes(args).some((v) => v.includes("/Notes")));
-    assert.ok(!args.some((a) => a.startsWith("BUZZ_SANDBOX_EXTRA_MOUNTS=")));
+    assert.ok(!args.some((a) => a.startsWith("BUZZ_SANDBOX_EXTRA_MOUNTS")));
   }
 });
 
@@ -254,7 +315,7 @@ test("extra mounts: a folder nested in (or around) another agent's is refused; t
   const o = { home, env: {} };
   await fs.writeFile(theirs, `${home}/Notes\n`);
   await fs.writeFile(mine, `${home}/Notes\n`);
-  assert.deepEqual(readMountsFile(mine, o), [`${home}/Notes`]);
+  assert.deepEqual(readMountsFile(mine, o), [rw(`${home}/Notes`)]);
   await fs.writeFile(mine, `${home}/Notes/sub\n`);
   refuse(() => readMountsFile(mine, o), /inside another agent's extra folder/);
   await fs.writeFile(theirs, `# old\n${home}/Notes/sub\n`);
@@ -265,6 +326,56 @@ test("extra mounts: a folder nested in (or around) another agent's is refused; t
   await fs.writeFile(theirs, `${home}/n\n`);
   await fs.writeFile(mine, `${home}/Notes/sub\n`);
   refuse(() => readMountsFile(mine, o), /inside another agent's/);
+});
+
+test("extra mounts: a listed path that no longer resolves to itself is refused at start (H1)", async (t) => {
+  const home = await makeHome(t);
+  const file = path.join(home, ".local/share/buzz-host/agents", "a".repeat(64), "sandbox-mounts");
+  await fs.mkdir(path.dirname(file), { recursive: true });
+  await fs.mkdir(path.join(home, "Documents"));
+  const o = { home, env: {} };
+  // The owner approved Notes and (read-only) Notes/sub; the agent, which can write Notes, swaps sub
+  // for a symlink to ~/Documents. Without the canonical check, Documents would be mounted.
+  await fs.writeFile(file, `${home}/Notes\nro ${home}/Notes/sub\n`);
+  assert.deepEqual(readMountsFile(file, o), [rw(`${home}/Notes`), ro(`${home}/Notes/sub`)]);
+  await fs.rm(path.join(home, "Notes/sub"), { recursive: true });
+  await fs.symlink(path.join(home, "Documents"), path.join(home, "Notes/sub"));
+  refuse(() => readMountsFile(file, o), /now resolves to .*Documents: it changed after it was added/);
+  // A symlink further up counts too, and so does a hand-written symlinked path.
+  await fs.writeFile(file, `${home}/Notes/sub\n`);
+  refuse(() => readMountsFile(file, o), /now resolves to/);
+  // `..` that resolves the same either way is fine.
+  await fs.writeFile(file, `${home}/Documents/../Notes\n`);
+  assert.deepEqual(readMountsFile(file, o), [rw(`${home}/Notes`)]);
+});
+
+test("extra mounts: within one list only a read-only folder inside a read-write one may nest", async (t) => {
+  const home = await makeHome(t);
+  const o = { home, env: {} };
+  const N = `${home}/Notes`;
+  const S = `${home}/Notes/sub`;
+  // The old H1 shape: a read-write child in a read-write parent.
+  refuse(() => checkMounts([rw(N), rw(S)], o), /is inside .*the only nesting allowed is a read-only folder inside a read-write one/);
+  refuse(() => checkMounts([rw(S), rw(N)], o), /is inside/);
+  refuse(() => checkMounts([ro(N), rw(S)], o), /\(read-write\) is inside .*\(read-only\)/);
+  refuse(() => checkMounts([ro(N), ro(S)], o), /is inside/);
+  assert.deepEqual(checkMounts([rw(N), ro(S)], o), [rw(N), ro(S)]);
+  assert.deepEqual(checkMounts([ro(S), rw(N)], o), [ro(S), rw(N)]);
+});
+
+test("extra mounts: mountPlan puts parents first and pins the folders between", () => {
+  assert.deepEqual(mountPlan([ro("/h/P/W/.obsidian"), rw("/h/P"), rw("/h/Q")]), [
+    { kind: "rw", path: "/h/P" },
+    { kind: "rw", path: "/h/Q" },
+    { kind: "pin", path: "/h/P/W" },
+    { kind: "ro", path: "/h/P/W/.obsidian" },
+  ]);
+  // A direct child needs no pin; a lone read-only folder neither.
+  assert.deepEqual(mountPlan([rw("/h/P"), ro("/h/P/.git"), ro("/h/R")]), [
+    { kind: "rw", path: "/h/P" },
+    { kind: "ro", path: "/h/R" },
+    { kind: "ro", path: "/h/P/.git" },
+  ]);
 });
 
 test("agent-run drops an inherited BUZZ_SANDBOX_OWNER_MOUNTS before sourcing runtime.env", async () => {

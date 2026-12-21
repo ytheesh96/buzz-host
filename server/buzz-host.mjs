@@ -95,6 +95,7 @@ import {
   enforceGuestSettings,
   findIdleDesktops,
   guestRuntimeLimit,
+  isGuestAgentFor,
   isTokenExpired,
   isValidDesktopTicket,
   parseListenerConfig,
@@ -708,8 +709,7 @@ const chatSettingsDir = (pubkey, sandboxed = false) =>
  *  given to a guest (its owner pubkey bound to a guest token). If the tokens can't be read, yes. */
 async function isGuestAgent(m) {
   if (m?.createdByTokenId) return true;
-  const tokens = await tokenStore.list().catch(() => null);
-  return !tokens || guestRuntimeLimit(tokens, m) !== null;
+  return isGuestAgentFor(await tokenStore.list().catch(() => null), m);
 }
 
 async function customRuntimesFor(m) {
@@ -2712,7 +2712,8 @@ async function reconcileOwnerMounts(m) {
   if (env.includes("BUZZ_SANDBOX_OWNER_MOUNTS='1'") === want) return;
   try {
     await writeRuntimeEnv(m.pubkey, m);
-    if (!want && (await active(m.pubkey)) === "active") await services.restart(m.pubkey);
+    // "activating" too: a unit that is starting (or waiting to auto-restart) may already have read the old runtime.env.
+    if (!want && ["active", "activating", "reloading"].includes(await active(m.pubkey))) await services.restart(m.pubkey);
     console.log(`agent ${m.pubkey.slice(0, 8)}: extra sandbox folders ${want ? "allowed from its next restart" : "off"}`);
   } catch (error) {
     console.error(`agent ${m.pubkey.slice(0, 8)}: extra sandbox folder setting not written: ${error.message}`);

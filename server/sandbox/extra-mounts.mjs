@@ -1,10 +1,14 @@
-// Extra read-write folders for one of the owner's Docker-sandboxed agents.
+// Extra folders for one of the owner's Docker-sandboxed agents.
 //
 // The owner lists host folders, one absolute path per line, in
 // ~/.local/share/buzz-host/agents/<pubkey>/sandbox-mounts (`buzz-host mounts`
-// edits it; `#` starts a comment). docker-run mounts each one read-write at
-// the same path inside the container, so a path in the agent's instructions
-// means the same folder on the host and in the box.
+// edits it). A line starting with `#` is a comment (only at the start of a
+// line: `~/Notes #2` is a folder named "Notes #2"). A line `ro <path>` is
+// mounted read-only; a bare `<path>` (or `rw <path>`) read-write. docker-run
+// mounts each one at the same path inside the container, so a path in the
+// agent's instructions means the same folder on the host and in the box. Bind
+// mounts are recursive: whatever is mounted below a listed folder on the host
+// (sshfs, rclone, a USB disk) is visible in the box too.
 //
 // Only the owner can set it: the file lives in the agent's state folder, which
 // is never mounted into the container. No chat command writes it, and no RPC
@@ -20,14 +24,28 @@
 // $HOME (~/.ssh, ~/.claude, ~/.config, ~/.local, ~/.gnupg, ~/.docker, …),
 // ~/Library, the agent workspace roots (~/buzz-agents, ~/buzz-sandboxes),
 // buzz-host's state and lib folders, the XDG config/data/state homes, and the
-// Docker sockets, ~/bin and ~/Applications (code the owner runs). A folder
-// that is inside, or contains, another agent's extra folder is refused too:
-// that agent could swap a subfolder for a symlink between this check and the
-// mount. A refused path fails closed: the agent doesn't start.
+// Docker sockets, ~/bin and ~/Applications (code the owner runs).
+//
+// At start (`check`), a listed path must already be canonical: `mounts add`
+// writes realpaths, so a path that now resolves elsewhere changed after the
+// owner approved it (e.g. the agent swapped a folder in another of its
+// folders for a symlink to ~/Documents) and is refused.
+//
+// Nesting is refused, with one exception. A folder inside, or around, another
+// agent's extra folder is refused: that agent could swap a subfolder for a
+// symlink between this check and the mount. Within one agent's own list, a
+// folder may not sit inside another, except a read-only folder inside a
+// read-write one (e.g. ~/Postdoc read-write, ~/Postdoc/Wiki/.obsidian
+// read-only, so the agent can't plant plugin code the owner's Obsidian runs).
+// Docker applies the parent first. Each folder between the two (here
+// ~/Postdoc/Wiki) is also bound onto itself read-write ("pin"): mount points
+// can't be renamed or removed, so the agent can't move ~/Postdoc/Wiki aside
+// and create a fresh, writable Wiki/.obsidian in its place.
+// A refused path fails closed: the agent doesn't start.
 //
 // CLI (docker-run): node extra-mounts.mjs check <file>
-//   prints the canonical paths, one per line, then "# checked"; exit 78 with
-//   the reason on stderr.
+//   prints the mounts in order, one `rw|ro|pin <path>` per line, then
+//   "# checked"; exit 78 with the reason on stderr.
 
 import nodeFs from "node:fs";
 import os from "node:os";
@@ -63,6 +81,9 @@ const CONTAINER_RESERVED = ["/workspace", "/home/agent", "/run/buzz-sandbox", "/
 
 export class MountError extends Error {}
 
+const FORBIDDEN = /[:,"#\p{Cc}]/u;
+const FORBIDDEN_TEXT = `':', ',', '"', '#' or a control character (a newline)`;
+
 /** `inner` is `outer` or below it (both absolute, normalized). */
 export function within(inner, outer) {
   if (inner === outer) return true;
@@ -70,13 +91,29 @@ export function within(inner, outer) {
   return inner.startsWith(base);
 }
 
-/** The paths in a sandbox-mounts file: trimmed, blank lines and `#` comments dropped. */
+/**
+ * The entries in a sandbox-mounts file, `{ path, readonly }`: lines trimmed,
+ * blank lines and lines starting with `#` dropped. `ro <path>` is read-only,
+ * `<path>` or `rw <path>` read-write. A `#` later in a line is part of the path.
+ */
 export function parseMountsFile(text) {
   return String(text)
     .split("\n")
-    .map((line) => line.replace(/\s+#.*$|^#.*$/, "").trim())
-    .filter(Boolean);
+    .map((line) => line.trim())
+    .filter((line) => line && !line.startsWith("#"))
+    .map((line) => {
+      const mode = /^(ro|rw)\s+(.*)$/.exec(line);
+      return mode ? { path: mode[2], readonly: mode[1] === "ro" } : { path: line, readonly: false };
+    });
 }
+
+/** The file text for a list of entries (comments aren't kept). */
+export function formatMountsFile(entries) {
+  return entries.map((e) => `${e.readonly ? "ro " : ""}${e.path}\n`).join("");
+}
+
+const entryOf = (e) => (typeof e === "string" ? { path: e, readonly: false } : { path: String(e?.path ?? ""), readonly: Boolean(e?.readonly) });
+const modeOf = (e) => (e.readonly ? "read-only" : "read-write");
 
 /** realpath, or null when it doesn't exist. */
 function real(fs, p) {
@@ -121,13 +158,16 @@ function protectedPaths({ home, env, fs }) {
 export function checkMount(raw, { home = os.homedir(), env = process.env, fs = nodeFs } = {}) {
   const p = String(raw);
   if (!path.isAbsolute(p)) throw new MountError(`"${p}" is not an absolute path`);
-  // docker -v splits on ':'; control characters have no business in a path here.
-  if (/[:,\p{Cc}]/u.test(p)) throw new MountError(`"${p}" contains ':', ',' or a control character`);
+  // --mount is a CSV list (',' and '"'), the agent's env list splits on ':', and the
+  // file's lines would read a newline, a '#' or edge whitespace differently.
+  if (FORBIDDEN.test(p)) throw new MountError(`${JSON.stringify(p)} contains ${FORBIDDEN_TEXT}`);
+  if (p !== p.trim()) throw new MountError(`"${p}" starts or ends with whitespace`);
   const realHome = real(fs, home);
   if (!realHome) throw new MountError(`HOME (${home}) does not exist`);
   const target = real(fs, p);
   if (!target) throw new MountError(`"${p}" does not exist`);
-  if (/[:,\p{Cc}]/u.test(target)) throw new MountError(`"${p}" resolves to ${JSON.stringify(target)}, which contains ':', ',' or a control character`);
+  if (FORBIDDEN.test(target) || target !== target.trim())
+    throw new MountError(`"${p}" resolves to ${JSON.stringify(target)}, which contains ${FORBIDDEN_TEXT}, or starts or ends with whitespace`);
   let stat;
   try {
     stat = fs.statSync(target);
@@ -151,15 +191,61 @@ export function checkMount(raw, { home = os.homedir(), env = process.env, fs = n
   return target;
 }
 
-/** Check a whole list: canonical paths, duplicates dropped; throws on the first refused one. */
-export function checkMounts(paths, opts = {}) {
-  if (paths.length > MAX_MOUNTS) throw new MountError(`${paths.length} folders listed; at most ${MAX_MOUNTS}`);
+/**
+ * Check a whole list (entries `{ path, readonly }`, or plain paths for
+ * read-write) and return canonical entries, duplicates dropped; throws on the
+ * first refused one. With `requireCanonical` (docker-run's check), a path must
+ * already be its own realpath.
+ */
+export function checkMounts(list, opts = {}) {
+  if (list.length > MAX_MOUNTS) throw new MountError(`${list.length} folders listed; at most ${MAX_MOUNTS}`);
   const out = [];
-  for (const p of paths) {
-    const canonical = checkMount(p, opts);
-    if (!out.includes(canonical)) out.push(canonical);
+  for (const raw of list.map(entryOf)) {
+    const canonical = checkMount(raw.path, opts);
+    if (opts.requireCanonical && canonical !== path.resolve(raw.path))
+      throw new MountError(
+        `"${raw.path}" now resolves to ${canonical}: it changed after it was added (a folder in its path was replaced by a symlink?), or was hand-edited. Check it, then remove it and add it again with buzz-host mounts`,
+      );
+    const same = out.find((e) => e.path === canonical);
+    if (same && same.readonly !== raw.readonly) throw new MountError(`${canonical} is listed both read-write and read-only`);
+    if (!same) out.push({ path: canonical, readonly: raw.readonly });
   }
-  return out;
+  return checkOwnNesting(out);
+}
+
+/** Within one agent's list, only a read-only folder inside a read-write one may nest. */
+export function checkOwnNesting(entries) {
+  for (const inner of entries) {
+    for (const outer of entries) {
+      if (inner.path === outer.path || !within(inner.path, outer.path)) continue;
+      if (inner.readonly && !outer.readonly) continue;
+      throw new MountError(
+        `${inner.path} (${modeOf(inner)}) is inside ${outer.path} (${modeOf(outer)}); the only nesting allowed is a read-only folder inside a read-write one`,
+      );
+    }
+  }
+  return entries;
+}
+
+/**
+ * The docker mounts for checked entries, parents first: each listed entry
+ * (`rw`/`ro`), plus a read-write self-bind (`pin`) of every folder between a
+ * read-only entry and the read-write entry around it, so those can't be
+ * renamed or removed from inside the box.
+ */
+export function mountPlan(entries) {
+  const plan = entries.map((e) => ({ kind: e.readonly ? "ro" : "rw", path: e.path }));
+  for (const child of entries) {
+    if (!child.readonly) continue;
+    const parent = entries.find((e) => !e.readonly && e.path !== child.path && within(child.path, e.path));
+    if (!parent) continue;
+    for (let dir = path.dirname(child.path); dir !== parent.path && within(dir, parent.path); dir = path.dirname(dir)) {
+      if (!plan.some((m) => m.path === dir)) plan.push({ kind: "pin", path: dir });
+    }
+  }
+  const depth = (p) => p.split(path.sep).length;
+  // Stable: same-depth mounts keep the listed order.
+  return plan.map((m, i) => ({ m, i })).sort((a, b) => depth(a.m.path) - depth(b.m.path) || a.i - b.i).map(({ m }) => m);
 }
 
 /** The folders other agents list (agents/<pubkey>/sandbox-mounts next to `file`), canonical where they exist. */
@@ -182,14 +268,14 @@ export function otherAgentsMounts(file, { fs = nodeFs } = {}) {
     } catch {
       continue;
     }
-    for (const p of parseMountsFile(text)) if (path.isAbsolute(p)) out.push(real(fs, p) ?? path.resolve(p));
+    for (const { path: p } of parseMountsFile(text)) if (path.isAbsolute(p)) out.push(real(fs, p) ?? path.resolve(p));
   }
   return out;
 }
 
-/** Refuse a folder nested in (or around) another agent's: identical is fine (a mount root can't be swapped from inside). */
+/** Refuse a folder (entries or paths) nested in (or around) another agent's: identical is fine (a mount root can't be swapped from inside). */
 export function checkNotNested(mounts, others) {
-  for (const m of mounts) {
+  for (const m of mounts.map((e) => entryOf(e).path)) {
     for (const o of others) {
       if (m !== o && (within(m, o) || within(o, m)))
         throw new MountError(`"${m}" is ${within(m, o) ? "inside" : "around"} another agent's extra folder ${o}; give both agents the same folder instead`);
@@ -198,7 +284,7 @@ export function checkNotNested(mounts, others) {
   return mounts;
 }
 
-/** Read and check a sandbox-mounts file; a missing file means no extra folders. */
+/** Read and check a sandbox-mounts file: checked canonical entries; a missing file means no extra folders. */
 export function readMountsFile(file, opts = {}) {
   const fs = opts.fs ?? nodeFs;
   let text;
@@ -208,7 +294,9 @@ export function readMountsFile(file, opts = {}) {
     if (error.code === "ENOENT") return [];
     throw new MountError(`${file} can't be read: ${error.message}`);
   }
-  return checkNotNested(checkMounts(parseMountsFile(text), opts), otherAgentsMounts(file, { fs }));
+  const entries = checkMounts(parseMountsFile(text), { ...opts, requireCanonical: true });
+  checkNotNested(entries, otherAgentsMounts(file, { fs }));
+  return entries;
 }
 
 /** This module is the script node was started with (also through a symlinked lib dir). */
@@ -227,7 +315,7 @@ if (isMain()) {
     process.exit(64);
   }
   try {
-    for (const p of readMountsFile(file)) process.stdout.write(`${p}\n`);
+    for (const m of mountPlan(readMountsFile(file))) process.stdout.write(`${m.kind} ${m.path}\n`);
     // docker-run requires this last line, so a check that never ran can't pass as "no folders".
     process.stdout.write(`${CHECKED}\n`);
   } catch (error) {

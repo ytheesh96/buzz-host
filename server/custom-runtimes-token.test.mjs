@@ -107,7 +107,12 @@ test("tokens.create bound to an owner turns custom runtimes off for that owner's
   await Promise.all([home, run, bin].map((d) => fs.mkdir(d, { mode: 0o700 })));
   const calls = path.join(tmp, "systemctl.log");
   for (const name of ["systemctl", "launchctl"])
-    await fs.writeFile(path.join(bin, name), `#!/bin/sh\necho "$@" >> '${calls}'\ncase "$*" in *is-active*) echo active ;; esac\n`, { mode: 0o755 });
+    // The sandboxed agent (pk(3)) is still starting ("activating"): it may have read the old runtime.env, so it restarts too.
+    await fs.writeFile(
+      path.join(bin, name),
+      `#!/bin/sh\necho "$@" >> '${calls}'\ncase "$*" in *is-active*${pk(3)}*) echo activating ;; *is-active*) echo active ;; esac\n`,
+      { mode: 0o755 },
+    );
   const port = await freePort();
   await fs.mkdir(path.join(home, ".config/buzz-host"), { recursive: true });
   await fs.writeFile(
