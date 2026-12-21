@@ -1052,4 +1052,9 @@ test("end-to-end: a tap on the agent's option (a kind:7 choice reaction) wakes i
   assert.doesNotMatch(text, /Thread root:/);
   assert.equal(text.includes(`--reply-to ${offer.id}`), false);
   assert.equal(driver.calls.some((c) => c.method === "close"), false);
+
+  // A second tap by the same person on the same offer starts nothing: the first pick stands.
+  fakeRelay.deliver(react(OWNER_SK, "Ship it", [["choice", "ship"]]));
+  await new Promise((r) => setTimeout(r, 150));
+  assert.equal(driver.calls.filter((c) => c.method === "prompt").length, 1);
 });

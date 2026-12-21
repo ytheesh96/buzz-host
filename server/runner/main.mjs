@@ -51,6 +51,8 @@ export const EXIT_TRANSIENT = 1;
 const CONTEXT_QUERY_TIMEOUT_MS = 5_000;
 /** How long a pick waits to read the message it picks from. */
 const CHOICE_OFFER_TIMEOUT_MS = 5_000;
+/** Offer+person pairs remembered for pick dedupe (oldest forgotten first). */
+const MAX_ADMITTED_PICKS = 4_096;
 /** Waits before re-asking for the agent's channels when startup's kind:39002 query fails. */
 export const STARTUP_MEMBERSHIP_RETRY_DELAYS_MS = Object.freeze([2_000, 5_000, 10_000]);
 
@@ -659,6 +661,7 @@ export async function createRunner(options = {}) {
    * isn't this agent's, or of an option it doesn't offer, is dropped; one whose offer can't be
    * read still goes through, routed by the reaction alone.
    */
+  const admittedPicks = new Set();
   async function choiceTurn(event, channelInfo) {
     const choice = choiceReaction(event, identity.agentPubkey);
     if (!choice) return { reason: "reaction" };
@@ -672,7 +675,7 @@ export async function createRunner(options = {}) {
     }
     if (offer && String(offer.pubkey ?? "").toLowerCase() !== agent) return { reason: "choice-not-ours" };
     if (offer && !(offer.tags ?? []).some((tag) => tag?.[0] === "option" && tag[1] === choice.optionId)) return { reason: "choice-not-offered" };
-    return { event: choiceTurnEvent(event, choice, offer, channelInfo) };
+    return { event: choiceTurnEvent(event, choice, offer, channelInfo, { ownerPubkey: identity.ownerPubkey }) };
   }
 
   async function handleEvent(incoming, eventContext = {}) {
@@ -730,6 +733,13 @@ export async function createRunner(options = {}) {
     if (!["answer", "steer", "wait"].includes(decision.type)) {
       if (senderIsOwnerSibling && String(decision.reason ?? "").startsWith("agent-")) log.log?.(`intake: dropped ${sender.slice(0, 8)}'s message ${String(event.id).slice(0, 8)} in ${String(channelId).slice(0, 8)}: ${decision.reason}${decision.hop ? ` (hop ${decision.hop})` : ""}`);
       return decision;
+    }
+    // A pick counts once per offer and person: a second tap (or a replay) can't swap the draft.
+    if (event.choice) {
+      const pickKey = `${event.choice.messageId}:${sender}`;
+      if (admittedPicks.has(pickKey)) return { type: "ignore", reason: "choice-repeat" };
+      admittedPicks.add(pickKey);
+      if (admittedPicks.size > MAX_ADMITTED_PICKS) admittedPicks.delete(admittedPicks.values().next().value);
     }
     if (decision.fromAgent) agentGuard.admit(event, { channelId });
     // Quota recovery: a new message to this conversation cancels its armed auto-resume

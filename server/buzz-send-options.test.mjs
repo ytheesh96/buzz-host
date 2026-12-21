@@ -10,6 +10,8 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   UsageError,
+  draftFallback,
+  draftTags,
   namedMembers,
   optionTags,
   parseSendArgs,
@@ -64,6 +66,46 @@ test("refuses option sets the app would not show", () => {
   assert.throws(() => optionTags([{ id: "a", label: "x".repeat(41) }]), /1-40 characters/);
   assert.throws(() => optionTags([{ id: "a", label: "x" }], new Map([["a", "loud"]])), /primary or danger/);
   assert.throws(() => optionTags([{ id: "a", label: "x" }], new Map([["b", "primary"]])), /names no option/);
+});
+
+test("a draft: its fields' tags, and the quote older clients show, as the Buzz app reads them", () => {
+  const args = parseSendArgs([
+    "--channel", "c", "--content", "Here's a reply:",
+    "--draft-field", "subject=Re: Friday lunch",
+    "--draft-file=body=/tmp/reply.txt",
+    "--option", "send=Send",
+  ]);
+  assert.deepEqual(args.draft, [
+    { name: "subject", text: "Re: Friday lunch" },
+    { name: "body", path: "/tmp/reply.txt" },
+  ]);
+  const tags = draftTags([
+    { name: "subject", text: "Re: Friday lunch" },
+    { name: "body", text: "Hi Sam,\r\n\r\nFriday works.\r\n\r\nThanks\n\n" },
+  ]);
+  assert.deepEqual(tags, [
+    ["draft", "subject", "Re: Friday lunch"],
+    ["draft", "body", "Hi Sam,\n\nFriday works.\n\nThanks"],
+  ]);
+  // The app's draftFallback test pins this same text; both must change together.
+  assert.equal(
+    draftFallback(tags),
+    "\n\n> **subject:** Re: Friday lunch\n>\n> Hi Sam,\n>\n> Friday works.\n>\n> Thanks",
+  );
+  assert.throws(() => draftTags([{ name: "has space", text: "x" }]), /draft field/);
+  assert.throws(() => draftTags([{ name: "a", text: "x" }, { name: "a", text: "y" }]), /repeated/);
+  assert.throws(() => draftTags([{ name: "a", text: "x".repeat(8001) }]), /longer than 8000/);
+  // Prototype names would clash in a client that keeps fields in a plain object.
+  for (const name of ["constructor", "toString", "__proto__", "hasOwnProperty"])
+    assert.throws(() => draftTags([{ name, text: "x" }]), /reserved name/);
+  // All fields together stay under 16 KB, so the message (which quotes them) fits the app's 32 KB.
+  assert.doesNotThrow(() => draftTags([{ name: "a", text: "x".repeat(8000) }, { name: "b", text: "y".repeat(8000) }]));
+  assert.throws(
+    () => draftTags([{ name: "a", text: "é".repeat(5000) }, { name: "b", text: "é".repeat(5000) }]),
+    /together are 20000 bytes/,
+  );
+  assert.throws(() => draftTags(["a", "b", "c", "d", "e"].map((name) => ({ name, text: "" }))), /at most 4/);
+  assert.throws(() => parseSendArgs(["--channel", "c", "--content", "x", "--draft-field", "body"]), /<name>=<text>/);
 });
 
 test("notifies the members the text tags by name, longest name first, never itself", () => {
@@ -148,7 +190,7 @@ for (const [name, setup] of [
   test(`${name}/buzz hands a send with --option to the helper, and others to the CLI`, (t) => {
     const { run, called } = wrapperRun(t, setup);
     // No agent key here, so the helper refuses before touching a relay.
-    for (const option of [["--option", "a=A"], ["--option=a=A"]]) {
+    for (const option of [["--option", "a=A"], ["--option=a=A"], ["--draft-field", "body=x"]]) {
       const offered = run(["messages", "send", "--channel", "c", "--content", "x", ...option]);
       assert.equal(offered.status, 1);
       assert.match(offered.stderr, /"error":"user_error".*private key/);
