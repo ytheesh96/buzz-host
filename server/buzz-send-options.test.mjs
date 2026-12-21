@@ -95,6 +95,15 @@ test("a draft: its fields' tags, and the quote older clients show, as the Buzz a
   assert.throws(() => draftTags([{ name: "has space", text: "x" }]), /draft field/);
   assert.throws(() => draftTags([{ name: "a", text: "x" }, { name: "a", text: "y" }]), /repeated/);
   assert.throws(() => draftTags([{ name: "a", text: "x".repeat(8001) }]), /longer than 8000/);
+  // Prototype names would clash in a client that keeps fields in a plain object.
+  for (const name of ["constructor", "toString", "__proto__", "hasOwnProperty"])
+    assert.throws(() => draftTags([{ name, text: "x" }]), /reserved name/);
+  // All fields together stay under 16 KB, so the message (which quotes them) fits the app's 32 KB.
+  assert.doesNotThrow(() => draftTags([{ name: "a", text: "x".repeat(8000) }, { name: "b", text: "y".repeat(8000) }]));
+  assert.throws(
+    () => draftTags([{ name: "a", text: "é".repeat(5000) }, { name: "b", text: "é".repeat(5000) }]),
+    /together are 20000 bytes/,
+  );
   assert.throws(() => draftTags(["a", "b", "c", "d", "e"].map((name) => ({ name, text: "" }))), /at most 4/);
   assert.throws(() => parseSendArgs(["--channel", "c", "--content", "x", "--draft-field", "body"]), /<name>=<text>/);
 });

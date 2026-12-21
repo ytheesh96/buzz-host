@@ -28,6 +28,10 @@ export const MAX_OPTIONS = 4;
 export const MAX_LABEL = 40;
 export const MAX_DRAFT_FIELDS = 4;
 export const MAX_DRAFT_TEXT = 8000;
+/** All fields together, in UTF-8 bytes: the content repeats them as a quote, and the app caps a
+ * message's content at 32 KiB. */
+export const MAX_DRAFT_BYTES = 16 * 1024;
+export const MAX_CONTENT_BYTES = 32 * 1024;
 const OPTION_ID = /^[A-Za-z0-9_-]{1,32}$/;
 const HEX64 = /^[0-9a-f]{64}$/;
 
@@ -120,8 +124,10 @@ export function optionTags(options, styles = new Map()) {
 export function draftTags(fields) {
   if (fields.length > MAX_DRAFT_FIELDS) throw new UsageError(`give at most ${MAX_DRAFT_FIELDS} draft fields`);
   const seen = new Set();
-  return fields.map(({ name, text: raw }) => {
+  const tags = fields.map(({ name, text: raw }) => {
     if (!OPTION_ID.test(name)) throw new UsageError(`draft field "${name}" must be 1-32 letters, digits, - or _`);
+    // A client may keep fields in a plain object: "constructor" or "toString" would clash.
+    if (name in Object.prototype) throw new UsageError(`draft field "${name}" is a reserved name; pick another`);
     if (seen.has(name)) throw new UsageError(`draft field "${name}" is repeated`);
     seen.add(name);
     const text = raw.replace(/\r\n?/g, "\n").replace(/\s+$/, "");
@@ -129,6 +135,10 @@ export function draftTags(fields) {
       throw new UsageError(`draft field "${name}" is longer than ${MAX_DRAFT_TEXT} characters`);
     return ["draft", name, text];
   });
+  const bytes = tags.reduce((sum, [, , text]) => sum + Buffer.byteLength(text, "utf8"), 0);
+  if (bytes > MAX_DRAFT_BYTES)
+    throw new UsageError(`the draft fields together are ${bytes} bytes; keep them under ${MAX_DRAFT_BYTES} (16 KB)`);
+  return tags;
 }
 
 /**
@@ -201,6 +211,8 @@ async function main(argv) {
     args.draft.map(({ name, text, path }) => ({ name, text: path === undefined ? text : readFileSync(path, "utf8") })),
   );
   const content = draft.length ? `${text.replace(/\s+$/, "")}${draftFallback(draft)}` : text;
+  if (Buffer.byteLength(content, "utf8") > MAX_CONTENT_BYTES)
+    throw new UsageError(`the message with its draft is over ${MAX_CONTENT_BYTES} bytes; shorten the text or the draft`);
   const relayArgs = args.relay ? ["--relay", args.relay] : [];
   const relay = (args.relay ?? process.env.BUZZ_RELAY_URL ?? "").replace(/^http/, "ws");
   if (!relay) throw new UsageError("no relay: set BUZZ_RELAY_URL or pass --relay");

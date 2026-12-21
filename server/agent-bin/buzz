@@ -65,7 +65,11 @@ Tap-to-choose options (buzz-host; the Buzz app shows them as buttons):
                                  4 fields in order (e.g. subject, then body; body takes several
                                  lines). The person edits it in place; the tap carries the text as
                                  they left it, tagged ["draft", NAME, TEXT], and your wake message
-                                 reads "With draft NAME: TEXT". Older clients show it as a quote.
+                                 reads 'With draft NAME: "TEXT"' (a JSON string). Only the owner's
+                                 (or a DM peer's, or a p-tagged person's) text is passed on; the
+                                 wake says so when it was dropped or incomplete: then don't send.
+                                 Up to 8000 characters a field, 16 KB in all. Older clients show
+                                 it as a quote.
       --draft-file <NAME=PATH>   The same, reading the field's text from a file.
   With --option, only --channel, --content, --reply-to, --mention, --relay and the draft flags
   are accepted.
