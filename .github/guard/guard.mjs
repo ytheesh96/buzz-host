@@ -16,6 +16,10 @@
 //   --denylist <path>   Extra literals to refuse, one per line (default
 //                       ~/.config/buzz-guard/denylist). BUZZ_GUARD_DENYLIST, if
 //                       set, adds more (newline separated).
+//   --web-flow-names    Don't apply the private denylist to the author and
+//                       committer NAME of web-flow commits (squash merges and
+//                       web edits carry the account's GitHub display name).
+//                       Every other rule still applies to them.
 //   --verify-exempt     Accept the GitHub web-flow committer and the Actions
 //                       bot only when GitHub reports the commit as verified
 //                       (needs GITHUB_TOKEN and GITHUB_REPOSITORY; CI only).
@@ -58,6 +62,10 @@ const SECRET_RULES = [
   },
   { id: "anthropic-key", re: /\bsk-ant-[A-Za-z0-9_-]{16,}/g },
   {
+    id: "openai-key",
+    re: /\bsk-(?:(?:proj|svcacct|admin)-[A-Za-z0-9_-]{20,}|[A-Za-z0-9]{20}T3BlbkFJ[A-Za-z0-9]{20})/g,
+  },
+  {
     id: "tailscale-key",
     re: /\btskey-[a-z]+-[A-Za-z0-9]{6,}(?:-[A-Za-z0-9]+)*/g,
   },
@@ -74,18 +82,31 @@ const TAILNET_RE =
 // Tailnet labels that are obviously made up: tail, tailnet, tail0000, tail1234.
 const PLACEHOLDER_TAILNET_RE =
   /^(?:tail|tailnet|tailx+|tail(\d)\1{3,}|tail1234(?:5|56)?|your-.*|.*example.*)$/i;
-const GMAIL_RE = /\b[a-z0-9._%+-]+@gmail\.com\b/gi;
-// Not part of a longer dotted run, and not a CIDR range (`100.64.0.0/10`).
+// Made-up single-label names (box.ts.net). Any other single label is the
+// tailnet's own MagicDNS suffix, so only these pass.
+const PLACEHOLDER_TAILNET_HOSTS = new Set([
+  "box",
+  "host",
+  "hostname",
+  "machine",
+  "my-host",
+  "myhost",
+  "server",
+]);
+const GMAIL_RE = /\b[a-z0-9._%+-]+@(?:gmail|googlemail)\.com\b/gi;
+// Not part of a longer dotted run. A CIDR suffix (group 5) is captured, so a
+// range (`8.34.0.0/16`) can pass while a tailnet host in AllowedIPs can't.
 // `http://203.0.113.9/1/x` is a path, not a range, so it is still checked.
 const IPV4_RE =
-  /(?<![\w.])(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})(?!\w|\.\d|\/\d{1,2}(?![\w/.]))/g;
+  /(?<![\w.])(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})(\/\d{1,2}(?![\w/.]))?(?!\w|\.\d)/g;
 // Candidates only; classifyIPv6 decides. The CIDR rule matches IPV4_RE's.
 const IPV6_RE =
-  /(?<![\w:.])[0-9a-f]{0,4}(?::[0-9a-f]{0,4}){2,7}(?![\w:]|\/\d{1,3}(?![\w/.]))/gi;
+  /(?<![\w:.])([0-9a-f]{0,4}(?::[0-9a-f]{0,4}){2,7})(\/\d{1,3}(?![\w/.]))?(?![\w:])/gi;
 // Dotted numbers that are section or version numbers: RFC 6749 4.1.2.1,
-// version="6.0.0.0".
+// version="6.0.0.0", a user agent's Chrome/120.0.0.0. Never applied to a
+// tailnet address: no version number lands in 100.64.0.0/10.
 const NOT_AN_IP_BEFORE_RE =
-  /(?:§|\bRFC\s*\d+|\bsection|\bsec\.|\bversion|\bver\.)[\s"'=:]*$/i;
+  /(?:§|\bRFC\s*\d+|\bsection|\bsec\.|\bversion|\bver\.)[\s"'=:]*$|\b(?:Chrome|Chromium|CriOS|Firefox|FxiOS|Safari|AppleWebKit|Mozilla|Gecko|Edg(?:A|iOS)?|OPR|Electron|Version)\/$/i;
 const PLACEHOLDER_GMAIL = new Set(["example", "someone", "user", "you"]);
 const WELL_KNOWN_IPS = new Set([
   "1.1.1.1",
@@ -107,9 +128,16 @@ const WELL_KNOWN_IPV6 = new Set([
 ]);
 // Fake-looking secrets in tests: sk-ant-oat01-FAKE-…, ghp_test…
 const FAKE_SECRET_RE = /fake|dummy|example|not-real|test/i;
-// `guard-allow: <reason>` on a line exempts it from every leak rule except the
-// private denylist. For known-fake fixtures; the reason is for reviewers.
+// `guard-allow: <reason>` on an added file line exempts it from the rules in
+// ALLOWABLE_RULES, never from secret rules or the private denylist. For
+// known-fake fixtures; the reason is for reviewers, and CI warns about each
+// line it let through. It means nothing in messages, PR text or identities.
 const ALLOW_RE = /guard-allow:\s*\S/;
+const ALLOWABLE_RULES = new Set([
+  "tailnet-host",
+  "gmail-address",
+  "ip-address",
+]);
 
 /** Why an IPv4 address must not be committed, or null when it's fine. */
 export function classifyIPv4(a, b, c, d) {
@@ -184,10 +212,11 @@ export function compileDenylist(lines) {
 
 function isPlaceholderTailnetHost(host) {
   const named = host.toLowerCase().split(".").slice(0, -2);
-  // MagicDNS names are <machine>.<tailnet>.ts.net; box.ts.net is made up.
-  if (named.length < 2) return true;
-  if (named.some((l) => /example|^your-/.test(l))) return true;
-  return PLACEHOLDER_TAILNET_RE.test(named[named.length - 1]);
+  // MagicDNS names are <machine>.<tailnet>.ts.net: the tailnet label decides.
+  // A single label is the tailnet suffix itself unless it is an obvious fake.
+  const tailnet = named[named.length - 1];
+  if (named.length === 1 && PLACEHOLDER_TAILNET_HOSTS.has(tailnet)) return true;
+  return PLACEHOLDER_TAILNET_RE.test(tailnet);
 }
 
 function isFakeHexKey(hex) {
@@ -196,52 +225,70 @@ function isFakeHexKey(hex) {
 }
 
 /**
- * Leak findings in one line of text: [{ rule, detail }]. Never the value.
- * `denylistIndex: false` leaves out which denylist term matched (CI does, so
- * public logs can't be used to narrow a private term down across PRs).
+ * Leak findings in one line of text: [{ rule, detail, allowed? }]. Never the
+ * value. `denylistIndex: false` leaves out which denylist term matched (CI
+ * does, so public logs can't be used to narrow a private term down across
+ * PRs). `allowMarker: true` (added file lines only) marks findings a
+ * `guard-allow:` comment suppresses as `allowed`. `binary: true` (a file with
+ * NUL bytes) skips the rules a random byte string can satisfy by chance.
+ * `seen` is text the parent already had (the lines this commit removed): a
+ * value found there was not added here, so an edit to a line that already
+ * held it doesn't count. It was checked when it was added.
  */
-export function scanLeaks(text, denylist = [], { denylistIndex = true } = {}) {
+export function scanLeaks(
+  text,
+  denylist = [],
+  { denylistIndex = true, allowMarker = false, binary = false, seen = "" } = {},
+) {
   const out = [];
-  if (!ALLOW_RE.test(text)) {
-    for (const { id, re } of SECRET_RULES) {
-      for (const m of text.matchAll(re)) {
-        if (id !== "private-key-block" && FAKE_SECRET_RE.test(m[0])) continue;
-        out.push({ rule: id, detail: "secret material" });
-      }
-    }
-    // Binary content (shown by --text) is full of dotted digit runs by chance;
-    // only the rules a random byte string can't satisfy apply to it.
-    const binary = /[\0\uFFFD]/.test(text);
-    if (!binary && SECRET_CONTEXT_RE.test(text)) {
-      for (const m of text.matchAll(HEX_KEY_RE)) {
-        if (isFakeHexKey(m[0])) continue;
-        out.push({
-          rule: "hex-secret-key",
-          detail: "64-hex key next to a secret/private-key name",
-        });
-      }
-    }
-    for (const m of text.matchAll(TAILNET_RE)) {
-      if (isPlaceholderTailnetHost(m[0])) continue;
-      out.push({ rule: "tailnet-host", detail: "*.ts.net hostname" });
-    }
-    for (const m of text.matchAll(GMAIL_RE)) {
-      const local = m[0].split("@")[0].toLowerCase();
-      if (PLACEHOLDER_GMAIL.has(local)) continue;
-      out.push({ rule: "gmail-address", detail: "@gmail.com address" });
-    }
-    for (const m of binary ? [] : text.matchAll(IPV4_RE)) {
-      if (NOT_AN_IP_BEFORE_RE.test(text.slice(0, m.index))) continue;
-      const why = classifyIPv4(m[1], m[2], m[3], m[4]);
-      if (why) out.push({ rule: "ip-address", detail: why });
-    }
-    for (const m of binary ? [] : text.matchAll(IPV6_RE)) {
-      const why = classifyIPv6(m[0]);
-      if (why) out.push({ rule: "ip-address", detail: why });
+  const old = (value) => seen !== "" && seen.includes(value);
+  for (const { id, re } of SECRET_RULES) {
+    for (const m of text.matchAll(re)) {
+      if (old(m[0])) continue;
+      if (id !== "private-key-block" && FAKE_SECRET_RE.test(m[0])) continue;
+      out.push({ rule: id, detail: "secret material" });
     }
   }
+  if (!binary && SECRET_CONTEXT_RE.test(text)) {
+    for (const m of text.matchAll(HEX_KEY_RE)) {
+      if (isFakeHexKey(m[0]) || old(m[0])) continue;
+      out.push({
+        rule: "hex-secret-key",
+        detail: "64-hex key next to a secret/private-key name",
+      });
+    }
+  }
+  for (const m of text.matchAll(TAILNET_RE)) {
+    if (isPlaceholderTailnetHost(m[0]) || old(m[0])) continue;
+    out.push({ rule: "tailnet-host", detail: "*.ts.net hostname" });
+  }
+  for (const m of text.matchAll(GMAIL_RE)) {
+    const local = m[0].split("@")[0].toLowerCase();
+    if (PLACEHOLDER_GMAIL.has(local) || old(m[0])) continue;
+    out.push({ rule: "gmail-address", detail: "Gmail address" });
+  }
+  for (const m of binary ? [] : text.matchAll(IPV4_RE)) {
+    const why = classifyIPv4(m[1], m[2], m[3], m[4]);
+    if (!why || old(m[0])) continue;
+    // A tailnet address is a host even inside a range or after "version".
+    // A /32 is one host too.
+    if (!why.startsWith("tailnet")) {
+      if (m[5] && m[5] !== "/32") continue;
+      if (NOT_AN_IP_BEFORE_RE.test(text.slice(0, m.index))) continue;
+    }
+    out.push({ rule: "ip-address", detail: why });
+  }
+  for (const m of binary ? [] : text.matchAll(IPV6_RE)) {
+    const why = classifyIPv6(m[1]);
+    if (!why || old(m[1])) continue;
+    if (m[2] && m[2] !== "/128" && !why.startsWith("tailnet")) continue;
+    out.push({ rule: "ip-address", detail: why });
+  }
+  if (allowMarker && ALLOW_RE.test(text)) {
+    for (const f of out) if (ALLOWABLE_RULES.has(f.rule)) f.allowed = true;
+  }
   denylist.forEach((re, i) => {
-    if (re.test(text)) {
+    if (re.test(text) && !(seen !== "" && re.test(seen))) {
       out.push({
         rule: "denylist",
         detail: denylistIndex ? `denylisted term #${i + 1}` : "denylisted term",
@@ -619,17 +666,20 @@ export async function checkExemptVerified(commits, env = process.env) {
   return findings;
 }
 
-function leakFindings(where, text, denylist) {
-  return scanLeaks(text, denylist, { denylistIndex: !inActions }).map((f) => ({
-    ...where,
-    msg: `${f.rule}: ${f.detail}`,
-  }));
+function leakFindings(where, text, denylist, opts = {}) {
+  return scanLeaks(text, denylist, { ...opts, denylistIndex: !inActions })
+    .filter((f) => !f.allowed)
+    .map((f) => ({ ...where, msg: `${f.rule}: ${f.detail}` }));
 }
 
-/** Leaks and prototype-key lookups in our commits' added lines and messages. */
+/**
+ * Leaks and prototype-key lookups in our commits' added lines and messages.
+ * → { leaks, proto, allowed } (allowed: lines guard-allow let through).
+ */
 export function checkContent(o, commits, denylist) {
   const leaks = [];
   const proto = [];
+  const allowed = [];
   // A lookup fixed by a later commit in the range doesn't count: only lines
   // still present at head are reported. (Leaks count in every commit, since
   // history is public.)
@@ -663,17 +713,21 @@ export function checkContent(o, commits, denylist) {
   );
   for (const c of commits) {
     const short = c.sha.slice(0, 10);
-    for (const [label, value] of [
-      ["author name", c.authorName],
-      ["author email", c.authorEmail],
-      ["committer name", c.committerName],
-      ["committer email", c.committerEmail],
+    // Squash merges and web edits carry the account's GitHub display name,
+    // which the owner may also have denylisted (--web-flow-names).
+    const skipNameDenylist =
+      o.webFlowNames && c.committerEmail === WEB_FLOW_COMMITTER;
+    for (const [label, value, isName] of [
+      ["author name", c.authorName, true],
+      ["author email", c.authorEmail, false],
+      ["committer name", c.committerName, true],
+      ["committer email", c.committerEmail, false],
     ]) {
       leaks.push(
         ...leakFindings(
           { sha: c.sha, where: `commit ${short} ${label}` },
           value ?? "",
-          denylist,
+          isName && skipNameDenylist ? [] : denylist,
         ),
       );
     }
@@ -687,21 +741,54 @@ export function checkContent(o, commits, denylist) {
       );
     });
     const isMerge = (parentsOf.get(c.sha) ?? []).length > 1;
+    const leakyPaths = new Set();
     for (const file of commitPaths(c.sha, isMerge, o.cwd)) {
       // The path is the leak, so the finding can't name it.
-      leaks.push(
-        ...leakFindings(
-          { sha: c.sha, where: `a file path in commit ${short}` },
-          file,
-          denylist,
-        ),
+      const found = leakFindings(
+        { sha: c.sha, where: `a file path in commit ${short}` },
+        file,
+        denylist,
       );
+      if (found.length > 0) leakyPaths.add(file);
+      leaks.push(...found);
     }
     const { added, removed } = parsePatch(commitPatch(c.sha, isMerge, o.cwd));
+    // Binary content (shown by --text) is full of dotted digit runs by chance.
+    // A file counts as binary when it has a NUL byte, as git decides; a stray
+    // U+FFFD (Latin-1 text) doesn't make it binary.
+    const binaryFiles = new Set(
+      added.filter((a) => a.text.includes("\0")).map((a) => a.file),
+    );
+    const seen = [...removed.values()].flatMap((set) => [...set]).join("\n");
     for (const a of added) {
-      const where = { sha: c.sha, file: a.file, line: a.line };
-      where.where = `${a.file}:${a.line} (commit ${short})`;
-      leaks.push(...leakFindings(where, a.text, denylist));
+      // Never print a path that is itself a leak, not even in a line finding.
+      const where = leakyPaths.has(a.file)
+        ? {
+            sha: c.sha,
+            where: `line ${a.line} of a file with a leaking path (commit ${short})`,
+          }
+        : {
+            sha: c.sha,
+            file: a.file,
+            line: a.line,
+            where: `${a.file}:${a.line} (commit ${short})`,
+          };
+      const found = scanLeaks(a.text, denylist, {
+        denylistIndex: !inActions,
+        allowMarker: true,
+        binary: binaryFiles.has(a.file),
+        seen,
+      });
+      for (const f of found) {
+        if (!f.allowed) leaks.push({ ...where, msg: `${f.rule}: ${f.detail}` });
+      }
+      const passed = found.filter((f) => f.allowed).map((f) => f.rule);
+      if (passed.length > 0) {
+        allowed.push({
+          ...where,
+          msg: `guard-allow let ${passed.length} finding(s) through (${[...new Set(passed)].join(", ")}); check the value is fake.`,
+        });
+      }
       if (
         !isMerge &&
         isProtoCheckedFile(a.file) &&
@@ -730,7 +817,7 @@ export function checkContent(o, commits, denylist) {
       );
     });
   }
-  return { leaks, proto };
+  return { leaks, proto, allowed };
 }
 
 /** A line the same commit removed somewhere: moved code, not new code. */
@@ -827,11 +914,13 @@ function parseArgs(argv) {
     denylist: path.join(homedir(), ".config", "buzz-guard", "denylist"),
     hotFiles: false,
     verifyExempt: false,
+    webFlowNames: false,
   };
   for (let i = 0; i < argv.length; i += 1) {
     const a = argv[i];
     if (a === "--hot-files") o.hotFiles = true;
     else if (a === "--verify-exempt") o.verifyExempt = true;
+    else if (a === "--web-flow-names") o.webFlowNames = true;
     else if (VALUE_OPTIONS.includes(a)) o[a.slice(2)] = argv[++i];
     else if (a.startsWith("--")) {
       // CI runs the base branch's copy with the PR's workflow arguments, so a
@@ -917,13 +1006,14 @@ export async function run(argv) {
     "error",
     `Commit as ${o.name} <${o.email}> (author and committer) and drop Buzz co-author trailers, then rewrite the commits: git rebase -i, or git commit --amend --reset-author.`,
   );
-  const { leaks, proto } = checkContent(o, commits, denylist);
+  const { leaks, proto, allowed } = checkContent(o, commits, denylist);
   section(
     "leak scan (identities, file paths, added lines, commit messages, PR text)",
     leaks,
     "error",
-    'Public repo: use example values (example.org, example-host.ts.net, 203.0.113.7), or mark a known-fake fixture with "guard-allow: <why>" on its line. A leak in any commit stays in history: rewrite the commit that added it, not just the tip. If it is already on GitHub, assume it is public: rotate any secret, delete the PR body/comment revision that showed it, and ask GitHub Support to purge the dangling commit (a force-pushed commit stays fetchable by SHA).',
+    'Public repo: use example values (example.org, example-host.ts.net, 203.0.113.7), or mark a known-fake address or hostname on an added file line with "guard-allow: <why>" (secrets and denylisted terms cannot be allowed). A leak in any commit stays in history: rewrite the commit that added it, not just the tip. If it is already on GitHub, assume it is public: rotate any secret, delete the PR body/comment revision that showed it, and ask GitHub Support to purge the dangling commit (a force-pushed commit stays fetchable by SHA).',
   );
+  section("guard-allow exemptions", allowed, "warning");
   section("prototype-key lookups (added JS/TS lines)", proto, "warning");
   section("guardrail changes", checkGuardChanges(o), "warning");
   if (o.hotFiles) {

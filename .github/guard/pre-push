@@ -37,6 +37,6 @@ zero=0000000000000000000000000000000000000000
 while read -r local_ref local_sha remote_ref _remote_sha; do
   [[ "$local_sha" == "$zero" ]] && continue              # branch deletion
   echo "guard: checking $local_ref → $remote_ref against $BASE"
-  node "$root/.github/guard/guard.mjs" --base "$BASE" --head "$local_sha" "${args[@]}" || status=1
+  node "$root/.github/guard/guard.mjs" --base "$BASE" --head "$local_sha" --web-flow-names "${args[@]}" || status=1
 done
 exit $status

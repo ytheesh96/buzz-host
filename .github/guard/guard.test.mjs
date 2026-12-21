@@ -8,7 +8,13 @@
 
 import assert from "node:assert/strict";
 import { spawnSync, execFileSync } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync, mkdirSync } from "node:fs";
+import {
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+  mkdirSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { after, describe, test } from "node:test";
@@ -187,6 +193,34 @@ describe("commit identity", () => {
     assert.match(out, /trailer names a Buzz identity/);
   });
 
+  test("--web-flow-names skips the denylist on a web-flow commit's names only", () => {
+    const r = repo();
+    const web = { name: "GitHub", email: "noreply@github.com" };
+    r.commit(
+      { "a.txt": "x\n" },
+      "squash merge",
+      { name: "Zorblax Person", email: DEFAULT_EMAIL },
+      web,
+    );
+    const env = { BUZZ_GUARD_DENYLIST: "Zorblax" };
+    assert.equal(pr(r, [], env).code, 1);
+    const { code, out } = pr(r, ["--web-flow-names"], env);
+    assert.equal(code, 0, out);
+    // Still applies to the message and the content of the same commit.
+    r.commit({ "b.txt": "zorblax\n" }, "edit", OK, web);
+    assert.match(pr(r, ["--web-flow-names"], env).out, /b\.txt:1 .*denylist/);
+    // And to the names of our own commits.
+    const own = repo();
+    own.commit({ "a.txt": "x\n" }, "change", {
+      name: "Zorblax Person",
+      email: DEFAULT_EMAIL,
+    });
+    assert.match(
+      pr(own, ["--web-flow-names"], env).out,
+      /author name: denylist/,
+    );
+  });
+
   test("allows GitHub's web-flow committer and the Actions bot", () => {
     const r = repo();
     r.commit({ "a.txt": "x\n" }, "web edit", OK, {
@@ -309,15 +343,170 @@ describe("leak scan", () => {
     );
   });
 
-  test("lets a line through with guard-allow, but never the denylist", () => {
+  test("lets an address through with guard-allow, with a warning, but never the denylist", () => {
     const r = repo();
     r.commit({
-      "a.test.mjs": `const fixture = "${S.nsec}"; // guard-allow: fake key for parser tests\n`,
+      "a.test.mjs": `const fixture = "${S.gmail} ${S.tailnetIp}"; // guard-allow: fake fixture\n`,
     });
-    assert.equal(pr(r).code, 0);
+    const { code, out } = pr(r);
+    assert.equal(code, 0, out);
+    assert.match(out, /guard-allow exemptions: 1 finding/);
+    assert.match(
+      out,
+      /a\.test\.mjs:1 .*guard-allow let 2 finding\(s\) through \(gmail-address, ip-address\)/,
+    );
+    assert.ok(!out.includes(S.gmail) && !out.includes(S.tailnetIp), out);
     const d = repo();
     d.commit({ "a.txt": "zorblax-box // guard-allow: nope\n" });
     assert.equal(pr(d, [], { BUZZ_GUARD_DENYLIST: "zorblax-box" }).code, 1);
+  });
+
+  test("never lets a secret through with guard-allow", () => {
+    for (const sample of [
+      S.nsec,
+      S.tskey,
+      S.github,
+      S.anthropic,
+      S.pem,
+      S.hexKey,
+    ]) {
+      const r = repo();
+      r.commit({ "a.txt": `${sample} // guard-allow: fake\n` });
+      const { code, out } = pr(r);
+      assert.equal(code, 1, out);
+      assert.ok(!out.includes(sample), out);
+    }
+  });
+
+  test("honours guard-allow only on added file lines", () => {
+    const r = repo();
+    r.commit({ "a.txt": "x\n" }, `fix ${S.gmail} guard-allow: fake`);
+    assert.match(pr(r).out, /message line 1: gmail-address/);
+    const b = repo();
+    b.commit({ "a.txt": "x\n" });
+    const body = pr(b, [], { PR_BODY: `${S.tailnetIp} guard-allow: fake` });
+    assert.equal(body.code, 1);
+    assert.match(body.out, /PR body line 1: ip-address/);
+    const branch = pr(b, [], { PR_BRANCH: `${S.gmail}-guard-allow:-x` });
+    assert.equal(branch.code, 1);
+    assert.match(branch.out, /PR branch name line 1/);
+  });
+
+  test("flags a bare tailnet suffix, also behind a wildcard or a placeholder machine", () => {
+    const suffix = join("tail9f3a1", TS_NET);
+    for (const text of [
+      suffix,
+      `*.${suffix}`,
+      `https://${suffix}/x`,
+      join("cat-dog", TS_NET),
+      `example.${suffix}`,
+      `your-host.${suffix}`,
+    ]) {
+      assert.deepEqual(
+        scanLeaks(text).map((f) => f.rule),
+        ["tailnet-host"],
+        text,
+      );
+    }
+    for (const text of [
+      "box",
+      "host",
+      "example-host",
+      "my-host",
+      "tail",
+      "tail0000",
+    ]) {
+      assert.deepEqual(scanLeaks(join(text, TS_NET)), [], text);
+    }
+  });
+
+  test("flags a tailnet address in a CIDR, version or section context", () => {
+    const ip = S.tailnetIp;
+    for (const text of [
+      `AllowedIPs = ${ip}/32`,
+      `AllowedIPs = ${ip}/24`,
+      `server version: ${ip}`,
+      `section ${ip}`,
+      `RFC 1918 ${ip}`,
+      `Chrome/${ip}`,
+    ]) {
+      assert.deepEqual(
+        scanLeaks(text).map((f) => f.detail),
+        ["tailnet (100.64.0.0/10) address"],
+        text,
+      );
+    }
+    assert.deepEqual(scanLeaks("100.64.0.0/10"), []);
+    assert.deepEqual(scanLeaks(`${join("8.", "34.0.0")}/16`), []);
+    assert.equal(scanLeaks(`${S.publicIp}/32`).length, 1);
+    assert.equal(scanLeaks(`fd7a:115c:a1e0::/48`).length, 0);
+  });
+
+  test("allows browser user-agent versions", () => {
+    const ua =
+      "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36 Edg/120.0.2210.91";
+    assert.deepEqual(scanLeaks(ua), []);
+    assert.equal(scanLeaks(`ips/${S.publicIp}`).length, 1);
+  });
+
+  test("covers googlemail addresses and OpenAI keys", () => {
+    assert.deepEqual(
+      scanLeaks(join("real.person", "@googlemail", ".com")).map((f) => f.rule),
+      ["gmail-address"],
+    );
+    const proj = join("sk-", "proj-", "Ab3dE9".repeat(8));
+    assert.deepEqual(
+      scanLeaks(proj).map((f) => f.rule),
+      ["openai-key"],
+    );
+    const legacy = join(
+      "sk-",
+      "a1B2c".repeat(4),
+      "T3Blbk",
+      "FJ",
+      "z9Y8x".repeat(4),
+    );
+    assert.deepEqual(
+      scanLeaks(legacy).map((f) => f.rule),
+      ["openai-key"],
+    );
+  });
+
+  test("a stray U+FFFD or NUL-free Latin-1 byte doesn't switch off IP rules", () => {
+    assert.equal(scanLeaks(`caf\uFFFD ${S.tailnetIp}`).length, 1);
+    const r = repo();
+    r.commit({
+      "notes.txt": Buffer.concat([
+        Buffer.from("caf"),
+        Buffer.from([0xe9]),
+        Buffer.from(` ${S.tailnetIp}\n`),
+      ]),
+    });
+    const { code, out } = pr(r);
+    assert.equal(code, 1, out);
+    assert.match(out, /notes\.txt:1 .*tailnet/);
+  });
+
+  test("doesn't print a leaking path in the findings for its lines", () => {
+    const r = repo();
+    const name = join("laptop.tail4f7e2b", TS_NET, ".conf");
+    r.commit({ [name]: `${S.gmail}\n` });
+    const { code, out } = pr(r, [], { GITHUB_ACTIONS: "true" });
+    assert.equal(code, 1, out);
+    assert.match(out, /line 1 of a file with a leaking path .*gmail-address/);
+    assert.ok(!out.includes("tail4f7e2b"), out);
+  });
+
+  test("doesn't fail an edit to a line that already held the value", () => {
+    const r = repo();
+    const before = r.commit({ "a.txt": `k = ${S.nsec}\nip ${S.tailnetIp}\n` });
+    r.commit({ "a.txt": `k = ${S.nsec} // edited\nip ${S.tailnetIp} x\n` });
+    const ok = guard(r, ["--base", before, "--head", "HEAD"]);
+    assert.equal(ok.code, 0, ok.out);
+    // A new copy elsewhere, or the commit that first added it, still fails.
+    r.commit({ "b.txt": `${S.nsec}\n` });
+    assert.equal(guard(r, ["--base", before, "--head", "HEAD"]).code, 1);
+    assert.equal(pr(r).code, 1);
   });
 
   test("fails a leak added and removed again within the PR", () => {
@@ -633,5 +822,26 @@ describe("exempt identities in CI", () => {
     assert.match(found[0].msg, /can't be verified/);
     const own = { ...webFlow, committerEmail: DEFAULT_EMAIL };
     assert.deepEqual(await checkExemptVerified([own], {}), []);
+  });
+});
+
+describe("workflow", () => {
+  test("no PR code runs in the job that holds the denylist secret", () => {
+    const here = path.dirname(fileURLToPath(import.meta.url));
+    const wf = readFileSync(
+      path.join(here, "..", "workflows", "guardrails.yml"),
+      "utf8",
+    );
+    const jobs = wf.split(/\n(?= {2}[\w-]+:\n)/).slice(1);
+    const secretJobs = jobs.filter((j) =>
+      j.includes("secrets.BUZZ_GUARD_DENYLIST"),
+    );
+    assert.equal(secretJobs.length, 1, "one job holds the secret");
+    assert.doesNotMatch(secretJobs[0], /node --test|guard\.test\.mjs/);
+    assert.match(secretJobs[0], /--web-flow-names/);
+    assert.ok(
+      jobs.some((j) => /node --test \.github\/guard\/guard\.test\.mjs/.test(j)),
+      "the self-test still runs in another job",
+    );
   });
 });
