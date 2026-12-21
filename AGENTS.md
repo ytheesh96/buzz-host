@@ -18,7 +18,7 @@ The `guardrails` CI job (`.github/guard/guard.mjs`) checks every PR:
   `// proto-safe: <why>` when the key can't be untrusted.
 
 Run it locally with `node .github/guard/guard.mjs --base origin/main --head HEAD`
-and its self-test with `node --test .github/guard/`. `.github/guard/pre-push`
+and its self-test with `node --test .github/guard/guard.test.mjs`. `.github/guard/pre-push`
 explains the optional hook, which also reads a private denylist from
 `~/.config/buzz-guard/denylist`.
 

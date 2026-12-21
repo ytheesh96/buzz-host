@@ -1,7 +1,7 @@
 // Self-test for guard.mjs: feeds known-bad samples through real git
 // repositories and asserts each one fails (and known-good ones pass).
 //
-//   node --test .github/guard/
+//   node --test .github/guard/guard.test.mjs
 //
 // Every sample is assembled from pieces at runtime, so this file never contains
 // a value the guard would flag in its own PR.
