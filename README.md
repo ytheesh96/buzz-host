@@ -246,6 +246,31 @@ What it can and can't do:
   but only the `buzz-host tokens` CLI can make one: `tokens.create` and
   `tokens.update` from Buzz refuse host access and admin. Admin tokens always
   have host desktops.
+- Extra folders for a sandboxed agent: by default a sandboxed agent sees only
+  `/workspace`. The owner can give one of their own Docker-sandboxed agents more
+  read-write folders, e.g. a notes wiki: `buzz-host mounts <agent> add ~/Notes`,
+  then `buzz-host restart <agent>` (`mounts <agent>` lists them, `rm` removes
+  one). Each folder is mounted at the same absolute path inside the box (not
+  under `/mnt`), so a path in the agent's instructions means the same folder on
+  both sides; the agent finds the list in `$BUZZ_SANDBOX_EXTRA_MOUNTS`
+  (colon-separated). The list is kept in
+  `~/.local/share/buzz-host/agents/<pubkey>/sandbox-mounts` (one path per line,
+  `#` comments; a hand edit works too). Not in `runtime.env`, which buzz-host
+  rewrites on every settings change. That folder is never mounted into the
+  box, and no RPC or chat command writes the file, so only the owner sets it.
+  `docker-run` checks it at every start (`server/sandbox/extra-mounts.mjs`) and
+  refuses to start the agent (fail closed) when a path, after `realpath`
+  (symlinks and `..` resolved), isn't an existing directory strictly inside
+  `$HOME`, is in a hidden folder directly in `$HOME` (`~/.ssh`, `~/.claude`,
+  `~/.config`, `~/.local`, `~/.gnupg`, `~/.docker`, …), or is, sits in or
+  contains `~/Library`, `~/buzz-agents`, `~/buzz-sandboxes`, buzz-host's state
+  and lib folders, the XDG config/data/state homes or a Docker socket. Guests'
+  agents never get extra folders: buzz-host writes `BUZZ_SANDBOX_OWNER_MOUNTS=1`
+  into `runtime.env` only for the owner's own sandboxed agents (re-checked when a
+  guest token is bound to an owner, which restarts an agent that loses it), and
+  `docker-run` refuses a non-empty list without it or with a shared guest
+  workspace. The firewall requirement and the credential proxy are unchanged,
+  and the desktop sidecar doesn't get the extra folders.
 
 ## Linking your own machines automatically
 
@@ -1073,6 +1098,7 @@ exits 2).
 | `tokens create \| create-admin \| list \| revoke` | The access-token commands, as in `buzz-host-tokens` |
 | `tokens auto-pair [status\|on\|off\|allow-host <pk>\|deny-host <pk>\|unblock <pk>]` | Whether the owner's other machines may pair with this one on their own (see [Linking your own machines automatically](#linking-your-own-machines-automatically)) |
 | `links pair <wss://url \| link> [--access sandboxed\|host] [--name …] [--replace]` | Pair with another of the owner's machines, or renew an automatic link now |
+| `mounts <agent> [list] \| add <folder> \| rm <folder>` | Extra read-write folders for one of the owner's Docker-sandboxed agents, mounted at the same path in the box; applied at its next restart (see [Security](#security)) |
 | `logs [agent] [-n 80] [-f]` | buzz-host's log, or one agent's: `journalctl --user` on Linux, `~/Library/Logs/buzz-host` on macOS |
 | `claude-token set \| clear \| status` | Store or remove the long-lived `claude setup-token` sign-in for Claude agents (read from stdin; see [Claude sign-in that doesn't expire](#claude-sign-in-that-doesnt-expire-claude-setup-token)) |
 | `runtimes add \| list \| show \| rm \| enable \| disable \| secret \| test` | Custom runtimes: any CLI that speaks ACP over stdio (see [Custom runtimes](#custom-runtimes-bring-your-own-harness)) |

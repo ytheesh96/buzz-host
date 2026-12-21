@@ -488,6 +488,9 @@ async function writeRuntimeEnv(pubkey, m) {
     BUZZ_RUNNER_DRIVER: nativeDriverMode(process.env) === "mock" ? "mock" : undefined,
     // docker-run mounts this at /workspace (and re-validates it).
     BUZZ_SANDBOX_WORKSPACE_DIR: sandboxed ? workspaceDirOf(pubkey, { ...m, runner, respondTo }) : undefined,
+    // The owner's own sandboxed agents may get extra folders (sandbox-mounts, `buzz-host mounts`);
+    // docker-run refuses them without this line, so a guest's agent never has one.
+    BUZZ_SANDBOX_OWNER_MOUNTS: sandboxed && !(await isGuestAgent(m)) ? "1" : undefined,
     BUZZ_RELAY_URL: m.community,
     BUZZ_ACP_AGENT_OWNER: m.owner,
     BUZZ_ACP_AGENTS: String(concurrency),
@@ -2675,6 +2678,10 @@ for (const m of allAgentMetas) {
 // makes that owner's agents a guest's).
 async function reconcileCustomRuntimes(metas) {
   for (const m of metas) {
+    if (m?.activated && isSandboxed(m)) {
+      await reconcileOwnerMounts(m);
+      continue;
+    }
     // A runtime hosts don't run any more (Codex) is left as it is, as above.
     if (!m?.activated || isSandboxed(m) || !(isSupportedRuntime(m.runtime) || isCustomRuntime(m.runtime))) continue;
     const env = await fs.readFile(path.join(dir(m.pubkey), "runtime.env"), "utf8").catch(() => null);
@@ -2694,6 +2701,21 @@ async function reconcileCustomRuntimes(metas) {
     } catch (error) {
       console.error(`agent ${m.pubkey.slice(0, 8)}: custom runtime setting not written: ${error.message}`);
     }
+  }
+}
+// The same binding decides whether a sandboxed agent may get the owner's extra folders
+// (BUZZ_SANDBOX_OWNER_MOUNTS): one that became a guest's restarts at once to lose them.
+async function reconcileOwnerMounts(m) {
+  const env = await fs.readFile(path.join(dir(m.pubkey), "runtime.env"), "utf8").catch(() => null);
+  if (env === null) return;
+  const want = !(await isGuestAgent(m));
+  if (env.includes("BUZZ_SANDBOX_OWNER_MOUNTS='1'") === want) return;
+  try {
+    await writeRuntimeEnv(m.pubkey, m);
+    if (!want && (await active(m.pubkey)) === "active") await services.restart(m.pubkey);
+    console.log(`agent ${m.pubkey.slice(0, 8)}: extra sandbox folders ${want ? "allowed from its next restart" : "off"}`);
+  } catch (error) {
+    console.error(`agent ${m.pubkey.slice(0, 8)}: extra sandbox folder setting not written: ${error.message}`);
   }
 }
 await reconcileCustomRuntimes(allAgentMetas);

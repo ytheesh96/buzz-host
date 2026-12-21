@@ -115,20 +115,22 @@ test("tokens.create bound to an owner turns custom runtimes off for that owner's
     JSON.stringify({ port, guestPort: 0, allowLogins: ["owner@example.com"], discovery: false, iroh: false }),
   );
   const agents = path.join(home, ".local/share/buzz-host/agents");
-  const add = async (n, owner) => {
+  const add = async (n, owner, runner = "host") => {
     const pubkey = pk(n);
     await fs.mkdir(path.join(agents, pubkey), { recursive: true });
     await fs.writeFile(path.join(agents, pubkey, "key"), `${"1".repeat(64)}\n`);
     await fs.writeFile(path.join(agents, pubkey, "auth.json"), JSON.stringify(["auth", owner, "", "b".repeat(128)]));
     await fs.writeFile(
       path.join(agents, pubkey, "meta.json"),
-      JSON.stringify({ pubkey, name: `A${n}`, owner, community: "ws://127.0.0.1:9", runner: "host", runtime: "claude", activated: true }),
+      JSON.stringify({ pubkey, name: `A${n}`, owner, community: "ws://127.0.0.1:9", runner, runtime: "claude", activated: true }),
     );
-    await fs.writeFile(path.join(agents, pubkey, "runtime.env"), "export BUZZ_HOST_RUNNER='host'\n");
+    await fs.writeFile(path.join(agents, pubkey, "runtime.env"), `export BUZZ_HOST_RUNNER='${runner}'\n`);
     return pubkey;
   };
   const forFriend = await add(1, pk(8)); // the admin made it for a friend
   const mine = await add(2, pk(9));
+  // A sandboxed agent for the same friend: it loses the owner's extra folders (BUZZ_SANDBOX_OWNER_MOUNTS) too.
+  const boxed = await add(3, pk(8), "docker");
 
   const child = spawn(process.execPath, [path.join(HERE, "buzz-host.mjs")], {
     env: { PATH: `${bin}:${process.env.PATH}`, HOME: home, XDG_RUNTIME_DIR: run, TMPDIR: tmp },
@@ -146,6 +148,9 @@ test("tokens.create bound to an owner turns custom runtimes off for that owner's
   const env = (pubkey) => fs.readFile(path.join(agents, pubkey, "runtime.env"), "utf8");
   // Start-up: both are the owner's, so both get the opt-in.
   for (const p of [forFriend, mine]) assert.match(await env(p), /^export BUZZ_HOST_CUSTOM_RUNTIMES='1'$/m);
+  assert.match(await env(boxed), /^export BUZZ_SANDBOX_OWNER_MOUNTS='1'$/m);
+  assert.doesNotMatch(await env(boxed), /CUSTOM_RUNTIMES/);
+  for (const p of [forFriend, mine]) assert.doesNotMatch(await env(p), /OWNER_MOUNTS/);
   await fs.writeFile(calls, "");
 
   const admin = await connect(port);
@@ -161,6 +166,8 @@ test("tokens.create bound to an owner turns custom runtimes off for that owner's
   const restarted = (await fs.readFile(calls, "utf8")).split("\n").filter((l) => /restart/.test(l));
   assert.equal(restarted.filter((l) => l.includes(forFriend)).length, 1, `restarted: ${restarted}`);
   assert.equal(restarted.filter((l) => l.includes(mine)).length, 0);
+  assert.doesNotMatch(await env(boxed), /OWNER_MOUNTS/);
+  assert.equal(restarted.filter((l) => l.includes(boxed)).length, 1, `restarted: ${restarted}`);
 
   // With it, the invite carries the machine's iroh route (placeholder
   // address): node id + home relay only, the IPs only with withDirect.

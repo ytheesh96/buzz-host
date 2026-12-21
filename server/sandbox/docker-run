@@ -69,6 +69,36 @@ else
   mkdir -p -m 700 "$(dirname "$work_dir")" "$work_dir"
 fi
 
+# Extra read-write folders the owner listed in sandbox-mounts (see
+# sandbox/extra-mounts.mjs, `buzz-host mounts`), each at the same path inside.
+# Only for the owner's own agents: buzz-host sets BUZZ_SANDBOX_OWNER_MOUNTS=1 in
+# runtime.env for those, never for a guest's (whose workspace is a shared guest
+# folder, or that a guest token owns). Any refused path fails closed.
+extra_mounts=()
+if [[ -f "$agent_dir/sandbox-mounts" ]]; then
+  node_bin="$lib_dir/bin/node"
+  [[ -x "$node_bin" ]] || node_bin="$(command -v node || true)"
+  [[ -n "$node_bin" ]] || { echo "sandbox-mounts: node not found to check it" >&2; exit 78; }
+  checked="$("$node_bin" "$lib_dir/sandbox/extra-mounts.mjs" check "$agent_dir/sandbox-mounts")" || {
+    echo "refusing to start: fix or remove $agent_dir/sandbox-mounts (buzz-host mounts)" >&2
+    exit 78
+  }
+  # The check ends with "# checked"; anything else (it never ran) fails closed.
+  [[ "$checked" == "# checked" || "$checked" == *$'\n'"# checked" ]] || {
+    echo "refusing to start: sandbox-mounts check gave no verdict" >&2
+    exit 78
+  }
+  checked="${checked%"# checked"}"
+  checked="${checked%$'\n'}"
+  if [[ -n "$checked" ]]; then
+    if [[ "${BUZZ_SANDBOX_OWNER_MOUNTS:-}" != "1" || "$work_dir" != "$default_work_dir" ]]; then
+      echo "refusing to start: sandbox-mounts lists extra folders, but this agent is not the owner's own (a guest's, or buzz-host hasn't rewritten its runtime.env yet; restart buzz-host). Remove $agent_dir/sandbox-mounts to run it without them." >&2
+      exit 78
+    fi
+    while IFS= read -r m; do extra_mounts+=("$m"); done <<<"$checked"
+  fi
+fi
+
 # Clean up any leftover container from an abrupt crash.
 docker rm -f "$cname" >/dev/null 2>&1 || true
 
@@ -105,6 +135,15 @@ args=(
   -v "$agent_dir/wake:/run/buzz-sandbox/wake:rw"
   -v "$lib_dir:/opt/buzz-host:ro"
 )
+
+# (bash 3.2 on macOS: an empty array is "unbound" under set -u, hence the +.)
+for m in ${extra_mounts[@]+"${extra_mounts[@]}"}; do
+  args+=(-v "$m:$m:rw")
+done
+if ((${#extra_mounts[@]})); then
+  # Tell the agent where they are (colon-separated; the paths can't contain ':').
+  args+=(-e "BUZZ_SANDBOX_EXTRA_MOUNTS=$(IFS=:; echo "${extra_mounts[*]}")")
+fi
 
 if [[ -f "$agent_dir/instructions.md" ]]; then
   args+=(-v "$agent_dir/instructions.md:/run/buzz-sandbox/instructions.md:ro")
