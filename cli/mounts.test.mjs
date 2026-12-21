@@ -58,13 +58,17 @@ test("mounts: add, list and rm for a Docker-sandboxed agent", async (t) => {
 });
 
 test("mounts: refuses protected folders, HOME, host and guest agents", async (t) => {
-  const { home, run, file } = await setup(t);
+  const { home, run } = await setup(t);
   await assert.rejects(run("Boxed", "add", `${home}/.ssh`), /refused: .*hidden folder/);
   await assert.rejects(run("Boxed", "add", home), /refused: .*HOME itself/);
   await assert.rejects(run("Boxed", "add", "/etc"), /refused: .*outside HOME/);
   await fs.symlink(path.join(home, ".ssh"), path.join(home, "Notes/keys"));
   await assert.rejects(run("Boxed", "add", `${home}/Notes/keys`), /refused: .*hidden folder/);
-  await assert.rejects(fs.stat(file), { code: "ENOENT" });
+  // Nested in another agent's folder.
+  await fs.mkdir(path.join(home, "Notes/sub"));
+  await fs.writeFile(path.join(home, ".local/share/buzz-host/agents", GUEST, "sandbox-mounts"), `${home}/Notes\n`);
+  await assert.rejects(run("Boxed", "add", `${home}/Notes/sub`), /refused: .*inside another agent's/);
+  assert.equal(await run("Boxed", "add", `${home}/Notes`), 0);
   await assert.rejects(run("Hosted", "add", `${home}/Notes`), /only for Docker-sandboxed agents/);
   await assert.rejects(run("Guesty", "add", `${home}/Notes`), /belongs to a guest/);
   await assert.rejects(run("Boxed", "frob"), UsageError);

@@ -69,6 +69,10 @@ else
   mkdir -p -m 700 "$(dirname "$work_dir")" "$work_dir"
 fi
 
+# Clean up any leftover container from an abrupt crash. (Before the
+# extra-folder check, so no old container of this agent can swap one meanwhile.)
+docker rm -f "$cname" >/dev/null 2>&1 || true
+
 # Extra read-write folders the owner listed in sandbox-mounts (see
 # sandbox/extra-mounts.mjs, `buzz-host mounts`), each at the same path inside.
 # Only for the owner's own agents: buzz-host sets BUZZ_SANDBOX_OWNER_MOUNTS=1 in
@@ -98,9 +102,6 @@ if [[ -f "$agent_dir/sandbox-mounts" ]]; then
     while IFS= read -r m; do extra_mounts+=("$m"); done <<<"$checked"
   fi
 fi
-
-# Clean up any leftover container from an abrupt crash.
-docker rm -f "$cname" >/dev/null 2>&1 || true
 
 # Forward SIGTERM/SIGINT from systemd to graceful container stop.
 cleanup() {

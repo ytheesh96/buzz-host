@@ -257,14 +257,21 @@ What it can and can't do:
   `~/.local/share/buzz-host/agents/<pubkey>/sandbox-mounts` (one path per line,
   `#` comments; a hand edit works too). Not in `runtime.env`, which buzz-host
   rewrites on every settings change. That folder is never mounted into the
-  box, and no RPC or chat command writes the file, so only the owner sets it.
+  box, and no chat command writes the file (nor any RPC but the owner's own
+  admin `fs.write`), so only the owner sets it.
   `docker-run` checks it at every start (`server/sandbox/extra-mounts.mjs`) and
   refuses to start the agent (fail closed) when a path, after `realpath`
   (symlinks and `..` resolved), isn't an existing directory strictly inside
   `$HOME`, is in a hidden folder directly in `$HOME` (`~/.ssh`, `~/.claude`,
   `~/.config`, `~/.local`, `~/.gnupg`, `~/.docker`, …), or is, sits in or
-  contains `~/Library`, `~/buzz-agents`, `~/buzz-sandboxes`, buzz-host's state
-  and lib folders, the XDG config/data/state homes or a Docker socket. Guests'
+  contains `~/Library`, `~/bin`, `~/Applications`, `~/buzz-agents`,
+  `~/buzz-sandboxes`, buzz-host's state and lib folders, the XDG
+  config/data/state homes or a Docker socket, or is nested in (or around)
+  another agent's extra folder (that agent could swap a subfolder for a
+  symlink between the check and the mount; the same folder for both is fine).
+  The agent can change anything in these folders, so don't give it one
+  holding code you run outside the box (scripts, a checkout you deploy, git
+  hooks) unless you mean to. Guests'
   agents never get extra folders: buzz-host writes `BUZZ_SANDBOX_OWNER_MOUNTS=1`
   into `runtime.env` only for the owner's own sandboxed agents (re-checked when a
   guest token is bound to an owner, which restarts an agent that loses it), and

@@ -1,11 +1,12 @@
 // `buzz-host mounts <agent> [list] | add <path> | rm <path>`: the extra
 // read-write folders one of the owner's Docker-sandboxed agents gets
 // (server/sandbox/extra-mounts.mjs explains the rules). This command and a
-// hand edit of the file are the only ways to set them: no RPC or chat command
-// writes sandbox-mounts. The change applies at the agent's next start.
+// hand edit of the file set them (no chat command, and no RPC but the
+// owner's own admin fs.write, writes sandbox-mounts). The change applies at
+// the agent's next start.
 
 import path from "node:path";
-import { checkMount, MAX_MOUNTS, MOUNTS_FILE, MountError, parseMountsFile } from "../server/sandbox/extra-mounts.mjs";
+import { checkMount, checkNotNested, MAX_MOUNTS, MOUNTS_FILE, MountError, otherAgentsMounts, parseMountsFile } from "../server/sandbox/extra-mounts.mjs";
 import { parseArgs, printJson, UsageError } from "./host.mjs";
 
 export const MOUNTS_USAGE = `Usage: buzz-host mounts <agent> [list] [--json]
@@ -20,9 +21,14 @@ The agent sees the list in $BUZZ_SANDBOX_EXTRA_MOUNTS.
 A folder must be a directory inside your home folder, and is refused (after
 resolving symlinks and ..) when it is your home folder itself, sits in a hidden
 folder directly in it (~/.ssh, ~/.claude, ~/.config, ~/.local, ~/.gnupg, ...),
-or is, sits in or contains ~/Library, ~/buzz-agents, ~/buzz-sandboxes,
-buzz-host's own folders or a Docker socket. Only the owner's own agents get
+or is, sits in or contains ~/Library, ~/bin, ~/Applications, ~/buzz-agents,
+~/buzz-sandboxes, buzz-host's own folders or a Docker socket, or is nested in
+(or around) another agent's extra folder. Only the owner's own agents get
 extra folders, never a guest's.
+
+The agent can change anything in these folders. Don't give it one holding
+code you run outside the box (scripts, a source checkout you deploy, git
+hooks) unless you mean to.
 
 The list lives in ~/.local/share/buzz-host/agents/<pubkey>/${MOUNTS_FILE}
 (one path per line, # comments). Restart the agent to apply a change:
@@ -76,6 +82,7 @@ export async function runMounts(argv, host, io) {
     let canonical;
     try {
       canonical = check(path.resolve(folder));
+      checkNotNested([canonical], otherAgentsMounts(file));
     } catch (error) {
       if (error instanceof MountError) throw new Error(`refused: ${error.message}`);
       throw error;

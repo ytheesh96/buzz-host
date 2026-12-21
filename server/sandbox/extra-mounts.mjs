@@ -7,7 +7,8 @@
 // means the same folder on the host and in the box.
 //
 // Only the owner can set it: the file lives in the agent's state folder, which
-// is never mounted into the container, and no RPC or chat command writes it.
+// is never mounted into the container. No chat command writes it, and no RPC
+// but the owner's own admin `fs.write` (whole-home access) can.
 // buzz-host doesn't rewrite it either (unlike runtime.env, which it regenerates
 // on every settings change). docker-run refuses to start an agent with extra
 // folders unless buzz-host marked it the owner's own (BUZZ_SANDBOX_OWNER_MOUNTS=1
@@ -19,7 +20,10 @@
 // $HOME (~/.ssh, ~/.claude, ~/.config, ~/.local, ~/.gnupg, ~/.docker, …),
 // ~/Library, the agent workspace roots (~/buzz-agents, ~/buzz-sandboxes),
 // buzz-host's state and lib folders, the XDG config/data/state homes, and the
-// Docker sockets. A refused path fails closed: the agent doesn't start.
+// Docker sockets, ~/bin and ~/Applications (code the owner runs). A folder
+// that is inside, or contains, another agent's extra folder is refused too:
+// that agent could swap a subfolder for a symlink between this check and the
+// mount. A refused path fails closed: the agent doesn't start.
 //
 // CLI (docker-run): node extra-mounts.mjs check <file>
 //   prints the canonical paths, one per line, then "# checked"; exit 78 with
@@ -46,6 +50,9 @@ const PROTECTED_IN_HOME = [
   ".gnupg",
   ".docker",
   "Library",
+  // Programs the owner runs outside the box.
+  "bin",
+  "Applications",
   "buzz-agents",
   "buzz-sandboxes",
 ];
@@ -155,6 +162,42 @@ export function checkMounts(paths, opts = {}) {
   return out;
 }
 
+/** The folders other agents list (agents/<pubkey>/sandbox-mounts next to `file`), canonical where they exist. */
+export function otherAgentsMounts(file, { fs = nodeFs } = {}) {
+  const self = path.dirname(path.resolve(file));
+  const agentsDir = path.dirname(self);
+  let names;
+  try {
+    names = fs.readdirSync(agentsDir);
+  } catch {
+    return [];
+  }
+  const out = [];
+  for (const name of names) {
+    const other = path.join(agentsDir, name);
+    if (other === self || !/^[0-9a-f]{64}$/.test(name)) continue;
+    let text;
+    try {
+      text = fs.readFileSync(path.join(other, MOUNTS_FILE), "utf8");
+    } catch {
+      continue;
+    }
+    for (const p of parseMountsFile(text)) if (path.isAbsolute(p)) out.push(real(fs, p) ?? path.resolve(p));
+  }
+  return out;
+}
+
+/** Refuse a folder nested in (or around) another agent's: identical is fine (a mount root can't be swapped from inside). */
+export function checkNotNested(mounts, others) {
+  for (const m of mounts) {
+    for (const o of others) {
+      if (m !== o && (within(m, o) || within(o, m)))
+        throw new MountError(`"${m}" is ${within(m, o) ? "inside" : "around"} another agent's extra folder ${o}; give both agents the same folder instead`);
+    }
+  }
+  return mounts;
+}
+
 /** Read and check a sandbox-mounts file; a missing file means no extra folders. */
 export function readMountsFile(file, opts = {}) {
   const fs = opts.fs ?? nodeFs;
@@ -165,7 +208,7 @@ export function readMountsFile(file, opts = {}) {
     if (error.code === "ENOENT") return [];
     throw new MountError(`${file} can't be read: ${error.message}`);
   }
-  return checkMounts(parseMountsFile(text), opts);
+  return checkNotNested(checkMounts(parseMountsFile(text), opts), otherAgentsMounts(file, { fs }));
 }
 
 /** This module is the script node was started with (also through a symlinked lib dir). */

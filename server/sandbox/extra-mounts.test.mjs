@@ -15,7 +15,7 @@ const PUBKEY = "a".repeat(64);
 async function makeHome(t) {
   const home = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "bh-mounts-")));
   t.after(() => fs.rm(home, { recursive: true, force: true }));
-  for (const d of ["Notes/sub", ".cache", ".ssh", ".claude", ".config/buzz-host", ".local/share/buzz-host", ".gnupg", ".docker", "buzz-agents/x", "buzz-sandboxes", "Library"])
+  for (const d of ["Notes/sub", "bin", "Applications", ".cache", ".ssh", ".claude", ".config/buzz-host", ".local/share/buzz-host", ".gnupg", ".docker", "buzz-agents/x", "buzz-sandboxes", "Library"])
     await fs.mkdir(path.join(home, d), { recursive: true });
   await fs.writeFile(path.join(home, "file.txt"), "x");
   return home;
@@ -93,7 +93,7 @@ test("extra mounts: refuses the protected folders, inside them, and folders that
   const o = { home, env: {} };
   for (const d of [".ssh", ".claude", ".config", ".config/buzz-host", ".local", ".local/share/buzz-host", ".gnupg", ".docker", ".cache"])
     refuse(() => checkMount(path.join(home, d), o), /hidden folder/);
-  for (const d of ["Library", "buzz-agents", "buzz-agents/x", "buzz-sandboxes"]) refuse(() => checkMount(path.join(home, d), o), /protected/);
+  for (const d of ["Library", "bin", "Applications", "buzz-agents", "buzz-agents/x", "buzz-sandboxes"]) refuse(() => checkMount(path.join(home, d), o), /protected/);
   // XDG homes moved into a plain folder are protected too, and so is a folder that holds one.
   await fs.mkdir(path.join(home, "Notes/xdg-config"), { recursive: true });
   refuse(() => checkMount(path.join(home, "Notes"), { home, env: { XDG_CONFIG_HOME: path.join(home, "Notes/xdg-config") } }), /contains the protected/);
@@ -242,4 +242,33 @@ test("docker-run fails closed when the check gives no verdict", async (t) => {
   assert.equal(code, 78);
   assert.match(stderr, /gave no verdict/);
   assert.equal(args, null);
+});
+
+test("extra mounts: a folder nested in (or around) another agent's is refused; the same folder is fine", async (t) => {
+  const home = await makeHome(t);
+  const agents = path.join(home, ".local/share/buzz-host/agents");
+  const mine = path.join(agents, "a".repeat(64), "sandbox-mounts");
+  const theirs = path.join(agents, "b".repeat(64), "sandbox-mounts");
+  await fs.mkdir(path.dirname(mine), { recursive: true });
+  await fs.mkdir(path.dirname(theirs), { recursive: true });
+  const o = { home, env: {} };
+  await fs.writeFile(theirs, `${home}/Notes\n`);
+  await fs.writeFile(mine, `${home}/Notes\n`);
+  assert.deepEqual(readMountsFile(mine, o), [`${home}/Notes`]);
+  await fs.writeFile(mine, `${home}/Notes/sub\n`);
+  refuse(() => readMountsFile(mine, o), /inside another agent's extra folder/);
+  await fs.writeFile(theirs, `# old\n${home}/Notes/sub\n`);
+  await fs.writeFile(mine, `${home}/Notes\n`);
+  refuse(() => readMountsFile(mine, o), /around another agent's extra folder/);
+  // Through a symlink in the other agent's list too.
+  await fs.symlink(path.join(home, "Notes"), path.join(home, "n"));
+  await fs.writeFile(theirs, `${home}/n\n`);
+  await fs.writeFile(mine, `${home}/Notes/sub\n`);
+  refuse(() => readMountsFile(mine, o), /inside another agent's/);
+});
+
+test("agent-run drops an inherited BUZZ_SANDBOX_OWNER_MOUNTS before sourcing runtime.env", async () => {
+  const text = await fs.readFile(path.join(here, "..", "agent-run"), "utf8");
+  const unset = text.indexOf("unset BUZZ_SANDBOX_OWNER_MOUNTS");
+  assert.ok(unset > 0 && unset < text.indexOf('source "$d/runtime.env"'));
 });
