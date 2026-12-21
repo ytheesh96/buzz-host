@@ -1,0 +1,40 @@
+#!/usr/bin/env bash
+# Optional pre-push hook: runs the same guardrails as CI before a push leaves
+# this machine, and also reads the private denylist in
+# ~/.config/buzz-guard/denylist (one literal per line, never in the repo).
+#
+# buzz-host:  ln -s ../../.github/guard/pre-push "$(git rev-parse --git-common-dir)/hooks/pre-push"
+# buzz-app (Lefthook owns the hooks), in an untracked lefthook-local.yml:
+#   pre-push:
+#     jobs:
+#       - name: guardrails
+#         use_stdin: true
+#         run: .github/guard/pre-push
+#
+# Settings come from .github/guard/repo.env (BASE, UPSTREAM, HOT_FILES).
+set -euo pipefail
+
+root=$(git rev-parse --show-toplevel)
+# shellcheck source=/dev/null
+. "$root/.github/guard/repo.env"
+
+args=()
+if [[ -n "${UPSTREAM:-}" ]]; then
+  if git rev-parse -q --verify "$UPSTREAM^{commit}" >/dev/null; then
+    args+=(--upstream "$UPSTREAM")
+    [[ "${HOT_FILES:-}" == 1 ]] && args+=(--hot-files)
+  else
+    echo "guard: $UPSTREAM is missing; run: git fetch ${UPSTREAM%%/*}" >&2
+    exit 1
+  fi
+fi
+
+status=0
+zero=0000000000000000000000000000000000000000
+while read -r local_ref local_sha remote_ref _remote_sha; do
+  [[ "$local_sha" == "$zero" ]] && continue              # branch deletion
+  [[ "$remote_ref" == "refs/heads/${BASE#*/}" ]] && continue # pushing the base itself
+  echo "guard: checking $local_ref → $remote_ref against $BASE"
+  node "$root/.github/guard/guard.mjs" --base "$BASE" --head "$local_sha" "${args[@]}" || status=1
+done
+exit $status
