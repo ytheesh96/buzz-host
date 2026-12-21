@@ -12,13 +12,20 @@
 //   --hot-files         Warn when the range deletes or moves most of a file that
 //                       <upstream> changed in the last 90 days.
 //   --email <address>   Required author and committer email.
+//   --name <name>       Required author and committer name.
 //   --denylist <path>   Extra literals to refuse, one per line (default
 //                       ~/.config/buzz-guard/denylist). BUZZ_GUARD_DENYLIST, if
 //                       set, adds more (newline separated).
+//   --verify-exempt     Accept the GitHub web-flow committer and the Actions
+//                       bot only when GitHub reports the commit as verified
+//                       (needs GITHUB_TOKEN and GITHUB_REPOSITORY; CI only).
+//   --cwd <dir>         Repository to check (default: the current directory).
 //
-// PR_TITLE and PR_BODY, when set, are scanned for leaks too.
+// PR_TITLE, PR_BODY and PR_BRANCH, when set, are scanned for leaks too.
 //
 // Output never repeats a leaked value: CI logs of a public repo are public.
+// That includes the identity of a rejected commit: the most likely wrong
+// identity is a machine's default, which names the machine.
 
 import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
@@ -27,12 +34,17 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 export const DEFAULT_EMAIL = "220277619+ytheesh96@users.noreply.github.com";
+export const DEFAULT_NAME = "ytheesh96";
 
-// Commits GitHub itself makes (web edits, "Update branch") and workflow bots.
-const ALLOWED_COMMITTERS = new Set(["noreply@github.com"]);
+// Commits GitHub itself makes (web edits, squash merges, "Update branch") and
+// workflow bots. Both are free-text fields, so CI also asks GitHub whether the
+// commit is verified (--verify-exempt).
+const WEB_FLOW_COMMITTER = "noreply@github.com";
 const ALLOWED_BOTS = new Set([
   "41898282+github-actions[bot]@users.noreply.github.com",
 ]);
+
+const inActions = process.env.GITHUB_ACTIONS === "true";
 
 // ---------------------------------------------------------------------------
 // Leak rules
@@ -45,15 +57,35 @@ const SECRET_RULES = [
     re: /\b(?:gh[pousr]_[A-Za-z0-9]{36}|github_pat_[A-Za-z0-9_]{22,})\b/g,
   },
   { id: "anthropic-key", re: /\bsk-ant-[A-Za-z0-9_-]{16,}/g },
+  {
+    id: "tailscale-key",
+    re: /\btskey-[a-z]+-[A-Za-z0-9]{6,}(?:-[A-Za-z0-9]+)*/g,
+  },
   { id: "private-key-block", re: PRIVATE_KEY_RE },
 ];
+// A raw 64-hex Nostr secret key looks like any event id or pubkey, so it only
+// counts on a line that talks about a secret or private key.
+const HEX_KEY_RE = /(?<![0-9a-f])[0-9a-f]{64}(?![0-9a-f])/gi;
+const SECRET_CONTEXT_RE =
+  /nsec|secret|priv(?:ate)?[_ -]?key|seckey|\bsk\b|PRIVATE_KEY/i;
 
 const TAILNET_RE =
   /\b[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9-]+)*\.ts\.net\b/gi;
+// Tailnet labels that are obviously made up: tail, tailnet, tail0000, tail1234.
+const PLACEHOLDER_TAILNET_RE =
+  /^(?:tail|tailnet|tailx+|tail(\d)\1{3,}|tail1234(?:5|56)?|your-.*|.*example.*)$/i;
 const GMAIL_RE = /\b[a-z0-9._%+-]+@gmail\.com\b/gi;
 // Not part of a longer dotted run, and not a CIDR range (`100.64.0.0/10`).
+// `http://203.0.113.9/1/x` is a path, not a range, so it is still checked.
 const IPV4_RE =
-  /(?<![\w.])(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})(?!\w|\.\d|\/\d)/g;
+  /(?<![\w.])(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})(?!\w|\.\d|\/\d{1,2}(?![\w/.]))/g;
+// Candidates only; classifyIPv6 decides. The CIDR rule matches IPV4_RE's.
+const IPV6_RE =
+  /(?<![\w:.])[0-9a-f]{0,4}(?::[0-9a-f]{0,4}){2,7}(?![\w:]|\/\d{1,3}(?![\w/.]))/gi;
+// Dotted numbers that are section or version numbers: RFC 6749 4.1.2.1,
+// version="6.0.0.0".
+const NOT_AN_IP_BEFORE_RE =
+  /(?:§|\bRFC\s*\d+|\bsection|\bsec\.|\bversion|\bver\.)[\s"'=:]*$/i;
 const PLACEHOLDER_GMAIL = new Set(["example", "someone", "user", "you"]);
 const WELL_KNOWN_IPS = new Set([
   "1.1.1.1",
@@ -64,8 +96,20 @@ const WELL_KNOWN_IPS = new Set([
   "1.2.3.4", // the classic dummy
   "100.100.100.100", // Tailscale MagicDNS, the same on every tailnet
 ]);
+const WELL_KNOWN_IPV6 = new Set([
+  "2001:4860:4860:0:0:0:0:8888",
+  "2001:4860:4860:0:0:0:0:8844",
+  "2606:4700:4700:0:0:0:0:1111",
+  "2606:4700:4700:0:0:0:0:1001",
+  "2620:fe:0:0:0:0:0:fe",
+  "2620:fe:0:0:0:0:0:9",
+  "fd7a:115c:a1e0:0:0:0:0:53", // Tailscale MagicDNS over IPv6
+]);
 // Fake-looking secrets in tests: sk-ant-oat01-FAKE-…, ghp_test…
 const FAKE_SECRET_RE = /fake|dummy|example|not-real|test/i;
+// `guard-allow: <reason>` on a line exempts it from every leak rule except the
+// private denylist. For known-fake fixtures; the reason is for reviewers.
+const ALLOW_RE = /guard-allow:\s*\S/;
 
 /** Why an IPv4 address must not be committed, or null when it's fine. */
 export function classifyIPv4(a, b, c, d) {
@@ -74,6 +118,8 @@ export function classifyIPv4(a, b, c, d) {
   const [p, q, r] = o;
   const ip = o.join(".");
   if (WELL_KNOWN_IPS.has(ip)) return null;
+  // 5.6.7.8, 4.1.2.1: section numbers and test dummies, not hosts.
+  if (o.every((n) => n < 10)) return null;
   if (p === 0 || p === 127 || p === 10 || p >= 224) return null; // this host, loopback, RFC 1918, multicast/reserved
   if (p === 172 && q >= 16 && q <= 31) return null; // RFC 1918
   if (p === 192 && q === 168) return null; // RFC 1918
@@ -88,6 +134,35 @@ export function classifyIPv4(a, b, c, d) {
   if (p === 100 && q >= 64 && q <= 127)
     return "tailnet (100.64.0.0/10) address";
   return "public IP address";
+}
+
+/** Why an IPv6 address must not be committed, or null (also for non-IPs). */
+export function classifyIPv6(text) {
+  const halves = text.split("::");
+  if (halves.length > 2) return null;
+  const head = halves[0] ? halves[0].split(":") : [];
+  const tail = halves.length === 2 && halves[1] ? halves[1].split(":") : [];
+  const groups = [...head, ...tail];
+  if (groups.some((g) => !/^[0-9a-f]{1,4}$/i.test(g))) return null;
+  if (halves.length === 1 ? groups.length !== 8 : groups.length > 7)
+    return null;
+  if (groups.length < 3) return null; // 2001::1, a::b: too short to tell
+  const full = [...head, ...Array(8 - groups.length).fill("0"), ...tail].map(
+    (g) => parseInt(g, 16),
+  );
+  if (WELL_KNOWN_IPV6.has(full.map((n) => n.toString(16)).join(":")))
+    return null;
+  const [p, q, r] = full;
+  if (p === 0xfd7a && q === 0x115c && r === 0xa1e0) {
+    // The prefix itself, and short made-up hosts (fd7a:115c:a1e0::1). Real
+    // node addresses fill the low 80 bits at random.
+    if (full.slice(3, 7).every((n) => n === 0)) return null;
+    return "tailnet (fd7a:115c:a1e0::/48) IPv6 address";
+  }
+  if (p === 0x2001 && q === 0xdb8) return null; // RFC 3849 documentation
+  if (p === 0x3fff && q < 0x1000) return null; // RFC 9637 documentation
+  if (p >= 0x2000 && p <= 0x3fff) return "public IPv6 address";
+  return null; // loopback, link-local, ULA, multicast
 }
 
 function escapeRe(s) {
@@ -107,45 +182,87 @@ export function compileDenylist(lines) {
     });
 }
 
-/** Leak findings in one line of text: [{ rule, detail }]. Never the value. */
-export function scanLeaks(text, denylist = []) {
+function isPlaceholderTailnetHost(host) {
+  const named = host.toLowerCase().split(".").slice(0, -2);
+  // MagicDNS names are <machine>.<tailnet>.ts.net; box.ts.net is made up.
+  if (named.length < 2) return true;
+  if (named.some((l) => /example|^your-/.test(l))) return true;
+  return PLACEHOLDER_TAILNET_RE.test(named[named.length - 1]);
+}
+
+function isFakeHexKey(hex) {
+  const h = hex.toLowerCase();
+  return new Set(h).size < 10 || /^(.{1,16})\1+$/.test(h);
+}
+
+/**
+ * Leak findings in one line of text: [{ rule, detail }]. Never the value.
+ * `denylistIndex: false` leaves out which denylist term matched (CI does, so
+ * public logs can't be used to narrow a private term down across PRs).
+ */
+export function scanLeaks(text, denylist = [], { denylistIndex = true } = {}) {
   const out = [];
-  for (const { id, re } of SECRET_RULES) {
-    for (const m of text.matchAll(re)) {
-      if (id !== "private-key-block" && FAKE_SECRET_RE.test(m[0])) continue;
-      out.push({ rule: id, detail: "secret material" });
+  if (!ALLOW_RE.test(text)) {
+    for (const { id, re } of SECRET_RULES) {
+      for (const m of text.matchAll(re)) {
+        if (id !== "private-key-block" && FAKE_SECRET_RE.test(m[0])) continue;
+        out.push({ rule: id, detail: "secret material" });
+      }
     }
-  }
-  for (const m of text.matchAll(TAILNET_RE)) {
-    // Placeholders: box.example.ts.net, your-host.your-tailnet.ts.net
-    if (/example|(?:^|\.)your-/i.test(m[0])) continue;
-    out.push({ rule: "tailnet-host", detail: "*.ts.net hostname" });
-  }
-  for (const m of text.matchAll(GMAIL_RE)) {
-    const local = m[0].split("@")[0].toLowerCase();
-    if (PLACEHOLDER_GMAIL.has(local)) continue;
-    out.push({ rule: "gmail-address", detail: "@gmail.com address" });
-  }
-  for (const m of text.matchAll(IPV4_RE)) {
-    const why = classifyIPv4(m[1], m[2], m[3], m[4]);
-    if (why) out.push({ rule: "ip-address", detail: why });
+    // Binary content (shown by --text) is full of dotted digit runs by chance;
+    // only the rules a random byte string can't satisfy apply to it.
+    const binary = /[\0\uFFFD]/.test(text);
+    if (!binary && SECRET_CONTEXT_RE.test(text)) {
+      for (const m of text.matchAll(HEX_KEY_RE)) {
+        if (isFakeHexKey(m[0])) continue;
+        out.push({
+          rule: "hex-secret-key",
+          detail: "64-hex key next to a secret/private-key name",
+        });
+      }
+    }
+    for (const m of text.matchAll(TAILNET_RE)) {
+      if (isPlaceholderTailnetHost(m[0])) continue;
+      out.push({ rule: "tailnet-host", detail: "*.ts.net hostname" });
+    }
+    for (const m of text.matchAll(GMAIL_RE)) {
+      const local = m[0].split("@")[0].toLowerCase();
+      if (PLACEHOLDER_GMAIL.has(local)) continue;
+      out.push({ rule: "gmail-address", detail: "@gmail.com address" });
+    }
+    for (const m of binary ? [] : text.matchAll(IPV4_RE)) {
+      if (NOT_AN_IP_BEFORE_RE.test(text.slice(0, m.index))) continue;
+      const why = classifyIPv4(m[1], m[2], m[3], m[4]);
+      if (why) out.push({ rule: "ip-address", detail: why });
+    }
+    for (const m of binary ? [] : text.matchAll(IPV6_RE)) {
+      const why = classifyIPv6(m[0]);
+      if (why) out.push({ rule: "ip-address", detail: why });
+    }
   }
   denylist.forEach((re, i) => {
     if (re.test(text)) {
-      out.push({ rule: "denylist", detail: `denylisted term #${i + 1}` });
+      out.push({
+        rule: "denylist",
+        detail: denylistIndex ? `denylisted term #${i + 1}` : "denylisted term",
+      });
     }
   });
   return out;
 }
 
 // ---------------------------------------------------------------------------
-// Prototype-key rule
+// Prototype-key rule (warning)
 //
 // `obj[key] ?? fallback` and `key in obj` on a plain `{}` give the wrong answer
 // when `key` is untrusted: "constructor", "toString" and "__proto__" are found
 // on Object.prototype. Use a Map, Object.hasOwn(obj, key) or
 // Object.create(null). When the key is known to be safe, say why in a
 // `// proto-safe: <reason>` comment on that line.
+//
+// The pattern can't see types, so most hits are typed keys into constant
+// tables. It warns instead of failing, and skips merge commits, generated
+// files and lines a commit only moved.
 
 const CODE_FILE_RE = /\.(?:[cm]?js|jsx|[cm]?ts|tsx)$/;
 const TEST_FILE_RE = /(?:\.test\.|\.spec\.|(?:^|\/)(?:__tests__|tests?)\/)/;
@@ -154,6 +271,8 @@ const INDEX_KEY_RE =
   /^(?:\d+|.*(?:^|\.)(?:[ijkn]|idx|index|\w*Index|start|end|pos|offset)|.*\.length\b.*|.*[-+*/%]\s*\w+|.*(?:\+\+|--))$/;
 // Built bundles (synced plugin.js, minified files) aren't reviewed line by line.
 const BUNDLE_FILE_RE = /(?:^|\/)plugin\.js$|\.min\.js$|(?:^|\/)dist\//;
+// A generated file says so in its first lines.
+const GENERATED_RE = /@generated|\bGENERATED\b|\bdo not edit\b/i;
 const LOOKUP_RE = /([\w$)\]]+)\[([^[\]]+)\]\s*\?\?/g;
 const IN_RE =
   /(?<![\w$.])([A-Za-z_$][\w$]*(?:\.[\w$]+)*)\s+in\s+([A-Za-z_$][\w$]*(?:\.[\w$]+)*)/g;
@@ -230,12 +349,15 @@ function exclusions(o) {
   return o.upstream ? [o.base, o.upstream] : [o.base];
 }
 
-/** Our commits in the range: [{ sha, authorEmail, committerEmail, message }]. */
+/**
+ * Our commits in the range:
+ * [{ sha, authorName, authorEmail, committerName, committerEmail, message }].
+ */
 export function listCommits(o) {
   const raw = git(
     [
       "log",
-      "--format=%H%x1f%ae%x1f%ce%x1f%B%x1e",
+      "--format=%H%x1f%an%x1f%ae%x1f%cn%x1f%ce%x1f%B%x1e",
       o.head,
       "--not",
       ...exclusions(o),
@@ -247,83 +369,258 @@ export function listCommits(o) {
     .map((r) => r.replace(/^\n/, ""))
     .filter(Boolean)
     .map((r) => {
-      const [sha, authorEmail, committerEmail, message] = r.split("\x1f");
-      return { sha, authorEmail, committerEmail, message: message ?? "" };
+      const [
+        sha,
+        authorName,
+        authorEmail,
+        committerName,
+        committerEmail,
+        message,
+      ] = r.split("\x1f");
+      return {
+        sha,
+        authorName,
+        authorEmail,
+        committerName,
+        committerEmail,
+        message: message ?? "",
+      };
     });
 }
 
-/** Added lines of a unified=0 patch: [{ file, line, text }]. */
-export function addedLines(patch) {
-  const out = [];
+const C_ESCAPES = new Map([
+  ["n", 10],
+  ["t", 9],
+  ["r", 13],
+  ['"', 34],
+  ["\\", 92],
+  ["a", 7],
+  ["b", 8],
+  ["f", 12],
+  ["v", 11],
+]);
+
+/** A `+++ ` path as git prints it, including C-quoted names. */
+function diffPath(raw) {
+  let p = raw;
+  if (p.startsWith('"') && p.endsWith('"')) {
+    const bytes = [];
+    const body = p.slice(1, -1);
+
+    for (let i = 0; i < body.length; i += 1) {
+      const ch = body[i];
+      if (ch !== "\\") {
+        bytes.push(...Buffer.from(ch, "utf8"));
+      } else if (/[0-7]{3}/.test(body.slice(i + 1, i + 4))) {
+        bytes.push(parseInt(body.slice(i + 1, i + 4), 8));
+        i += 3;
+      } else {
+        const next = body[i + 1];
+        bytes.push(C_ESCAPES.get(next) ?? next.charCodeAt(0));
+        i += 1;
+      }
+    }
+    p = Buffer.from(bytes).toString("utf8");
+  }
+  return p.replace(/^b\//, "");
+}
+
+/**
+ * Parse a unified diff by its hunk headers, so an added line that starts with
+ * `++ ` or `+++ ` is content, not a file header.
+ * → { added: [{ file, line, text }], removed: Map<file, Set<trimmed line>> }
+ */
+export function parsePatch(patch) {
+  const added = [];
+  const removed = new Map();
   let file = null;
   let lineNo = 0;
+  let oldLeft = 0;
+  let newLeft = 0;
   for (const l of patch.split("\n")) {
-    if (l.startsWith("+++ ")) {
-      file = l === "+++ /dev/null" ? null : l.slice(4).replace(/^b\//, "");
+    if (oldLeft > 0 || newLeft > 0) {
+      if (l.startsWith("+")) {
+        if (file) added.push({ file, line: lineNo, text: l.slice(1) });
+        lineNo += 1;
+        newLeft -= 1;
+        continue;
+      }
+      if (l.startsWith("-")) {
+        const key = file ?? ""; // "" holds the lines of deleted files
+        if (!removed.has(key)) removed.set(key, new Set());
+        removed.get(key).add(l.slice(1).trim());
+        oldLeft -= 1;
+        continue;
+      }
+      if (l.startsWith(" ")) {
+        lineNo += 1;
+        newLeft -= 1;
+        oldLeft -= 1;
+        continue;
+      }
+      if (l.startsWith("\\")) continue; // "\ No newline at end of file"
+      oldLeft = 0;
+      newLeft = 0;
+    }
+    if (l.startsWith("diff ")) {
+      file = null;
+    } else if (l.startsWith("+++ ")) {
+      file = l === "+++ /dev/null" ? null : diffPath(l.slice(4));
     } else if (l.startsWith("@@")) {
-      const m = /\+(\d+)/.exec(l);
-      lineNo = m ? Number(m[1]) : 0;
-    } else if (l.startsWith("+") && file) {
-      out.push({ file, line: lineNo, text: l.slice(1) });
-      lineNo += 1;
+      const m = /^@@ -\d+(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/.exec(l);
+      if (!m) throw new Error(`unparsable hunk header: ${l.slice(0, 40)}`);
+      oldLeft = m[1] === undefined ? 1 : Number(m[1]);
+      lineNo = Number(m[2]);
+      newLeft = m[3] === undefined ? 1 : Number(m[3]);
     }
   }
-  return out;
+  return { added, removed };
 }
 
+/** Added lines of a unified diff: [{ file, line, text }]. */
+export function addedLines(patch) {
+  return parsePatch(patch).added;
+}
+
+// Binary files and .gitattributes `-diff`/textconv drivers would otherwise hide
+// content from the scan.
+const DIFF_FLAGS = [
+  "--unified=0",
+  "--no-renames",
+  "--no-color",
+  "--text",
+  "--no-ext-diff",
+  "--no-textconv",
+  "--format=",
+];
+
 function commitPatch(sha, isMerge, cwd) {
-  const common = ["--unified=0", "--no-renames", "--no-color", "--format="];
-  if (!isMerge) return git(["show", ...common, sha], { cwd });
   // A merge's own changes are its conflict resolutions; a clean merge has none.
-  try {
-    return git(["show", "--remerge-diff", ...common, sha], {
-      cwd,
-      quiet: true,
-    });
-  } catch {
-    return "";
-  }
+  // A failure here fails the run: an unscanned merge must not pass.
+  const merge = isMerge ? ["--remerge-diff"] : [];
+  return git(["show", ...merge, ...DIFF_FLAGS, sha], { cwd });
+}
+
+/** Paths a commit adds or changes (also empty files, which have no hunks). */
+function commitPaths(sha, isMerge, cwd) {
+  const merge = isMerge ? ["--remerge-diff"] : [];
+  return git(
+    [
+      "show",
+      ...merge,
+      "--no-renames",
+      "--diff-filter=d",
+      "--name-only",
+      "-z",
+      "--format=",
+      sha,
+    ],
+    { cwd },
+  )
+    .split("\0")
+    .filter(Boolean);
 }
 
 // ---------------------------------------------------------------------------
 // Checks
 
-/** Commit identity and co-author trailers. */
-export function checkIdentity(commits, email) {
+/** Is this commit one of the GitHub/bot identities we let through? */
+export function isExemptIdentity(c) {
+  return (
+    ALLOWED_BOTS.has(c.authorEmail) || c.committerEmail === WEB_FLOW_COMMITTER
+  );
+}
+
+/**
+ * Commit identity and co-author trailers. Messages never repeat the commit's
+ * actual name or email.
+ */
+export function checkIdentity(
+  commits,
+  { email = DEFAULT_EMAIL, name = DEFAULT_NAME } = {},
+) {
   const findings = [];
   for (const c of commits) {
     const short = c.sha.slice(0, 10);
     const bot = ALLOWED_BOTS.has(c.authorEmail);
+    const webFlow = c.committerEmail === WEB_FLOW_COMMITTER;
+    const bad = (what) =>
+      findings.push({ sha: c.sha, msg: `commit ${short}: ${what}` });
     if (c.authorEmail !== email && !bot) {
-      findings.push({
-        sha: c.sha,
-        msg: `commit ${short}: author email is <${c.authorEmail}>, expected <${email}>`,
-      });
+      bad(`author email is not the required <${email}>`);
+    }
+    // GitHub's own commits carry the account's display name; bots their own.
+    if (!bot && !webFlow && c.authorName !== name) {
+      bad(`author name is not the required "${name}"`);
     }
     const committerOk =
       c.committerEmail === email ||
-      ALLOWED_COMMITTERS.has(c.committerEmail) ||
+      webFlow ||
       (bot && ALLOWED_BOTS.has(c.committerEmail));
     if (!committerOk) {
-      findings.push({
-        sha: c.sha,
-        msg: `commit ${short}: committer email is <${c.committerEmail}>, expected <${email}>`,
-      });
+      bad(`committer email is not the required <${email}>`);
+    } else if (c.committerEmail === email && c.committerName !== name) {
+      bad(`committer name is not the required "${name}"`);
     }
-    for (const line of c.message.split("\n")) {
+    for (const raw of c.message.split("\n")) {
+      const line = raw.trimStart();
       if (/^[A-Za-z-]+-by:/i.test(line) && /npub1|@buzz\b/i.test(line)) {
-        findings.push({
-          sha: c.sha,
-          msg: `commit ${short}: trailer names a Buzz identity (npub or @buzz address): "${line.split(":")[0]}: …"`,
-        });
+        bad(
+          `trailer names a Buzz identity (npub or @buzz address): "${line.split(":")[0]}: …"`,
+        );
       }
     }
   }
   return findings;
 }
 
+/**
+ * Asks GitHub whether exempt-identity commits are verified (signed by GitHub
+ * for web-flow commits). Fails closed when the API can't answer.
+ */
+export async function checkExemptVerified(commits, env = process.env) {
+  const exempt = commits.filter(isExemptIdentity);
+  if (exempt.length === 0) return [];
+  const repo = env.GITHUB_REPOSITORY;
+  const token = env.GITHUB_TOKEN;
+  const api = env.GITHUB_API_URL || "https://api.github.com";
+  const findings = [];
+  for (const c of exempt) {
+    const short = c.sha.slice(0, 10);
+    let verified = false;
+    let why = "GitHub does not report it as verified";
+    if (!repo || !token) {
+      why =
+        "GITHUB_REPOSITORY/GITHUB_TOKEN are not set, so it can't be verified";
+    } else {
+      try {
+        const res = await fetch(`${api}/repos/${repo}/commits/${c.sha}`, {
+          headers: {
+            Accept: "application/vnd.github+json",
+            Authorization: `Bearer ${token}`,
+            "X-GitHub-Api-Version": "2022-11-28",
+          },
+        });
+        if (!res.ok) why = `the GitHub API answered ${res.status}`;
+        else
+          verified =
+            (await res.json())?.commit?.verification?.verified === true;
+      } catch (err) {
+        why = `the GitHub API call failed (${err.name})`;
+      }
+    }
+    if (!verified) {
+      findings.push({
+        sha: c.sha,
+        msg: `commit ${short}: uses a GitHub or bot identity, but ${why}`,
+      });
+    }
+  }
+  return findings;
+}
+
 function leakFindings(where, text, denylist) {
-  return scanLeaks(text, denylist).map((f) => ({
+  return scanLeaks(text, denylist, { denylistIndex: !inActions }).map((f) => ({
     ...where,
     msg: `${f.rule}: ${f.detail}`,
   }));
@@ -336,20 +633,22 @@ export function checkContent(o, commits, denylist) {
   // A lookup fixed by a later commit in the range doesn't count: only lines
   // still present at head are reported. (Leaks count in every commit, since
   // history is public.)
-  const headLines = new Map();
-  const atHead = (file, text) => {
-    if (!headLines.has(file)) {
-      let lines = new Set();
+  const headFiles = new Map();
+  const headFile = (file) => {
+    if (!headFiles.has(file)) {
+      let lines = [];
       try {
-        lines = new Set(
-          git(["show", `${o.head}:${file}`], { cwd: o.cwd, quiet: true }).split(
-            "\n",
-          ),
-        );
+        lines = git(["show", `${o.head}:${file}`], {
+          cwd: o.cwd,
+          quiet: true,
+        }).split("\n");
       } catch {}
-      headLines.set(file, lines);
+      headFiles.set(file, {
+        lines: new Set(lines),
+        generated: GENERATED_RE.test(lines.slice(0, 5).join("\n")),
+      });
     }
-    return headLines.get(file).has(text);
+    return headFiles.get(file);
   };
   const parentsOf = new Map(
     git(["log", "--format=%H %P", o.head, "--not", ...exclusions(o)], {
@@ -364,6 +663,20 @@ export function checkContent(o, commits, denylist) {
   );
   for (const c of commits) {
     const short = c.sha.slice(0, 10);
+    for (const [label, value] of [
+      ["author name", c.authorName],
+      ["author email", c.authorEmail],
+      ["committer name", c.committerName],
+      ["committer email", c.committerEmail],
+    ]) {
+      leaks.push(
+        ...leakFindings(
+          { sha: c.sha, where: `commit ${short} ${label}` },
+          value ?? "",
+          denylist,
+        ),
+      );
+    }
     c.message.split("\n").forEach((text, i) => {
       leaks.push(
         ...leakFindings(
@@ -374,11 +687,28 @@ export function checkContent(o, commits, denylist) {
       );
     });
     const isMerge = (parentsOf.get(c.sha) ?? []).length > 1;
-    for (const a of addedLines(commitPatch(c.sha, isMerge, o.cwd))) {
+    for (const file of commitPaths(c.sha, isMerge, o.cwd)) {
+      // The path is the leak, so the finding can't name it.
+      leaks.push(
+        ...leakFindings(
+          { sha: c.sha, where: `a file path in commit ${short}` },
+          file,
+          denylist,
+        ),
+      );
+    }
+    const { added, removed } = parsePatch(commitPatch(c.sha, isMerge, o.cwd));
+    for (const a of added) {
       const where = { sha: c.sha, file: a.file, line: a.line };
       where.where = `${a.file}:${a.line} (commit ${short})`;
       leaks.push(...leakFindings(where, a.text, denylist));
-      if (isProtoCheckedFile(a.file) && atHead(a.file, a.text)) {
+      if (
+        !isMerge &&
+        isProtoCheckedFile(a.file) &&
+        !removedAnywhere(removed, a.text) &&
+        headFile(a.file).lines.has(a.text) &&
+        !headFile(a.file).generated
+      ) {
         for (const hit of scanProtoKeys(a.text)) {
           proto.push({
             ...where,
@@ -391,6 +721,7 @@ export function checkContent(o, commits, denylist) {
   for (const [name, value] of [
     ["PR title", process.env.PR_TITLE],
     ["PR body", process.env.PR_BODY],
+    ["PR branch name", process.env.PR_BRANCH],
   ]) {
     if (!value) continue;
     value.split("\n").forEach((text, i) => {
@@ -400,6 +731,13 @@ export function checkContent(o, commits, denylist) {
     });
   }
   return { leaks, proto };
+}
+
+/** A line the same commit removed somewhere: moved code, not new code. */
+function removedAnywhere(removed, text) {
+  const t = text.trim();
+  for (const lines of removed.values()) if (lines.has(t)) return true;
+  return false;
 }
 
 /** Files the range mostly deletes that upstream changed in the last 90 days. */
@@ -453,30 +791,54 @@ export function checkHotFiles(o) {
   return { warnings };
 }
 
+const GUARD_PATHS = [".github/guard", ".github/workflows/guardrails.yml"];
+
+/** Changes to the guardrails themselves: reviewers should read them closely. */
+export function checkGuardChanges(o) {
+  const mergeBase = git(["merge-base", o.base, o.head], { cwd: o.cwd }).trim();
+  return git(["diff", "--name-only", mergeBase, o.head, "--", ...GUARD_PATHS], {
+    cwd: o.cwd,
+  })
+    .split("\n")
+    .filter(Boolean)
+    .map((file) => ({
+      file,
+      msg: `${file}: this range changes the guardrails. CI checks it with the base branch's guard.mjs; review the change itself by hand.`,
+    }));
+}
+
 // ---------------------------------------------------------------------------
 // CLI
+
+const VALUE_OPTIONS = [
+  "--base",
+  "--head",
+  "--upstream",
+  "--email",
+  "--name",
+  "--denylist",
+  "--cwd",
+];
 
 function parseArgs(argv) {
   const o = {
     email: DEFAULT_EMAIL,
+    name: DEFAULT_NAME,
     denylist: path.join(homedir(), ".config", "buzz-guard", "denylist"),
     hotFiles: false,
+    verifyExempt: false,
   };
   for (let i = 0; i < argv.length; i += 1) {
     const a = argv[i];
     if (a === "--hot-files") o.hotFiles = true;
-    else if (
-      [
-        "--base",
-        "--head",
-        "--upstream",
-        "--email",
-        "--denylist",
-        "--cwd",
-      ].includes(a)
-    ) {
-      o[a.slice(2)] = argv[++i];
-    } else throw new Error(`unknown argument: ${a}`);
+    else if (a === "--verify-exempt") o.verifyExempt = true;
+    else if (VALUE_OPTIONS.includes(a)) o[a.slice(2)] = argv[++i];
+    else if (a.startsWith("--")) {
+      // CI runs the base branch's copy with the PR's workflow arguments, so a
+      // newer option must not break an older checker. Skip it, loudly.
+      console.log(`guard: ignoring unknown option ${a}`);
+      if (argv[i + 1] !== undefined && !argv[i + 1].startsWith("--")) i += 1;
+    } else throw new Error(`unexpected argument: ${a}`);
   }
   if (!o.base || !o.head) throw new Error("--base and --head are required");
   return o;
@@ -492,19 +854,25 @@ function loadDenylist(file) {
   return compileDenylist(lines);
 }
 
-const inActions = process.env.GITHUB_ACTIONS === "true";
+// Workflow command escaping: properties also escape `:` and `,`.
+const escapeData = (s) =>
+  s.replace(/%/g, "%25").replace(/\r/g, "%0D").replace(/\n/g, "%0A");
+const escapeProperty = (s) =>
+  escapeData(s).replace(/:/g, "%3A").replace(/,/g, "%2C");
 
 function annotate(level, f) {
   const text = f.where ? `${f.where}: ${f.msg}` : f.msg;
   if (inActions) {
-    const loc = f.file ? ` file=${f.file},line=${f.line}` : "";
-    console.log(`::${level}${loc}::${text.replace(/\n/g, " ")}`);
+    const loc = f.file
+      ? ` file=${escapeProperty(f.file)}${f.line ? `,line=${f.line}` : ""}`
+      : "";
+    console.log(`::${level}${loc}::${escapeData(text)}`);
   } else {
     console.log(`  ${level === "error" ? "✗" : "!"} ${text}`);
   }
 }
 
-export function run(argv) {
+export async function run(argv) {
   const o = parseArgs(argv);
   for (const rev of [o.base, o.head]) {
     if (!revExists(rev, o.cwd)) throw new Error(`unknown revision: ${rev}`);
@@ -519,6 +887,13 @@ export function run(argv) {
   console.log(
     `guard: ${commits.length} commit(s) in ${o.base}..${o.head}${o.upstream ? ` not in ${o.upstream}` : ""}; denylist: ${denylist.length} term(s)`,
   );
+  if (denylist.length === 0 && process.env.GUARD_EXPECT_DENYLIST === "true") {
+    console.log(
+      inActions
+        ? "::warning::The private denylist is empty: set the BUZZ_GUARD_DENYLIST secret so names and private hostnames are checked."
+        : "! the private denylist is empty",
+    );
+  }
 
   let failed = false;
   const section = (title, findings, level, hint) => {
@@ -534,20 +909,23 @@ export function run(argv) {
     if (level === "error") failed = true;
   };
 
+  const identity = checkIdentity(commits, o);
+  if (o.verifyExempt) identity.push(...(await checkExemptVerified(commits)));
   section(
     "commit identity",
-    checkIdentity(commits, o.email),
+    identity,
     "error",
-    `Commit as <${o.email}> (author and committer) and drop Buzz co-author trailers, then rewrite the commits: git rebase -i, or git commit --amend --reset-author.`,
+    `Commit as ${o.name} <${o.email}> (author and committer) and drop Buzz co-author trailers, then rewrite the commits: git rebase -i, or git commit --amend --reset-author.`,
   );
   const { leaks, proto } = checkContent(o, commits, denylist);
   section(
-    "leak scan (added lines, commit messages, PR text)",
+    "leak scan (identities, file paths, added lines, commit messages, PR text)",
     leaks,
     "error",
-    "Public repo: use example values (example.org, example-host.ts.net, 203.0.113.7). A leak in any commit stays in history, so rewrite the commit that added it, not just the tip.",
+    'Public repo: use example values (example.org, example-host.ts.net, 203.0.113.7), or mark a known-fake fixture with "guard-allow: <why>" on its line. A leak in any commit stays in history: rewrite the commit that added it, not just the tip. If it is already on GitHub, assume it is public: rotate any secret, delete the PR body/comment revision that showed it, and ask GitHub Support to purge the dangling commit (a force-pushed commit stays fetchable by SHA).',
   );
-  section("prototype-key lookups (added JS/TS lines)", proto, "error");
+  section("prototype-key lookups (added JS/TS lines)", proto, "warning");
+  section("guardrail changes", checkGuardChanges(o), "warning");
   if (o.hotFiles) {
     const hot = checkHotFiles(o);
     if (hot.skipped)
@@ -562,7 +940,7 @@ if (
   fileURLToPath(import.meta.url) === path.resolve(process.argv[1])
 ) {
   try {
-    process.exitCode = run(process.argv.slice(2));
+    process.exitCode = await run(process.argv.slice(2));
   } catch (err) {
     console.error(`guard: ${err.message}`);
     process.exitCode = 2;

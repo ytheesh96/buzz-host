@@ -880,7 +880,7 @@ test("parsePubkey takes hex or npub and rejects the rest", () => {
   assert.equal(parsePubkey(` ${hex.toUpperCase()} `), hex);
   // One wrong character breaks the checksum.
   assert.throws(() => parsePubkey("npub1vlz5a29d7st0lqzzj5wtn7pazc60km2ng8jnqr5m64a2gkr6u3jqf7z4kp"), /not a Nostr public key/);
-  assert.throws(() => parsePubkey("nsec1vlz5a29d7st0lqzzj5wtn7pazc60km2ng8jnqr5m64a2gkr6u3jqf7z4kq"), /not a Nostr public key/);
+  assert.throws(() => parsePubkey("nsec1vlz5a29d7st0lqzzj5wtn7pazc60km2ng8jnqr5m64a2gkr6u3jqf7z4kq"), /not a Nostr public key/); // guard-allow: fake key; must be rejected as a pubkey
   assert.throws(() => parsePubkey("abc"), /not a Nostr public key/);
 });
 

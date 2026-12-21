@@ -14,9 +14,15 @@ import path from "node:path";
 import { after, describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
 
+import { createServer } from "node:http";
+
 import {
   DEFAULT_EMAIL,
+  DEFAULT_NAME,
+  addedLines,
+  checkExemptVerified,
   classifyIPv4,
+  classifyIPv6,
   compileDenylist,
   scanLeaks,
   scanProtoKeys,
@@ -26,13 +32,13 @@ const GUARD = path.join(
   path.dirname(fileURLToPath(import.meta.url)),
   "guard.mjs",
 );
-const OK = { name: "Owner", email: DEFAULT_EMAIL };
+const OK = { name: DEFAULT_NAME, email: DEFAULT_EMAIL };
 
 // Samples, joined from pieces (see the header).
 const join = (...parts) => parts.join("");
 const TS_NET = join(".ts", ".net");
 const S = {
-  tailnetHost: join("wss://laptop.tail0000", TS_NET, "/relay"),
+  tailnetHost: join("wss://laptop.tail4f7e2b", TS_NET, "/relay"),
   gmail: join("real.person", "@gmail", ".com"),
   tailnetIp: join("100.", "95.12.34"),
   publicIp: join("8.", "34.5.6"),
@@ -40,6 +46,16 @@ const S = {
   github: join("ghp", "_", "a1B2".repeat(9)),
   anthropic: join("sk-", "ant-", "api03-", "Zz9".repeat(8)),
   pem: join("-----BEGIN ", "OPENSSH PRIVATE KEY-----"),
+  tskey: join("tskey-", "auth-", "kQ7xR2", "CNTRL-", "f3Lm9Pq2Ws8Xz4Yv6Bn1"),
+  hexKey: join(
+    "BUZZ_PRIVATE_KEY=",
+    "3f9a1c7e5b2d8046",
+    "a1b2c3d4e5f60718",
+    "293a4b5c6d7e8f90",
+    "fedcba9876543210",
+  ),
+  tailnetIp6: join("fd7a:115c", ":a1e0:", "ab12:4843:cd96:6258:b240"),
+  publicIp6: join("2a01", ":4f8:c0c:", "1234::2"),
   npubTrailer: join("Co-authored-by: Bot <npub1", "x".repeat(20), "@buzz>"),
 };
 
@@ -117,8 +133,50 @@ describe("commit identity", () => {
     });
     const { code, out } = pr(r);
     assert.equal(code, 1);
-    assert.match(out, /author email is <abc@buzz>/);
-    assert.match(out, /committer email is <abc@buzz>/);
+    assert.match(out, /author email is not the required/);
+    assert.match(out, /committer email is not the required/);
+    assert.match(out, /author name is not the required/);
+    assert.ok(
+      !out.includes("abc@buzz"),
+      "the wrong identity must not be printed",
+    );
+    assert.ok(!out.includes("Agent"), "the wrong name must not be printed");
+  });
+
+  test("fails another name on the noreply address, without printing it", () => {
+    const r = repo();
+    r.commit({ "a.txt": "x\n" }, "change", {
+      name: "Zorblax Person",
+      email: DEFAULT_EMAIL,
+    });
+    const { code, out } = pr(r);
+    assert.equal(code, 1);
+    assert.match(out, /author name is not the required/);
+    assert.match(out, /committer name is not the required/);
+    assert.ok(!out.includes("Zorblax"), out);
+  });
+
+  test("scans identities for leaks, also on GitHub's own commits", () => {
+    const r = repo();
+    r.commit(
+      { "a.txt": "x\n" },
+      "web edit",
+      { name: "zorblax-box", email: DEFAULT_EMAIL },
+      {
+        name: "GitHub",
+        email: "noreply@github.com",
+      },
+    );
+    const { code, out } = pr(r, [], { BUZZ_GUARD_DENYLIST: "zorblax-box" });
+    assert.equal(code, 1, out);
+    assert.match(out, /author name: denylist/);
+    assert.ok(!out.includes("zorblax"), out);
+  });
+
+  test("fails an indented Buzz co-author trailer", () => {
+    const r = repo();
+    r.commit({ "a.txt": "x\n" }, `change\n\n   ${S.npubTrailer}`);
+    assert.match(pr(r).out, /trailer names a Buzz identity/);
   });
 
   test("fails a Buzz co-author trailer", () => {
@@ -157,7 +215,8 @@ describe("commit identity", () => {
     assert.equal(pr(r, ["--upstream", "up"]).code, 0);
     const without = pr(r);
     assert.equal(without.code, 1);
-    assert.match(without.out, /contributor@example\.org/);
+    assert.match(without.out, /author email is not the required/);
+    assert.ok(!without.out.includes("contributor@"), without.out);
   });
 });
 
@@ -171,6 +230,10 @@ describe("leak scan", () => {
     ["GitHub token", S.github, /github-token/],
     ["Anthropic key", S.anthropic, /anthropic-key/],
     ["private key block", S.pem, /private-key-block/],
+    ["Tailscale key", S.tskey, /tailscale-key/],
+    ["hex secret key", S.hexKey, /hex-secret-key/],
+    ["tailnet IPv6", S.tailnetIp6, /tailnet \(fd7a:115c:a1e0::\/48\) IPv6/],
+    ["public IPv6", S.publicIp6, /public IPv6 address/],
   ];
   for (const [label, sample, rule] of cases) {
     test(`fails an added ${label} without printing it`, () => {
@@ -183,6 +246,79 @@ describe("leak scan", () => {
       assert.ok(!out.includes(sample), "the leaked value must not be printed");
     });
   }
+
+  test("fails a leak in a binary file or one .gitattributes hides", () => {
+    const r = repo();
+    r.commit({
+      ".gitattributes": "*.dat -diff\n*.cfg diff=hide\n",
+      "blob.bin": `\0\0${S.tailnetHost}\0`,
+      "data.dat": `${S.tailnetIp}\n`,
+      "x.cfg": `${S.tailnetIp}\n`,
+    });
+    r.g(["config", "diff.hide.textconv", "true"]);
+    const { code, out } = pr(r);
+    assert.equal(code, 1, out);
+    for (const f of ["blob.bin", "data.dat", "x.cfg"])
+      assert.match(out, new RegExp(`${f.replace(".", "\\.")}:1`));
+  });
+
+  test("doesn't read dotted digits in binary content as IPs", () => {
+    const r = repo();
+    r.commit({ "a.m4a": `\0\x01${S.publicIp}\0` });
+    const { code, out } = pr(r);
+    assert.equal(code, 0, out);
+  });
+
+  test("fails a leak in a file path without printing the path", () => {
+    const r = repo();
+    const name = join("laptop.tail4f7e2b", TS_NET, ".conf");
+    r.commit({ [name]: "" });
+    const { code, out } = pr(r);
+    assert.equal(code, 1, out);
+    assert.match(out, /a file path in commit \w+: tailnet-host/);
+    assert.ok(!out.includes("tail4f7e2b"), out);
+  });
+
+  test("reads hunks by their headers: added lines starting with ++ are content", () => {
+    const r = repo();
+    r.commit({
+      "a.txt": `++ /dev/null\n${S.gmail}\n`,
+      "b.txt": `++ ok\n${S.gmail}\n`,
+    });
+    const { code, out } = pr(r);
+    assert.equal(code, 1, out);
+    assert.match(out, /a\.txt:2/);
+    assert.match(out, /b\.txt:2/);
+    const patch = [
+      "diff --git a/c b/c",
+      "--- a/c",
+      "+++ b/c",
+      "@@ -1,0 +1,3 @@",
+      "+++ b/fake",
+      "+-- a/fake",
+      "+x",
+      "\\ No newline at end of file",
+    ].join("\n");
+    assert.deepEqual(
+      addedLines(patch).map((a) => [a.file, a.line, a.text]),
+      [
+        ["c", 1, "++ b/fake"],
+        ["c", 2, "-- a/fake"],
+        ["c", 3, "x"],
+      ],
+    );
+  });
+
+  test("lets a line through with guard-allow, but never the denylist", () => {
+    const r = repo();
+    r.commit({
+      "a.test.mjs": `const fixture = "${S.nsec}"; // guard-allow: fake key for parser tests\n`,
+    });
+    assert.equal(pr(r).code, 0);
+    const d = repo();
+    d.commit({ "a.txt": "zorblax-box // guard-allow: nope\n" });
+    assert.equal(pr(d, [], { BUZZ_GUARD_DENYLIST: "zorblax-box" }).code, 1);
+  });
 
   test("fails a leak added and removed again within the PR", () => {
     const r = repo();
@@ -213,6 +349,14 @@ describe("leak scan", () => {
         `wss://example-host${TS_NET} https://box.example${TS_NET} wss://your-host.your-tailnet${TS_NET}`,
         `someone@gmail${".com"} version 1.2.3 build 10.0.19041.1`,
         join("sk-", "ant-", "oat01-FAKE-unit-test-token-0000"),
+        // Section and version numbers, all-small-octet dummies.
+        'RFC 6749 4.1.2.1, § 3.14.15.92, version="6.0.0.0", 5.6.7.8, 7.7.7.7',
+        // Made-up MagicDNS names.
+        `box${TS_NET} wss://box.tail1234${TS_NET} host.tail${TS_NET} pc.tail0000${TS_NET}`,
+        // IPv6 that isn't a host: documentation, loopback, ULA, the Tailscale range itself, times, MACs.
+        "2001:db8::1 ::1 fe80::1 fd00::1:2 fd7a:115c:a1e0::/48 12:34:56 aa:bb:cc:dd:ee:ff std::io::Read",
+        // Hex ids without secret context.
+        `event id ${"3f9a1c7e5b2d8046".repeat(4)}`,
       ].join("\n"),
     });
     const { code, out } = pr(r);
@@ -231,6 +375,53 @@ describe("leak scan", () => {
     const word = repo();
     word.commit({ "a.txt": "manual\n" });
     assert.equal(pr(word, [], { BUZZ_GUARD_DENYLIST: "anu" }).code, 0);
+  });
+
+  test("checks an IP followed by a path, but not a CIDR range", () => {
+    const r = repo();
+    r.commit({ "a.txt": `http://${S.publicIp}/1/x\n` });
+    assert.equal(pr(r).code, 1);
+    const ok = repo();
+    ok.commit({ "a.txt": `${join("8.", "34.0.0")}/16 is a range\n` });
+    assert.equal(pr(ok).code, 0);
+  });
+
+  test("in Actions: escapes annotation paths and hides the denylist index", () => {
+    const r = repo();
+    r.commit({ "dir,x/a:b%.txt": "zorblax-box\n" });
+    const { code, out } = pr(r, [], {
+      GITHUB_ACTIONS: "true",
+      BUZZ_GUARD_DENYLIST: "zorblax-box",
+    });
+    assert.equal(code, 1, out);
+    assert.match(out, /::error file=dir%2Cx\/a%3Ab%25\.txt,line=1::/);
+    assert.match(out, /denylisted term(?! #)/);
+  });
+
+  test("warns when the denylist is expected but empty", () => {
+    const r = repo();
+    r.commit({ "a.txt": "x\n" });
+    const { code, out } = pr(r, [], { GUARD_EXPECT_DENYLIST: "true" });
+    assert.equal(code, 0);
+    assert.match(out, /denylist is empty/);
+  });
+
+  test("ignores an unknown option, so an older checker runs newer workflows", () => {
+    const r = repo();
+    r.commit({ "a.txt": "x\n" });
+    const { code, out } = pr(r, ["--future-flag", "value", "--other"]);
+    assert.equal(code, 0, out);
+    assert.match(out, /ignoring unknown option --future-flag/);
+  });
+
+  test("unit: IPv6 classification", () => {
+    assert.match(classifyIPv6(S.tailnetIp6), /tailnet/);
+    assert.match(classifyIPv6(S.publicIp6), /public/);
+    assert.equal(classifyIPv6("fd7a:115c:a1e0::53"), null);
+    assert.equal(classifyIPv6("fd7a:115c:a1e0::1"), null);
+    assert.equal(classifyIPv6("2001:db8:85a3::8a2e:370:7334"), null);
+    assert.equal(classifyIPv6("2024:12:01"), null);
+    assert.equal(classifyIPv6("1:2:3:4:5:6:7:8:9"), null);
   });
 
   test("unit: IPv4 classification", () => {
@@ -285,20 +476,52 @@ describe("prototype-key lookups", () => {
     }
   });
 
-  test("fails in JS/TS sources, but not in tests or other files", () => {
+  test("warns, without failing, in JS/TS sources but not in tests or other files", () => {
     const r = repo();
     r.commit({
       "src/a.ts": "export const f = (name: string) => MAP[name] ?? 0;\n",
     });
     const { code, out } = pr(r);
-    assert.equal(code, 1);
+    assert.equal(code, 0, out);
+    assert.match(out, /! prototype-key lookups/);
     assert.match(out, /src\/a\.ts:1.*MAP\[name\] \?\?/);
     const ok = repo();
     ok.commit({
       "src/a.test.ts": "const x = MAP[k] ?? 0;\n",
       "notes.md": "MAP[k] ?? 0\n",
     });
-    assert.equal(pr(ok).code, 0);
+    assert.match(pr(ok).out, /✓ prototype-key lookups/);
+  });
+
+  test("skips generated files, moved lines and merge commits", () => {
+    const r = repo();
+    r.commit({
+      "gen/core.mjs":
+        "// GENERATED by build.mjs. Do not edit.\nconst v = r[c] ?? 0;\n",
+      "src/old.ts": "const v = MAP[name] ?? 0;\n",
+    });
+    r.base = r.g(["rev-parse", "HEAD"]);
+    r.g(["mv", "src/old.ts", "src/new.ts"]);
+    r.commit(
+      {
+        "gen/core.mjs":
+          "// GENERATED by build.mjs. Do not edit.\nconst w = r[c] ?? 1;\n",
+      },
+      "move and regenerate",
+    );
+    r.g(["checkout", "-q", "-b", "side", r.base]);
+    r.commit({ "src/b.ts": "one\n" }, "side");
+    r.g(["checkout", "-q", "main"]);
+    r.commit({ "src/b.ts": "two\n" }, "main");
+    try {
+      r.g(["merge", "-q", "side"]);
+    } catch {}
+    writeFileSync(path.join(r.dir, "src/b.ts"), "const v = MAP[name] ?? 2;\n");
+    r.g(["add", "-A"]);
+    r.g(["commit", "-q", "--no-edit"]);
+    const { code, out } = pr(r);
+    assert.equal(code, 0, out);
+    assert.match(out, /✓ prototype-key lookups/);
   });
 
   test("ignores a lookup a later commit in the PR fixed", () => {
@@ -355,5 +578,60 @@ describe("upstream-hot files", () => {
     const { code, out } = pr(r, ["--upstream", "up", "--hot-files"]);
     assert.equal(code, 0, out);
     assert.match(out, /upstream-hot files: skipped/);
+  });
+});
+
+describe("exempt identities in CI", () => {
+  const sha = "a".repeat(40);
+  const webFlow = {
+    sha,
+    authorName: "Display Name",
+    authorEmail: DEFAULT_EMAIL,
+    committerName: "GitHub",
+    committerEmail: "noreply@github.com",
+    message: "",
+  };
+
+  async function withApi(verified, fn) {
+    const server = createServer((_req, res) => {
+      res.setHeader("content-type", "application/json");
+      res.end(JSON.stringify({ commit: { verification: { verified } } }));
+    });
+    await new Promise((ok) => server.listen(0, "127.0.0.1", ok));
+    try {
+      return await fn(`http://127.0.0.1:${server.address().port}`);
+    } finally {
+      server.close();
+    }
+  }
+
+  test("accepts a web-flow commit GitHub reports as verified", async () => {
+    const found = await withApi(true, (api) =>
+      checkExemptVerified([webFlow], {
+        GITHUB_API_URL: api,
+        GITHUB_REPOSITORY: "o/r",
+        GITHUB_TOKEN: "t",
+      }),
+    );
+    assert.deepEqual(found, []);
+  });
+
+  test("fails a forged web-flow or bot commit", async () => {
+    const found = await withApi(false, (api) =>
+      checkExemptVerified([webFlow], {
+        GITHUB_API_URL: api,
+        GITHUB_REPOSITORY: "o/r",
+        GITHUB_TOKEN: "t",
+      }),
+    );
+    assert.equal(found.length, 1);
+    assert.match(found[0].msg, /not report it as verified/);
+  });
+
+  test("fails closed without a token, and ignores our own commits", async () => {
+    const found = await checkExemptVerified([webFlow], {});
+    assert.match(found[0].msg, /can't be verified/);
+    const own = { ...webFlow, committerEmail: DEFAULT_EMAIL };
+    assert.deepEqual(await checkExemptVerified([own], {}), []);
   });
 });

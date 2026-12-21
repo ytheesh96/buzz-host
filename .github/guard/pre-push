@@ -3,6 +3,9 @@
 # this machine, and also reads the private denylist in
 # ~/.config/buzz-guard/denylist (one literal per line, never in the repo).
 #
+# Pushes to the base branch itself are checked too (CI also runs on them).
+# Install it once per clone; the hooks directory is shared by every worktree.
+#
 # buzz-host:  ln -s ../../.github/guard/pre-push "$(git rev-parse --git-common-dir)/hooks/pre-push"
 # buzz-app (Lefthook owns the hooks), in an untracked lefthook-local.yml:
 #   pre-push:
@@ -33,7 +36,6 @@ status=0
 zero=0000000000000000000000000000000000000000
 while read -r local_ref local_sha remote_ref _remote_sha; do
   [[ "$local_sha" == "$zero" ]] && continue              # branch deletion
-  [[ "$remote_ref" == "refs/heads/${BASE#*/}" ]] && continue # pushing the base itself
   echo "guard: checking $local_ref → $remote_ref against $BASE"
   node "$root/.github/guard/guard.mjs" --base "$BASE" --head "$local_sha" "${args[@]}" || status=1
 done

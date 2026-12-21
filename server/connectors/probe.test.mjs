@@ -123,7 +123,7 @@ test("budget warnings: many tools or big schemas make a probe degraded", async (
 });
 
 test("redact: stored secrets and common token shapes", () => {
-  const text = `failed with ${SECRET}; Authorization: Bearer abc.def-123456; key sk-ant-api03-abcdefghijk ghp_0123456789abcdefABCDEF`;
+  const text = `failed with ${SECRET}; Authorization: Bearer abc.def-123456; key sk-ant-api03-abcdefghijk ghp_0123456789abcdefABCDEF`; // guard-allow: fake key; the test checks redaction
   const out = redact(text, [SECRET, "short"]);
   assert.ok(!out.includes(SECRET));
   assert.match(out, /Bearer \[REDACTED\]/);
