@@ -290,6 +290,17 @@ export function guestRuntimeLimit(tokens, meta) {
   return [...new Set(bound.filter((t) => !t.revokedAt).flatMap(allowed))];
 }
 
+/**
+ * Whether an agent is a guest's: made with a guest token, or for or given to a
+ * guest (its owner pubkey bound to a guest token). `tokens` is list() output,
+ * or null when the tokens can't be read, which counts as yes. buzz-host's guest
+ * caps and the `buzz-host mounts` CLI both use this.
+ */
+export function isGuestAgentFor(tokens, meta) {
+  if (meta?.createdByTokenId) return true;
+  return !tokens || guestRuntimeLimit(tokens, meta) !== null;
+}
+
 export function publicTokenView(record) {
   const role = tokenRole(record);
   if (role === "admin") {

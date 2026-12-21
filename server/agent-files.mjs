@@ -38,6 +38,8 @@ export const AGENT_FILES = [
   "server/buzz-agent@.service",
   "server/buzz-mcp-bridge.c",
   "server/sandbox/docker-run",
+  // docker-run runs it to check sandbox-mounts before each start.
+  "server/sandbox/extra-mounts.mjs",
   "server/sandbox/container-entry.mjs",
   "server/sandbox/container-mcp.mjs",
   "server/sandbox/docker.mjs",

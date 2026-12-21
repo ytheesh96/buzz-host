@@ -8,6 +8,8 @@ d="$HOME/.local/share/buzz-host/agents/$pubkey"
 BUZZ_PRIVATE_KEY="$(tr -d '[:space:]' < "$d/key")"
 BUZZ_AUTH_TAG="$(cat "$d/auth.json")"
 export BUZZ_PRIVATE_KEY BUZZ_AUTH_TAG
+# Only runtime.env may grant the owner's extra sandbox folders, never an inherited environment.
+unset BUZZ_SANDBOX_OWNER_MOUNTS
 # shellcheck source=/dev/null
 source "$d/runtime.env"
 # Sandboxed runners (e.g. Docker) execute in an isolated container instead of on the host.
