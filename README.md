@@ -280,9 +280,9 @@ What it can and can't do:
   added it, e.g. the agent replaced a subfolder of one of its read-write
   folders with a symlink to `~/Documents`, and is refused. Within one agent's
   list folders may not nest, except a read-only folder inside a read-write
-  one: e.g. `~/Postdoc` read-write and `~/Postdoc/Wiki/.obsidian` read-only,
+  one: e.g. `~/Notes` read-write and `~/Notes/Wiki/.obsidian` read-only,
   so the agent can't plant plugin code the owner's Obsidian runs. Docker
-  mounts the parent first, and every folder in between (`~/Postdoc/Wiki`) is
+  mounts the parent first, and every folder in between (`~/Notes/Wiki`) is
   also bound onto itself, since the agent could otherwise rename it aside and
   create a fresh, writable `Wiki/.obsidian`; mount points can't be renamed or
   removed. Mounts use `--mount type=bind,…,bind-propagation=rprivate`
