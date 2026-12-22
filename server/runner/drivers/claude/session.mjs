@@ -191,8 +191,9 @@ export class ClaudeSession {
     });
   }
 
-  newWork({ onEvent, shouldYield, compacting = false, timeoutMs } = {}) {
+  newWork({ onEvent, shouldYield, compacting = false, timeoutMs, turnId } = {}) {
     const work = {
+      turnId,
       onEvent: typeof onEvent === "function" ? onEvent : () => {},
       // Is something else waiting for this turn to end?
       shouldYield: typeof shouldYield === "function" ? shouldYield : () => false,
@@ -261,13 +262,20 @@ export class ClaudeSession {
    * settled: Claude reports `idle`, or `result` on a CLI without state events.
    * A turn held open only by background tasks also ends once `shouldYield()`
    * says something is waiting for it. Never rejects on a model error.
+   * `signal` aborted before the message is sent: it never is (`undelivered`).
    */
-  send(text, { onEvent, shouldYield, compacting = false, timeoutMs } = {}) {
+  send(text, options = {}) {
+    const { onEvent, shouldYield, compacting = false, timeoutMs, turnId, signal } = options;
+    if (signal?.aborted) return Promise.resolve({ ok: true, stopped: true, undelivered: true });
     if (!this.alive) return Promise.resolve({ ok: false, error: lastLine(this.stderr) || "Claude is not running", exited: true });
     // A turn Claude started by itself (a timer fired) runs to its end first; Claude would queue this anyway.
-    if (this.work?.autonomous) return this.work.autonomous.settled.then(() => this.send(text, { onEvent, shouldYield, compacting, timeoutMs }));
+    // A Stop for the waiting turn ends the wait.
+    if (this.work?.autonomous) {
+      const stopped = new Promise((resolve) => signal?.addEventListener("abort", resolve, { once: true }));
+      return Promise.race([this.work.autonomous.settled, stopped]).then(() => this.send(text, options));
+    }
     if (this.busy) return Promise.resolve({ ok: false, error: "Claude is already running a turn" });
-    this.work = this.newWork({ onEvent, shouldYield, compacting, timeoutMs });
+    this.work = this.newWork({ onEvent, shouldYield, compacting, timeoutMs, turnId });
     this.replying = true;
     this.stopRequest = null;
     return this.enqueueMessage(text);
@@ -341,9 +349,13 @@ export class ClaudeSession {
     if (this.onlyBackground && this.work.shouldYield()) this.yieldTurn();
   }
 
-  /** Stop the running turn (control `interrupt`; never SIGINT). Concurrent Stops share one request. */
-  interrupt() {
+  /**
+   * Stop the running turn (control `interrupt`; never SIGINT). Concurrent Stops share one request.
+   * With `turnId`, only if that is the turn running (a timer's turn goes by its autonomous id).
+   */
+  interrupt({ turnId } = {}) {
     const work = this.work;
+    if (turnId !== undefined && turnId !== (work?.turnId ?? work?.autonomous?.id)) return Promise.resolve();
     if (!this.alive || !work || !this.busy) return Promise.resolve();
     if (this.stopRequest?.work === work) return this.stopRequest.done;
     work.stopping = true;

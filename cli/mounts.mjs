@@ -39,8 +39,8 @@ or is, sits in or contains ~/Library, ~/bin, ~/Applications, ~/buzz-agents,
 '"' or '#', or is nested in (or around) another agent's extra folder. Within one
 agent's list, folders may not nest, except a read-only folder inside a
 read-write one, e.g. a vault read-write with its .obsidian read-only:
-  buzz-host mounts <agent> add ~/Postdoc
-  buzz-host mounts <agent> add --ro ~/Postdoc/Wiki/.obsidian
+  buzz-host mounts <agent> add ~/Notes
+  buzz-host mounts <agent> add --ro ~/Notes/Wiki/.obsidian
 (the folders in between are then pinned, so the agent can't rename them away).
 Only the owner's own agents get extra folders, never a guest's.
 

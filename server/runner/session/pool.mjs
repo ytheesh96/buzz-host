@@ -109,7 +109,7 @@ export class SessionPool {
   state(key) {
     let state = this.scopes.get(key);
     if (!state) {
-      state = { key, scope: null, driver: null, session: null, sessionId: "", runtime: "", target: "", model: "", effort: "", active: null, tail: Promise.resolve(), pendingTurns: 0, lastUsed: 0, firstTurn: true, idleTimer: null, opening: false, openedAt: -Infinity, memoryWait: null };
+      state = { key, scope: null, driver: null, session: null, sessionId: "", runtime: "", target: "", model: "", effort: "", active: null, waiting: new Set(), tail: Promise.resolve(), pendingTurns: 0, lastUsed: 0, firstTurn: true, idleTimer: null, opening: false, openedAt: -Infinity, memoryWait: null };
       this.scopes.set(key, state);
     }
     return state;
@@ -249,7 +249,7 @@ export class SessionPool {
   }
 
   startMemoryWait(state, reason, options) {
-    const wait = { since: this.clock(), reason, cancelled: false, told: false, wake: null };
+    const wait = { turnId: options.turnId, since: this.clock(), reason, cancelled: false, told: false, wake: null };
     this.memoryWaits.push(wait);
     state.memoryWait = wait;
     options.onHold?.(true);
@@ -305,9 +305,13 @@ export class SessionPool {
     clearTimeout(state.idleTimer);
     state.idleTimer = null;
     state.pendingTurns++;
-    const task = state.tail.catch(() => {}).then(() => this.executeTurn(state, scope, batch, options));
+    // `stop` is this turn's alone: aborted by a Stop, checked before its prompt reaches the driver.
+    const turn = { turnId: options.turnId ?? randomUUID(), stop: new AbortController() };
+    state.waiting.add(turn);
+    const task = state.tail.catch(() => {}).then(() => this.executeTurn(state, scope, batch, options, turn));
     state.tail = task.catch(() => {});
     return task.finally(() => {
+      state.waiting.delete(turn);
       state.pendingTurns = Math.max(0, state.pendingTurns - 1);
       this.scheduleIdleRelease(state);
     });
@@ -405,7 +409,7 @@ export class SessionPool {
     return session;
   }
 
-  async executeTurn(state, scope, batch, options = {}) {
+  async executeTurn(state, scope, batch, options, turn) {
     if (!await this.admit(state, scope, batch, options)) {
       const ended = this.memoryCheck ? { stopReason: "cancelled" } : { stopReason: "error", error: SHUTTING_DOWN };
       await this.bestEffort("host turn done", () => this.notifyHost("_acp_turn_done", { channel: scope?.channelId, root: scope?.root, runtime: state.runtime, turnId: options.turnId, ...ended }));
@@ -417,7 +421,8 @@ export class SessionPool {
       return { stopReason: "error", error: SHUTTING_DOWN, turnId: options.turnId };
     }
     const key = state.key;
-    const turnId = options.turnId ?? randomUUID();
+    const { turnId } = turn;
+    const stop = turn.stop.signal;
     const startedAtMs = this.clock();
     const startedAt = new Date(startedAtMs).toISOString();
     const context = { channelId: scope?.channelId, sessionId: state.sessionId, turnId, startedAt };
@@ -472,8 +477,9 @@ export class SessionPool {
         const wake = !events.length ? { observed: batch?.wake?.observed ?? [] } : null;
         await recordTurnAuthor(this.agentDir, state.key, events, this.agentPubkey, this.clock(), this.ownerPubkey, wake);
       }
-      const active = { turnId, driver: state.driver, session, wake: options.wake === true, compacting: false, route: options.route ?? "", startedAt: startedAtMs };
+      const active = { turnId, stop: turn.stop, driver: state.driver, session, wake: options.wake === true, compacting: false, route: options.route ?? "", startedAt: startedAtMs };
       state.active = active;
+      state.waiting.delete(turn);
       stopHeartbeat = this.startTurnHeartbeat(scope?.channelId, context);
       await this.bestEffort("host turn start", () => this.notifyHost("_acp_turn_start", { channel: scope?.channelId, root: scope?.root, runtime: state.runtime, model: state.model, effort: state.effort, turnId, startedAt }));
       const triggers = {
@@ -530,11 +536,17 @@ export class SessionPool {
       const onResumeMiss = typeof this.promptBuilder === "function"
         ? () => this.promptBuilder(batch, { scope, session, sessionId: state.sessionId, firstTurn: true, options, driver: state.driver, target: state.target })
         : undefined;
-      result = options.adopt
+      // Stopped while its prompt was being built: the driver had nothing to interrupt, so never start it.
+      // (An adopted turn is running already: the driver was interrupted, and it ends as stopped.)
+      const stoppedEarly = stop.aborted;
+      if (stoppedEarly && !options.adopt) result = { stopReason: "cancelled", text: "", undelivered: true };
+      else result = options.adopt
         ? { ...(await options.adopt.attach({ onEvent: emit, shouldYield: options.shouldYield })), sessionId: options.adopt.sessionId }
-        : await state.driver.prompt(session, [text], { turnId, steerOf: options.steerOf, signal: options.signal, onEvent: emit, onResumeMiss, shouldYield: options.shouldYield });
+        : await state.driver.prompt(session, [text], { turnId, steerOf: options.steerOf, signal: stop, onEvent: emit, onResumeMiss, shouldYield: options.shouldYield });
       // The model is done: the chat stops showing it as working (the reply fallback may still post).
+      active.settled = true;
       stopHeartbeat();
+      if (stoppedEarly) result = { ...result, stopReason: "cancelled", error: undefined };
       let stopReason = normalizeStopReason(result);
       result = { ...result, stopReason };
       if (this.stopping && stopReason !== "end_turn") {
@@ -565,6 +577,7 @@ export class SessionPool {
             };
             stopReason = "error";
           }
+          options.onLimit?.();
         }
       }
       // A driver may replace its session mid-turn (Claude resume-miss → new session): follow it.
@@ -603,18 +616,20 @@ export class SessionPool {
         : false;
       // The session has seen the chat up to this turn's start (a switch back is given what came after).
       // Only for a turn the model really took in: an errored one may never have reached it.
-      if (this.agentDir && state.sessionId && (stopReason === "end_turn" || stopReason === "cancelled")) {
+      if (this.agentDir && state.sessionId && !result.undelivered && (stopReason === "end_turn" || stopReason === "cancelled")) {
         await this.bestEffort("session last turn", () => touchSessionChat(this.agentDir, state.sessionId, startedAtMs));
       }
-      state.firstTurn = false;
+      // A turn stopped before its prompt leaves the session as it was: the next one still opens it.
+      if (!result.undelivered) state.firstTurn = false;
+      else if (result.resumeMiss) state.firstTurn = true;
       state.lastUsed = this.clock();
       await this.bestEffort("host turn done", () => this.notifyHost("_acp_turn_done", { channel: scope?.channelId, root: scope?.root, runtime: state.runtime, model: state.model, effort: state.effort, turnId, stopReason, error: result.error, ...(result.restarted ? { restarted: true } : {}), ...(result.errorCode !== undefined ? { errorCode: result.errorCode } : {}), ...(result.limit ? { usageLimited: true, limit: result.limit } : {}), finalText: result.text, fallbackPosted: Boolean(fallbackPosted) }));
-      return { ...result, turnId, fallbackPosted: Boolean(fallbackPosted), hadTool: Boolean(result.hadTool) };
+      return { ...result, turnId, fallbackPosted: Boolean(fallbackPosted), hadTool: Boolean(result.hadTool), ...(stop.aborted ? { stopRequested: true } : {}) };
     } catch (cause) {
       error = cause;
       await this.bestEffort("activity result", () => this.activity?.result?.({ error: cause.message }, context));
       await this.bestEffort("host turn done", () => this.notifyHost("_acp_turn_done", { channel: scope?.channelId, root: scope?.root, runtime: state.runtime, turnId, stopReason: "error", error: cause.message }));
-      return { stopReason: "error", error: cause.message, turnId, ...(cause?.openFailed ? { openFailed: true } : {}) };
+      return { stopReason: "error", error: cause.message, turnId, ...(cause?.openFailed ? { openFailed: true } : {}), ...(stop.aborted ? { stopRequested: true } : {}) };
     } finally {
       stopHeartbeat();
       if (state.active?.turnId === turnId) state.active = null;
@@ -684,20 +699,51 @@ export class SessionPool {
    * Interrupt the running turn under `key`. With `inChannel`, `key` is a
    * channel and every conversation in it is interrupted: the channel's own
    * session plus its `channel_<root>` thread/Solo scopes. Never agent-wide.
+   *
+   * With `turnId` (the id in the turn's activity frames), only that turn is
+   * interrupted; when it isn't the one running, nothing is stopped and the
+   * answer is `reason: "turn-changed"`. Keep this synchronous: no other turn
+   * can start between the check and the interrupt.
+   *
+   * The turn is also marked as stopped: a driver has nothing to interrupt
+   * until the prompt reaches it, so the turn ends there instead of running.
    */
-  cancel(key, { inChannel = false } = {}) {
+  cancel(key, { inChannel = false, turnId } = {}) {
     const targets = inChannel ? [...this.scopes].filter(([k]) => inChannelScope(k, key)).map(([, state]) => state) : [this.scopes.get(key)].filter(Boolean);
     let cancelled = false;
     for (const state of targets) {
+      if (turnId !== undefined) {
+        const waiting = [...state.waiting].find((turn) => turn.turnId === turnId);
+        if (waiting) {
+          // Not started yet (a backup attempt opening its session): it ends before its prompt.
+          cancelled = true;
+          waiting.stop.abort();
+          if (state.memoryWait?.turnId === turnId) this.cancelMemoryWait(state.memoryWait);
+          continue;
+        }
+        // A settled turn is over for the model: its session may already be on another one (a Claude timer).
+        if (state.active?.turnId !== turnId || state.active.settled) continue;
+      }
       if (state.memoryWait) {
         cancelled = true;
         this.cancelMemoryWait(state.memoryWait);
       }
       if (!state.active) continue;
       cancelled = true;
-      void state.driver?.interrupt?.(state.session).catch?.((error) => this.log.warn?.(`cancel: ${error.message}`));
+      state.active.stop?.abort();
+      // Named, so a driver whose session is on other work (a Claude timer's turn) leaves that alone.
+      void state.driver?.interrupt?.(state.session, turnId === undefined ? {} : { turnId }).catch?.((error) => this.log.warn?.(`cancel: ${error.message}`));
     }
-    return { cancelled };
+    return turnId !== undefined && !cancelled ? { cancelled, reason: "turn-changed" } : { cancelled };
+  }
+
+  /** The conversation in `channel` whose turn `turnId` is running or about to start ("" = none there). */
+  keyOfTurn(channel, turnId) {
+    for (const [key, state] of this.scopes) {
+      if (!inChannelScope(key, channel)) continue;
+      if ((state.active?.turnId === turnId && !state.active.settled) || [...state.waiting].some((turn) => turn.turnId === turnId)) return key;
+    }
+    return "";
   }
 
   async newSession(key) {

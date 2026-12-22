@@ -35,11 +35,11 @@
 // agent's extra folder is refused: that agent could swap a subfolder for a
 // symlink between this check and the mount. Within one agent's own list, a
 // folder may not sit inside another, except a read-only folder inside a
-// read-write one (e.g. ~/Postdoc read-write, ~/Postdoc/Wiki/.obsidian
+// read-write one (e.g. ~/Notes read-write, ~/Notes/Wiki/.obsidian
 // read-only, so the agent can't plant plugin code the owner's Obsidian runs).
 // Docker applies the parent first. Each folder between the two (here
-// ~/Postdoc/Wiki) is also bound onto itself read-write ("pin"): mount points
-// can't be renamed or removed, so the agent can't move ~/Postdoc/Wiki aside
+// ~/Notes/Wiki) is also bound onto itself read-write ("pin"): mount points
+// can't be renamed or removed, so the agent can't move ~/Notes/Wiki aside
 // and create a fresh, writable Wiki/.obsidian in its place.
 // A refused path fails closed: the agent doesn't start.
 //

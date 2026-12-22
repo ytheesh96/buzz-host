@@ -873,6 +873,7 @@ export async function createRunner(options = {}) {
       kind,
       isWorker: worker,
       resumeEntry,
+      turnId: baseOptions.turnId,
       run: (overrides = {}) => {
         const target = overrides.target;
         const targetOptions = multiRuntime && target
@@ -885,6 +886,7 @@ export async function createRunner(options = {}) {
         return pool.runTurn(scope, overrides.batch ?? batch, {
           ...baseOptions,
           ...targetOptions,
+          ...(overrides.onLimit ? { onLimit: overrides.onLimit } : {}),
           ...(overrides.runtimeSwitch ? { runtimeSwitch: true, historyNote: overrides.historyNote ?? "" } : {}),
         });
       },

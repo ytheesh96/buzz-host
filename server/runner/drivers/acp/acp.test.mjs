@@ -354,6 +354,23 @@ test("ACP driver: Stop cancels the turn; a crash fails it (-32000) and the next 
   assert.ok(entries.some((e) => e.message?.method === "session/load" && e.message.params.sessionId === sid));
 });
 
+test("ACP driver: a Stop while the adapter restarts ends the turn before its prompt is sent", async (t) => {
+  const dir = await tmpdir(t);
+  const { env, log } = fakeEnv(dir);
+  const driver = driverFor(t, "hermes", env);
+  const session = await driver.open({ cwd: dir });
+  await driver.prompt(session, ["[[crash]]"], {});
+  const stop = new AbortController();
+  const running = driver.prompt(session, ["never sent"], { signal: stop.signal });
+  stop.abort();
+  await driver.interrupt(session);
+  const result = await running;
+  assert.equal(result.stopReason, "cancelled");
+  assert.equal(result.undelivered, true);
+  assert.equal((await driver.prompt(session, ["hi"], {})).stopReason, "end_turn");
+  assert.ok(!JSON.stringify(await readLog(log)).includes("never sent"));
+});
+
 test("ACP driver: a crash through SessionPool settles the turn and _acp_turn_done carries the adapter error", async (t) => {
   const dir = await tmpdir(t);
   const { env } = fakeEnv(dir);

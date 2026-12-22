@@ -280,9 +280,9 @@ What it can and can't do:
   added it, e.g. the agent replaced a subfolder of one of its read-write
   folders with a symlink to `~/Documents`, and is refused. Within one agent's
   list folders may not nest, except a read-only folder inside a read-write
-  one: e.g. `~/Postdoc` read-write and `~/Postdoc/Wiki/.obsidian` read-only,
+  one: e.g. `~/Notes` read-write and `~/Notes/Wiki/.obsidian` read-only,
   so the agent can't plant plugin code the owner's Obsidian runs. Docker
-  mounts the parent first, and every folder in between (`~/Postdoc/Wiki`) is
+  mounts the parent first, and every folder in between (`~/Notes/Wiki`) is
   also bound onto itself, since the agent could otherwise rename it aside and
   create a fresh, writable `Wiki/.obsidian`; mount points can't be renamed or
   removed. Mounts use `--mount type=bind,…,bind-propagation=rprivate`
@@ -720,6 +720,11 @@ With Buzz patch `0006-models-for-hosted.patch`, a hosted type may offer `models`
   `/compact` (Claude, Antigravity) or `/compress` (Hermes) run as a turn (the
   next prompt waits), New session to `/new`, Interrupt to the Stop path. `catalog`,
   `chat.settings.set`, `session.*` and `interrupt` skip buzz-host's per-agent call queue.
+  `interrupt { pubkey, channelId, threadRootId?, turnId? }`: with `turnId` (the id in the turn's
+  activity frames) only that turn is stopped; when it isn't the one running, nothing is stopped and
+  the answer is `{ cancelled: false, stopped: false, reason: "turn-changed" }`.
+  An agent process started before `turnId` existed ignores it, so `stopped: true` is reliable only once
+  that agent has restarted.
 
 ## Workspaces
 
