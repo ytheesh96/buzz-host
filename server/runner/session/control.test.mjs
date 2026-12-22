@@ -3,6 +3,8 @@ import assert from "node:assert/strict";
 import { createControlHandler } from "./control.mjs";
 import { SessionPool } from "./pool.mjs";
 import { createMockDriver } from "../drivers/mock/driver.mjs";
+import { createActivityPublisher } from "../activity/frames.mjs";
+import { bytesToHex, schnorr } from "../../noble.mjs";
 
 const CHANNEL = "77e78581-d798-404c-a7ec-e0ea3bb5e25b";
 const MESSAGE = "949226fea117585efe13a9f9f85e397dde368feb5630adb0f43630cfadd33574";
@@ -90,6 +92,99 @@ test("SessionPool.cancel inChannel matches the channel and its scopes, not a cha
   assert.deepEqual(pool.cancel(CHANNEL, { inChannel: true }), { cancelled: false });
   assert.equal(pool.getState(lookalike).state, "active");
   assert.deepEqual(pool.cancel(lookalike, { inChannel: true }), { cancelled: true });
+  await turn;
+});
+
+// ---------- cancel with `turnId`: stop that turn only ----------
+
+/** A pool that publishes real activity frames; `turnIds` are the ids Buzz would read from them. */
+function poolWithActivity(script, options = {}) {
+  const pubkey = (secret) => bytesToHex(schnorr.getPublicKey(Uint8Array.from(Buffer.from(secret, "hex"))));
+  const secret = "1".repeat(64); // a test key
+  const publisher = createActivityPublisher({ privateKey: secret, agentPubkey: pubkey(secret), ownerPubkey: pubkey("2".repeat(64)), relay: { publish: async () => {} } });
+  const driver = createMockDriver({ script });
+  const pool = new SessionPool({ maxConcurrent: 2, driverFactory: async () => driver, promptBuilder: async (b) => b.prompt, activity: publisher, ...options });
+  const resumes = [];
+  const recovery = { onOwnerCancel: async (key) => { resumes.push(key); return { cancelled: 0 }; } };
+  return {
+    driver,
+    pool,
+    resumes,
+    control: createControlHandler({ pool, recovery }),
+    interrupts: () => driver.calls.filter((call) => call.method === "interrupt").length,
+    turnIds: () => publisher.replay.filter((frame) => frame.kind === "turn_started").map((frame) => frame.turnId),
+  };
+}
+const SOLO = { kind: "channel", channelId: CHANNEL, key: CHANNEL };
+const CHANGED = { cancelled: false, reason: "turn-changed" };
+async function until(check) {
+  for (let i = 0; i < 400 && !check(); i++) await new Promise((r) => setTimeout(r, 5));
+  assert.ok(check());
+}
+
+test("cancel with the running turn's id, as its activity frames carry it, stops it", async (t) => {
+  // Ids the pool makes itself, and ones it is handed (wakes and Claude timers).
+  for (const options of [{}, { turnId: "wake-1", wake: true }]) {
+    const h = poolWithActivity([{ delayMs: 200 }]);
+    t.after(() => h.pool.close());
+    const turn = h.pool.runTurn(SOLO, { prompt: "go" }, options);
+    await until(() => h.turnIds().length === 1);
+    assert.deepEqual(await h.control({ op: "cancel", channel: CHANNEL, root: MESSAGE, turnId: h.turnIds()[0] }), { cancelled: true });
+    assert.equal(h.interrupts(), 1);
+    assert.deepEqual(h.resumes, [CHANNEL], "and its armed auto-resume, as without an id");
+    assert.equal((await turn).stopReason, "cancelled");
+  }
+});
+
+test("cancel with an ended turn's id leaves the turn that followed it running", async (t) => {
+  const h = poolWithActivity([{}, { delayMs: 200 }]);
+  t.after(() => h.pool.close());
+  const first = h.pool.runTurn(SOLO, { prompt: "one" });
+  const second = h.pool.runTurn(SOLO, { prompt: "two" });
+  await first;
+  await until(() => h.turnIds().length === 2);
+  assert.deepEqual(await h.control({ op: "cancel", channel: CHANNEL, turnId: h.turnIds()[0] }), CHANGED);
+  assert.deepEqual(await h.control({ op: "cancel", channel: CHANNEL, all: true, turnId: h.turnIds()[0] }), CHANGED);
+  assert.equal(h.interrupts(), 0);
+  assert.deepEqual(h.resumes, [], "an armed auto-resume stays too");
+  assert.equal((await second).stopReason, "end_turn");
+});
+
+test("cancel without an id stops whichever turn runs", async (t) => {
+  const h = poolWithActivity([{}, { delayMs: 200 }]);
+  t.after(() => h.pool.close());
+  await h.pool.runTurn(SOLO, { prompt: "one" });
+  const second = h.pool.runTurn(SOLO, { prompt: "two" });
+  await until(() => h.turnIds().length === 2);
+  assert.deepEqual(await h.control({ op: "cancel", channel: CHANNEL }), { cancelled: true });
+  assert.equal((await second).stopReason, "cancelled");
+});
+
+test("cancel with an id and no turn running stops nothing; a malformed id is refused", async (t) => {
+  const h = poolWithActivity([{}]);
+  t.after(() => h.pool.close());
+  assert.deepEqual(await h.control({ op: "cancel", channel: CHANNEL, turnId: "t1" }), CHANGED, "no session yet");
+  await h.pool.runTurn(SOLO, { prompt: "one" });
+  assert.deepEqual(await h.control({ op: "cancel", channel: CHANNEL, turnId: h.turnIds()[0] }), CHANGED);
+  assert.deepEqual(await h.control({ op: "cancel", channel: CHANNEL }), { cancelled: false }, "no id: the answer is unchanged");
+  for (const turnId of ["", 7, null]) assert.deepEqual(await h.control({ op: "cancel", channel: CHANNEL, turnId }), { error: "invalid turn id" });
+  assert.equal(h.interrupts(), 0);
+});
+
+// Between the model's last word and the turn's end (the reply fallback posts), Claude
+// may already run its next turn in the same session: that one must not be stopped.
+test("cancel with the id of a turn whose model is done doesn't reach its session", async (t) => {
+  let release;
+  const posting = new Promise((resolve) => { release = resolve; });
+  let fallback = false;
+  const h = poolWithActivity([{}], { replyFallback: async () => { fallback = true; await posting; return true; } });
+  t.after(() => h.pool.close());
+  const turn = h.pool.runTurn(SOLO, { prompt: "one" });
+  await until(() => fallback);
+  assert.equal(h.pool.getState(CHANNEL).state, "active");
+  assert.deepEqual(await h.control({ op: "cancel", channel: CHANNEL, turnId: h.turnIds()[0] }), CHANGED);
+  assert.equal(h.interrupts(), 0);
+  release();
   await turn;
 });
 

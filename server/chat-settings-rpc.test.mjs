@@ -16,6 +16,9 @@ import { createTokenStore } from "./auth.mjs";
 import { forComposer } from "./catalog.mjs";
 import { readChatSettings } from "./runner/session/chat-settings.mjs";
 import { runCommand } from "./runner/session/commands.mjs";
+import { serveControl } from "./runner/session/control.mjs";
+import { SessionPool } from "./runner/session/pool.mjs";
+import { createMockDriver } from "./runner/drivers/mock/driver.mjs";
 import { dropInheritedPicks, setChatPick } from "./runner/session/runtimes.mjs";
 import { cleanup, stopChild } from "./testing/child-cleanup.mjs";
 
@@ -404,4 +407,26 @@ test("buzz-host chat.settings.set: owners only, writes the agent's chat settings
     /Agent not found on this host/,
     "a guest never sets the owner's own agents' chats",
   );
+
+  // Buzz's Stop (`interrupt`), over the same host: `turnId` names the turn to stop.
+  const stop = (extra, by = admin) => by.call("interrupt", { pubkey: mine.pubkey, channelId: CHANNEL, ...extra });
+  const changed = { cancelled: false, stopped: false, reason: "turn-changed" };
+  assert.deepEqual(await stop({}), { cancelled: false }, "no runner");
+  assert.deepEqual(await stop({ turnId: "t1" }), changed, "no runner, so no such turn");
+  const pool = new SessionPool({ driverFactory: async () => createMockDriver({ script: [{ delayMs: 2_000 }, { delayMs: 2_000 }] }), promptBuilder: async (b) => b.prompt });
+  const sock = path.join(run, "buzz-host", `${mine.pubkey.slice(0, 16)}.d`, "1.sock");
+  const runner = await serveControl({ pool, controlDir: "", sockPath: sock });
+  defer(async () => { await pool.close(); await runner.close(); });
+  const start = async (turnId) => {
+    void pool.runTurn({ kind: "channel", channelId: CHANNEL, key: CHANNEL }, { prompt: "go" }, { turnId });
+    await until(() => pool.scopes.get(CHANNEL)?.active?.turnId === turnId, { what: turnId });
+  };
+  await start("t1");
+  assert.deepEqual(await stop({ turnId: "t0" }), changed);
+  await assert.rejects(stop({ turnId: "t1" }, asStranger), /Agent not found on this host/);
+  for (const turnId of ["", 7, "x".repeat(257)]) await assert.rejects(stop({ turnId }), /Invalid turn id/);
+  assert.equal(pool.getState(CHANNEL).state, "active", "still running");
+  assert.deepEqual(await stop({ turnId: "t1" }), { cancelled: true, stopped: true });
+  await start("t2");
+  assert.deepEqual(await stop({}), { cancelled: true }, "an app that sends no id gets the answer it always got");
 });

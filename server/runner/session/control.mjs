@@ -99,7 +99,11 @@ export function createControlHandler({ pool, recovery = null, drivers = {}, buil
       // other tasks in other channels.
       const inChannel = request.all === true;
       const target = inChannel ? channel : key;
-      const result = (await pool?.cancel?.(target, { inChannel })) ?? { cancelled: false };
+      const { turnId } = request;
+      if (turnId !== undefined && (typeof turnId !== "string" || !turnId)) return { error: "invalid turn id" };
+      const result = (await pool?.cancel?.(target, { inChannel, turnId })) ?? { cancelled: false };
+      // The named turn is over: stop nothing, an armed auto-resume included.
+      if (result.reason === "turn-changed") return result;
       const resumes = recovery ? (await recovery.onOwnerCancel(target).catch(() => ({ cancelled: 0 }))).cancelled : 0;
       return resumes ? { ...result, cancelled: true, cancelledResumes: resumes } : result;
     }

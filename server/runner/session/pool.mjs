@@ -534,6 +534,7 @@ export class SessionPool {
         ? { ...(await options.adopt.attach({ onEvent: emit, shouldYield: options.shouldYield })), sessionId: options.adopt.sessionId }
         : await state.driver.prompt(session, [text], { turnId, steerOf: options.steerOf, signal: options.signal, onEvent: emit, onResumeMiss, shouldYield: options.shouldYield });
       // The model is done: the chat stops showing it as working (the reply fallback may still post).
+      active.settled = true;
       stopHeartbeat();
       let stopReason = normalizeStopReason(result);
       result = { ...result, stopReason };
@@ -684,11 +685,18 @@ export class SessionPool {
    * Interrupt the running turn under `key`. With `inChannel`, `key` is a
    * channel and every conversation in it is interrupted: the channel's own
    * session plus its `channel_<root>` thread/Solo scopes. Never agent-wide.
+   *
+   * With `turnId` (the id in the turn's activity frames), only that turn is
+   * interrupted; when it isn't the one running, nothing is stopped and the
+   * answer is `reason: "turn-changed"`. Keep this synchronous: no other turn
+   * can start between the check and the interrupt.
    */
-  cancel(key, { inChannel = false } = {}) {
+  cancel(key, { inChannel = false, turnId } = {}) {
     const targets = inChannel ? [...this.scopes].filter(([k]) => inChannelScope(k, key)).map(([, state]) => state) : [this.scopes.get(key)].filter(Boolean);
     let cancelled = false;
     for (const state of targets) {
+      // A settled turn is over for the model: its session may already be on another one (a Claude timer).
+      if (turnId !== undefined && (state.active?.turnId !== turnId || state.active.settled)) continue;
       if (state.memoryWait) {
         cancelled = true;
         this.cancelMemoryWait(state.memoryWait);
@@ -697,7 +705,7 @@ export class SessionPool {
       cancelled = true;
       void state.driver?.interrupt?.(state.session).catch?.((error) => this.log.warn?.(`cancel: ${error.message}`));
     }
-    return { cancelled };
+    return turnId !== undefined && !cancelled ? { cancelled, reason: "turn-changed" } : { cancelled };
   }
 
   async newSession(key) {

@@ -1643,14 +1643,19 @@ const methods = {
 
   // Buzz's Stop: cancel the turn running in one conversation (channel, and the
   // thread root Buzz names it by). False when nothing there was running.
-  async interrupt(config, { pubkey, channelId, threadRootId }, session) {
+  // `turnId` (optional, from the turn's activity) stops that turn only: when it
+  // isn't the one running, nothing is stopped and `reason` is "turn-changed".
+  async interrupt(config, { pubkey, channelId, threadRootId, turnId }, session) {
     await ownedMeta(pubkey, session);
     if (typeof channelId !== "string" || !UUID.test(channelId)) throw new Error("Invalid channel id");
     if (threadRootId != null && (typeof threadRootId !== "string" || !HEX64.test(threadRootId)))
       throw new Error("Invalid thread root");
-    const reply = await proxyControl(pubkey, { op: "cancel", channel: channelId, root: threadRootId || undefined });
+    if (turnId != null && (typeof turnId !== "string" || !turnId || turnId.length > 256)) throw new Error("Invalid turn id");
+    const reply = await proxyControl(pubkey, { op: "cancel", channel: channelId, root: threadRootId || undefined, turnId: turnId ?? undefined });
     if (reply.error) throw new Error(reply.error);
-    return { cancelled: !!reply.cancelled };
+    const cancelled = !!reply.cancelled;
+    if (turnId == null) return { cancelled };
+    return cancelled ? { cancelled, stopped: true } : { cancelled, stopped: false, reason: "turn-changed" };
   },
 
   // The models and effort levels Buzz's composer offers for this agent's next

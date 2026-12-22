@@ -720,6 +720,9 @@ With Buzz patch `0006-models-for-hosted.patch`, a hosted type may offer `models`
   `/compact` (Claude, Antigravity) or `/compress` (Hermes) run as a turn (the
   next prompt waits), New session to `/new`, Interrupt to the Stop path. `catalog`,
   `chat.settings.set`, `session.*` and `interrupt` skip buzz-host's per-agent call queue.
+  `interrupt { pubkey, channelId, threadRootId?, turnId? }`: with `turnId` (the id in the turn's
+  activity frames) only that turn is stopped; when it isn't the one running, nothing is stopped and
+  the answer is `{ cancelled: false, stopped: false, reason: "turn-changed" }`.
 
 ## Workspaces
 
