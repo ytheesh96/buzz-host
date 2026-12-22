@@ -723,6 +723,8 @@ With Buzz patch `0006-models-for-hosted.patch`, a hosted type may offer `models`
   `interrupt { pubkey, channelId, threadRootId?, turnId? }`: with `turnId` (the id in the turn's
   activity frames) only that turn is stopped; when it isn't the one running, nothing is stopped and
   the answer is `{ cancelled: false, stopped: false, reason: "turn-changed" }`.
+  An agent process started before `turnId` existed ignores it, so `stopped: true` is reliable only once
+  that agent has restarted.
 
 ## Workspaces
 

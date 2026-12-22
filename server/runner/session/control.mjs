@@ -98,12 +98,19 @@ export function createControlHandler({ pool, recovery = null, drivers = {}, buil
       // the orchestrator cancels one task's channel while the same worker runs
       // other tasks in other channels.
       const inChannel = request.all === true;
-      const target = inChannel ? channel : key;
       const { turnId } = request;
       if (turnId !== undefined && (typeof turnId !== "string" || !turnId)) return { error: "invalid turn id" };
-      const result = (await pool?.cancel?.(target, { inChannel, turnId })) ?? { cancelled: false };
-      // The named turn is over: stop nothing, an armed auto-resume included.
-      if (result.reason === "turn-changed") return result;
+      // A turn's frames name no thread for a top-level message, whose session is `channel_<its id>`:
+      // find the named turn anywhere in this channel, and never outside it.
+      const named = turnId === undefined ? "" : pool?.keyOfTurn?.(channel, turnId) || recovery?.keyOfTurn?.(channel, turnId) || "";
+      const target = named || (inChannel ? channel : key);
+      let result = (await pool?.cancel?.(target, { inChannel: inChannel && !named, turnId })) ?? { cancelled: false };
+      if (result.reason === "turn-changed") {
+        // Hit a usage limit and is moving to the backup runtime under the same id: stop that. Otherwise
+        // the named turn is over: stop nothing, an armed auto-resume included.
+        if (!await recovery?.stopTurn?.(target, turnId)) return result;
+        result = { cancelled: true };
+      }
       const resumes = recovery ? (await recovery.onOwnerCancel(target).catch(() => ({ cancelled: 0 }))).cancelled : 0;
       return resumes ? { ...result, cancelled: true, cancelledResumes: resumes } : result;
     }

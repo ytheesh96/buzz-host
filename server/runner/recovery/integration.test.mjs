@@ -12,6 +12,7 @@ import path from "node:path";
 import { bytesToHex, hexToBytes, schnorr } from "../../noble.mjs";
 import { signEvent } from "../../attention-relay.mjs";
 import { createRunner } from "../main.mjs";
+import { createControlHandler } from "../session/control.mjs";
 import { createMockDriver } from "../drivers/mock/driver.mjs";
 import { readRecoveryState, statePath } from "./state.mjs";
 import { AFTER_RESET_GRACE_MS, BOOT_RESUME_JITTER_MS } from "./coordinator.mjs";
@@ -69,7 +70,7 @@ function fakeTime() {
   };
 }
 
-async function makeRunner(t, { dir, runtime, quota, drivers, time = fakeTime(), controlSock = "" }) {
+async function makeRunner(t, { dir, runtime, quota, drivers, time = fakeTime(), controlSock = "", sendReply }) {
   const env = {
     HOME: dir,
     BUZZ_HOST_HARNESS: "native",
@@ -93,7 +94,7 @@ async function makeRunner(t, { dir, runtime, quota, drivers, time = fakeTime(), 
     relayClient: stubRelay(),
     drivers,
     notifyHost: async (name, args) => { if (name === "_acp_turn_done") done.push(args); },
-    sendReply: async (text) => { replies.push(text); },
+    sendReply: async (text) => { replies.push(text); await sendReply?.(text); },
     replyFallback: async ({ result }) => { fallback.push(result.text); return false; },
     ...(controlSock ? {} : { control: false }),
     wakes: false,
@@ -142,6 +143,47 @@ test("Antigravity's quota banner (end_turn) is caught before replyFallback and t
   assert.equal((await fs.stat(statePath(dir))).mode & 0o777, 0o600);
   const chat = JSON.parse(await fs.readFile(path.join(dir, "chat-settings.json"), "utf8").catch(() => "{}"));
   assert.equal(chat[SOLO], undefined, "recovery never writes the chat's runtime/model settings");
+});
+
+// Both attempts run under one turn id, so a Stop that names it must hold while neither runs.
+test("a Stop between a usage limit and the backup attempt, or while that one opens, keeps the backup from running", async (t) => {
+  for (const when of ["between", "opening"]) {
+    const dir = await tmp(t);
+    let release;
+    const paused = new Promise((resolve) => { release = resolve; });
+    let reached = false;
+    const pause = async () => { reached = true; await paused; };
+    const agy = createMockDriver({ id: "antigravity", script: [{ text: "⚠ Individual quota reached. Resets in 5m." }] });
+    const claude = createMockDriver({ id: "claude", script: [{ text: "answered on claude" }] });
+    if (when === "opening") {
+      const { open } = claude;
+      claude.open = async (options) => { await pause(); return open(options); };
+    }
+    const { runner, done, fallback } = await makeRunner(t, {
+      dir,
+      runtime: "antigravity",
+      quota: { BUZZ_HOST_QUOTA_BACKUP_RUNTIME: "claude", BUZZ_HOST_QUOTA_AUTO_RESUME: "1" },
+      drivers: { antigravity: agy, claude },
+      ...(when === "between" ? { sendReply: async (text) => { if (/continuing on/.test(text)) await pause(); } } : {}),
+    });
+    t.after(() => release());
+    const control = createControlHandler({ pool: runner.pool, recovery: runner.recovery });
+    await runner.handleEvent(ownerMessage("first"), { channelId: SOLO, channelInfo: SOLO_INFO });
+    assert.ok(await until(() => reached));
+    assert.equal(done.length, 1);
+    const { turnId } = done[0];
+    assert.deepEqual(await control({ op: "cancel", channel: SOLO, turnId: "another" }), { cancelled: false, reason: "turn-changed" });
+    assert.deepEqual(await control({ op: "cancel", channel: "77777777-7777-4777-8777-777777777777", turnId }), { cancelled: false, reason: "turn-changed" });
+    assert.deepEqual(await control({ op: "cancel", channel: SOLO, turnId }), { cancelled: true });
+    release();
+    assert.ok(await until(() => !runner.queue.hasPendingFor(SOLO)), "the queue moves on");
+    assert.equal(claude.calls.filter((c) => c.method === "prompt").length, 0, `${when}: the backup never ran`);
+    assert.deepEqual(runner.recovery.state.pendingResumes, {}, "and nothing resumes it later");
+    assert.deepEqual(await control({ op: "cancel", channel: SOLO, turnId }), { cancelled: false, reason: "turn-changed" }, "over now");
+    await runner.handleEvent(ownerMessage("second"), { channelId: SOLO, channelInfo: SOLO_INFO });
+    assert.ok(await until(() => fallback.length === 1), "the next message is answered");
+    assert.deepEqual(fallback, ["answered on claude"]);
+  }
 });
 
 test("restart persistence: runner 1 arms an auto-resume; runner 2 on the same agentDir delivers it", async (t) => {

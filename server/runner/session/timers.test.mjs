@@ -23,14 +23,14 @@ const waitFor = async (predicate, ms = 5_000) => {
   return false;
 };
 
-async function setup(t, { dir = null, timerPolicy = {}, idlePoolSleepMs = 100, lostWakeups = true, guard = null } = {}) {
+async function setup(t, { dir = null, timerPolicy = {}, idlePoolSleepMs = 100, lostWakeups = true, guard = null, env = {}, promptBuilder } = {}) {
   const root = dir ?? await fs.mkdtemp(path.join(os.tmpdir(), "pool-timers-"));
   const sessions = path.join(root, "sessions");
   await fs.mkdir(sessions, { recursive: true });
   const { CLAUDE_CODE_OAUTH_TOKEN: _ignored, ...baseEnv } = process.env;
   const driver = createClaudeDriver({
     command: FAKE,
-    env: { ...baseEnv, BUZZ_HOST_CLAUDE_TOKEN_FILE: path.join(root, "claude-oauth-token"), FAKE_CLAUDE_SESSIONS: sessions, FAKE_CLAUDE_TOOL_MS: "50" },
+    env: { ...baseEnv, BUZZ_HOST_CLAUDE_TOKEN_FILE: path.join(root, "claude-oauth-token"), FAKE_CLAUDE_SESSIONS: sessions, FAKE_CLAUDE_TOOL_MS: "50", ...env },
     version: "2.1.337 (Claude Code)",
     sessionExists: async (id) => existsSync(path.join(sessions, id)),
     killGraceMs: 300,
@@ -46,6 +46,7 @@ async function setup(t, { dir = null, timerPolicy = {}, idlePoolSleepMs = 100, l
     timerPolicy,
     runtimeTimers,
     driverFactory: async () => driver,
+    promptBuilder,
     sessionOptions: async (scope, state) => {
       const resumeSessionId = state.sessionId || undefined;
       opens.push({ resumeSessionId });
@@ -248,6 +249,45 @@ test("cancel: a lost ScheduleWakeup is not delivered, and a released session's c
   assert.equal(h.delivered.length, 0);
   assert.equal(h.fired().length, 0);
   assert.equal(h.state().session, null, "never reopened");
+});
+
+test("Stop for a turn that waits behind a timer's turn: it ends without running, and the timer's turn goes on", async (t) => {
+  for (const when of ["building", "waiting"]) {
+    let release;
+    const building = new Promise((resolve) => { release = resolve; });
+    let started = false;
+    const h = await setup(t, {
+      idlePoolSleepMs: 5_000,
+      timerPolicy: { keepAliveMs: 5_000 },
+      env: { FAKE_CLAUDE_FIRE_MS: "1200" },
+      promptBuilder: async (batch) => { if (batch.prompt === "user") { started = true; await building; } return batch.prompt; },
+    });
+    await h.pool.runTurn(SCOPE, { prompt: "[cron-once:300]" });
+    const user = h.pool.runTurn(SCOPE, { prompt: "user" }, { turnId: "user-turn" });
+    const claude = h.state().session.process;
+    assert.ok(await waitFor(() => started && claude.work?.autonomous), "the timer fired while the prompt was being built");
+    const timerWork = claude.work;
+    if (when === "waiting") { release(); await new Promise((r) => setTimeout(r, 50)); }
+    assert.equal(h.pool.getState(SCOPE.key).state, "active");
+    assert.deepEqual(h.pool.cancel(SCOPE.key, { turnId: "user-turn" }), { cancelled: true });
+    release();
+    assert.equal((await user).stopReason, "cancelled");
+    assert.equal(timerWork.stopping, false, "the timer's turn was not interrupted");
+    assert.ok(claude.work === timerWork, `${when}: the stopped turn did not wait for it to end`);
+    assert.ok(await waitFor(() => h.fired().length === 1), "the timer's turn still answers");
+    assert.equal((await h.pool.runTurn(SCOPE, { prompt: "next" })).text, "echo: next");
+    assert.deepEqual(h.done().map((event) => event.args.stopReason), ["end_turn", "cancelled", "end_turn", "end_turn"]);
+    assert.ok(!h.done().some((event) => event.args.finalText === "echo: user"), "the stopped turn never ran");
+  }
+});
+
+test("Stop with a timer turn's own id interrupts it", async (t) => {
+  const h = await setup(t, { idlePoolSleepMs: 5_000, timerPolicy: { keepAliveMs: 5_000 }, env: { FAKE_CLAUDE_FIRE_MS: "500" } });
+  await h.pool.runTurn(SCOPE, { prompt: "[cron-once:200]" });
+  assert.ok(await waitFor(() => h.state().active));
+  const { work } = h.state().session.process;
+  assert.deepEqual(h.pool.cancel(SCOPE.key, { turnId: h.state().active.turnId }), { cancelled: true });
+  assert.equal(work.stopping, true);
 });
 
 test("cancel: a cron Claude restores when the session is resumed for a message is stopped when it fires", async (t) => {

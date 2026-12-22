@@ -16,6 +16,7 @@
 // (pingdotgg/t3code, MIT: UsageLimitRecoveryWorker.ts,
 // ProviderRuntimeRecoveryService.ts).
 import { formatTarget, parseTarget, runtimeTitle } from "../drivers/acp/targets.mjs";
+import { inChannelScope } from "../intake/scope.mjs";
 import { holdApplies } from "./limits.mjs";
 import { compactReplayEvents, deliveryIdFor, emptyState, readRecoveryState, updateRecoveryState } from "./state.mjs";
 
@@ -94,6 +95,8 @@ export class RecoveryCoordinator {
     this.inFlight = new Set();
     this.canaries = new Set();
     this.noticed = new Set();
+    /** turnId → a turn between its usage limit and its backup attempt: no turn runs, so the pool can't stop it. */
+    this.gaps = new Map();
     this.writes = Promise.resolve();
   }
 
@@ -251,15 +254,38 @@ export class RecoveryCoordinator {
     return { releasedKeys };
   }
 
+  // ---------- Stop between two attempts of one turn ----------
+
+  openGap(key, turnId) {
+    const gap = { key, stopped: false, failingOver: false };
+    gap.decided = new Promise((resolve) => { gap.close = (stopped) => { if (this.gaps.get(turnId) === gap) this.gaps.delete(turnId); resolve(stopped); }; });
+    this.gaps.set(turnId, gap);
+    return gap;
+  }
+
+  keyOfTurn(channel, turnId) {
+    const gap = this.gaps.get(turnId);
+    return gap && inChannelScope(gap.key, channel) ? gap.key : "";
+  }
+
+  /** Stop `turnId` before its backup attempt starts. False when it isn't between attempts, or gets no second one. */
+  async stopTurn(key, turnId) {
+    const gap = this.gaps.get(turnId);
+    if (!gap || gap.key !== key) return false;
+    gap.stopped = true;
+    return gap.failingOver || gap.decided;
+  }
+
   // ---------- turns ----------
 
   /**
    * Run one conversational turn with recovery. `run(overrides)` runs a single
    * attempt through the SessionPool: `{ target?: spec, batch?, runtimeSwitch?,
-   * historyNote? }`. `kind`: "message" | "resume" | "wake" | "heartbeat".
+   * historyNote?, onLimit? }`; it calls `onLimit` as soon as the attempt is known
+   * to have hit a limit. `turnId` is the id every attempt runs under. `kind`: "message" | "resume" | "wake" | "heartbeat".
    * Worker chats and heartbeats only feed the hold ledger.
    */
-  async execute({ scope, batch, primary, kind = "message", isWorker = false, resumeEntry = null, run }) {
+  async execute({ scope, batch, primary, kind = "message", isWorker = false, resumeEntry = null, turnId, run }) {
     const key = scope?.key;
     if (!this.enabled || isWorker || kind === "heartbeat" || !key || !primary) {
       const result = await run({});
@@ -313,11 +339,17 @@ export class RecoveryCoordinator {
     }
     const switching = plan.mode === "failover" || plan.mode === "switchback";
     const note = switching ? await this.note(plan.mode === "switchback" ? "switchback" : "failover", scope, plan.mode === "switchback" ? backup : primary, plan.target, batch) : "";
-    const result = await run({ target: plan.target, ...(switching ? { runtimeSwitch: true, historyNote: note } : {}) });
-    return this.settle({ scope, batch, primary, backup, plan, kind, resumeEntry, run, result, depth: 0 });
+    let gap = null;
+    const onLimit = turnId && backup && plan.target !== backup ? { onLimit: () => { gap = this.openGap(key, turnId); } } : {};
+    try {
+      const result = await run({ target: plan.target, ...onLimit, ...(switching ? { runtimeSwitch: true, historyNote: note } : {}) });
+      return await this.settle({ scope, batch, primary, backup, plan, kind, resumeEntry, run, result, depth: 0, gap });
+    } finally {
+      gap?.close(false);
+    }
   }
 
-  async settle({ scope, batch, primary, backup, plan, kind, resumeEntry, run, result, depth }) {
+  async settle({ scope, batch, primary, backup, plan, kind, resumeEntry, run, result, depth, gap = null }) {
     const key = scope.key;
     if (!result || result.deferred || ["cancelled", "canceled"].includes(result.stopReason)) return result;
     const limit = result.recoveryLimit ?? null;
@@ -331,9 +363,14 @@ export class RecoveryCoordinator {
       return result;
     }
     const hold = await this.recordHold(limit);
+    // Stopped by the owner: no backup attempt, and no auto-resume.
+    const stopped = () => Boolean(result.stopRequested || gap?.stopped);
+    const asStopped = () => { gap?.close(true); return { ...result, stopReason: "cancelled", error: undefined }; };
+    if (stopped()) return asStopped();
     const onBackup = backup && executed?.target === backup.target;
     if (!onBackup && backup && depth === 0 && !this.activeHold(backup)) {
       // The primary failed (or re-rejected a switchback): run this turn on the backup now.
+      if (gap) gap.failingOver = true;
       const firstFailover = !this.state.failovers[key];
       if (firstFailover) {
         await this.recordFailover(scope, primary, backup, hold);
@@ -344,19 +381,23 @@ export class RecoveryCoordinator {
       }
       const replay = !result.hadTool && !result.fallbackPosted;
       const note = await this.note("failover", scope, primary, backup, batch);
+      if (stopped()) return asStopped();
+      // The pool knows the turn again from here on: `run` queues it before anything else can happen.
+      gap?.close(false);
       const second = await run({
         target: backup,
         runtimeSwitch: true,
         historyNote: note,
         ...(replay ? {} : { batch: this.continuationBatch(batch) }),
       });
-      if (second?.authFailed || second?.openFailed) {
+      if ((second?.authFailed || second?.openFailed) && !second.stopRequested) {
         // The backup could not run at all (not signed in, failed to start): stay on the primary's hold.
         await this.mutate((state) => { delete state.failovers[key]; return state; });
         return this.waitAndResume({ scope, batch, primary, backup: null, kind, resumeEntry, result, hold });
       }
       return this.settle({ scope, batch, primary, backup, plan: { mode: "backup", target: backup }, kind, resumeEntry, run, result: second, depth: depth + 1 });
     }
+    gap?.close(false);
     // Double quota (or a backup already held): resume at the earliest reset of the two.
     return this.waitAndResume({ scope, batch, primary, backup, kind, resumeEntry, result, hold });
   }

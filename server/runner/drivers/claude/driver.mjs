@@ -239,7 +239,7 @@ export function createClaudeDriver({
       return handle;
     },
 
-    async prompt(handle, blocks, { onEvent, onResumeMiss, shouldYield } = {}) {
+    async prompt(handle, blocks, { onEvent, onResumeMiss, shouldYield, turnId, signal } = {}) {
       if (handle.closed) return { stopReason: "error", error: "Claude session is closed", sessionId: handle.sessionId };
       let child;
       try {
@@ -249,18 +249,20 @@ export function createClaudeDriver({
       }
       handle.id = handle.sessionId;
       const text = (Array.isArray(blocks) ? blocks : [blocks]).filter((block) => block != null && block !== "").join("\n");
-      let settled = await child.send(text, { onEvent, shouldYield });
+      let settled = await child.send(text, { onEvent, shouldYield, turnId, signal });
       // A resume that still misses surfaces as an exit at the first message: run the turn once more in a new session.
       if (settled.resumeMiss && !handle.started) {
         try {
           child = await startFresh(handle);
           // The caller may rebuild the prompt for a new session (it was written for a resumed one).
           const rebuilt = typeof onResumeMiss === "function" ? await Promise.resolve(onResumeMiss()).catch(() => "") : "";
-          settled = await child.send(rebuilt || text, { onEvent, shouldYield });
+          settled = await child.send(rebuilt || text, { onEvent, shouldYield, turnId, signal });
         } catch (error) {
           return { stopReason: "error", error: error.message, sessionId: handle.sessionId, ...takeResumeMiss(handle) };
         }
       }
+      // Stopped before Claude got the message: the session is as it was.
+      if (settled.undelivered) return { stopReason: "cancelled", text: "", undelivered: true, sessionId: handle.sessionId, ...takeResumeMiss(handle) };
       // Established: the turn ran, failed inside Claude, or Claude saved a transcript before dying.
       // A first turn that crashed before any of that stays unstarted, so the restart is not a --resume of nothing.
       if (!settled.resumeMiss && (settled.ok || !settled.exited || await sessionExists(handle.sessionId))) handle.started = true;
@@ -279,8 +281,8 @@ export function createClaudeDriver({
       return handle?.process?.yieldTurn() ?? false;
     },
 
-    async interrupt(handle) {
-      await handle?.process?.interrupt();
+    async interrupt(handle, { turnId } = {}) {
+      await handle?.process?.interrupt({ turnId });
     },
 
     async compact(handle) {

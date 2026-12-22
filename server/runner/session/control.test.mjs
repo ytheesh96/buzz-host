@@ -188,6 +188,50 @@ test("cancel with the id of a turn whose model is done doesn't reach its session
   await turn;
 });
 
+// A turn is announced before its prompt is built, and a driver has nothing to interrupt until it gets one.
+test("a Stop while the prompt is being built ends that turn, with or without its id, and never the next one", async (t) => {
+  for (const named of [true, false]) {
+    let release;
+    const building = new Promise((resolve) => { release = resolve; });
+    const firstTurns = [];
+    const done = [];
+    const h = poolWithActivity([], {
+      promptBuilder: async (batch, { firstTurn }) => { firstTurns.push(firstTurn); if (batch.prompt === "one") await building; return batch.prompt; },
+      notifyHost: async (name, args) => { if (name === "_acp_turn_done") done.push(args); },
+    });
+    t.after(() => h.pool.close());
+    const first = h.pool.runTurn(SOLO, { prompt: "one" });
+    const second = h.pool.runTurn(SOLO, { prompt: "two" });
+    await until(() => firstTurns.length === 1);
+    assert.deepEqual(await h.control({ op: "cancel", channel: CHANNEL, ...(named ? { turnId: h.turnIds()[0] } : {}) }), { cancelled: true });
+    release();
+    assert.equal((await first).stopReason, "cancelled");
+    assert.equal((await second).stopReason, "end_turn", "the next turn runs");
+    assert.deepEqual(h.driver.calls.filter((call) => call.method === "prompt").map((call) => call.blocks[0]), ["two"], "the stopped one never reached the model");
+    assert.deepEqual(firstTurns, [true, true], "so the next prompt still opens the session");
+    assert.deepEqual(done.map((args) => args.stopReason), ["cancelled", "end_turn"]);
+    assert.equal(h.pool.getState(CHANNEL).state, "idle");
+  }
+});
+
+test("cancel by id finds a top-level message's turn without its thread root, in the same channel only", async (t) => {
+  const h = poolWithActivity([{ delayMs: 300 }, { delayMs: 300 }]);
+  t.after(() => h.pool.close());
+  const other = "88888888-8888-4888-8888-888888888888";
+  const root = "a".repeat(64);
+  const wanted = h.pool.runTurn({ kind: "thread", channelId: CHANNEL, root: MESSAGE, key: `${CHANNEL}_${MESSAGE}` }, { prompt: "one" }, { turnId: "wanted" });
+  const neighbour = h.pool.runTurn({ kind: "thread", channelId: CHANNEL, root, key: `${CHANNEL}_${root}` }, { prompt: "two" }, { turnId: "neighbour" });
+  await until(() => h.turnIds().length === 2);
+  assert.deepEqual(await h.control({ op: "cancel", channel: other, turnId: "wanted" }), CHANGED, "another channel can't name it");
+  assert.deepEqual(await h.control({ op: "cancel", channel: CHANNEL, turnId: "wante" }), CHANGED, "the exact id only");
+  assert.equal(h.interrupts(), 0);
+  assert.deepEqual(await h.control({ op: "cancel", channel: CHANNEL, turnId: "wanted" }), { cancelled: true });
+  assert.deepEqual(h.resumes, [`${CHANNEL}_${MESSAGE}`], "only that conversation's auto-resume");
+  assert.equal(h.interrupts(), 1);
+  assert.equal((await wanted).stopRequested, true);
+  assert.equal((await neighbour).stopRequested, undefined);
+});
+
 test("timer_cancel: validated, then handed to the pool's cancelTimer", async () => {
   const calls = [];
   const pool = { cancelTimer: (...args) => { calls.push(args); return { cancelled: true, live: false, timer: { id: args[2] } }; } };

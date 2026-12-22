@@ -253,7 +253,7 @@ export function createAcpDriver({
       return session;
     },
 
-    async prompt(session, blocks, { onEvent } = {}) {
+    async prompt(session, blocks, { onEvent, signal } = {}) {
       if (!session || session.closed) return { stopReason: "error", error: `${shape.title} session is closed`, sessionId: session?.sessionId ?? "" };
       retireIfRedefined();
       if (!usable(session.process)) {
@@ -264,7 +264,8 @@ export function createAcpDriver({
         }
       }
       const text = (Array.isArray(blocks) ? blocks : [blocks]).filter((block) => block != null && block !== "").join("\n");
-      const result = await session.prompt(text, { onEvent });
+      // Stopped while the adapter restarted: there was no turn to cancel, so don't start one.
+      const result = signal?.aborted ? { stopReason: "cancelled", text: "", undelivered: true } : await session.prompt(text, { onEvent });
       const missed = session.resumeMiss;
       session.resumeMiss = "";
       return { ...result, sessionId: session.sessionId, ...(missed ? { resumeMiss: missed } : {}) };
