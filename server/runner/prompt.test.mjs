@@ -12,7 +12,7 @@ import {
   semanticSectionWithAttributes,
 } from "./prompt/framing.mjs";
 import { bech32Npub, formatEventBlock, formatPrompt, formatSteerMessage, formatTimestamp } from "./prompt/format.mjs";
-import { SESSION_MODEL_FILES, appendReplyFallbackNote, appendSessionModel, framedSystemPrompt, loadBasePrompt } from "./prompt/system.mjs";
+import { MINI_APPS_GUIDE, MINI_APPS_NOTE, SESSION_MODEL_FILES, appendReplyFallbackNote, appendSessionModel, framedSystemPrompt, loadBasePrompt } from "./prompt/system.mjs";
 import { REPLY_FALLBACK_NOTE } from "./session/fallback.mjs";
 import { runnerBasePrompt, standingContextFor } from "./main.mjs";
 import {
@@ -330,4 +330,40 @@ test("base prompt: buzz-host appends its reply-fallback note ([no-reply]) for ev
   const standing = standingContextFor({}, { sessionPolicy: "thread", systemPromptFile: "" });
   assert.ok(standing.find((part) => part.tag === "base").body.endsWith(REPLY_FALLBACK_NOTE));
   assert.equal(runnerBasePrompt({ BUZZ_ACP_NO_BASE_PROMPT: "1" }, { sessionPolicy: "thread" }), "");
+});
+
+test("mini apps: agents are told only when config.json says so, never a guest's or a sandboxed agent", async (t) => {
+  const home = await fs.mkdtemp(path.join(os.tmpdir(), "mini-apps-"));
+  t.after(() => fs.rm(home, { recursive: true, force: true }));
+  const file = path.join(home, ".config/buzz-host/config.json");
+  await fs.mkdir(path.dirname(file), { recursive: true });
+  const env = { HOME: home };
+  const config = { sessionPolicy: "thread", systemPromptFile: "" };
+  const off = runnerBasePrompt({}, config);
+  assert.ok(!off.includes("mini app"));
+  assert.equal(runnerBasePrompt(env, config), off, "no config.json");
+  for (const text of ["{", "null", "{}", '{"miniApps":false}', '{"miniApps":"true"}']) {
+    await fs.writeFile(file, text);
+    assert.equal(runnerBasePrompt(env, config), off, text);
+  }
+  await fs.writeFile(file, '{"miniApps":true}');
+  const on = runnerBasePrompt(env, config);
+  assert.equal(on, off.replace("\n\n## Replying\n\n", () => `\n\n## Mini apps\n\n${MINI_APPS_NOTE}\n\n## Replying\n\n`));
+  // Claude's system prompt and the ACP runtimes' standing context are both built from it.
+  assert.ok(standingContextFor(env, config)[0].body.includes(MINI_APPS_NOTE));
+  assert.equal(runnerBasePrompt(env, { ...config, guestTimerCaps: true }), off, "a guest's agent");
+  assert.equal(runnerBasePrompt({ ...env, BUZZ_HOST_SANDBOX: "1" }, config), off, "sandboxed");
+  assert.equal(runnerBasePrompt({ ...env, BUZZ_ACP_NO_BASE_PROMPT: "1" }, config), "");
+});
+
+test("mini apps guide: the note names it, and its example keeps to the format", async () => {
+  assert.ok(path.isAbsolute(MINI_APPS_GUIDE) && MINI_APPS_NOTE.includes(MINI_APPS_GUIDE));
+  const guide = await fs.readFile(MINI_APPS_GUIDE, "utf8");
+  const message = /^````markdown\n([\s\S]*?)\n````$/m.exec(guide)?.[1];
+  const [, words, page] = /^([\s\S]+?)\n\n```mini-app\n([\s\S]+)\n```$/.exec(message) ?? [];
+  assert.ok(words?.includes("76 mg"), "the answer in words, above the app");
+  assert.equal(Math.round(200 * 0.5 ** (7 / 5)), 76);
+  assert.ok(Buffer.byteLength(message) < 64 * 1024);
+  assert.match(page, /^<title>[^<]{1,80}<\/title>/);
+  assert.doesNotMatch(page, /https?:|url\(|@import|\bsrc=|\beval\b|fetch\(|localStorage|```/);
 });

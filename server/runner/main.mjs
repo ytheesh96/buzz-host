@@ -19,7 +19,7 @@ import { createMockDriver } from "./drivers/mock/driver.mjs";
 import { CLAUDE_DRIVER_ID, createClaudeDriver } from "./drivers/claude/driver.mjs";
 import { createAcpDriver } from "./drivers/acp/driver.mjs";
 import { ACP_RUNTIMES, formatTarget, hermesProfiles, parseTarget, resolveTarget, runnableRuntimes, runtimeTitle } from "./drivers/acp/targets.mjs";
-import { appendReplyFallbackNote, appendSessionModel, framedSystemPrompt, loadBasePrompt, loadInstructions } from "./prompt/system.mjs";
+import { appendMiniAppsNote, appendReplyFallbackNote, appendSessionModel, framedSystemPrompt, loadBasePrompt, loadInstructions, miniAppsOn } from "./prompt/system.mjs";
 import { nativeDriverMode, runtimeProblem } from "./drivers/registry.mjs";
 import { createUnsupportedDriver } from "./drivers/unsupported.mjs";
 import { createTurnNotes } from "./prompt/notes.mjs";
@@ -258,9 +258,10 @@ async function fetchConversationContext({ relay, scope, events, limit, since = 0
   };
 }
 
-/** The base prompt, its `## Session Model` and buzz-host's reply note; "" when the base prompt is off. */
+/** The base prompt, its `## Session Model`, the mini apps note (while switched on) and buzz-host's reply note; "" when the base prompt is off. */
 export function runnerBasePrompt(env, config) {
-  return appendReplyFallbackNote(appendSessionModel(loadBasePrompt(env), config.sessionPolicy));
+  const base = appendSessionModel(loadBasePrompt(env), config.sessionPolicy);
+  return appendReplyFallbackNote(appendMiniAppsNote(base, miniAppsOn(env, { guest: config.guestTimerCaps === true })));
 }
 
 /** `<base>` (+ the session model) and `<agent-instructions>` for a runtime that takes no system prompt. */

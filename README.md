@@ -645,6 +645,25 @@ Buzz's agent memory for remote agents (2026-11-17), so the owner sees it in the 
 - **Tests.** `node --test memory/` (format, owner-side decryption, versions, the core note).
 - Existing agents were moved from `mcp/attention` to `mcp/buzz` once by buzz-host at startup.
 
+## Mini apps
+
+Agents can post a small interactive page in a `mini-app` code block, which the Buzz app's **Mini apps**
+plugin runs inside the message (Linux only so far; elsewhere the message shows the code). Agents aren't
+told about it until you say people can run them, because the plugin's switch is local to each app and
+buzz-host can't see it:
+
+```json
+{ "miniApps": true }
+```
+
+in `~/.config/buzz-host/config.json`. It is off by default, is read for each new session and needs no
+restart; a chat already open may need `/new` to notice a change. Guests' agents and Docker-sandboxed agents are never told.
+
+- **Always loaded, while on:** one line in the base prompt (`MINI_APPS_NOTE` in `server/runner/prompt/system.mjs`).
+- **On demand:** the guide itself, `server/runner/prompt/mini_apps.md`, which that line names by path.
+  Any runtime that can read a file can use it, so Claude, Hermes, Antigravity and custom runtimes get the same
+  text: Claude in its system prompt, the others in a new session's first prompt.
+
 ## Native look in Buzz
 
 With the owner's Buzz patched (`~/Work/buzz-pkg/patches/0004-agent-ui-for-plugins.patch`), Buzz
