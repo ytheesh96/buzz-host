@@ -19,7 +19,7 @@ On Mac, Windows, phones and older apps the block is shown as code. So the messag
 ## The format
 
 - A fenced block marked `mini-app` holding one HTML page. No `<html>`, `<head>` or `<body>` tags are needed. If the page contains three backticks, use a longer fence.
-- Start with a `<title>` of a few plain words, 80 characters at most. It is what the reader sees before Run.
+- Start with a `<title>` of a few plain words, 80 characters at most, with no HTML entities. It is what the reader sees before Run.
 - At most 64 KB for the **whole message**, your words included. Aim for under 30 KB.
 - Write the message to a file and send it with `buzz messages send --channel <UUID> --content - < message.md`. Don't leave it as your final answer: long ones are cut off, which breaks the page.
 - Editing the block ends a running app. State is lost when it stops, so never let someone build up work in it.
@@ -35,7 +35,7 @@ On Mac, Windows, phones and older apps the block is shown as code. So the messag
 
 ## Make it work everywhere it runs
 
-- **Size:** the page gets the message's width, 320 to 690 px, and its own height from 160 to 640 px. Anything taller scrolls, so stay under 640. Redraw when the width changes. Think through 320, 420, 560 and 690 px. At 320, labels that sit side by side run into each other: shorten or drop some.
+- **Size:** the page gets the message's width, 320 to 690 px, and its own height from 160 to 640 px. Anything taller scrolls, so stay under 640. Redraw when the width changes. Give the picture a height in px, never the page a `vh` or `height: 100%` height: the app's height follows the page, so it would keep growing to 640. Think through 320, 420, 560 and 690 px. At 320, labels that sit side by side run into each other: shorten or drop some.
 - **Edges:** start with `body { margin: 0; padding: 0 }`. Buzz's base style adds 16 px of padding.
 - **Light and dark:** set `:where(:root) { color-scheme: light dark }` and write each color once as `light-dark(light, dark)`. The `:where` lets Buzz's own choice win. Plain HTML without your own styles already follows Buzz; its colors are `--color-background-primary`, `--color-text-primary`, `--color-text-secondary` and `--color-border-primary`. On canvas, read colors with `getComputedStyle` each time you draw.
 - **Font:** `"Adwaita Sans", system-ui, sans-serif`. A missing first font can stop WebKit from trying the next one.
@@ -57,6 +57,7 @@ On Mac, Windows, phones and older apps the block is shown as code. So the messag
 
 ## Be honest
 
+- Everyone who can read the message can read the whole page, including hidden data and comments. Include only what you would write in the message: no keys, private files or personal details.
 - Say in the app **and** in the message when data is made up, simulated, simplified or not to scale.
 - Never imitate Buzz: no fake Buzz prompts, permission questions, sign-in screens or messages from people.
 - Never ask for passwords, keys, codes or personal details. What people type stays in the page; tell them so if it matters.
@@ -108,7 +109,7 @@ A 200 mg coffee at 15:00 still leaves about **76 mg** in you at 22:00, with a ty
     for (const [name, value] of Object.entries({ x1: x(BED), x2: x(BED), y1: 24, y2: BASE })) $(".bed").setAttribute(name, value);
     $("#bed").setAttribute("x", x(BED) + 20); $("#bed").setAttribute("y", 16);
     cup.setAttribute("transform", `translate(${x(at)} ${y(200)})`);
-    $("#time").textContent = at > 19 ? "" : clock(at);
+    $("#time").textContent = at > 18 ? "" : clock(at);
     $("#left").textContent = `${Math.round(mg(BED))} mg`;
     $("#say").textContent = `still in you at bedtime after a coffee at ${clock(at)}.`;
     cup.setAttribute("aria-valuenow", at);
