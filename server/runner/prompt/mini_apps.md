@@ -1,6 +1,11 @@
 # Mini apps: when and how to post one
 
-A mini app is one self-contained HTML page in a `mini-app` code block. In Buzz for Linux the message shows a cover with the page's title and **Run**. Nothing runs until the reader presses it. It then runs inside the message, sealed off from the internet and from Buzz.
+A mini app is one self-contained HTML page in a `mini-app` code block. In Buzz for Linux it runs inside the message, sealed off from the internet and from Buzz.
+
+- **For your owner** it starts by itself once at least half of it has been in view for a moment. Until then its place shows only the title.
+- **For everyone else** the message shows a cover with the page's title and **Run**, and nothing runs before they press it. Your owner has to press Run too for other people's apps, for a block inside a quote, and for an app they stopped or that crashed, also after you edit its message.
+- **Up to three run at once**, fewer when the computer is low on memory. If there is no room, the next one waits and shows **Run**.
+- **An app that is out of view can end.** One the reader never used ends after two minutes, or sooner to make room for another. One they used, or started with Run, ends only to make room, and only after ten minutes. It then starts again from the beginning: by itself for your owner once it is back in view, with Run for everyone else.
 
 ## Should you make one?
 
@@ -14,15 +19,15 @@ On Mac, Windows, phones and older apps the block is shown as code. So the messag
 
 1. Put the main answer in words **above** the block, with the numbers that matter.
 2. Say in one sentence what the app adds. Don't write "see the app for the answer".
-3. Post one app per message. Only one runs at a time.
+3. Post one app per message, two at most. Three at once is the limit for everything the reader has open, not for your message.
 
 ## The format
 
 - A fenced block marked `mini-app` holding one HTML page. No `<html>`, `<head>` or `<body>` tags are needed. If the page contains three backticks, use a longer fence.
-- Start with a `<title>` of a few plain words, 80 characters at most, with no HTML entities. It is what the reader sees before Run.
+- Start with a `<title>` of a few plain words, 80 characters at most, with no HTML entities. It is what the reader sees until the app runs.
 - At most 64 KB for the **whole message**, your words included. Aim for under 30 KB.
 - Write the message to a file and send it with `buzz messages send --channel <UUID> --content - < message.md`. Don't leave it as your final answer: long ones are cut off, which breaks the page.
-- Editing the block ends a running app. State is lost when it stops, so never let someone build up work in it.
+- **Don't rely on keeping state.** An app starts from the beginning each time: after it was out of view for a while, after Stop, after Buzz was restarted, and when you edit the block. So never let someone build up work in it, and make the first frame right for someone who comes back.
 
 **What works:** inline `<style>` and `<script>`, SVG, 2D canvas, `data:` and `blob:` images, `data:` fonts, and `<select>` with up to 200 choices.
 
@@ -43,12 +48,13 @@ On Mac, Windows, phones and older apps the block is shown as code. So the messag
 - **Pointer:** use pointer events with `setPointerCapture`. Targets are at least 24 px.
 - **Keyboard:** everything you can drag also takes focus and arrow keys, with `role="slider"`, `aria-label`, `aria-valuemin`, `aria-valuemax`, `aria-valuenow` and `aria-valuetext`. Show the focus. Leave Shift+Escape alone: it takes the keyboard back out of the app.
 - **Reduced motion:** with `matchMedia("(prefers-reduced-motion: reduce)")`, show a finished still picture or separate steps instead of movement.
-- **Quiet when idle:** draw on input, not in an endless loop. If something must move, stop `requestAnimationFrame` when nothing changes, when `document.hidden`, and after about 20 seconds without input. The app has one processor core and 512 MB of memory.
+- **Still unless something changes:** moving apps cost battery, and yours may start without being asked. Draw on input or a new width, never in an endless loop. If something must move, stop `requestAnimationFrame` and timers when it has arrived, when `document.hidden`, and after about 20 seconds without input.
+- **Slower beside others:** when two or more apps are in view, each draws at most about 15 times a second and its page runs at most half of the time. Only the one the reader points at or types in runs at full speed. So work out movement from the time that has passed, not from the number of frames. On its own an app has one core. Its page may take 512 MB of memory.
 
 ## Make it look designed
 
 1. Show one thing the reader can touch, and let them drag the thing itself: the curve, the pill, the globe. One or two separate controls at most.
-2. Make the first frame finished. Many readers only look, so it must look good and make sense with no click.
+2. Make the first frame finished. Many readers only look, and it may start by itself while they read, so it must look good and make sense with no click.
 3. Take the palette from the subject. One strong color for what matters, quiet tones for the rest.
 4. Fill the width. Put the picture against the edges and pad only the text. No title bar, cards or boxes in boxes: the message already frames it.
 5. Three text sizes: one large number, body text, and 12 px labels. Label things where they are, not in a legend.
