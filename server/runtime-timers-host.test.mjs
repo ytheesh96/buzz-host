@@ -150,3 +150,27 @@ test("timers.cancel: not found, an old runner, and no runner (the ledger file is
   assert.deepEqual(saved.cancelled.map((tomb) => tomb.id), ["c1"], "a resumed Claude's restored job will be stopped");
   assert.equal((await stopped.rpc["timers.cancel"]({}, { pubkey: AGENT, scopeKey: "chan", sessionId: "s1", id: "c1" }, admin)).reason, "not_found");
 });
+
+test("a stopped agent's one-shot that came due while Claude was off is still listed, and cancelling another timer keeps it", async (t) => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "timers-off-"));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const now = Date.now();
+  const ledger = new RuntimeTimers({ agentDir: root, log: quiet });
+  const timer = (id, nextFireAt) => ({ id, kind: "cron", tool: "CronCreate", cron: "0 9 * * *", prompt: id, createdAt: now, nextFireAt, recurring: false });
+  ledger.slot("chan", "s1", { key: "chan", channelId: "chan" }).timers = { late: timer("late", now - 3_600_000), next: timer("next", now + 3_600_000) };
+  ledger.changed();
+  await ledger.flush();
+  const rpc = createRuntimeTimersRpc({
+    host: createRuntimeTimersHost(),
+    readMeta: async () => ({ pubkey: AGENT }),
+    listMetas: async () => [],
+    canAccessAgent: () => true,
+    ledgerDir: () => root,
+    proxy: async () => ({ notRunning: true }),
+    offPeriods: async () => [[now - 7_200_000, null]],
+  });
+  const ids = async () => (await rpc["timers.list"]({}, { pubkey: AGENT }, admin)).timers.map((one) => one.id);
+  assert.deepEqual(await ids(), ["late", "next"]);
+  await rpc["timers.cancel"]({}, { pubkey: AGENT, scopeKey: "chan", sessionId: "s1", id: "next" }, admin);
+  assert.deepEqual(await ids(), ["late"]);
+});

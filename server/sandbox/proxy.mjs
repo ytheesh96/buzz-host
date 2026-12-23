@@ -9,6 +9,7 @@
 // the per-agent token, strips incoming auth headers, injects the real host credential,
 // and forwards only to strictly allowlisted upstream provider URLs:
 //   - /opencode-go/*  -> https://opencode.ai/zen/go/*        (Hermes + OpenCode Go)
+//   - /claude/state   -> {off, offPeriods}: whether the owner turned Claude off here
 //   - /anthropic/*    -> https://api.anthropic.com/*         (API key, setup-token, or Claude Code OAuth)
 //   - /agy/token      -> synthetic OAuth token exchange      (Antigravity CLI)
 //   - /agy/cloudcode/* -> https://daily-cloudcode-pa.googleapis.com/* (Antigravity CLI)
@@ -20,7 +21,7 @@ import path from "node:path";
 import os from "node:os";
 import { Readable } from "node:stream";
 import { readClaudeKey } from "../runner/claude-key.mjs";
-import { CLAUDE_OFF_MESSAGE, claudeIsOff } from "../runner/claude-switch.mjs";
+import { CLAUDE_OFF_MESSAGE, claudeIsOff, claudeState } from "../runner/claude-switch.mjs";
 import { readClaudeToken } from "../runner/claude-token.mjs";
 
 const HEX64 = /^[0-9a-f]{64}$/;
@@ -377,6 +378,9 @@ export function createSandboxProxy({
         });
         return;
       }
+
+      // Whether the owner turned Claude off: the runner keeps its Claude chats' timers meanwhile.
+      if (pathname === "/claude/state" && method === "GET") return sendJson(res, 200, await claudeState({ env: { ...env, HOME: homeDir } }));
 
       // 4. Claude Code: /anthropic/* -> https://api.anthropic.com/*
       if (pathname.startsWith("/anthropic/")) {

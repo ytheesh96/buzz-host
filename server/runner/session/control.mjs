@@ -85,6 +85,12 @@ export function createControlHandler({ pool, recovery = null, drivers = {}, buil
       if (typeof id !== "string" || !TIMER_ID_RE.test(id)) return { error: "invalid timer id" };
       return pool?.cancelTimer?.(scopeKey, sessionId, id) ?? { cancelled: false };
     }
+    // The owner turned Claude on or off, or changed its key or sign-in (buzz-host `claude.*`):
+    // answered once no idle Claude process goes on with what it had.
+    if (op === "claude_changed") {
+      await pool?.checkClaude?.({ signIn: request.signIn === true });
+      return { ok: true };
+    }
     if (!["state", "cancel", "new", "compact"].includes(op)) return { error: "unknown op" };
     const channel = request.channel;
     const root = request.root;

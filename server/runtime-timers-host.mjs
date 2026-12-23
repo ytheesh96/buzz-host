@@ -106,7 +106,7 @@ const TIMER_ID = /^[A-Za-z0-9_-]{1,64}$/;
  * deps: host (createRuntimeTimersHost), readMeta(pubkey), listMetas(),
  * canAccessAgent(session, meta), ledgerDir(pubkey, meta), proxy(pubkey, request, notRunning).
  */
-export function createRuntimeTimersRpc({ host, readMeta, listMetas, canAccessAgent, ledgerDir, proxy, clock = Date.now, log = console }) {
+export function createRuntimeTimersRpc({ host, readMeta, listMetas, canAccessAgent, ledgerDir, proxy, offPeriods = async () => [], clock = Date.now, log = console }) {
   const checkPubkey = (pubkey) => {
     if (typeof pubkey !== "string" || !HEX64.test(pubkey)) throw new Error("Invalid agent pubkey");
   };
@@ -119,7 +119,7 @@ export function createRuntimeTimersRpc({ host, readMeta, listMetas, canAccessAge
   const fromLedger = async (pubkey, m) => {
     const agentDir = ledgerDir(pubkey, m);
     if (!agentDir) return [];
-    const ledger = new RuntimeTimers({ agentDir, clock, log: { log() {}, warn() {} }, readOnly: true });
+    const ledger = new RuntimeTimers({ agentDir, clock, log: { log() {}, warn() {} }, readOnly: true, offPeriods: await offPeriods() });
     await ledger.load();
     return ledger.list().map(cleanTimer).filter(Boolean);
   };
@@ -150,7 +150,7 @@ export function createRuntimeTimersRpc({ host, readMeta, listMetas, canAccessAge
       if (reply?.notRunning) {
         // No runner: edit its ledger; the tombstone stops a cron Claude restores on --resume.
         const agentDir = ledgerDir(pubkey, m);
-        const ledger = agentDir ? new RuntimeTimers({ agentDir, clock, log }) : null;
+        const ledger = agentDir ? new RuntimeTimers({ agentDir, clock, log, offPeriods: await offPeriods() }) : null;
         await ledger?.load();
         const timer = ledger?.cancel(scopeKey, sessionId, id, clock()) ?? null;
         await ledger?.flush();

@@ -22,6 +22,10 @@
 // resumed one, which restores its crons) may still fire it, and the session pool
 // stops that turn instead of running it (`suppressed()`).
 //
+// While the owner has Claude turned off nothing fires, and nothing is dropped
+// for being late: on again, a recurring job goes on at its next run, and what
+// was due once is marked `missed`, for the session pool to deliver.
+//
 // Persisted to <agentDir>/runtime-timers.json, keyed by scope and session id.
 import fs from "node:fs/promises";
 import path from "node:path";
@@ -244,7 +248,9 @@ function scopeSnapshot(scope) {
 }
 
 export class RuntimeTimers {
-  constructor({ agentDir = "", clock = Date.now, log = console, onChange = () => {}, readOnly = false } = {}) {
+  constructor({ agentDir = "", clock = Date.now, log = console, onChange = () => {}, readOnly = false, offPeriods = [] } = {}) {
+    /** When Claude was turned off: [[from, to]] in ms, `to` null while it is (claude-switch.mjs). */
+    this.offPeriods = offPeriods;
     this.file = agentDir ? path.join(agentDir, TIMERS_FILE) : "";
     /** buzz-host reading a stopped agent's ledger: never write it. */
     this.readOnly = readOnly === true;
@@ -444,7 +450,8 @@ export class RuntimeTimers {
   /**
    * Drop what can no longer fire: expired recurring jobs, one-shots and wakeups
    * long past their time. A recurring job whose run passed moves to its next.
-   * A lost wakeup stays until the pool delivers it.
+   * A lost wakeup stays until the pool delivers it, and so does what was due
+   * once while Claude was off.
    */
   prune(now = this.clock()) {
     let dirty = false;
@@ -453,11 +460,13 @@ export class RuntimeTimers {
         for (const [id, entry] of Object.entries(slot.timers ?? {})) {
           if (entry.kind === "cron" && entry.recurring) {
             if ((entry.expiresAt && now >= entry.expiresAt) || entry.nextFireAt === null) { delete slot.timers[id]; dirty = true; continue; }
-            if (Number.isFinite(entry.nextFireAt) && now - entry.nextFireAt > STALE_AFTER_MS) {
+            if (Number.isFinite(entry.nextFireAt) && (now - entry.nextFireAt > STALE_AFTER_MS || (entry.nextFireAt <= now && this.dueWhileOff(entry.nextFireAt)))) {
               entry.nextFireAt = this.nextRun(entry, now);
               if (entry.nextFireAt === null) delete slot.timers[id];
               dirty = true;
             }
+          } else if (entry.nextFireAt <= now && this.dueWhileOff(entry.nextFireAt)) {
+            if (entry.kind === "cron" && !entry.missed) { entry.missed = true; dirty = true; }
           } else if (entry.kind === "cron" && (!Number.isFinite(entry.nextFireAt) || now - entry.nextFireAt > STALE_AFTER_MS)) {
             delete slot.timers[id];
             dirty = true;
@@ -473,6 +482,16 @@ export class RuntimeTimers {
     if (this.dropTombstones((tomb) => !this.tombstoneLive(tomb, now))) dirty = true;
     if (dirty) this.changed();
     return dirty;
+  }
+
+  /** Did this run come due while Claude was off? One due a little earlier that is still here hadn't fired either. */
+  dueWhileOff(at) {
+    return Number.isFinite(at) && this.offPeriods.some(([from, to]) => at >= from - STALE_AFTER_MS && (to === null || at <= to));
+  }
+
+  /** What Buzz has to deliver itself, soonest first: a wakeup whose process is gone, a one-shot job missed while Claude was off. */
+  undelivered(scopeKey, sessionId) {
+    return this.forSession(scopeKey, sessionId).filter((entry) => (entry.kind === "wakeup" && entry.lost) || entry.missed).sort((a, b) => a.nextFireAt - b.nextFireAt);
   }
 
   // ---------- the owner's cancels ----------

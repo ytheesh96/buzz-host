@@ -2,7 +2,11 @@
 // choice is kept in, read by buzz-host, by agent-run before it starts a Claude
 // agent, and by the Claude driver before it starts `claude`.
 //
-//   {"enabled": false, "changedAt": "…", "leftStopped": ["<pubkey>"]}
+//   {"enabled": false, "changedAt": "…", "leftStopped": ["<pubkey>"],
+//    "retry": ["<pubkey>"], "offPeriods": [["<from>", "<to>"]]}
+//
+// `retry`: turning on didn't start these. `offPeriods`: when it was off, so a
+// timer that came due then is known from one that is simply old.
 //
 // No file, or no `enabled`, means the owner never chose: nothing is held back.
 import { randomBytes } from "node:crypto";
@@ -25,9 +29,11 @@ export async function readClaudeSwitch({ env = process.env, fs = nodeFs } = {}) 
       ...(typeof raw?.changedAt === "string" ? { changedAt: raw.changedAt } : {}),
       leftStopped: Array.isArray(raw?.leftStopped) ? raw.leftStopped.filter((p) => typeof p === "string") : [],
       starting: raw?.starting === true,
+      retry: Array.isArray(raw?.retry) ? raw.retry.filter((p) => typeof p === "string") : [],
+      offPeriods: Array.isArray(raw?.offPeriods) ? raw.offPeriods.filter((p) => Array.isArray(p) && p.length === 2 && p.every((at) => Number.isFinite(Date.parse(at)))) : [],
     };
   } catch {
-    return { enabled: null, leftStopped: [], starting: false };
+    return { enabled: null, leftStopped: [], starting: false, retry: [], offPeriods: [] };
   }
 }
 
@@ -45,5 +51,24 @@ export async function writeClaudeSwitch(value, { env = process.env, fs = nodeFs 
   }
 }
 
-/** Whether the owner turned Claude off here. */
-export const claudeIsOff = async (options) => (await readClaudeSwitch(options)).enabled === false;
+/**
+ * What a runner needs to know: `{ off, offPeriods: [[from, to]] }` in ms, the
+ * running period with `to: null`. A sandboxed runner has no such file and asks
+ * its proxy (sandbox/proxy.mjs). Throws when the proxy doesn't answer.
+ */
+export async function claudeState({ env = process.env, fs = nodeFs, fetchImpl = globalThis.fetch } = {}) {
+  if (env.BUZZ_HOST_CLAUDE_STATE_URL) {
+    const response = await fetchImpl(env.BUZZ_HOST_CLAUDE_STATE_URL, { headers: { authorization: `Bearer ${env.CLAUDE_CODE_OAUTH_TOKEN ?? ""}` }, signal: AbortSignal.timeout(5_000) });
+    if (!response.ok) throw new Error(`Claude's state: HTTP ${response.status}`);
+    const state = await response.json();
+    return { off: state?.off === true, offPeriods: Array.isArray(state?.offPeriods) ? state.offPeriods : [] };
+  }
+  const { enabled, changedAt, offPeriods } = await readClaudeSwitch({ env, fs });
+  const off = enabled === false;
+  const periods = offPeriods.map((period) => period.map((at) => Date.parse(at)));
+  if (off) periods.push([Date.parse(changedAt) || 0, null]);
+  return { off, offPeriods: periods };
+}
+
+/** Whether the owner turned Claude off here. (A sandbox that can't ask: its proxy refuses anyway.) */
+export const claudeIsOff = async (options) => (await claudeState(options).catch(() => ({ off: false }))).off;

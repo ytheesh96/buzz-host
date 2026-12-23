@@ -7,8 +7,19 @@ import { claudeCredentials, claudeKeyStatus } from "./runner/claude-key.mjs";
 import { launchEnv } from "./runner/drivers/claude/spawn.mjs";
 
 const CACHE_MS = 5_000;
-/** What would sign `claude` in from the environment, taken out to ask for the login alone. */
-const CREDENTIAL_ENV = ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN"];
+/** What signs `claude` in from the environment, or sends it to a cloud provider: taken out to ask for the login alone. */
+export const NO_OTHER_SIGN_IN = Object.freeze(
+  Object.fromEntries(
+    [
+      "ANTHROPIC_API_KEY",
+      "ANTHROPIC_AUTH_TOKEN",
+      "CLAUDE_CODE_OAUTH_TOKEN",
+      ...["BEDROCK", "VERTEX", "FOUNDRY", "MANTLE", "GATEWAY", "ANTHROPIC_AWS", "ANTHROPIC_GOOGLE_CLOUD"].map((name) => `CLAUDE_CODE_USE_${name}`),
+    ].map((name) => [name, null]),
+  ),
+);
+/** Leaves out the owner's own settings files, which can do the same (`apiKeyHelper`, `env`). */
+const NO_SETTINGS = ["--setting-sources", ""];
 
 /** stdout of a command that may exit non-zero (`auth status` exits 1 when signed out). */
 function output(command, args, { env, timeoutMs = 15_000 }) {
@@ -34,11 +45,11 @@ function parseStatus(text) {
 const word = (value) => (typeof value === "string" && /^[a-z0-9_-]{1,40}$/i.test(value) ? value : undefined);
 
 /**
- * `auth status` JSON → `{ signedIn, method, source? }`:
+ * `auth status` JSON → `{ signedIn, method, source?, provider? }`:
  *   subscription        the login of `claude auth login`
  *   api-key             source: "buzz" (claude.key.set) | "environment" | "claude-settings"
  *   setup-token         `buzz-host claude-token set`, or CLAUDE_CODE_OAUTH_TOKEN
- *   other               a cloud provider or something newer than this list
+ *   other               provider: "bedrock" | "vertex" | "foundry" | …, or something newer than this list
  */
 export function describeSignIn(status, { keyStored = false } = {}) {
   if (!status) return { signedIn: null, method: null };
@@ -52,8 +63,10 @@ export function describeSignIn(status, { keyStored = false } = {}) {
       return { signedIn: true, method: "api-key", source: keyStored ? "buzz" : "claude-settings" };
     case "oauth_token":
       return { signedIn: true, method: "setup-token" };
-    default:
-      return { signedIn: true, method: "other" };
+    default: {
+      const provider = status.authMethod === "third_party" ? word(status.apiProvider) : undefined;
+      return { signedIn: true, method: "other", ...(provider ? { provider } : {}) };
+    }
   }
 }
 
@@ -91,9 +104,10 @@ export function createClaudeStatus({ command, env, now = Date.now, cacheMs = CAC
     const handed = await claudeCredentials(base);
     const used = await ask(handed.env, handed.args);
     if (!used) return nothing;
-    // Something else may win over a login that is there all the same: ask without it.
-    const login = used.authMethod === "claude.ai" ? used : await ask(Object.fromEntries(CREDENTIAL_ENV.map((name) => [name, null])));
-    const subscription = login ? login.authMethod === "claude.ai" || login.storedClaudeAiLogin === true : null;
+    // Two facts: what Claude uses, and whether the subscription login is there. When something else wins,
+    // Claude doesn't mention the login, so ask again without all that. Null: it still says something else.
+    const login = used.authMethod === "claude.ai" ? used : await ask(NO_OTHER_SIGN_IN, NO_SETTINGS);
+    const subscription = !login ? null : login.authMethod === "claude.ai" || login.storedClaudeAiLogin === true ? true : login.loggedIn ? null : false;
     const plan = subscription ? word(login.subscriptionType) : undefined;
     return { ...describeSignIn(used, { keyStored: key.set }), subscription, ...(plan ? { plan } : {}), key };
   }

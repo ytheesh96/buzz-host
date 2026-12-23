@@ -29,6 +29,7 @@ import { memoryCheckFrom } from "./session/memory.mjs";
 import { createActivityPublisher, observerControlFilter } from "./activity/frames.mjs";
 import { createUsagePublisher } from "./activity/usage.mjs";
 import { serveControl } from "./session/control.mjs";
+import { claudeState } from "./claude-switch.mjs";
 import { WakeScanner } from "./session/wake.mjs";
 import { commandOf, runCommand } from "./session/commands.mjs";
 import { applyTurnPicks, picksOf } from "./session/picks.mjs";
@@ -467,6 +468,7 @@ export async function createRunner(options = {}) {
     relay,
     notifyHost,
     runtimeTimers,
+    claudeState: options.claudeState ?? (() => claudeState({ env })),
     // A turn Claude starts by itself (a timer fired) runs like an Attention wake of the chat that set it.
     onAutonomousTurn: (scope, auto) => {
       const batch = { events: [], timerFire: auto.timer ?? null, scope, ...(scope?.channelId ? { channelInfo: channelDirectory.channelInfo(scope.channelId) ?? {} } : {}) };

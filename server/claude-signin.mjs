@@ -17,6 +17,7 @@
 import { execFile, spawn } from "node:child_process";
 import fs from "node:fs/promises";
 import path from "node:path";
+import { NO_OTHER_SIGN_IN } from "./claude-status.mjs";
 import { launchEnv } from "./runner/drivers/claude/spawn.mjs";
 
 const TIME_LIMIT_MS = 10 * 60_000;
@@ -62,7 +63,7 @@ function failure(output) {
  * @param {() => string} deps.command        the `claude` to start ("" when there is none)
  * @param {() => object} deps.env
  * @param {() => boolean} [deps.pasteCode]  whether a pasted code may be handed to Claude (config `claudePasteCode`, off by default)
- * @param {() => Promise<boolean>} deps.signedIn  asks `claude` afterwards whether the login is there
+ * @param {() => Promise<boolean>} deps.signedIn  asks `claude` afterwards; false only when it says the login isn't there
  * @param {(event: "progress"|"end") => void} [deps.onChange]
  */
 export function createClaudeSignIn({ dir, command, env, signedIn, pasteCode = () => false, onChange = () => {}, timeLimitMs = TIME_LIMIT_MS, graceMs = BROWSER_GRACE_MS, addressLimitMs = ADDRESS_LIMIT_MS, log = console } = {}) {
@@ -91,7 +92,7 @@ export function createClaudeSignIn({ dir, command, env, signedIn, pasteCode = ()
 
     const child = spawn(command(), ["auth", "login", "--claudeai"], {
       cwd: dir,
-      env: launchEnv(env(), { BROWSER: script, ANTHROPIC_API_KEY: null, ANTHROPIC_AUTH_TOKEN: null, CLAUDE_CODE_OAUTH_TOKEN: null }),
+      env: launchEnv(env(), { ...NO_OTHER_SIGN_IN, BROWSER: script }),
       stdio: [running.pasteCode ? "pipe" : "ignore", "pipe", "pipe"],
       detached: true,
     });

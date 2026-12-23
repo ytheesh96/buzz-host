@@ -3,8 +3,9 @@
 // README "Claude on this computer" lists the answers.
 //
 // Owner only, twice: auth.mjs ADMIN_ONLY_METHODS refuses guests and delegate
-// tokens, and every method checks the session again here. Agents have no way
-// to call RPCs at all (their tools come through mcp.sock).
+// tokens, and every method checks the session again here. Agents get no tool for
+// it (theirs come through mcp.sock). One on the host runner is a program of this
+// user, though, and can reach the local port as the owner, for any RPC.
 import path from "node:path";
 import { assertOwnerSession } from "./auth.mjs";
 import { createClaudeInstaller } from "./claude-install.mjs";
@@ -16,15 +17,18 @@ import { CLAUDE_OFF_MESSAGE, readClaudeSwitch, writeClaudeSwitch } from "./runne
 /** `hello.capabilities.claude` for the owner: the version of these methods. */
 export const CLAUDE_RPC_VERSION = 1;
 
+/** Off periods kept for timers that came due in them (runner/runtime-timers.mjs). */
+const MAX_OFF_PERIODS = 10;
 const RUNNING = new Set(["active", "activating", "reloading"]);
 const isClaude = (m) => m?.activated === true && m.runtime === "claude";
 
 /**
  * Claude on or off for this computer. Off stops the Claude agents (whoever
  * they belong to) and keeps them from starting; nothing of theirs is deleted.
- * `services` is the plain service manager.
+ * `services` is the plain service manager; `onSwitched` tells the other agents'
+ * runners, whose Claude chats and timers stop and go on too.
  */
-export function createClaudeSwitch({ env, services, listMetas, log = console } = {}) {
+export function createClaudeSwitch({ env, services, listMetas, onSwitched = async () => {}, log = console } = {}) {
   let queue = Promise.resolve();
   const serialized = (task) => {
     const next = queue.then(task, task);
@@ -57,8 +61,27 @@ export function createClaudeSwitch({ env, services, listMetas, log = console } =
     return each(agents.filter((m) => !leftStopped.includes(m.pubkey)), (pubkey) => services.disableAndStop(pubkey));
   }
 
-  const startAll = async (leftStopped) =>
-    each((await claudeAgents()).filter((m) => !leftStopped.includes(m.pubkey)), (pubkey) => services.enableAndStart(pubkey));
+  const statusOf = (m) => services.status(m.pubkey).catch(() => "unknown");
+
+  /**
+   * Start `agents` and save "on", with those that didn't start: the next "on" or
+   * start-up tries them again. They run either way, so a failed save is only logged.
+   */
+  async function startAndSave(agents, offPeriods) {
+    const result = await each(agents, (pubkey) => services.enableAndStart(pubkey));
+    const retry = result.failed.map((m) => m.pubkey);
+    await save({ enabled: true, offPeriods, ...(retry.length ? { retry } : {}) }).catch((error) => log.error?.(`claude switch: not saved: ${error.message}`));
+    return result;
+  }
+
+  /** Those of `retry` that still don't run. */
+  async function notStarted(retry) {
+    const agents = (await claudeAgents()).filter((m) => retry.includes(m.pubkey));
+    const states = await Promise.all(agents.map(statusOf));
+    return agents.filter((_m, i) => !RUNNING.has(states[i]));
+  }
+
+  const switched = () => onSwitched().catch((error) => log.error?.(`claude switch: telling the agents: ${error.message}`));
 
   return {
     read,
@@ -69,13 +92,16 @@ export function createClaudeSwitch({ env, services, listMetas, log = console } =
       return m?.runtime === "claude" && (await read()).enabled === false;
     },
 
-    /** `{ on, agents: [{pubkey, name, runner, running}] }`. Never chosen: on when there are Claude agents. */
+    /** `{ on, agents: [{pubkey, name, runner, running, startFailed?}] }`. Never chosen: on when there are Claude agents. */
     async state() {
-      const [{ enabled }, agents] = await Promise.all([read(), claudeAgents()]);
+      const [{ enabled, retry }, agents] = await Promise.all([read(), claudeAgents()]);
       return {
         on: enabled ?? agents.length > 0,
         agents: await Promise.all(
-          agents.map(async (m) => ({ pubkey: m.pubkey, name: m.name, runner: m.runner || "host", running: RUNNING.has(await services.status(m.pubkey).catch(() => "unknown")) })),
+          agents.map(async (m) => {
+            const running = RUNNING.has(await statusOf(m));
+            return { pubkey: m.pubkey, name: m.name, runner: m.runner || "host", running, ...(!running && retry.includes(m.pubkey) ? { startFailed: true } : {}) };
+          }),
         ),
       };
     },
@@ -86,29 +112,39 @@ export function createClaudeSwitch({ env, services, listMetas, log = console } =
         if (!enabled) {
           const agents = await claudeAgents();
           let { leftStopped } = before;
-          if (before.enabled !== false) {
-            const states = await Promise.all(agents.map((m) => services.status(m.pubkey).catch(() => "unknown")));
-            leftStopped = agents.filter((_m, i) => states[i] === "inactive").map((m) => m.pubkey);
+          // While turning on isn't finished, who was stopped by hand is still what "off" noted.
+          if (before.enabled !== false && !before.starting) {
+            const states = await Promise.all(agents.map(statusOf));
+            // Down because turning on failed for it isn't stopped by hand.
+            leftStopped = agents.filter((m, i) => states[i] === "inactive" && !before.retry.includes(m.pubkey)).map((m) => m.pubkey);
           }
           // Saved first: from here on nothing starts them again.
-          await save({ enabled: false, leftStopped, ...(before.enabled === false ? { changedAt: before.changedAt } : {}) });
-          const { done, failed } = await stopRunning(agents, leftStopped);
+          await save({ enabled: false, leftStopped, offPeriods: before.offPeriods, ...(before.enabled === false ? { changedAt: before.changedAt } : {}) });
+          const [{ done, failed }] = await Promise.all([stopRunning(agents, leftStopped), switched()]);
           log.log?.(`claude switch: off, ${done.length} agent(s) stopped`);
           return { on: false, stopped: done, failed };
         }
-        if (before.enabled === true && !before.starting) return { on: true, started: [], failed: [] };
-        const wasOff = before.enabled === false || before.starting;
-        await save({ enabled: true, ...(wasOff ? { starting: true, leftStopped: before.leftStopped } : {}) });
-        const { done, failed } = wasOff ? await startAll(before.leftStopped) : { done: [], failed: [] };
-        if (wasOff) await save({ enabled: true });
+        if (before.enabled === true && !before.starting) {
+          if (!before.retry.length) return { on: true, started: [], failed: [] };
+          const { done, failed } = await startAndSave(await notStarted(before.retry), before.offPeriods);
+          return { on: true, started: done, failed };
+        }
+        if (before.enabled === null) {
+          await save({ enabled: true });
+          return { on: true, started: [], failed: [] };
+        }
+        const offPeriods = before.enabled ? before.offPeriods : [...before.offPeriods, [before.changedAt ?? new Date(0).toISOString(), new Date().toISOString()]].slice(-MAX_OFF_PERIODS);
+        await save({ enabled: true, starting: true, leftStopped: before.leftStopped, offPeriods });
+        const wanted = (await claudeAgents()).filter((m) => !before.leftStopped.includes(m.pubkey));
+        const [{ done, failed }] = await Promise.all([startAndSave(wanted, offPeriods), switched()]);
         log.log?.(`claude switch: on, ${done.length} agent(s) started`);
         return { on: true, started: done, failed };
       }),
 
-    /** A Claude agent was set up: with no choice made yet, Claude counts as on from now. */
+    /** A Claude agent was set up: with no choice made yet, Claude counts as on from now (also when that can't be saved). */
     used: () =>
       serialized(async () => {
-        if ((await read()).enabled === null) await save({ enabled: true });
+        if ((await read()).enabled === null) await save({ enabled: true }).catch((error) => log.error?.(`claude switch: not saved: ${error.message}`));
       }),
 
     /** At start-up: record an existing setup as on, and finish a switch that a restart cut short. */
@@ -119,11 +155,12 @@ export function createClaudeSwitch({ env, services, listMetas, log = console } =
         if (now.enabled === null) {
           if (agents.length) await save({ enabled: true });
         } else if (now.enabled === false) {
-          const states = await Promise.all(agents.map((m) => services.status(m.pubkey).catch(() => "unknown")));
+          const states = await Promise.all(agents.map(statusOf));
           await stopRunning(agents.filter((_m, i) => RUNNING.has(states[i])));
         } else if (now.starting) {
-          await startAll(now.leftStopped);
-          await save({ enabled: true });
+          await startAndSave(agents.filter((m) => !now.leftStopped.includes(m.pubkey)), now.offPeriods);
+        } else if (now.retry.length) {
+          await startAndSave(await notStarted(now.retry), now.offPeriods);
         }
       }),
   };
@@ -135,15 +172,15 @@ export function createClaudeSwitch({ env, services, listMetas, log = console } =
  * @param {() => object} deps.env         the env they start it with
  * @param {string} deps.dataDir           buzz-host's data folder
  * @param {ReturnType<typeof createClaudeSwitch>} deps.claudeSwitch
- * @param {() => Promise<void>} [deps.onSignInChanged]  the credential changed: running agents take it up when idle
+ * @param {(change: {signIn: boolean}) => Promise<void>} [deps.onSignInChanged]  the key changed, or (`signIn`) the owner signed in: running agents take it up
  * @param {() => boolean} [deps.pasteCode]  config `claudePasteCode`
  * @param {() => void} [deps.onChange]    something `claude.status` shows changed
  */
 export function createClaudeRpc({ command, env, dataDir, claudeSwitch, onSignInChanged = async () => {}, onChange = () => {}, installer: installerOptions = {}, signIn: signInOptions = {}, pasteCode = () => false, log = console } = {}) {
   const status = createClaudeStatus({ command, env });
-  const signInChanged = async () => {
+  const signInChanged = async (change = { signIn: false }) => {
     status.changed();
-    await onSignInChanged().catch((error) => log.error?.(`claude: restarting agents: ${error.message}`));
+    await onSignInChanged(change).catch((error) => log.error?.(`claude: restarting agents: ${error.message}`));
   };
   const installer = createClaudeInstaller({ dir: path.join(dataDir, "claude-install"), env, installed: () => status.installed(), onChange: () => (status.changed(), onChange()), log, ...installerOptions });
   const signIn = createClaudeSignIn({
@@ -151,9 +188,10 @@ export function createClaudeRpc({ command, env, dataDir, claudeSwitch, onSignInC
     command,
     env,
     pasteCode,
-    signedIn: async () => (await status.signIn({ refresh: true })).subscription === true,
+    // Only a clear no is a failure: what else Claude is set up with may hide the login from us, and it isn't what was asked.
+    signedIn: async () => (await status.signIn({ refresh: true })).subscription !== false,
     onChange: (event) => {
-      if (event === "end" && signIn.status().state === "done") void signInChanged();
+      if (event === "end" && signIn.status().state === "done") void signInChanged({ signIn: true });
       onChange();
     },
     log,
@@ -220,7 +258,8 @@ export function createClaudeRpc({ command, env, dataDir, claudeSwitch, onSignInC
     },
     async start() {
       await signIn.sweep();
-      await claudeSwitch.reconcile();
+      // Without a saved choice nobody is held back, and this computer's other agents need buzz-host up.
+      await claudeSwitch.reconcile().catch((error) => log.error?.(`claude switch: start-up: ${error.message}`));
     },
     async close() {
       await Promise.all([installer.cancel(), signIn.cancel()]);

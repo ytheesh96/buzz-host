@@ -9,7 +9,7 @@
 // setup-token and the subscription login.
 //
 // Never log or return the key.
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import nodeFs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -77,13 +77,16 @@ export async function claudeKeyStatus({ env = process.env, fs = nodeFs } = {}) {
 const sq = (value) => `'${String(value).replaceAll("'", `'\\''`)}'`;
 
 /**
- * How a `claude` buzz-host starts is signed in: `{ env, args }` to add. The
+ * How a `claude` buzz-host starts is signed in: `{ env, args }` to add, and
+ * `id`, a hash that changes with the key or token (never logged). The
  * stored key as `--settings {"apiKeyHelper"}`; without one the stored
  * setup-token as env; with neither nothing, so Claude uses its own login. Only
  * one is handed over: with a key, Claude would ignore the token anyway.
  */
 export async function claudeCredentials(baseEnv = process.env, { fs = nodeFs } = {}) {
-  if (await readClaudeKey({ env: baseEnv, fs }))
-    return { env: {}, args: ["--settings", JSON.stringify({ apiKeyHelper: `cat ${sq(claudeKeyPath(baseEnv))}` })] };
-  return { env: await claudeTokenEnv(baseEnv, { fs }), args: [] };
+  const id = (kind, value) => createHash("sha256").update(`${kind} ${value}`).digest("hex");
+  const key = await readClaudeKey({ env: baseEnv, fs });
+  if (key) return { id: id("key", key), env: {}, args: ["--settings", JSON.stringify({ apiKeyHelper: `cat ${sq(claudeKeyPath(baseEnv))}` })] };
+  const env = await claudeTokenEnv(baseEnv, { fs });
+  return { id: id("token", JSON.stringify(env)), env, args: [] };
 }

@@ -49,7 +49,7 @@ export async function claudeSessionExists(sessionId, env = process.env) {
  * @param {object|(() => object)} [options.extraEnv] e.g. git identity GIT_CONFIG_* pairs
  * @param {string|(() => string|Promise<string>)} [options.systemPrompt] appended system prompt (base + instructions)
  * @param {string} [options.version] skip the `--version` probe (tests)
- * @param {(env: object) => Promise<{env: object, args: string[]}>} [options.credentials] the stored API key or `claude setup-token` token (read at each spawn, so a new one needs no restart)
+ * @param {(env: object) => Promise<{id?: string, env: object, args: string[]}>} [options.credentials] the stored API key or `claude setup-token` token (read at each spawn; `id` changes with it, and a process started with another one is replaced)
  * @param {(options: {env: object}) => Promise<boolean>} [options.isOff] whether the owner turned Claude off on this computer (asked before each turn)
  */
 export function createClaudeDriver({
@@ -157,6 +157,7 @@ export function createClaudeDriver({
     });
     await child.start();
     handle.process = child;
+    handle.credentialId = signIn.id;
     handle.sessionId = sessionId;
     // The runtime-timer ledger follows which sessions have a live process (Claude restores crons on --resume).
     notify(handle, "onProcessStart", { sessionId, resumed: Boolean(resume) });
@@ -167,6 +168,14 @@ export function createClaudeDriver({
     return child;
   }
 
+  /**
+   * Whether the handle's process holds a key, token or login that was removed or replaced since it
+   * started. A running `claude` keeps the one it has (2.1.354: also a key whose helper prints another one now).
+   */
+  async function outdated(handle) {
+    return Boolean(handle?.process?.alive) && (await credentials(env)).id !== handle.credentialId;
+  }
+
   /** Start (or restart) a handle's process: resume its session, else a fresh one. A resume miss falls back to fresh. */
   async function ensureProcess(handle) {
     // Off reaches other agents' Claude chats and workers too, from their next turn.
@@ -174,7 +183,14 @@ export function createClaudeDriver({
       await handle.process?.close().catch(() => {});
       throw new Error(CLAUDE_OFF_MESSAGE);
     }
-    if (handle.process?.alive) return handle.process;
+    if (handle.process?.alive) {
+      if (!(await outdated(handle))) return handle.process;
+      // A turn Claude started by itself ends first; background work goes with the process, as it would use the old key too.
+      if (handle.process.work?.autonomous) await handle.process.work.autonomous.settled;
+      else if (handle.process.busy) return handle.process;
+      await handle.process.close().catch(() => {});
+      handle.process = null;
+    }
     const previous = handle.process;
     handle.process = null;
     const resume = Boolean(handle.sessionId) && (handle.started || handle.resumeRequested);
@@ -344,6 +360,13 @@ export function createClaudeDriver({
         { id: "model", category: "model", currentValue: active.id, options: models.map((model) => ({ value: model.id, name: model.label, resolvedModel: model.resolvedModel })) },
         { id: "effort", category: "thought_level", currentValue: child?.effort || child?.ownEffort || "", options: active.efforts.map((level) => ({ value: level, name: level })) },
       ];
+    },
+
+    outdated,
+
+    /** The owner signed Claude in again: what this session's process holds is the login from before. */
+    signInChanged(handle) {
+      if (handle?.process) handle.credentialId = null;
     },
 
     /** True while foreground or non-ambient background work still needs the child. */

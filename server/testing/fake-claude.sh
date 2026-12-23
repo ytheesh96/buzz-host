@@ -4,12 +4,17 @@
 fake="$HOME/fake"
 login="$HOME/.claude/.credentials.json"
 helper=""
+settings="$HOME/.claude/settings.json"
 if [ "$1" = "--settings" ]; then helper="$2"; shift 2; fi
+if [ "$1" = "--setting-sources" ]; then settings=/dev/null; shift 2; fi
+grep -qs apiKeyHelper "$settings" && helper=settings
+grep -qs CLAUDE_CODE_USE_BEDROCK "$settings" && CLAUDE_CODE_USE_BEDROCK=1
 case "$1 $2" in
   "--version ") echo "9.9.9 (Claude Code)" ;;
   "install "*) mkdir -p "$HOME/.local/bin" && cp "$0" "$HOME/.local/bin/claude" && echo "$2" > "$fake/installed" ;;
   "auth status")
-    if [ -n "$ANTHROPIC_API_KEY" ]; then echo '{"loggedIn":true,"authMethod":"api_key","email":"someone@example.com"}'
+    if [ -n "$CLAUDE_CODE_USE_BEDROCK" ] || [ -f "$fake/managed-bedrock" ]; then echo '{"loggedIn":true,"authMethod":"third_party","apiProvider":"bedrock"}'
+    elif [ -n "$ANTHROPIC_API_KEY" ]; then echo '{"loggedIn":true,"authMethod":"api_key","email":"someone@example.com"}'
     elif [ -n "$helper" ]; then echo '{"loggedIn":true,"authMethod":"api_key_helper","email":"someone@example.com"}'
     elif [ -n "$CLAUDE_CODE_OAUTH_TOKEN" ]; then echo '{"loggedIn":true,"authMethod":"oauth_token"}'
     elif [ -f "$login" ]; then echo '{"loggedIn":true,"authMethod":"claude.ai","email":"someone@example.com","orgName":"Private Org","subscriptionType":"max"}'

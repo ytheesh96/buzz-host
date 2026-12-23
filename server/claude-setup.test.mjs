@@ -14,7 +14,7 @@ import { createClaudeRpc, createClaudeSwitch } from "./claude-rpc.mjs";
 import { signInAddress } from "./claude-signin.mjs";
 import { createClaudeStatus } from "./claude-status.mjs";
 import { claudeCredentials, claudeKeyPath, normalizeClaudeKey } from "./runner/claude-key.mjs";
-import { claudeSwitchPath, readClaudeSwitch, writeClaudeSwitch } from "./runner/claude-switch.mjs";
+import { claudeState, claudeSwitchPath, readClaudeSwitch, writeClaudeSwitch } from "./runner/claude-switch.mjs";
 import { writeClaudeToken } from "./runner/claude-token.mjs";
 import { createClaudeDriver } from "./runner/drivers/claude/driver.mjs";
 import { createHostCredentialLoaders } from "./sandbox/proxy.mjs";
@@ -39,7 +39,7 @@ async function until(check, what) {
 const exists = (file) => fs.access(file).then(() => true, () => false);
 
 /** A throwaway home with (or without) the stand-in, and everything wired to it. */
-async function setup(t, { installed = true, metas = [], states = {}, signIn = {}, installer = {}, pasteCode } = {}) {
+async function setup(t, { installed = true, metas = [], states = {}, signIn = {}, installer = {}, pasteCode, onSwitched } = {}) {
   const home = await fs.mkdtemp(path.join("/tmp", "bh-claude-"));
   t.after(() => fs.rm(home, { recursive: true, force: true, maxRetries: 3 }));
   await fs.mkdir(path.join(home, "fake"));
@@ -68,7 +68,7 @@ async function setup(t, { installed = true, metas = [], states = {}, signIn = {}
   };
   const lines = [];
   const log = { log: (l) => lines.push(l), warn: (l) => lines.push(l), error: (l) => lines.push(l) };
-  const claudeSwitch = createClaudeSwitch({ env, services, listMetas: async () => metas, log });
+  const claudeSwitch = createClaudeSwitch({ env, services, listMetas: async () => metas, onSwitched, log });
   const seen = { signInChanged: 0, changed: 0 };
   const dataDir = path.join(home, "data");
   const rpc = createClaudeRpc({
@@ -431,6 +431,87 @@ test("off says who couldn't be stopped, and asking again tries them again", asyn
   assert.ok(s.calls.some(([, p]) => p === pk(2)));
   assert.deepEqual((await readClaudeSwitch({ env: s.vars })).leftStopped, [pk(4)], "still knows which one was stopped before");
 });
+
+test("an agent that didn't start when Claude was turned on is tried again, and never taken for one stopped by hand", async (t) => {
+  const s = await setup(t, { metas: agents(), states: running() });
+  const boxed = { pubkey: pk(2), name: "Boxed" };
+  const failsToStart = async () => {
+    await s.call("claude.set", { enabled: false });
+    s.failing.add(pk(2));
+    assert.deepEqual((await s.call("claude.set", { enabled: true })).failed, [boxed]);
+  };
+  await failsToStart();
+  assert.deepEqual((await s.call("claude.status")).agents.map((a) => [a.name, a.running, a.startFailed]), [["Ada", true, undefined], ["Boxed", false, true], ["Resting", false, undefined]]);
+  await failsToStart(); // off and on again
+  assert.deepEqual((await readClaudeSwitch({ env: s.vars })).retry, [pk(2)]);
+  s.failing.clear();
+  s.calls.length = 0;
+  assert.deepEqual(await s.call("claude.set", { enabled: true }), { on: true, started: [boxed], failed: [] });
+  assert.deepEqual(await s.call("claude.set", { enabled: true }), { on: true, started: [], failed: [] });
+  assert.deepEqual(s.calls, [["start", pk(2)]], "only that one, once");
+  await failsToStart();
+  s.failing.clear();
+  await s.rpc.start();
+  assert.equal(s.status[pk(2)], "active", "also when buzz-host starts");
+  assert.equal(s.status[pk(4)], "inactive", "the one stopped by hand stays down");
+
+  await writeClaudeSwitch({ enabled: true, starting: true, leftStopped: [pk(4)] }, { env: s.vars });
+  s.status[pk(1)] = "inactive"; // cut short before Ada was started
+  await s.call("claude.set", { enabled: false });
+  assert.deepEqual((await readClaudeSwitch({ env: s.vars })).leftStopped, [pk(4)]);
+});
+
+test("a choice that can't be saved: buzz-host starts, nobody goes silent, and a new Claude agent can be made", async (t) => {
+  const s = await setup(t, { metas: agents(), states: running() });
+  await fs.writeFile(path.join(s.home, ".config"), "not a folder");
+  await s.rpc.start();
+  assert.ok(s.lines.some((line) => /start-up/.test(line)), "logged");
+  await s.claudeSwitch.used();
+  await assert.rejects(s.call("claude.set", { enabled: false }));
+  assert.deepEqual(s.calls, []);
+  assert.equal((await s.call("claude.status")).on, true);
+  await s.rpc.assertOn("claude");
+});
+
+test("when Claude was off is remembered for the timers that came due then, and the other agents' runners are told", async (t) => {
+  let told = 0;
+  const s = await setup(t, { metas: agents(), states: running(), onSwitched: async () => void told++ });
+  assert.deepEqual(await claudeState({ env: s.vars }), { off: false, offPeriods: [] });
+  const start = Date.now();
+  await s.call("claude.set", { enabled: false });
+  const [[from, to]] = (await claudeState({ env: s.vars })).offPeriods;
+  assert.ok(from >= start && to === null);
+  await s.call("claude.set", { enabled: false });
+  await s.call("claude.set", { enabled: true });
+  const { off, offPeriods } = await claudeState({ env: s.vars });
+  assert.equal(off, false);
+  assert.equal(offPeriods.length, 1);
+  assert.equal(offPeriods[0][0], from);
+  assert.ok(offPeriods[0][1] >= from);
+  assert.equal(told, 3);
+  for (let i = 0; i < 12; i++) for (const enabled of [false, true]) await s.call("claude.set", { enabled });
+  assert.equal((await claudeState({ env: s.vars })).offPeriods.length, 10);
+});
+
+for (const [what, prepare, uses] of [
+  ["a key helper in Claude's settings", (s) => fs.writeFile(path.join(s.home, ".claude/settings.json"), '{"apiKeyHelper":"echo x"}'), { method: "api-key", source: "claude-settings", subscription: true }],
+  ["Bedrock in Claude's settings", (s) => fs.writeFile(path.join(s.home, ".claude/settings.json"), '{"env":{"CLAUDE_CODE_USE_BEDROCK":"1"}}'), { method: "other", provider: "bedrock", subscription: true }],
+  ["Bedrock in the environment", (s) => void (s.vars.CLAUDE_CODE_USE_BEDROCK = "1"), { method: "other", provider: "bedrock", subscription: true }],
+  ["Bedrock set by an administrator, which can't be left out", (s) => fs.writeFile(path.join(s.home, "fake/managed-bedrock"), ""), { method: "other", provider: "bedrock", subscription: null }],
+])
+  test(`a sign-in that worked is done with ${what}; the login and what Claude uses are separate facts`, async (t) => {
+    const s = await setup(t);
+    await fs.mkdir(path.join(s.home, ".claude"));
+    await prepare(s);
+    await s.call("claude.signin.start");
+    await until(async () => (await s.call("claude.progress")).attempt.state === "waiting", "the address");
+    await fs.writeFile(path.join(s.home, "fake/answer"), "ok");
+    await until(async () => !["waiting", "starting"].includes((await s.call("claude.progress")).attempt.state), "the end");
+    assert.deepEqual((await s.call("claude.progress")).attempt, { state: "done" });
+    const { signIn } = await s.call("claude.status", { refresh: true });
+    for (const [name, value] of Object.entries(uses)) assert.equal(signIn[name], value, name);
+    assert.equal(signIn.signedIn, true);
+  });
 
 test("start-up: an existing setup is recorded as on, a new one stays undecided, a cut-short switch is finished", async (t) => {
   const old = await setup(t, { metas: agents(), states: running() });

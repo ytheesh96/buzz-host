@@ -66,6 +66,7 @@ import {
   writeFile as writeHostFile,
 } from "./fs.mjs";
 import { proxyControl as routeControl } from "./control.mjs";
+import { claudeState } from "./runner/claude-switch.mjs";
 import * as desktop from "./desktop/desktop.mjs";
 import { acquire as leaseAcquire, release as leaseRelease, publicView } from "./desktop/lease.mjs";
 import { acceptUpgrade, bridge as rfbBridge } from "./desktop/rfb-bridge.mjs";
@@ -150,7 +151,7 @@ function assertDesktopSupported() {
 }
 const plainServices = createServiceManager();
 /** Claude on or off for this computer (claude-rpc.mjs). */
-const claudeSwitch = createClaudeSwitch({ env: () => process.env, services: plainServices, listMetas: () => listAllMetas() });
+const claudeSwitch = createClaudeSwitch({ env: () => process.env, services: plainServices, listMetas: () => listAllMetas(), onSwitched: () => tellRunners({}) });
 const heldByClaudeSwitch = async (pubkey) => claudeSwitch.holds(await meta(pubkey).catch(() => null));
 // While Claude is off, no save, tool switch or start-up step starts a Claude agent.
 const services = {
@@ -657,6 +658,22 @@ function claudeCommand(env = process.env) {
   return "";
 }
 
+/**
+ * Any agent can have Claude chats. Tell every runner that Claude was turned on or
+ * off or has another key or sign-in; it lets go of its idle Claude processes before
+ * it answers. One that doesn't answer finds out by itself, except about a sign-in.
+ */
+async function tellRunners({ signIn = false }) {
+  const agents = (await listAllMetas()).filter((m) => m.activated);
+  await Promise.all(
+    agents.map((m) =>
+      proxyControl(m.pubkey, { op: "claude_changed", ...(signIn && !isSandboxed(m) ? { signIn } : {}) }, 5_000, {}).catch((error) =>
+        console.error(`agent ${m.pubkey.slice(0, 8)}: not told about Claude: ${error.message}`),
+      ),
+    ),
+  );
+}
+
 /** The owner's `claude.*` RPCs. */
 const claudeRpc = createClaudeRpc({
   command: claudeCommand,
@@ -666,7 +683,8 @@ const claudeRpc = createClaudeRpc({
   pasteCode: () => config.claudePasteCode,
   onChange: () => hostEvents.emit("claude"),
   // A running `claude` keeps the credential it started with. Sandboxed agents' come from the proxy, per request.
-  onSignInChanged: async () => {
+  onSignInChanged: async ({ signIn }) => {
+    await tellRunners({ signIn });
     const agents = (await listAllMetas()).filter((m) => m.activated && m.runtime === "claude" && !isSandboxed(m));
     await Promise.all(agents.map(async (m) => (await active(m.pubkey)) === "active" && restartWhenIdle(m.pubkey, m.name)));
   },
@@ -1130,6 +1148,7 @@ const timersRpc = createRuntimeTimersRpc({
   // The runner's agent dir, where runtime-timers.json lives (as scheduler-denials.json).
   ledgerDir: (pubkey, m) => denialsDir(pubkey, m),
   proxy: (pubkey, request, notRunning) => proxyControl(pubkey, request, 10_000, notRunning),
+  offPeriods: async () => (await claudeState()).offPeriods,
 });
 
 const methods = {
