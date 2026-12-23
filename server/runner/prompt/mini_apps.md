@@ -13,9 +13,9 @@ Make one when the reader will learn more by exploring, adjusting or watching tha
 
 Don't make one for a plain answer, a short table, one number, a list, a static chart, or a form that only computes a number. Never add one as decoration. If you're unsure, write the answer and offer the app in one sentence.
 
-## Most readers may only see the code
+## Many readers can't run it
 
-On Mac, Windows, phones and older apps the block is shown as code. So the message must work without the app:
+On Mac, Windows, phones and older apps, and where mini apps are switched off, the reader gets the page's title with one line saying it can't run, or the plain code. So the message must work without the app:
 
 1. Put the main answer in words **above** the block, with the numbers that matter.
 2. Say in one sentence what the app adds. Don't write "see the app for the answer".
@@ -40,13 +40,14 @@ On Mac, Windows, phones and older apps the block is shown as code. So the messag
 
 ## Make it work everywhere it runs
 
-- **Size:** the page gets the message's width, 320 to 690 px, and its own height from 160 to 640 px. Anything taller scrolls, so stay under 640. Redraw when the width changes. Give the picture a height in px, never the page a `vh` or `height: 100%` height: the app's height follows the page, so it would keep growing to 640. Think through 320, 420, 560 and 690 px. At 320, labels that sit side by side run into each other: shorten or drop some.
+- **Size:** in the message, the page gets the message's width, usually 240 to 704 px, and its own height from 160 to 640 px. Anything taller scrolls, so stay under 640. The reader can also open it large over Buzz, up to about 1520 x 920 px, or in a window of its own, while it keeps running: use the extra width, and keep what the reader has set when the size changes. Redraw when the width changes. Give the picture a height in px, never the page a `vh` or `height: 100%` height: the app's height follows the page, so it would keep growing to 640. Think through 240, 320, 420, 560, 704 and 1500 px. At 320 and below, labels that sit side by side run into each other: shorten or drop some.
+- **Bottom right corner:** keep controls and numbers out of the lowest 40 px at the right, about 240 px wide. Buzz's own buttons (Open large, Stop, …) cover that corner while the reader points at the app.
 - **Edges:** start with `body { margin: 0; padding: 0 }`. Buzz's base style adds 16 px of padding.
 - **Light and dark:** set `:where(:root) { color-scheme: light dark }` and write each color once as `light-dark(light, dark)`. The `:where` lets Buzz's own choice win. Plain HTML without your own styles already follows Buzz; its colors are `--color-background-primary`, `--color-text-primary`, `--color-text-secondary` and `--color-border-primary`. On canvas, read colors with `getComputedStyle` each time you draw.
 - **Font:** `"Adwaita Sans", system-ui, sans-serif`. A missing first font can stop WebKit from trying the next one.
 - **Canvas:** draw at `Math.min(devicePixelRatio, 2)`.
 - **Pointer:** use pointer events with `setPointerCapture`. Targets are at least 24 px.
-- **Keyboard:** everything you can drag also takes focus and arrow keys, with `role="slider"`, `aria-label`, `aria-valuemin`, `aria-valuemax`, `aria-valuenow` and `aria-valuetext`. Show the focus. Leave Shift+Escape alone: it takes the keyboard back out of the app.
+- **Keyboard:** everything you can drag also takes focus and arrow keys, with `role="slider"`, `aria-label`, `aria-valuemin`, `aria-valuemax`, `aria-valuenow` and `aria-valuetext`. Show the focus. Give Escape and Shift+Escape no meaning of your own: Escape closes the large view before your page sees it, and Shift+Escape takes the keyboard back out of the app.
 - **Reduced motion:** with `matchMedia("(prefers-reduced-motion: reduce)")`, show a finished still picture or separate steps instead of movement.
 - **Still unless something changes:** moving apps cost battery, and yours may start without being asked. Draw on input or a new width, never in an endless loop. If something must move, stop `requestAnimationFrame` and timers when it has arrived, when `document.hidden`, and after about 20 seconds without input.
 - **Slower beside others:** when two or more apps are in view, each draws at most about 15 times a second and its page runs at most half of the time. Only the one the reader points at or types in runs at full speed. So work out movement from the time that has passed, not from the number of frames. On its own an app has one core. Its page may take 512 MB of memory.
@@ -138,4 +139,4 @@ It draws only on input or a new width, so it is silent when idle and needs no re
 
 ## Before you send
 
-Read your page once as a reader: the words answer the question alone, the first frame is finished, nothing is loaded from outside, it fits at 320 px, it works in dark and by keyboard, and made-up data says so. If you have a browser, open the page and look for errors in the console.
+Read your page once as a reader: the words answer the question alone, the first frame is finished, nothing is loaded from outside, it fits at 240 px and still looks right at 1500 px, it works in dark and by keyboard, and made-up data says so. If you have a browser, open the page and look for errors in the console.
