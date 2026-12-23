@@ -8,6 +8,7 @@ import { resolvePublicUrl } from "../server/tokens-cli.mjs";
 import { listenerPorts, parseArgs, printJson } from "./host.mjs";
 import { describeDiscovery, discoveryReport } from "./pair.mjs";
 import { waitForHealth } from "./up.mjs";
+import { forgetFailedStart } from "../server/runner/claude-switch.mjs";
 import { restartAgentsWhenIdle } from "../server/agent-restart.mjs";
 
 export const STATUS_USAGE = `Usage: buzz-host status [--json]
@@ -160,6 +161,8 @@ export async function runDown(argv, host, io) {
   } else if (!opts["keep-agents"]) agents = await host.agents();
   // Server first: nothing is left to react to the agents going away.
   const result = await change(host, { server, agents, action: "stop" });
+  // Stopped by hand: buzz-host doesn't start one that failed to start when Claude was turned on.
+  await forgetFailedStart(agents.map((a) => a.pubkey), { env: { HOME: host.home } }).catch((error) => io.err(`claude.json: ${error.message}`));
   if (opts.json) printJson(io, result);
   else printChange(io, result, "stopped");
   return 0;

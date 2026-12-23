@@ -667,9 +667,10 @@ async function tellRunners({ signIn = false }) {
   const agents = (await listAllMetas()).filter((m) => m.activated);
   await Promise.all(
     agents.map((m) =>
-      proxyControl(m.pubkey, { op: "claude_changed", ...(signIn && !isSandboxed(m) ? { signIn } : {}) }, 5_000, {}).catch((error) =>
-        console.error(`agent ${m.pubkey.slice(0, 8)}: not told about Claude: ${error.message}`),
-      ),
+      proxyControl(m.pubkey, { op: "claude_changed", ...(signIn && !isSandboxed(m) ? { signIn } : {}) }, 5_000, {})
+        // A runner from before the switch, not restarted since the update, would never find out.
+        .then((reply) => (reply?.error === "unknown op" && m.runtime !== "claude" ? restartWhenIdle(m.pubkey, m.name) : null))
+        .catch((error) => console.error(`agent ${m.pubkey.slice(0, 8)}: not told about Claude: ${error.message}`)),
     ),
   );
 }

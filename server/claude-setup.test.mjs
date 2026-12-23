@@ -461,6 +461,22 @@ test("an agent that didn't start when Claude was turned on is tried again, and n
   assert.deepEqual((await readClaudeSwitch({ env: s.vars })).leftStopped, [pk(4)]);
 });
 
+test("an agent that failed to start, ran later and was stopped by hand stays down", async (t) => {
+  const s = await setup(t, { metas: agents(), states: running() });
+  await s.call("claude.set", { enabled: false });
+  s.failing.add(pk(2));
+  await s.call("claude.set", { enabled: true });
+  s.failing.clear();
+  s.status[pk(2)] = "active"; // started after all
+  await s.call("claude.status");
+  s.status[pk(2)] = "inactive"; // stopped by hand
+  s.calls.length = 0;
+  await s.rpc.start();
+  assert.deepEqual(await s.call("claude.set", { enabled: true }), { on: true, started: [], failed: [] });
+  assert.deepEqual(s.calls, []);
+  assert.equal((await readClaudeSwitch({ env: s.vars })).enabled, true);
+});
+
 test("a choice that can't be saved: buzz-host starts, nobody goes silent, and a new Claude agent can be made", async (t) => {
   const s = await setup(t, { metas: agents(), states: running() });
   await fs.writeFile(path.join(s.home, ".config"), "not a folder");

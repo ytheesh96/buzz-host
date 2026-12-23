@@ -571,7 +571,7 @@ export async function createRunner(options = {}) {
         firstTurn,
         ...(standingContext?.length ? { standingContext } : {}),
         startedByAttention: turnOptions.wake === true,
-        ...(batch.timerFire ? { startedBy: `a ${batch.timerFire.tool || "Claude"} timer you set` } : {}),
+        ...(batch.timerFire ? { startedBy: batch.timerFire.workStopped ? "buzz-host, because background work of yours was stopped" : `a ${batch.timerFire.tool || "Claude"} timer you set` } : {}),
         wakePrompt: batch.wakePrompt ?? batch.wake?.prompt,
         runtimeSwitch: turnOptions.runtimeSwitch === true && !rolledBack && (firstTurn || Boolean(turnOptions.historyNote)),
         historyNote: rolledBack ? "" : historyNote,

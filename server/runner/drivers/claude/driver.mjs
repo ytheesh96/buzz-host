@@ -149,6 +149,7 @@ export function createClaudeDriver({
         if (typeof hook === "function") hook({ ...auto, sessionId: handle.sessionId || auto.sessionId });
         else void auto.attach({});
       },
+      onTimerInTurn: (fire) => notify(handle, "onTimerInTurn", { ...fire, sessionId: handle.sessionId || sessionId }),
       ...(typeof options.timerGuard === "function" ? { timerGuard: (tool, input) => options.timerGuard(tool, input, { sessionId: handle.sessionId || sessionId }) } : {}),
       ...(killGraceMs !== undefined ? { killGraceMs } : {}),
       ...(initTimeoutMs !== undefined ? { initTimeoutMs } : {}),
@@ -188,6 +189,7 @@ export function createClaudeDriver({
       // A turn Claude started by itself ends first; background work goes with the process, as it would use the old key too.
       if (handle.process.work?.autonomous) await handle.process.work.autonomous.settled;
       else if (handle.process.busy) return handle.process;
+      if (handle.process.active) notify(handle, "onWorkStopped");
       await handle.process.close().catch(() => {});
       handle.process = null;
     }

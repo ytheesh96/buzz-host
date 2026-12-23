@@ -73,10 +73,13 @@ export class ClaudeSession {
     idleTimeoutMs = DEFAULT_IDLE_TIMEOUT_MS,
     hardTimeoutMs = DEFAULT_HARD_TIMEOUT_MS,
     onAutonomous = null,
+    onTimerInTurn = null,
     timerGuard = null,
     log = console,
   } = {}) {
     Object.assign(this, { command, args, cwd, env, spawnImpl, systemPrompt, initTimeoutMs, callTimeoutMs, killGraceMs, idleTimeoutMs, hardTimeoutMs, log });
+    /** Told of a timer that fired while a turn of ours was already waiting. */
+    this.onTimerInTurn = onTimerInTurn;
     /** Told of each turn Claude starts by itself (a timer fired, background work came back while idle). */
     this.onAutonomous = typeof onAutonomous === "function" ? onAutonomous : null;
     /** `(tool, input) => reason`: a non-empty reason denies a CronCreate/ScheduleWakeup (guest caps). */
@@ -466,6 +469,8 @@ export class ClaudeSession {
         const commandUuid = String(message.command_uuid ?? "");
         // Claude started something nobody sent now: a timer fired, or background work came back while idle.
         if (message.state === "started" && !this.work && this.alive) this.adopt({ commandUuid, source: message.wakeup_source, scheduledFor: message.scheduled_for });
+        // It started just as a message was sent: it runs before that turn, not as one of its own.
+        else if (message.state === "started" && message.wakeup_source) this.onTimerInTurn?.({ source: message.wakeup_source, scheduledFor: message.scheduled_for });
         const current = this.work;
         if (message.state === "started") this.replying = true;
         if (message.state === "started" && current?.uuids.has(commandUuid)) current.started = true;

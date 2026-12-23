@@ -12,7 +12,7 @@ import { createClaudeInstaller } from "./claude-install.mjs";
 import { createClaudeSignIn } from "./claude-signin.mjs";
 import { createClaudeStatus } from "./claude-status.mjs";
 import { claudeKeyStatus, removeClaudeKey, writeClaudeKey } from "./runner/claude-key.mjs";
-import { CLAUDE_OFF_MESSAGE, readClaudeSwitch, writeClaudeSwitch } from "./runner/claude-switch.mjs";
+import { CLAUDE_OFF_MESSAGE, forgetFailedStart, readClaudeSwitch, writeClaudeSwitch } from "./runner/claude-switch.mjs";
 
 /** `hello.capabilities.claude` for the owner: the version of these methods. */
 export const CLAUDE_RPC_VERSION = 1;
@@ -94,16 +94,17 @@ export function createClaudeSwitch({ env, services, listMetas, onSwitched = asyn
 
     /** `{ on, agents: [{pubkey, name, runner, running, startFailed?}] }`. Never chosen: on when there are Claude agents. */
     async state() {
-      const [{ enabled, retry }, agents] = await Promise.all([read(), claudeAgents()]);
-      return {
-        on: enabled ?? agents.length > 0,
-        agents: await Promise.all(
-          agents.map(async (m) => {
-            const running = RUNNING.has(await statusOf(m));
-            return { pubkey: m.pubkey, name: m.name, runner: m.runner || "host", running, ...(!running && retry.includes(m.pubkey) ? { startFailed: true } : {}) };
-          }),
-        ),
-      };
+      const [{ enabled, retry }, claude] = await Promise.all([read(), claudeAgents()]);
+      const agents = await Promise.all(
+        claude.map(async (m) => {
+          const running = RUNNING.has(await statusOf(m));
+          return { pubkey: m.pubkey, name: m.name, runner: m.runner || "host", running, ...(!running && retry.includes(m.pubkey) ? { startFailed: true } : {}) };
+        }),
+      );
+      // Started after all: if it is stopped later, that is by hand.
+      const started = agents.filter((a) => a.running && retry.includes(a.pubkey)).map((a) => a.pubkey);
+      if (started.length) void serialized(() => forgetFailedStart(started, { env: env() })).catch((error) => log.error?.(`claude switch: not saved: ${error.message}`));
+      return { on: enabled ?? agents.length > 0, agents };
     },
 
     set: (enabled) =>

@@ -15,6 +15,7 @@ import { bytesToHex, hexToBytes, schnorr, sha256 } from "../server/noble.mjs";
 import { runClaudeToken } from "./claude-token.mjs";
 import { runDoctor } from "./doctor.mjs";
 import { createHost, parseArgs, UsageError } from "./host.mjs";
+import { readClaudeSwitch, writeClaudeSwitch } from "../server/runner/claude-switch.mjs";
 import { runDown, runRestart, runStatus } from "./lifecycle.mjs";
 import { runLogs } from "./logs.mjs";
 import { COMMANDS, usage } from "./main.mjs";
@@ -244,6 +245,16 @@ test("down stops buzz-host and running agents, leaves stopped ones alone", async
   assert.deepEqual(stops, ["buzz-host.service", unitName(keys[0].pubkey)]);
   // Units stay enabled: down never disables or removes anything.
   assert.equal(callsTo(state, "systemctl", "disable").length, 0);
+});
+
+test("down <agent>: buzz-host won't start it for having failed to start when Claude was turned on", async (t) => {
+  const { host, home, io, keys } = await setup(t);
+  const env = { HOME: home };
+  const offPeriods = [["2026-01-01T00:00:00.000Z", "2026-01-01T01:00:00.000Z"]];
+  await writeClaudeSwitch({ enabled: true, offPeriods, retry: [keys[0].pubkey, keys[1].pubkey] }, { env });
+  assert.equal(await runDown(["alice"], host, io), 0);
+  const saved = await readClaudeSwitch({ env });
+  assert.deepEqual([saved.enabled, saved.retry, saved.offPeriods], [true, [keys[1].pubkey], offPeriods]);
 });
 
 test("down --keep-agents and down <agent>", async (t) => {

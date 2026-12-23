@@ -5,6 +5,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import fs from "node:fs/promises";
+import { createServer } from "node:net";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { createTokenStore } from "./auth.mjs";
@@ -132,6 +133,28 @@ esac
   };
   await holds();
   assert.equal((await owner.call("instructions.get", { pubkey: pk(1) })).instructions, "Be brief.");
+
+  // A runner from before the switch doesn't know it: it is restarted, once its turn has ended.
+  let busy = true;
+  const asked = [];
+  const old = createServer((socket) => socket.on("error", () => {}).on("data", (line) => {
+    const { op } = JSON.parse(line);
+    asked.push(op);
+    socket.end(`${JSON.stringify(op === "busy" ? { busy, turns: busy ? 1 : 0 } : { error: "unknown op" })}\n`);
+  }));
+  const sockets = path.join(run, "buzz-host", `${pk(2).slice(0, 16)}.d`);
+  await fs.mkdir(sockets, { recursive: true, mode: 0o700 });
+  await new Promise((resolve) => old.listen(path.join(sockets, "1.sock"), resolve));
+  const restarts = async () => (await fs.readFile(calls, "utf8")).split("\n").filter((line) => line === `restart buzz-agent@${pk(2)}.service`).length;
+  const restarted = await restarts();
+  await owner.call("claude.set", { enabled: false });
+  assert.ok(asked.includes("claude_changed"));
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  assert.equal(await restarts(), restarted, "not in the middle of its turn");
+  busy = false;
+  for (let i = 0; i < 100 && (await restarts()) === restarted; i++) await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.equal(await restarts(), restarted + 1);
+  await new Promise((resolve) => old.close(resolve));
 
   // It survives a restart of buzz-host.
   await stopChild(child);

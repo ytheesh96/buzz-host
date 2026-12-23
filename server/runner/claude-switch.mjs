@@ -51,6 +51,14 @@ export async function writeClaudeSwitch(value, { env = process.env, fs = nodeFs 
   }
 }
 
+/** These agents ran since, or were stopped by hand: turning on isn't tried again for them. */
+export async function forgetFailedStart(pubkeys, options = {}) {
+  const now = await readClaudeSwitch(options);
+  const retry = now.retry.filter((pubkey) => !pubkeys.includes(pubkey));
+  if (retry.length === now.retry.length) return;
+  await writeClaudeSwitch({ ...now, retry }, options);
+}
+
 /**
  * What a runner needs to know: `{ off, offPeriods: [[from, to]] }` in ms, the
  * running period with `to: null`. A sandboxed runner has no such file and asks
@@ -59,6 +67,7 @@ export async function writeClaudeSwitch(value, { env = process.env, fs = nodeFs 
 export async function claudeState({ env = process.env, fs = nodeFs, fetchImpl = globalThis.fetch } = {}) {
   if (env.BUZZ_HOST_CLAUDE_STATE_URL) {
     const response = await fetchImpl(env.BUZZ_HOST_CLAUDE_STATE_URL, { headers: { authorization: `Bearer ${env.CLAUDE_CODE_OAUTH_TOKEN ?? ""}` }, signal: AbortSignal.timeout(5_000) });
+    if (response.status === 404) return { off: false, offPeriods: [] }; // a buzz-host from before the switch
     if (!response.ok) throw new Error(`Claude's state: HTTP ${response.status}`);
     const state = await response.json();
     return { off: state?.off === true, offPeriods: Array.isArray(state?.offPeriods) ? state.offPeriods : [] };

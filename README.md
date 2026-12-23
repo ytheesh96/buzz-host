@@ -532,7 +532,8 @@ as this user and could still read the file, like any other file of yours.
 key saved here, `CLAUDE_CODE_OAUTH_TOKEN` or the stored setup-token, the subscription login. So with both
 a key and a subscription, the key is used and billed. Remove the key to go back to the subscription.
 A running turn finishes on what it started with. From then on every Claude chat, also those of agents on
-other runtimes, runs on what is there now: a removed or replaced key isn't used again.
+other runtimes, runs on what is there now: a removed or replaced key isn't used again. Background work a chat
+still had running ends with the old process; the agent gets a turn in that chat that says so.
 
 **Off** stops this computer's Claude agents, sandboxed and guests' ones included, and nothing starts them
 until it is on again, also after a reboot. Their chats, memory and settings stay. Agents on other
@@ -540,7 +541,9 @@ runtimes keep running; a chat of theirs that was moved to Claude says that Claud
 it is in has ended. Claude's own timers stop too, and none is deleted. When Claude is on again, a
 recurring one goes on at its next run, without the ones it missed, and one that was due once meanwhile
 is delivered late, a chat at a time. An agent that was already stopped by hand isn't started by turning
-Claude on; one that didn't start is tried again by the next "on", or when buzz-host starts. The choice is in
+Claude on; one that didn't start is tried again by the next "on", or when buzz-host starts, unless it ran
+since or was stopped with `buzz-host down <agent>`. An agent whose runner is from before this switch is
+restarted once its turn ends, so that off reaches its Claude chats too. The choice is in
 `~/.config/buzz-host/claude.json`. Without one, a computer with Claude agents counts as on and nothing is
 held back, and buzz-host also starts when it can't save one. Releases older than this don't know the
 switch: turn Claude on before a rollback. After one with Claude off, its agents stay stopped, and
@@ -652,7 +655,10 @@ an old saved `allowRuntimeSchedulers` is ignored.
   the session (`--resume`), and Claude's own restore fires the job; buzz-host never fires a cron
   itself, so nothing fires twice. A `ScheduleWakeup` lives only in the process that set it: when
   that process is gone (released, crashed, agent restarted), the runner delivers its prompt as a
-  wake turn when it is due. On start, the runner re-arms everything in the ledger. `/new`, a runtime
+  wake turn when it is due. The same goes for a one-shot cron that came due while there was no process, or
+  while one started: Claude doesn't restore it. As long as a process is up, its timers are left to it.
+  When a session can't be reopened, its one-shot is delivered that way too and a recurring job skips
+  that run. On start, the runner re-arms everything in the ledger. `/new`, a runtime
   move or a resume miss drops that session's timers.
 - **Seeing and cancelling them** (for the app's "Waiting on" list). Same access as the agent itself:
   the owner/admin sees every agent, a guest only its own.
