@@ -6,6 +6,8 @@ import { constants } from "node:fs";
 import path from "node:path";
 import { parseListenerConfig } from "../server/auth.mjs";
 import { runtimeProblem } from "../server/runner/drivers/registry.mjs";
+import { readClaudeKey } from "../server/runner/claude-key.mjs";
+import { claudeIsOff } from "../server/runner/claude-switch.mjs";
 import { readClaudeToken } from "../server/runner/claude-token.mjs";
 import { readDefinitions, resolveCustom } from "../server/runner/drivers/custom-runtimes.mjs";
 import {
@@ -205,6 +207,11 @@ export async function runChecks(host) {
     }
     anyRuntime = true;
     let viaEnv = spec.envKeys.find((k) => env[k]);
+    if (spec.id === "claude" && (await claudeIsOff({ env: { ...env, HOME: host.home }, fs }))) {
+      add("runtime-claude", "info", "claude: installed, turned off on this computer (its agents are stopped)", "turn it on in Buzz");
+      continue;
+    }
+    if (!viaEnv && spec.storedToken && (await readClaudeKey({ env: { ...env, HOME: host.home }, fs }))) viaEnv = "API key saved from Buzz";
     if (!viaEnv && spec.storedToken && (await readClaudeToken({ env: { ...env, HOME: host.home }, fs }))) viaEnv = "buzz-host claude-token";
     let signedIn = viaEnv ? true : null;
     if (signedIn === null && spec.signedIn) {

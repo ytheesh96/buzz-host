@@ -11,7 +11,8 @@ import path from "node:path";
 import { ClaudeSession, DEFAULT_HARD_TIMEOUT_MS, DEFAULT_IDLE_TIMEOUT_MS } from "./session.mjs";
 import { cliFeatures, launchArgs, launchEnv, mcpConfigFor, writeMcpConfigFile } from "./spawn.mjs";
 import { catalogModels, normalizeEffort, normalizeModel } from "./protocol.mjs";
-import { claudeTokenEnv } from "../../claude-token.mjs";
+import { claudeCredentials } from "../../claude-key.mjs";
+import { CLAUDE_OFF_MESSAGE, claudeIsOff } from "../../claude-switch.mjs";
 
 export const CLAUDE_DRIVER_ID = "claude";
 
@@ -48,7 +49,8 @@ export async function claudeSessionExists(sessionId, env = process.env) {
  * @param {object|(() => object)} [options.extraEnv] e.g. git identity GIT_CONFIG_* pairs
  * @param {string|(() => string|Promise<string>)} [options.systemPrompt] appended system prompt (base + instructions)
  * @param {string} [options.version] skip the `--version` probe (tests)
- * @param {(env: object) => object|Promise<object>} [options.tokenEnv] the stored `claude setup-token` token as env (read at each spawn, so a new token needs no restart)
+ * @param {(env: object) => Promise<{env: object, args: string[]}>} [options.credentials] the stored API key or `claude setup-token` token (read at each spawn, so a new one needs no restart)
+ * @param {(options: {env: object}) => Promise<boolean>} [options.isOff] whether the owner turned Claude off on this computer (asked before each turn)
  */
 export function createClaudeDriver({
   env = process.env,
@@ -64,7 +66,8 @@ export function createClaudeDriver({
   initTimeoutMs,
   callTimeoutMs,
   sessionExists = (sessionId) => claudeSessionExists(sessionId, env),
-  tokenEnv = claudeTokenEnv,
+  credentials = claudeCredentials,
+  isOff = claudeIsOff,
   mcpConfigDir = "",
   log = console,
 } = {}) {
@@ -113,6 +116,7 @@ export function createClaudeDriver({
     const mcp = options.mcp ?? options.mcpServers ?? null;
     const strictMcp = Boolean(options.mcpStrict);
     const mcpConfigFile = strictMcp ? await sessionConfigFile(handle, sessionId, mcp) : "";
+    const signIn = await credentials(env);
     const args = [...commandArgs, ...launchArgs({
       model: handle.launchModel,
       effort: handle.launchEffort,
@@ -123,12 +127,13 @@ export function createClaudeDriver({
       mcpConfigFile,
       strictMcp,
       features: await featuresOf(),
+      extraArgs: signIn.args,
     })];
     const child = new ClaudeSession({
       command,
       args,
       cwd: options.cwd || undefined,
-      env: launchEnv(env, { ...(await tokenEnv(env)), ...(await resolveValue(extraEnv, options)) }),
+      env: launchEnv(env, { ...signIn.env, ...(await resolveValue(extraEnv, options)) }),
       spawnImpl,
       sessionId,
       resuming: resume,
@@ -164,6 +169,11 @@ export function createClaudeDriver({
 
   /** Start (or restart) a handle's process: resume its session, else a fresh one. A resume miss falls back to fresh. */
   async function ensureProcess(handle) {
+    // Off reaches other agents' Claude chats and workers too, from their next turn.
+    if (await isOff({ env })) {
+      await handle.process?.close().catch(() => {});
+      throw new Error(CLAUDE_OFF_MESSAGE);
+    }
     if (handle.process?.alive) return handle.process;
     const previous = handle.process;
     handle.process = null;

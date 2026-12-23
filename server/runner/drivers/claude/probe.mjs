@@ -8,7 +8,7 @@ import { execFile } from "node:child_process";
 import { catalogModels } from "./protocol.mjs";
 import { ClaudeSession } from "./session.mjs";
 import { cliFeatures, launchArgs, launchEnv } from "./spawn.mjs";
-import { claudeTokenEnv } from "../../claude-token.mjs";
+import { claudeCredentials } from "../../claude-key.mjs";
 
 function cliVersion(command, commandArgs, env) {
   return new Promise((resolve) => {
@@ -23,12 +23,13 @@ const option = (value, label) => ({ value, name: label });
  * the launch flags (a script run by node, in tests); `version` skips the
  * `claude --version` check.
  */
-export async function probeClaudeCatalog({ command = "claude", commandArgs = [], env = process.env, cwd, version, initTimeoutMs = 60_000, spawnImpl, tokenEnv = claudeTokenEnv } = {}) {
-  const childEnv = launchEnv(env, await tokenEnv(env));
+export async function probeClaudeCatalog({ command = "claude", commandArgs = [], env = process.env, cwd, version, initTimeoutMs = 60_000, spawnImpl, credentials = claudeCredentials } = {}) {
+  const signIn = await credentials(env);
+  const childEnv = launchEnv(env, signIn.env);
   const found = version !== undefined ? version : await cliVersion(command, commandArgs, childEnv);
   const session = new ClaudeSession({
     command,
-    args: [...commandArgs, ...launchArgs({ features: cliFeatures(found) })],
+    args: [...commandArgs, ...launchArgs({ features: cliFeatures(found), extraArgs: signIn.args })],
     cwd,
     env: childEnv,
     initTimeoutMs,

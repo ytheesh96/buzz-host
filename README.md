@@ -478,6 +478,59 @@ buzz-host claude-token clear    # back to the interactive login
 - If the stored token itself is revoked or expires, turns fail the same way; run
   `claude setup-token` and `buzz-host claude-token set` again.
 
+## Claude on this computer (`claude.*`)
+
+One Claude per computer, set up from the owner's app: install it, sign it in, turn it on or off.
+Owner only: guests, delegate tokens and people an agent is shared with are refused, and agents have
+no way to call it. `hello.capabilities.claude` is the version of these methods for the owner (now 1);
+a host without it is too old: show "Update this machine".
+
+| Method | Input | Answer |
+|---|---|---|
+| `claude.status` | `{refresh?: true}` | `{version, on, agents: [{pubkey, name, runner, running}], claude: {installed, version?, broken?}, signIn, install, attempt}` |
+| `claude.progress` | | `{install, attempt}`, cheap: for polling while one of them runs |
+| `claude.install.start` / `.cancel` | | `install`, below. Already installed: `{state: "done", version, already: true}` |
+| `claude.signin.start` / `.cancel` | | `attempt`, below. A second start while one waits is an error |
+| `claude.key.set` | `{key}` | `{key: {set: true, storedAt}}` |
+| `claude.key.remove` | | `{removed, key: {set: false}}` |
+| `claude.set` | `{enabled}` | off: `{on: false, stopped: [{pubkey, name}], failed: […]}`; on: `{on: true, started: […], failed: […]}` |
+
+- `signIn`: `{signedIn, method, source?, subscription, plan?, key: {set, storedAt?}}`. `method` is what
+  Claude uses now: `subscription`, `api-key` (`source`: `buzz`, `environment` or `claude-settings`),
+  `setup-token` or `other`. `subscription` says whether a subscription login is there, even when
+  something else wins. `signedIn` is `null` when Claude can't be asked. It means a sign-in is stored,
+  as `claude auth status` reports it, not that Anthropic still accepts it.
+- `install`: `{state}` with `idle`, `downloading` (`version, received, total, percent`), `installing`,
+  `done` (`version`), `failed` (`error`) or `cancelled`.
+- `attempt`: `{state}` with `idle`, `starting`, `waiting` (`url, expiresAt`), `done`, `failed` (`error`),
+  `timed-out` or `cancelled`.
+- With `events.subscribe`, the `claude` topic says when to read them again.
+
+**Installing** does what Anthropic's `install.sh` does: the newest version from `downloads.claude.ai`, its
+SHA-256 checked against Anthropic's manifest, then the program's own `install` (`~/.local/bin/claude`).
+
+**Signing in** starts Claude's own `claude auth login`. Open `url` in a browser **on this computer**:
+Claude takes the answer on a local port. An attempt ends after 10 minutes, and a failed one leaves an
+earlier login as it was. buzz-host never reads, copies, stores or logs the login. It is the same login
+as Claude in this user's terminal.
+
+**The API key** is in `~/.config/buzz-host/anthropic-api-key` (0600). Claude gets a command that prints
+the file (`apiKeyHelper`), so the key is in no command line and no environment. Agents on the host run
+as this user and could still read the file, like any other file of yours.
+
+**What wins** is Claude's own order, for sandboxed agents too: `ANTHROPIC_API_KEY` in the environment, the
+key saved here, `CLAUDE_CODE_OAUTH_TOKEN` or the stored setup-token, the subscription login. So with both
+a key and a subscription, the key is used and billed. Remove the key to go back to the subscription.
+Running agents take up a change when their turn ends.
+
+**Off** stops this computer's Claude agents, sandboxed and guests' ones included, and nothing starts them
+until it is on again, also after a reboot. Their chats, memory and settings stay. Agents on other
+runtimes keep running; a chat of theirs that was moved to Claude says that Claude is off. An agent that
+was already stopped by hand isn't started by turning Claude on. The choice is in
+`~/.config/buzz-host/claude.json`. Without one, a computer with Claude agents counts as on and nothing is
+held back. Releases older than this don't know the switch: after a rollback while Claude is off, its
+agents stay stopped until `buzz-host restart <agent>`.
+
 ## Operating
 
 - Run and inspect it with the [`buzz-host` command](#the-buzz-host-command) (`status`, `logs`, `doctor`, `restart`…)

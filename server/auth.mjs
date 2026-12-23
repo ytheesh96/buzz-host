@@ -109,6 +109,16 @@ export const ADMIN_ONLY_METHODS = new Set([
   "gateway.pair.confirm",
   "gateway.pair.cancel",
   "gateway.pair.list",
+  // This computer's Claude (claude-rpc.mjs): its sign-in, API key and on/off are the owner's.
+  "claude.status",
+  "claude.progress",
+  "claude.install.start",
+  "claude.install.cancel",
+  "claude.signin.start",
+  "claude.signin.cancel",
+  "claude.key.set",
+  "claude.key.remove",
+  "claude.set",
 ]);
 
 export function hashToken(token) {

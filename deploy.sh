@@ -27,6 +27,10 @@ SERVER_FILES=(
   noble.mjs
   workspace.mjs
   catalog.mjs
+  claude-rpc.mjs
+  claude-status.mjs
+  claude-install.mjs
+  claude-signin.mjs
   orchestrator.mjs
   sidebar-workspaces.mjs
   control.mjs

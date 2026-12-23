@@ -16,7 +16,7 @@
 // call announces, such as a crash or an idle restart.
 
 export const EVENTS_VERSION = 1;
-export const HOST_EVENT_TOPICS = Object.freeze(["agents", "attention", "timers", "recovery", "orchestrator"]);
+export const HOST_EVENT_TOPICS = Object.freeze(["agents", "attention", "timers", "recovery", "orchestrator", "claude"]);
 export const HEARTBEAT_MS = 30_000;
 /** Changes to one (topic, pubkey) within this window go out as one event. */
 export const COALESCE_MS = 100;
@@ -191,6 +191,9 @@ export const METHOD_TOPICS = Object.freeze({
   "attention.change": ["attention"],
   "attention.edit": ["attention"],
   "timers.cancel": ["timers"],
+  "claude.key.set": ["claude"],
+  "claude.key.remove": ["claude"],
+  "claude.set": ["agents", "claude"],
   "recovery.cancel": ["recovery"],
   "recovery.releaseHold": ["recovery"],
   "chat.settings.set": ["recovery"],
