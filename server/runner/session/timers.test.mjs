@@ -322,9 +322,10 @@ const KEY = ["sk", "ant", "api03", "k".repeat(40)].join("-");
 /** A throwaway home with the switch and key files, the pool of a normal agent (idle sessions stay open) and what `claude` was started with. */
 async function claudeHome(t, options = {}) {
   const dir = options.dir ?? await fs.mkdtemp(path.join(os.tmpdir(), "pool-claude-"));
-  if (!options.dir) t.after(() => fs.rm(dir, { recursive: true, force: true }));
   const env = { HOME: dir, FAKE_CLAUDE_LOG: path.join(dir, "log"), ...options.env };
   const h = await setup(t, { idlePoolSleepMs: 0, ...options, dir, env });
+  // After setup's own clean-up: until its pool is closed, files are still written here.
+  if (!options.dir) t.after(() => fs.rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }));
   const starts = async () => (await fs.readFile(env.FAKE_CLAUDE_LOG, "utf8").catch(() => "")).split("\n").filter(Boolean).map((line) => JSON.parse(line)).filter((entry) => entry.argv);
   const since = [];
   const turn = async (enabled) => {
