@@ -39,7 +39,7 @@ async function until(check, what) {
 const exists = (file) => fs.access(file).then(() => true, () => false);
 
 /** A throwaway home with (or without) the stand-in, and everything wired to it. */
-async function setup(t, { installed = true, metas = [], states = {}, signIn = {}, installer = {} } = {}) {
+async function setup(t, { installed = true, metas = [], states = {}, signIn = {}, installer = {}, pasteCode } = {}) {
   const home = await fs.mkdtemp(path.join("/tmp", "bh-claude-"));
   t.after(() => fs.rm(home, { recursive: true, force: true, maxRetries: 3 }));
   await fs.mkdir(path.join(home, "fake"));
@@ -81,6 +81,7 @@ async function setup(t, { installed = true, metas = [], states = {}, signIn = {}
     log,
     signIn: { graceMs: 300, ...signIn },
     installer,
+    ...(pasteCode ? { pasteCode } : {}),
   });
   t.after(() => rpc.close());
   const answers = [];
@@ -272,6 +273,36 @@ test("sign-in: a refusal, cancelling, the time limit and a missing browser call 
 
   const none = await setup(t, { installed: false });
   await assert.rejects(none.call("claude.signin.start"), /isn't installed/);
+});
+
+test("a pasted code: refused while the setting is off, handed to Claude and nowhere else when it is on", async (t) => {
+  const attempt = (s, state) => until(async () => ((await s.call("claude.progress")).attempt.state === state ? (await s.call("claude.progress")).attempt : null), state);
+  const off = await setup(t);
+  await off.call("claude.signin.start");
+  const waiting = await attempt(off, "waiting");
+  assert.equal("codeUrl" in waiting, false);
+  assert.equal((await off.call("claude.status")).pasteCode, false);
+  await assert.rejects(off.call("claude.signin.code", { code: "good#code" }), /turned off/);
+  assert.equal((await attempt(off, "waiting")).state, "waiting");
+
+  const s = await setup(t, { pasteCode: () => true });
+  await assert.rejects(s.call("claude.signin.code", { code: "good#code" }), /No sign-in is waiting/);
+  await s.call("claude.signin.start");
+  assert.match((await attempt(s, "waiting")).codeUrl, /^https:\/\/claude\.ai\//);
+  for (const bad of ["", "two words", "two\nlines", 7]) await assert.rejects(s.call("claude.signin.code", { code: bad }), /single line/);
+  assert.equal((await s.call("claude.signin.code", { code: "PASTED-CUT-OFF" })).state, "checking");
+  const again = await until(async () => ((await s.call("claude.progress")).attempt.codeError ? (await s.call("claude.progress")).attempt : null), "Claude to ask again");
+  assert.equal(again.state, "waiting");
+  await s.call("claude.signin.code", { code: "good#code" });
+  await attempt(s, "done");
+  assert.equal((await s.call("claude.status")).signIn.method, "subscription");
+
+  await fs.rm(path.join(s.home, "fake/answer"));
+  await s.call("claude.signin.start");
+  await attempt(s, "waiting");
+  await s.call("claude.signin.code", { code: "PASTED#WRONG" });
+  assert.match((await attempt(s, "failed")).error, /wasn't accepted/);
+  assert.doesNotMatch(s.answers.join() + s.lines.join(), /PASTED|good#code/);
 });
 
 test("only Anthropic's own https addresses are passed on to be opened", () => {

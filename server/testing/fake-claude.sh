@@ -21,7 +21,7 @@ case "$1 $2" in
     echo "Opening browser to sign in…"
     echo "If the browser didn't open, visit: https://claude.ai/oauth/authorize?z-PRINTED-SECRET"
     printf 'Paste code here if prompted > '
-    if [ -p /dev/stdin ]; then
+    if [ ! -c /dev/stdin ]; then # not /dev/null
       while read -r code; do
         case "$code" in
           good#code) echo ok > "$fake/answer"; break ;;

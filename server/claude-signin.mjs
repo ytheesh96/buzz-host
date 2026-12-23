@@ -15,7 +15,6 @@
 //   - stops at once on SIGTERM and closes its port. It has no time limit that
 //     an app could wait for, so there is one here.
 import { execFile, spawn } from "node:child_process";
-import { randomBytes } from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { launchEnv } from "./runner/drivers/claude/spawn.mjs";
@@ -62,12 +61,13 @@ function failure(output) {
  * @param {string} deps.dir                  private folder for one attempt (the $BROWSER script and the address)
  * @param {() => string} deps.command        the `claude` to start ("" when there is none)
  * @param {() => object} deps.env
+ * @param {() => boolean} [deps.pasteCode]  whether a pasted code may be handed to Claude (config `claudePasteCode`, off by default)
  * @param {() => Promise<boolean>} deps.signedIn  asks `claude` afterwards whether the login is there
  * @param {(event: "progress"|"end") => void} [deps.onChange]
  */
-export function createClaudeSignIn({ dir, command, env, signedIn, onChange = () => {}, timeLimitMs = TIME_LIMIT_MS, graceMs = BROWSER_GRACE_MS, addressLimitMs = ADDRESS_LIMIT_MS, log = console } = {}) {
+export function createClaudeSignIn({ dir, command, env, signedIn, pasteCode = () => false, onChange = () => {}, timeLimitMs = TIME_LIMIT_MS, graceMs = BROWSER_GRACE_MS, addressLimitMs = ADDRESS_LIMIT_MS, log = console } = {}) {
   let state = { state: "idle" };
-  let attempt = null; // { id, child, outcome, done, timers }
+  let attempt = null; // { child, outcome, done, timers }
   const pidFile = path.join(dir, "pid");
 
   const set = (next, event = "progress") => {
@@ -92,13 +92,19 @@ export function createClaudeSignIn({ dir, command, env, signedIn, onChange = () 
     const child = spawn(command(), ["auth", "login", "--claudeai"], {
       cwd: dir,
       env: launchEnv(env(), { BROWSER: script, ANTHROPIC_API_KEY: null, ANTHROPIC_AUTH_TOKEN: null, CLAUDE_CODE_OAUTH_TOKEN: null }),
-      stdio: ["ignore", "pipe", "pipe"],
+      stdio: [running.pasteCode ? "pipe" : "ignore", "pipe", "pipe"],
       detached: true,
     });
     running.child = child;
+    child.stdin?.on("error", () => {});
     let output = "";
     const read = (chunk) => {
       output = (output + chunk).slice(-16_384);
+      // Claude asks again after a code that was cut off when copying.
+      if (running.checking && /doesn't look like the full code/.test(output.slice(running.checking.from))) {
+        running.checking = null;
+        set({ ...running.waiting, codeError: "That isn't the whole code. Copy all of it, including the # in the middle." });
+      }
     };
     child.stdout.setEncoding("utf8").on("data", read);
     child.stderr.setEncoding("utf8").on("data", read);
@@ -110,12 +116,17 @@ export function createClaudeSignIn({ dir, command, env, signedIn, onChange = () 
     running.timers.push(setTimeout(() => end(running, "timed-out"), timeLimitMs));
     running.timers.push(
       setInterval(async () => {
-        if (state.url || running.outcome || attempt !== running) return;
+        if (running.waiting || running.outcome || attempt !== running) return;
         const waited = Date.now() - startedAt;
         let url = signInAddress(await fs.readFile(addressFile, "utf8").catch(() => ""));
         if (!url && waited > graceMs) url = signInAddress(/https:\/\/\S+(?=\s)/.exec(output)?.[0] ?? "");
-        if (state.url || running.outcome || attempt !== running) return;
-        if (url) set({ state: "waiting", id: running.id, url, expiresAt: new Date(startedAt + timeLimitMs).toISOString() });
+        if (running.waiting || running.outcome || attempt !== running) return;
+        if (url) {
+          const codeUrl = running.pasteCode ? signInAddress(/https:\/\/\S+(?=\s)/.exec(output)?.[0] ?? "") : "";
+          running.waiting = { state: "waiting", url, ...(codeUrl ? { codeUrl } : {}), expiresAt: new Date(startedAt + timeLimitMs).toISOString() };
+          running.outputLength = () => output.length;
+          set(running.waiting);
+        }
         else if (waited > addressLimitMs) end(running, "no-address");
       }, 100),
     );
@@ -148,15 +159,29 @@ export function createClaudeSignIn({ dir, command, env, signedIn, onChange = () 
       if (!command()) throw new Error("Claude isn't installed on this computer");
       let resolve;
       const done = new Promise((r) => (resolve = r));
-      const running = { id: randomBytes(6).toString("hex"), child: null, outcome: null, finished: false, timers: [], done, resolve };
+      const running = { child: null, outcome: null, finished: false, pasteCode: pasteCode() === true, timers: [], done, resolve };
       attempt = running;
-      set({ state: "starting", id: running.id });
+      set({ state: "starting" });
       log.log?.("claude sign-in: started");
       await begin(running).catch(async (error) => {
         stopGroup(running.child);
         await finish(running, 1, "");
         throw new Error(`Can't start Claude's sign-in (${error.code ?? "error"})`);
       });
+      return { ...state };
+    },
+
+    /** Hand the code `codeUrl`'s page showed to the waiting `claude`, on its stdin. Never kept or logged. */
+    async code(value) {
+      if (!pasteCode()) throw new Error("Pasting a sign-in code is turned off on this computer");
+      const running = attempt;
+      if (!running?.pasteCode || !running.waiting || running.outcome) throw new Error("No sign-in is waiting for a code");
+      if (running.checking) throw new Error("Claude is still checking the last code");
+      const code = typeof value === "string" ? value.trim() : "";
+      if (!/^[\x21-\x7e]{1,4096}$/.test(code)) throw new Error("A sign-in code is a single line without spaces");
+      running.checking = { from: running.outputLength() };
+      set({ state: "checking", expiresAt: running.waiting.expiresAt });
+      running.child.stdin.write(`${code}\n`);
       return { ...state };
     },
 

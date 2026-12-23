@@ -136,9 +136,10 @@ export function createClaudeSwitch({ env, services, listMetas, log = console } =
  * @param {string} deps.dataDir           buzz-host's data folder
  * @param {ReturnType<typeof createClaudeSwitch>} deps.claudeSwitch
  * @param {() => Promise<void>} [deps.onSignInChanged]  the credential changed: running agents take it up when idle
+ * @param {() => boolean} [deps.pasteCode]  config `claudePasteCode`
  * @param {() => void} [deps.onChange]    something `claude.status` shows changed
  */
-export function createClaudeRpc({ command, env, dataDir, claudeSwitch, onSignInChanged = async () => {}, onChange = () => {}, installer: installerOptions = {}, signIn: signInOptions = {}, log = console } = {}) {
+export function createClaudeRpc({ command, env, dataDir, claudeSwitch, onSignInChanged = async () => {}, onChange = () => {}, installer: installerOptions = {}, signIn: signInOptions = {}, pasteCode = () => false, log = console } = {}) {
   const status = createClaudeStatus({ command, env });
   const signInChanged = async () => {
     status.changed();
@@ -149,6 +150,7 @@ export function createClaudeRpc({ command, env, dataDir, claudeSwitch, onSignInC
     dir: path.join(dataDir, "claude-signin"),
     command,
     env,
+    pasteCode,
     signedIn: async () => (await status.signIn({ refresh: true })).subscription === true,
     onChange: (event) => {
       if (event === "end" && signIn.status().state === "done") void signInChanged();
@@ -161,7 +163,7 @@ export function createClaudeRpc({ command, env, dataDir, claudeSwitch, onSignInC
   const methods = {
     async "claude.status"(_config, params) {
       const [installed, login, power] = await Promise.all([status.installed(), status.signIn({ refresh: params?.refresh === true }), claudeSwitch.state()]);
-      return { version: CLAUDE_RPC_VERSION, ...power, claude: installed, signIn: login, install: installer.status(), attempt: signIn.status() };
+      return { version: CLAUDE_RPC_VERSION, ...power, claude: installed, signIn: login, install: installer.status(), attempt: signIn.status(), pasteCode: pasteCode() };
     },
     async "claude.install.start"() {
       return installer.start();
@@ -174,6 +176,9 @@ export function createClaudeRpc({ command, env, dataDir, claudeSwitch, onSignInC
     },
     async "claude.signin.cancel"() {
       return signIn.cancel();
+    },
+    async "claude.signin.code"(_config, params) {
+      return signIn.code(params?.code);
     },
     // Cheap, for polling while one of them runs.
     async "claude.progress"() {

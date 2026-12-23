@@ -334,6 +334,9 @@ function parseConfig(raw, file = CONFIG) {
     // Machine discovery (discovery.mjs): an encrypted status event per owner
     // on their relay. `discovery: false` turns it off.
     discovery: raw.discovery !== false,
+    // Whether the app may hand Claude's sign-in a pasted code (claude.signin.code). Off unless set: it isn't
+    // settled that Anthropic's terms allow it.
+    claudePasteCode: raw.claudePasteCode === true,
     discoveryIntervalMs:
       Number.isFinite(raw.discoveryIntervalMs) && raw.discoveryIntervalMs >= 5_000 ? raw.discoveryIntervalMs : 45_000,
     // Zero-agent discovery (discovery.mjs): the machine's owner, their
@@ -660,6 +663,7 @@ const claudeRpc = createClaudeRpc({
   env: () => ({ ...process.env, PATH: agentPath() }),
   dataDir: path.join(HOME, ".local/share/buzz-host"),
   claudeSwitch,
+  pasteCode: () => config.claudePasteCode,
   onChange: () => hostEvents.emit("claude"),
   // A running `claude` keeps the credential it started with. Sandboxed agents' come from the proxy, per request.
   onSignInChanged: async () => {
@@ -879,6 +883,7 @@ const UNSERIALIZED = new Set([
   "claude.install.cancel",
   "claude.signin.start",
   "claude.signin.cancel",
+  "claude.signin.code",
   "claude.set",
   "catalog",
   // A small locked write to chat-settings.json: a pick must not wait behind a compaction.

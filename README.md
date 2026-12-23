@@ -487,10 +487,11 @@ a host without it is too old: show "Update this machine".
 
 | Method | Input | Answer |
 |---|---|---|
-| `claude.status` | `{refresh?: true}` | `{version, on, agents: [{pubkey, name, runner, running}], claude: {installed, version?, broken?}, signIn, install, attempt}` |
+| `claude.status` | `{refresh?: true}` | `{version, on, agents: [{pubkey, name, runner, running}], claude: {installed, version?, broken?}, signIn, install, attempt, pasteCode}` |
 | `claude.progress` | | `{install, attempt}`, cheap: for polling while one of them runs |
 | `claude.install.start` / `.cancel` | | `install`, below. Already installed: `{state: "done", version, already: true}` |
 | `claude.signin.start` / `.cancel` | | `attempt`, below. A second start while one waits is an error |
+| `claude.signin.code` | `{code}` | `attempt`. Off by default, see "Pasting a code" |
 | `claude.key.set` | `{key}` | `{key: {set: true, storedAt}}` |
 | `claude.key.remove` | | `{removed, key: {set: false}}` |
 | `claude.set` | `{enabled}` | off: `{on: false, stopped: [{pubkey, name}], failed: […]}`; on: `{on: true, started: […], failed: […]}` |
@@ -513,6 +514,12 @@ SHA-256 checked against Anthropic's manifest, then the program's own `install` (
 Claude takes the answer on a local port. An attempt ends after 10 minutes, and a failed one leaves an
 earlier login as it was. buzz-host never reads, copies, stores or logs the login. It is the same login
 as Claude in this user's terminal.
+
+**Pasting a code** is for a browser on another computer: `claude.signin.code` hands the code that page
+shows to the waiting Claude, and nothing else. It is off, because it isn't settled that Anthropic's terms
+allow an app to pass a code on. `"claudePasteCode": true` in `config.json` (then `buzz-host restart`) turns
+it on. `claude.status` then says `pasteCode: true`, `waiting` also has `codeUrl` (the page that shows a
+code), a code being checked is `checking`, and one that was cut off comes back to `waiting` with `codeError`.
 
 **The API key** is in `~/.config/buzz-host/anthropic-api-key` (0600). Claude gets a command that prints
 the file (`apiKeyHelper`), so the key is in no command line and no environment. Agents on the host run

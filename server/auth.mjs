@@ -116,6 +116,7 @@ export const ADMIN_ONLY_METHODS = new Set([
   "claude.install.cancel",
   "claude.signin.start",
   "claude.signin.cancel",
+  "claude.signin.code",
   "claude.key.set",
   "claude.key.remove",
   "claude.set",

@@ -95,12 +95,13 @@ esac
   assert.equal((await owner.call("hello")).capabilities.claude, 1);
   assert.equal("claude" in (await guest.call("hello")).capabilities, false);
   // The guest even owns these agents (same owner pubkey): still refused.
-  const names = ["claude.status", "claude.progress", "claude.install.start", "claude.install.cancel", "claude.signin.start", "claude.signin.cancel", "claude.key.set", "claude.key.remove", "claude.set"];
+  const names = ["claude.status", "claude.progress", "claude.install.start", "claude.install.cancel", "claude.signin.start", "claude.signin.cancel", "claude.signin.code", "claude.key.set", "claude.key.remove", "claude.set"];
   for (const name of names) {
     await assert.rejects(guest.call(name, { enabled: false, key: KEY }), /not permitted for guest/, name);
     await assert.rejects(delegate.call(name, { enabled: false, key: KEY }), /not permitted for delegate/, name);
   }
   assert.deepEqual([await state(1), await state(2)], ["active", "active"]);
+  await assert.rejects(owner.call("claude.signin.code", { code: "a#b" }), /turned off/, "off unless config.json says so");
 
   const st = await owner.call("claude.status");
   assert.deepEqual([st.on, st.claude.installed, st.signIn.signedIn], [true, true, false]);
