@@ -41,6 +41,30 @@ export function appendReplyFallbackNote(basePrompt) {
   return `${base.trimEnd()}\n\n## Replying\n\n${REPLY_FALLBACK_NOTE}`;
 }
 
+/** The full mini app guide, read on demand by the path `appendMiniAppsNote` gives. Ships with runner/. */
+export const MINI_APPS_GUIDE = path.join(HERE, "mini_apps.md");
+/** The only always-loaded text about mini apps, and only while `miniAppsOn`. */
+export const MINI_APPS_NOTE = `- You can post a mini app: a small interactive page that runs inside your message, for something people should explore, adjust or see move. Before you make one, read \`${MINI_APPS_GUIDE}\` in full.`;
+
+/**
+ * Whether agents hear about mini apps: `"miniApps": true` in this host's config.json. The Buzz app's
+ * plugin switch is local to the app, so the owner says here that people can run them. Off for a
+ * guest's agent (its people aren't the owner's) and in the Docker sandbox (no config.json there).
+ */
+export function miniAppsOn(env = process.env, { guest = false, readFile = fs.readFileSync } = {}) {
+  if (guest || env.BUZZ_HOST_SANDBOX === "1") return false;
+  const file = env.BUZZ_HOST_CONFIG || (env.HOME ? path.join(env.HOME, ".config/buzz-host/config.json") : "");
+  if (!file) return false;
+  try { return JSON.parse(String(readFile(file, "utf8")))?.miniApps === true; } catch { return false; }
+}
+
+/** "" stays "". */
+export function appendMiniAppsNote(basePrompt, on = false) {
+  const base = String(basePrompt ?? "");
+  if (!on || !base.trim()) return base;
+  return `${base.trimEnd()}\n\n## Mini apps\n\n${MINI_APPS_NOTE}`;
+}
+
 /** `BUZZ_ACP_NO_BASE_PROMPT` disables it; `BUZZ_ACP_BASE_PROMPT_FILE` replaces it (same as buzz-acp). */
 export function loadBasePrompt(env = process.env, { readFile = fs.readFileSync } = {}) {
   if (/^(1|true|yes|on)$/i.test(String(env.BUZZ_ACP_NO_BASE_PROMPT ?? ""))) return "";
