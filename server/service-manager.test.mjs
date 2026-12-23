@@ -91,6 +91,21 @@ test("linux status/logs map failures like before", async () => {
   await assert.rejects(() => sm.restart("not-a-pubkey"), /Invalid agent pubkey/);
 });
 
+test("ranOutOfMemory: only on systemd's word, never on macOS", async () => {
+  let stdout = "";
+  const { run, calls } = fakeRun(() => (stdout instanceof Error ? stdout : { stdout }));
+  const sm = createServiceManager({ platform: "linux", run });
+  assert.equal(await sm.ranOutOfMemory(PK, 1_700_000_000_900), false, "nothing failed");
+  assert.ok(calls[0].includes("--since=@1700000000") && calls[0].includes(`buzz-agent@${PK}.service`));
+  stdout = '{"UNIT_RESULT":"exit-code"}\n';
+  assert.equal(await sm.ranOutOfMemory(PK, 0), false, "a crash isn't");
+  stdout = '{"UNIT_RESULT":"exit-code"}\n{"UNIT_RESULT":"oom-kill"}\n';
+  assert.equal(await sm.ranOutOfMemory(PK, 0), true);
+  stdout = execError(1);
+  assert.equal(await sm.ranOutOfMemory(PK, 0), false, "no journal");
+  assert.equal(await createServiceManager({ platform: "darwin", run, uid: 501, env: {} }).ranOutOfMemory(PK, 0), false);
+});
+
 test("unsupported platforms fail loudly", () => {
   assert.throws(() => createServiceManager({ platform: "win32" }), /does not support win32/);
 });

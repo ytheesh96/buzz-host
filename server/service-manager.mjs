@@ -37,6 +37,8 @@ export const SUPPORTED_PLATFORMS = new Set(["linux", "darwin"]);
 export const AGENT_LABEL_PREFIX = "com.buzz-host.agent.";
 export const SERVER_LABEL = "com.buzz-host.server";
 export const SERVER_UNIT = "buzz-host.service";
+/** systemd's journal message id for "Failed with result …" (UNIT_RESULT holds the result). */
+const UNIT_FAILURE_MESSAGE = "d9b373ed55a64feb8242e02dbe79a49c";
 /** Seconds launchd waits before respawning a crashed agent (systemd's RestartSec=10). */
 export const LAUNCHD_THROTTLE_SECONDS = 10;
 /** Cap on how much of a log file `logs` reads from its end. */
@@ -246,6 +248,15 @@ function systemdBackend({ run }) {
       return new Map(list.map((pubkey, i) => [pubkey, lines[i]?.trim() || "unknown"]));
     },
     logs: (pubkey, lines = 80) => journal(unit(pubkey), lines),
+    /** Did the agent's unit end for lack of memory since `sinceMs`? From the journal: a restart resets the unit's own Result. */
+    async ranOutOfMemory(pubkey, sinceMs) {
+      const { stdout } = await run(
+        "journalctl",
+        ["--user", "-u", unit(pubkey), `MESSAGE_ID=${UNIT_FAILURE_MESSAGE}`, `--since=@${Math.floor(sinceMs / 1000)}`, "-o", "json", "--output-fields=UNIT_RESULT", "--no-pager"],
+        { timeout: 30_000, maxBuffer: 4 << 20 },
+      ).catch(() => ({ stdout: "" }));
+      return /"UNIT_RESULT"\s*:\s*"oom-kill"/.test(stdout);
+    },
     server: {
       unit: SERVER_UNIT,
       status: () => isActive(SERVER_UNIT),
@@ -352,6 +363,8 @@ function launchdBackend({ run, fs, home, libDir, uid, runtimeDir, launchAgentsDi
     },
     status: (pubkey) => stateOf(target(pubkey)),
     logs: (pubkey, lines = 80) => tailFile(logPath(pubkey), clampLines(lines), { fs }),
+    /** launchd doesn't say why a process ended, so there is never evidence. */
+    ranOutOfMemory: async () => false,
     // buzz-host itself: its plist is installed by deploy.sh / `buzz-host up`.
     server: {
       unit: SERVER_LABEL,

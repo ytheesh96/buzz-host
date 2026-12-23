@@ -1,6 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { createControlHandler } from "./control.mjs";
+import fs from "node:fs/promises";
+import net from "node:net";
+import os from "node:os";
+import path from "node:path";
+import { createControlHandler, serveControl } from "./control.mjs";
 import { SessionPool } from "./pool.mjs";
 import { createMockDriver } from "../drivers/mock/driver.mjs";
 import { createActivityPublisher } from "../activity/frames.mjs";
@@ -242,4 +246,45 @@ test("timer_cancel: validated, then handed to the pool's cancelTimer", async () 
   assert.deepEqual(await control({ op: "timer_cancel", scopeKey: CHANNEL, sessionId: "../x/y", id: "x" }), { error: "invalid session" });
   assert.deepEqual(await control({ op: "timer_cancel", scopeKey: CHANNEL, sessionId: "s", id: "x/../y" }), { error: "invalid timer id" });
   assert.deepEqual(await createControlHandler({ pool: {} })({ op: "timer_cancel", scopeKey: CHANNEL, sessionId: "s", id: "x" }), { cancelled: false }, "a pool without timers");
+});
+
+// node:test fails a test on an uncaught exception, so an unhandled socket error (EPIPE) shows here.
+test("a client that is gone before its answer arrives doesn't take the agent down", { timeout: 20_000 }, async (t) => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "control-gone-"));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const sockPath = path.join(dir, "c.sock");
+  let asked = 0;
+  let answer;
+  let held = new Promise((resolve) => { answer = resolve; });
+  const control = await serveControl({ pool: null, controlDir: "", sockPath, busy: async () => { asked++; await held; return { keys: [] }; } });
+  t.after(() => control.close());
+  const ask = (line) => new Promise((resolve, reject) => {
+    const socket = net.createConnection(sockPath, () => socket.write(line, () => resolve(socket)));
+    socket.on("error", reject);
+  });
+  const busy = '{"op":"busy"}\n';
+
+  // Closed while the answer is still being worked out.
+  const early = await ask(busy);
+  while (asked < 1) await new Promise((r) => setTimeout(r, 5));
+  early.destroy();
+  await new Promise((r) => setTimeout(r, 50));
+  answer();
+
+  // Closed in the same tick the answer is written: the server hasn't noticed yet, so the write itself fails.
+  for (let i = 0; i < 20; i++) {
+    held = new Promise((resolve) => { answer = resolve; });
+    const before = asked;
+    const late = await ask(busy + busy + busy);
+    while (asked < before + 3) await new Promise((r) => setTimeout(r, 1));
+    late.destroy();
+    answer();
+    await new Promise((r) => setImmediate(r));
+  }
+  await new Promise((r) => setTimeout(r, 50));
+
+  const live = await ask(busy);
+  const reply = await new Promise((resolve) => live.once("data", (d) => resolve(JSON.parse(String(d)))));
+  assert.deepEqual(reply, { busy: false, turns: 0, wakes: 0 });
+  live.destroy();
 });

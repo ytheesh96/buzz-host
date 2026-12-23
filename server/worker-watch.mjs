@@ -1,5 +1,5 @@
-// Notices a worker whose turn is gone: its runner was killed (out of memory)
-// or restarted mid-turn, or its "turn done" was lost while buzz-host itself
+// Notices a worker whose turn is gone: its runner crashed, was killed or was
+// restarted mid-turn, or its "turn done" was lost while buzz-host itself
 // was restarting. Without this its task stays "running" until it times out.
 //
 // Each watched worker's runner is asked whether it has a turn running or
@@ -14,8 +14,10 @@ import { readJsonObjectSafe } from "./file-lock.mjs";
 export const WATCH_INTERVAL_MS = 15_000;
 export const WORKER_GONE_MS = 60_000;
 
-export const WORKER_RESTARTED =
-  "The worker was restarted partway through, most likely because its computer ran out of memory. It won't finish this, and its files are as it left them: check what it got done, then delegate the rest again.";
+const WONT_FINISH = "It won't finish this, and its files are as it left them: check what it got done, then delegate the rest again.";
+export const WORKER_RESTARTED = `The worker's agent process ended unexpectedly partway through. ${WONT_FINISH}`;
+/** Only when the host's service manager says so (service-manager.mjs ranOutOfMemory). */
+export const WORKER_OUT_OF_MEMORY = `The worker's agent was stopped partway through because it ran out of memory. ${WONT_FINISH}`;
 export const WORKER_NOT_RUNNING =
   "The worker's agent stopped before it started on this. Nothing was done: delegate it again, or to another agent if this one stays down.";
 
@@ -40,8 +42,8 @@ async function recordedEnd(dataDir, workerPubkey, wakeId) {
   return null;
 }
 
-export function createWorkerWatch({ dataDir, runDir, state = workerState, intervalMs = WATCH_INTERVAL_MS, goneMs = WORKER_GONE_MS, clock = Date.now, log = console }) {
-  const watches = new Map(); // key -> { workerPubkey, channelId, wakeId, started, onGone, since }
+export function createWorkerWatch({ dataDir, runDir, state = workerState, intervalMs = WATCH_INTERVAL_MS, goneMs = WORKER_GONE_MS, ranOutOfMemory = null, clock = Date.now, log = console }) {
+  const watches = new Map(); // key -> { workerPubkey, channelId, wakeId, started, onGone, since, aliveAt }
   let timer = null;
   let checking = null;
 
@@ -50,14 +52,16 @@ export function createWorkerWatch({ dataDir, runDir, state = workerState, interv
     if (watches.get(key) !== w) return;
     if (now !== "none") {
       w.since = null;
+      w.aliveAt = clock();
       return;
     }
     w.since ??= clock();
     if (clock() - w.since < goneMs) return;
     const end = await recordedEnd(dataDir, w.workerPubkey, w.wakeId);
+    const outOfMemory = !end && w.started && (await ranOutOfMemory?.(w.workerPubkey, w.aliveAt).catch(() => false));
     if (watches.get(key) !== w || w.since === null) return;
     watches.delete(key);
-    const done = end ?? { stopReason: "error", error: w.started ? WORKER_RESTARTED : WORKER_NOT_RUNNING, restarted: true };
+    const done = end ?? { stopReason: "error", error: outOfMemory ? WORKER_OUT_OF_MEMORY : w.started ? WORKER_RESTARTED : WORKER_NOT_RUNNING, restarted: true };
     log.warn?.(`worker watch: ${key} has no turn left in ${w.channelId.slice(0, 8)} (${end ? `its wake ended: ${done.stopReason}` : "worker restarted or stopped"})`);
     await w.onGone(done);
   }
@@ -75,7 +79,7 @@ export function createWorkerWatch({ dataDir, runDir, state = workerState, interv
     check,
     /** Watch a turn that has just been asked for. `onGone(done)` gets `_acp_turn_done` args, once. */
     watch(key, { workerPubkey, channelId, wakeId = "", started = false, onGone }) {
-      watches.set(key, { workerPubkey, channelId, wakeId, started, onGone, since: null });
+      watches.set(key, { workerPubkey, channelId, wakeId, started, onGone, since: null, aliveAt: clock() });
       timer ??= setInterval(() => void check(), intervalMs);
       timer.unref?.();
     },
@@ -84,6 +88,7 @@ export function createWorkerWatch({ dataDir, runDir, state = workerState, interv
       const w = watches.get(key);
       if (!w) return;
       w.since = null;
+      w.aliveAt = clock();
       if (started) w.started = true;
     },
     unwatch(key) {

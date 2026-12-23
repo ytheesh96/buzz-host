@@ -2379,6 +2379,7 @@ const delegateExecutor = createDelegateExecutor({
   catalog: (runtime) => runtimeCatalog(runtime),
   customRuntimes: () => runtimeList().filter((rt) => rt.custom),
   ensureHermes: (profile) => ensureSessionEnv(profile || ""),
+  workerWatch: { ranOutOfMemory: services.ranOutOfMemory },
 });
 await delegateExecutor.start();
 let orchestrator;
@@ -2503,6 +2504,7 @@ orchestrator = createOrchestrator({
     return guestRuntimeLimit(tokens, m);
   },
   onChange: (pubkey) => hostEvents.emit("orchestrator", pubkey),
+  limits: { workerWatch: { ranOutOfMemory: services.ranOutOfMemory } },
 });
 // Tasks that were live when buzz-host stopped: follow their workers again, here and on linked hosts.
 void orchestrator.resumeTasks().then(

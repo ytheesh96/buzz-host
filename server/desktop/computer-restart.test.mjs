@@ -39,6 +39,8 @@ if (cmd === "serve") {
   readline.createInterface({ input: process.stdin }).on("line", (line) => {
     const m = JSON.parse(line);
     if (m.id === undefined) return;
+    // Closes its input but lives on, as a client that is just going away: the next write to it fails.
+    if (m.params?.name === "deaf") { fs.closeSync(0); setInterval(() => {}, 1 << 30); }
     const result = m.method === "tools/call" ? { content: [{ type: "text", text: String(process.pid) }] } : {};
     process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: m.id, result }) + "\\n");
   });
@@ -99,5 +101,15 @@ test("a computer tool call after the desktop stopped starts its driver again", {
   assert.equal(desktop.status(pubkey).driver, true);
   for (let i = 0; i < 50 && alive(pidOf(first)); i++) await new Promise((r) => setTimeout(r, 20));
   assert.equal(alive(pidOf(first)), false, "the old client was stopped");
+
+  // A client that no longer reads: the call fails, buzz-host lives, and the next call gets a new one.
+  const third = await computer.call("deaf", {});
+  assert.ok(!third.isError, JSON.stringify(third));
+  const failed = await computer.call("click", {});
+  assert.match(failed.content[0].text, /driver stopped/);
+  const fourth = await computer.call("click", {});
+  assert.ok(!fourth.isError, JSON.stringify(fourth));
+  killed.push(pidOf(fourth));
+  assert.notEqual(pidOf(fourth), pidOf(third));
   computer.close();
 });
