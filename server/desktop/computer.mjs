@@ -140,9 +140,13 @@ export function createComputer(pubkey, { chat, sandboxed = false, workspaceDir }
         env,
         stdio: ["pipe", "pipe", "ignore"],
       });
-      c.on("exit", () => {
+      const stopped = () => {
         if (child === c) drop(new Error("computer: the desktop driver stopped"));
-      });
+      };
+      c.on("exit", stopped);
+      // Unhandled, either would end buzz-host: a driver that can't start, or one that closed its end (EPIPE).
+      c.on("error", stopped);
+      c.stdin.on("error", stopped);
       readline.createInterface({ input: c.stdout }).on("line", (line) => {
         let msg;
         try {

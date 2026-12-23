@@ -9,7 +9,7 @@ import { createOrchestrator } from "./orchestrator.mjs";
 import { createMockDriver } from "./runner/drivers/mock/driver.mjs";
 import { RESTARTED, SessionPool } from "./runner/session/pool.mjs";
 import { serveControl } from "./runner/session/control.mjs";
-import { createWorkerWatch, WORKER_NOT_RUNNING, WORKER_RESTARTED, workerState } from "./worker-watch.mjs";
+import { createWorkerWatch, WORKER_NOT_RUNNING, WORKER_OUT_OF_MEMORY, WORKER_RESTARTED, workerState } from "./worker-watch.mjs";
 
 const OWNER = "1".repeat(64);
 const BOSS = "a".repeat(64);
@@ -29,12 +29,12 @@ async function tempDir(t) {
   return dir;
 }
 
-async function watchHarness(t) {
+async function watchHarness(t, opts = {}) {
   const dataDir = await tempDir(t);
   await fs.mkdir(path.join(dataDir, WORKER, "wake", "results"), { recursive: true });
   await fs.writeFile(path.join(dataDir, WORKER, "meta.json"), JSON.stringify({ runtime: "claude" }));
   const h = { now: 0, state: "running", ended: [], dataDir };
-  h.watch = createWorkerWatch({ dataDir, runDir: "", intervalMs: 1e9, goneMs: 60_000, clock: () => h.now, state: async () => h.state, log: quiet });
+  h.watch = createWorkerWatch({ dataDir, runDir: "", intervalMs: 1e9, goneMs: 60_000, clock: () => h.now, state: async () => h.state, log: quiet, ...opts });
   h.start = (opts) => h.watch.watch("t1", { workerPubkey: WORKER, channelId: CHANNEL, wakeId: "orch-t1-1", onGone: (done) => h.ended.push(done), ...opts });
   h.at = async (secs, state) => { h.now = secs * 1000; h.state = state; await h.watch.check(); };
   t.after(() => h.watch.close());
@@ -54,6 +54,26 @@ test("watch: a turn is gone only once its worker has run nothing for a minute", 
   assert.deepEqual(h.ended, [{ stopReason: "error", error: WORKER_RESTARTED, restarted: true }]);
   await h.at(200, "none");
   assert.equal(h.ended.length, 1, "once");
+});
+
+test("watch: out of memory is said only when the service manager reports it, since the worker was last alive", async (t) => {
+  const asked = [];
+  let answer = async () => true;
+  const h = await watchHarness(t, { ranOutOfMemory: (pubkey, since) => { asked.push([pubkey, since]); return answer(); } });
+  const die = async (from) => {
+    h.start({ started: true });
+    await h.at(from, "running");
+    await h.at(from + 15, "none");
+    await h.at(from + 75, "none");
+    return h.ended.pop().error;
+  };
+  assert.equal(await die(100), WORKER_OUT_OF_MEMORY);
+  assert.deepEqual(asked, [[WORKER, 100_000]]);
+  answer = async () => false;
+  assert.equal(await die(300), WORKER_RESTARTED);
+  answer = async () => { throw new Error("no journal"); };
+  assert.equal(await die(500), WORKER_RESTARTED);
+  assert.doesNotMatch(WORKER_RESTARTED, /memory/);
 });
 
 test("watch: a restart that picks the turn up again, or an unclear answer, isn't a death", async (t) => {

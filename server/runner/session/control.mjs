@@ -9,7 +9,9 @@ const COMPACT_TIMEOUT_MS = 900_000;
 /** A control request line may not exceed this; the connection is dropped instead of buffering forever. */
 export const MAX_CONTROL_LINE_BYTES = 1024 * 1024;
 
+// The asker may be gone by the time an answer is ready (it gave up waiting, or restarted).
 function replyLine(socket, value) {
+  if (!socket.writable) return;
   try { socket.write(`${JSON.stringify(value)}\n`); } catch {}
 }
 
@@ -157,6 +159,8 @@ export async function serveControl({ pool, controlDir = process.env.BUZZ_HOST_CO
     await fs.chmod(path.dirname(file), 0o700).catch(() => {});
     await fs.rm(file, { force: true });
     const server = net.createServer((socket) => {
+      // A write to a closed connection fails later, as an event (EPIPE, ECONNRESET): unhandled, it ends the agent.
+      socket.on("error", () => socket.destroy());
       socket.setEncoding("utf8");
       let buffer = "";
       socket.on("data", (chunk) => {
