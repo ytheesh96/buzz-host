@@ -143,10 +143,12 @@ windows, Antigravity's quota families (Gemini, argon, carbon, and the shared
 Claude/GPT allowance), and Hermes per profile and provider. Claude overage
 is not treated as a limit.
 
-The owner always wins. Any message to the chat, `/stop`, `/new`, Stop in
-Buzz, or a control-socket `cancel` cancels the chat's armed resume. `/model`,
+The owner always wins. `/stop`, `/new`, Stop in Buzz, or a control-socket
+`cancel` cancels the chat's armed resume. A further message joins it: all of
+them are answered after the reset, in order (at most 32 KB per chat; if one
+more doesn't fit, the chat is told and the earlier ones stay). `/model`,
 `/effort`, `/runtime`, `/profile` and a composer pick (runtime, model or
-effort) also end a failover.
+effort) end a failover, and the commands also let what waits try at once.
 Worker chats (`noOrchestrate`) and heartbeat wakes are never failed over or
 resumed.
 
