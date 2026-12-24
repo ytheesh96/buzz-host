@@ -162,16 +162,22 @@ export async function runDown(argv, host, io) {
     server = false;
   } else if (!opts["keep-agents"]) agents = await host.agents();
   // Server first: nothing is left to react to the agents going away.
-  const result = await change(host, { server, agents, action: "stop" });
-  // The Claude agents that ran until now start with buzz-host again. One named here is stopped by hand: it doesn't.
+  const result = await change(host, { server, agents: [], action: "stop" });
+  // The Claude agents that run now start with buzz-host again. One named here is stopped by hand: it doesn't.
+  // Noted before they stop: a `down` that is cut short (the app ends one after a minute) mustn't leave them
+  // looking stopped by hand. "failed": it refused to start, so it wasn't running either.
   try {
     const env = { HOME: host.home };
     const claude = agents.filter((a) => a.runtime === "claude" && a.activated).map((a) => a.pubkey);
     if (!server) await forgetFailedStart(claude, { env });
-    else if (claude.length) await stoppedWithServer(result.agents.filter((a) => a.before !== "inactive" && claude.includes(a.pubkey)).map((a) => a.pubkey), { env });
+    else if (claude.length) {
+      const states = await Promise.all(claude.map((pubkey) => host.services.status(pubkey)));
+      await stoppedWithServer(claude.filter((_p, i) => states[i] !== "inactive" && states[i] !== "failed"), { env });
+    }
   } catch (error) {
     io.err(`claude.json: ${error.message}`);
   }
+  result.agents = (await change(host, { server: false, agents, action: "stop" })).agents;
   if (opts.json) printJson(io, result);
   else printChange(io, result, "stopped");
   return 0;

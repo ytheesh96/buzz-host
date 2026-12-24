@@ -277,6 +277,31 @@ test("down notes which Claude agents stopped with buzz-host: one stopped by hand
   assert.deepEqual(await left(), [["Bob", undefined], ["Harbor", true], ["Scout", true]]);
 });
 
+test("down cut short: the agents it had stopped still count as stopped with buzz-host", async (t) => {
+  const { host, home, io, state, keys, unitName } = await setup(t, { agents: ["Harbor:claude", "Scout:claude", "Bob:hermes"], units: { "buzz-host.service": "active" } });
+  const [harbor, scout, bob] = keys.map((k) => k.pubkey);
+  for (const p of [harbor, scout, bob]) state.units[unitName(p)] = "active";
+  const stop = host.services.stop;
+  let stopped = 0;
+  host.services.stop = async (pubkey) => {
+    if (stopped++) throw new Error("timed out");
+    await stop(pubkey);
+  };
+  await assert.rejects(runDown([], host, io), /timed out/);
+  host.services.stop = stop;
+  assert.deepEqual((await readClaudeSwitch({ env: { HOME: home } })).retry.sort(), [harbor, scout].sort(), "after the one cut short");
+  await runDown([], host, io);
+  assert.deepEqual((await readClaudeSwitch({ env: { HOME: home } })).retry.sort(), [harbor, scout].sort(), "after a second one");
+});
+
+test("down: a Claude agent that had refused to start isn't one that stopped with buzz-host", async (t) => {
+  const { host, home, io, state, keys, unitName } = await setup(t, { agents: ["Harbor:claude", "Scout:claude"], units: { "buzz-host.service": "active" } });
+  state.units[unitName(keys[0].pubkey)] = "failed";
+  state.units[unitName(keys[1].pubkey)] = "active";
+  await runDown([], host, io);
+  assert.deepEqual((await readClaudeSwitch({ env: { HOME: home } })).retry, [keys[1].pubkey]);
+});
+
 test("down while Claude is off keeps who was stopped by hand", async (t) => {
   const { host, home, io, keys } = await setup(t, { agents: ["Harbor:claude", "Scout:claude"], units: { "buzz-host.service": "active" } });
   await writeClaudeSwitch({ enabled: false, leftStopped: [keys[0].pubkey] }, { env: { HOME: home } });
