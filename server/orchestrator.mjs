@@ -8,7 +8,7 @@
 // the runner's per-chat runtime (chat-settings.json).
 //
 // Preserves every v1 guardrail: opt-in (meta.orchestrate === true),
-// owner-initiated chats (turn-authors.json), concurrency cap 4 + FIFO queue 16,
+// owner-initiated chats (turn-authors.json), concurrency cap 6 + FIFO queue 16,
 // per-prompt wall-clock timeout, MAX_DEPTH = 1 (enforced per worker Solo chat
 // via noOrchestrate: true -> BUZZHOST_NO_ORCHESTRATE=1 + server-side gate),
 // auth failure cache (runtimes.json), quota-banner refusal detection, and
@@ -18,6 +18,7 @@ import { randomBytes, randomUUID } from "node:crypto";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { replaceFile } from "./atomic-write.mjs";
 import { signEvent } from "./attention-relay.mjs";
 import { proxyControl } from "./control.mjs";
 import { deliverWake } from "./wake-delivery.mjs";
@@ -50,7 +51,7 @@ const SANDBOX_WORKSPACE = "/workspace";
 const SANDBOX_ORIGIN_MAX_AGE_SECS = 12 * 3600;
 /** What a runner tells buzz-host about its turns, over the attention socket. */
 export const TURN_SIGNALS = new Set(["_acp_turn_start", "_acp_turn_step", "_acp_turn_done"]);
-export const MAX_LIVE = 4;
+export const MAX_LIVE = 6;
 export const MAX_QUEUE = 16;
 export const MAX_STEERS = 16;
 export const MAX_DEPTH = 1;
@@ -392,10 +393,7 @@ async function readJson(file, fallback) {
 
 async function writePrivateAtomic(file, obj) {
   await fs.mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
-  const tmp = `${file}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
-  await fs.writeFile(tmp, `${JSON.stringify(obj, null, 2)}\n`, { mode: 0o600 });
-  await fs.chmod(tmp, 0o600);
-  await fs.rename(tmp, file);
+  await replaceFile(file, `${JSON.stringify(obj, null, 2)}\n`);
 }
 
 function sleep(ms) {

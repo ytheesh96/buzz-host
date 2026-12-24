@@ -19,6 +19,7 @@
 import nodeFs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { replaceFile } from "./atomic-write.mjs";
 
 export const DEFAULT_REPO = "ytheesh96/buzz-host";
 export const DEFAULT_API = "https://api.github.com";
@@ -115,9 +116,7 @@ async function readJson(fs, file) {
 
 export async function writeJson(fs, file, value) {
   await fs.mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
-  const tmp = `${file}.${process.pid}.${Math.random().toString(16).slice(2)}.tmp`;
-  await fs.writeFile(tmp, `${JSON.stringify(value, null, 2)}\n`, { mode: 0o600 });
-  await fs.rename(tmp, file);
+  await replaceFile(file, `${JSON.stringify(value, null, 2)}\n`, { fs });
 }
 
 /**

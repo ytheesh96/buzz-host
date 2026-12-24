@@ -15,7 +15,7 @@ export const SCHEMA_VERSION = 1;
 export const MAX_HOLDS = 32;
 export const MAX_PENDING_RESUMES = 100;
 export const MAX_FAILOVERS = 200;
-/** A resume's stored batch (mode "replay") may not exceed this; larger ones fall back to "continue". */
+/** A resume's stored messages may not exceed this; a larger batch falls back to "continue". */
 export const MAX_REPLAY_BYTES = 32 * 1024;
 // trust/hop: a replayed agent-started turn keeps its owner-agent framing.
 const REPLAY_FIELDS = ["id", "pubkey", "kind", "created_at", "content", "tags", "name", "promptTag", "trust", "hop"];
@@ -78,7 +78,8 @@ export function normalizeState(raw, now = Date.now()) {
     const resumeAtMs = finite(entry.resumeAtMs);
     if (resumeAtMs == null) continue;
     const mode = entry.mode === "replay" ? "replay" : "continue";
-    const replayEvents = mode === "replay" ? compactReplayEvents(entry.replayEvents) : [];
+    // With "continue": messages that came after the turn that was cut short.
+    const replayEvents = compactReplayEvents(entry.replayEvents);
     state.pendingResumes[key] = {
       scopeKey: key,
       channelId: String(entry.channelId),

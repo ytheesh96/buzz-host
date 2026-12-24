@@ -367,6 +367,8 @@ export async function createRunner(options = {}) {
   const runtimes = { defaultTarget, status: runtimeStatus, profiles: () => hermesProfiles(env), list: () => runnableRuntimes(env) };
   // Runtime moves in flight, by scope key: rollback on a failed open, and the handoff note.
   const switches = new Map();
+  /** scope key → the batch of its running message turn; messages folded into it are added to `steered`. */
+  const runningBatches = new Map();
   const chatReply = (scope, text) => (options.sendReply
     ? options.sendReply(text, { channelId: scope.channelId, replyTo: scope.replyTo || scope.root || "" })
     : sendBuzz(config, identity, scope.channelId, text, scope.replyTo || scope.root || "", env));
@@ -743,8 +745,7 @@ export async function createRunner(options = {}) {
       if (admittedPicks.size > MAX_ADMITTED_PICKS) admittedPicks.delete(admittedPicks.values().next().value);
     }
     if (decision.fromAgent) agentGuard.admit(event, { channelId });
-    // Quota recovery: a new message to this conversation cancels its armed auto-resume
-    // (and an explicit runtime/model pick ends a failover).
+    // Quota recovery: an explicit runtime/model pick ends a failover.
     if (recovery.enabled && !decision.fromAgent) await recovery.onOwnerMessage(scope.key, { picked: picksOf([event], identity.agentPubkey, identity.ownerPubkey) }).catch((error) => log.warn?.(`recovery: ${error.message}`));
     const editOf = event.kind === KIND_EDIT ? event.tags?.find((tag) => tag?.[0] === "e" && /^[0-9a-f]{64}$/i.test(tag?.[1] ?? ""))?.[1] : undefined;
     const promptEvent = {
@@ -775,7 +776,8 @@ export async function createRunner(options = {}) {
       });
     }
     const batchHandler = async (batch, active) => {
-      const fullBatch = { ...batch, scope, channelInfo, events: batch.events };
+      const fullBatch = { ...batch, scope, channelInfo, events: batch.events, steered: [] };
+      runningBatches.set(scope.key, fullBatch);
       const currentSettings = await settingsProvider(scope);
       const pickResult = await applyTurnPicks({
         events: batch.events,
@@ -831,6 +833,7 @@ export async function createRunner(options = {}) {
         });
       } finally {
         if (handoff) switches.delete(scope.key);
+        if (runningBatches.get(scope.key) === fullBatch) runningBatches.delete(scope.key);
       }
     };
     batchHandler.capabilities = { steer: true };
@@ -841,6 +844,8 @@ export async function createRunner(options = {}) {
       const steered = await st.driver.steer(st.session, formatSteerMessage(ev, channelInfo), ctx);
       // The folded message joins the running turn: Buzz shows that turn's bubble/outcome under it too.
       const turnId = st.active?.turnId;
+      // A usage limit later in this turn must not lose it either.
+      if (steered) runningBatches.get(scope.key)?.steered.push(ev);
       if (steered && turnId) {
         void Promise.resolve()
           .then(() => activity.turnSteered?.({ channelId: scope.channelId, sessionId: st.sessionId, turnId }, { triggeringEventIds: [ev?.id] }))
@@ -907,8 +912,8 @@ export async function createRunner(options = {}) {
       const settings = await settingsProvider(scope).catch(() => ({}));
       if (config.noOrchestrate || wantedFor(settings, scope.key, scope.channelId).noOrchestrate === true) return "skipped";
       const channelInfo = channelDirectory.channelInfo(entry.channelId) ?? {};
-      const events = entry.mode === "replay" ? (entry.replayEvents ?? []) : [];
-      const batch = { events, cancelledEvents: [], scope, channelInfo, scopeKey: scope.key, ...(events.length ? {} : { recoveryPrompt: CONTINUE_PROMPT }) };
+      const events = entry.replayEvents ?? [];
+      const batch = { events, cancelledEvents: [], scope, channelInfo, scopeKey: scope.key, ...(entry.mode === "replay" && events.length ? {} : { recoveryPrompt: CONTINUE_PROMPT }) };
       const pickResult = await applyTurnPicks({
         events,
         agentPubkey: identity.agentPubkey,
