@@ -8,7 +8,7 @@
 // the runner's per-chat runtime (chat-settings.json).
 //
 // Preserves every v1 guardrail: opt-in (meta.orchestrate === true),
-// owner-initiated chats (turn-authors.json), concurrency cap 4 + FIFO queue 16,
+// owner-initiated chats (turn-authors.json), concurrency cap 6 + FIFO queue 16,
 // per-prompt wall-clock timeout, MAX_DEPTH = 1 (enforced per worker Solo chat
 // via noOrchestrate: true -> BUZZHOST_NO_ORCHESTRATE=1 + server-side gate),
 // auth failure cache (runtimes.json), quota-banner refusal detection, and
@@ -48,7 +48,7 @@ const SANDBOX_WORKSPACE = "/workspace";
 // A sandboxed agent writes its own turn-authors.json, so its "owner-initiated"
 // claim must name a real owner message in that channel, this recent.
 const SANDBOX_ORIGIN_MAX_AGE_SECS = 12 * 3600;
-export const MAX_LIVE = 4;
+export const MAX_LIVE = 6;
 export const MAX_QUEUE = 16;
 export const MAX_STEERS = 16;
 export const MAX_DEPTH = 1;
