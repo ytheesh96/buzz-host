@@ -597,3 +597,26 @@ test("a runner that can't ask yet whether Claude was off drops no late timer", a
   await second.control({ op: "claude_changed" });
   assert.ok(await waitFor(() => second.delivered.length === 1));
 });
+
+test("a one-shot and a frequent job held up by the same turn: each fire is matched to one of them, so the one-shot is done", () => {
+  let now = new Date(2026, 5, 1, 12, 0).getTime();
+  const timers = new RuntimeTimers({ log: quiet, clock: () => now });
+  const job = (id, cron, recurring) => ({ id, kind: "cron", tool: "CronCreate", cron, recurring, nextFireAt: now });
+  timers.slot("c", "s", { key: "c" }).timers = { job: job("job", "* * * * *", true), once: job("once", "0 12 1 6 *", false) };
+  now += 5 * 60_000 + 20_000;
+  const ids = [1, 2].map(() => timers.fired("c", "s", { source: "schedule_wakeup", at: now })?.id);
+  assert.deepEqual(ids.sort(), ["job", "once"]);
+  assert.deepEqual(timers.list().map((entry) => entry.id), ["job"]);
+});
+
+test("a recurring job Claude runs a few minutes late doesn't take the fire of a one-shot due meanwhile", () => {
+  const noon = new Date(2026, 5, 1, 12, 0).getTime();
+  let now = noon;
+  const timers = new RuntimeTimers({ log: quiet, clock: () => now });
+  const job = (id, cron, recurring, min) => ({ id, kind: "cron", tool: "CronCreate", cron, recurring, nextFireAt: noon + min * 60_000 });
+  timers.slot("c", "s", { key: "c" }).timers = { hourly: job("hourly", "0 * * * *", true, 0), once: job("once", "4 12 1 6 *", false, 4) };
+  now = noon + 4 * 60_000;
+  assert.equal(timers.fired("c", "s", { source: "schedule_wakeup", at: now })?.id, "once");
+  now = noon + 6 * 60_000;
+  assert.equal(timers.fired("c", "s", { source: "schedule_wakeup", at: now })?.id, "hourly");
+});

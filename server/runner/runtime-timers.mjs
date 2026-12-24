@@ -418,14 +418,16 @@ export class RuntimeTimers {
       if (match) delete slot.timers.wakeup;
     } else if (source === "schedule_wakeup") {
       const due = Number.isFinite(scheduledFor) ? scheduledFor : at;
-      const candidates = Object.values(slot.timers)
-        .filter((entry) => entry.kind === "cron" && Number.isFinite(entry.nextFireAt) && Math.abs(entry.nextFireAt - due) <= FIRE_MATCH_MS)
-        .sort((a, b) => Math.abs(a.nextFireAt - due) - Math.abs(b.nextFireAt - due));
-      match = candidates[0] ?? null;
-      // A job that came due during a turn fires when that turn ends, which can be much later.
+      const crons = Object.values(slot.timers).filter((entry) => entry.kind === "cron" && Number.isFinite(entry.nextFireAt));
+      const nearest = (entries) => entries.filter((entry) => Math.abs(entry.nextFireAt - due) <= FIRE_MATCH_MS).sort((a, b) => Math.abs(a.nextFireAt - due) - Math.abs(b.nextFireAt - due))[0];
+      // Claude doesn't say which job fired. One that just came due goes first: Claude runs recurring jobs a little late,
+      // so an older one may still be waiting for its own fire. Then the longest overdue: what came due during a turn
+      // fires when that turn ends. One not due yet is last, or a frequent job's next run would be taken for that fire.
+      match = nearest(crons.filter((entry) => entry.nextFireAt <= due)) ?? null;
       if (!match && !this.cancelledFire(scopeKey, sessionId, { source, scheduledFor, at })) {
-        match = Object.values(slot.timers).filter((entry) => entry.kind === "cron" && !entry.missed && Number.isFinite(entry.nextFireAt) && entry.nextFireAt < due).sort((a, b) => a.nextFireAt - b.nextFireAt)[0] ?? null;
+        match = crons.filter((entry) => !entry.missed && entry.nextFireAt < due).sort((a, b) => a.nextFireAt - b.nextFireAt)[0] ?? null;
       }
+      match ??= nearest(crons) ?? null;
       if (match) {
         if (match.recurring) {
           // Only this job moves on: several due together are one fire each, and
