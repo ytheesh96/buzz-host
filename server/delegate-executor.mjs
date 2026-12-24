@@ -17,6 +17,7 @@ import { assertNoSymlinkBelow } from "./file-lock.mjs";
 import { machineName as resolveMachineName, readRoutes, validAuthTag } from "./discovery.mjs";
 import { CODEX_UNSUPPORTED, runtimeProblem } from "./runner/drivers/registry.mjs";
 import { pruneExpiredChatSettingsInPlace, updateChatSettings } from "./runner/session/chat-settings.mjs";
+import { compactLabel } from "./runner/activity/frames.mjs";
 import { bytesToHex, hexToBytes, schnorr, sha256 } from "./noble.mjs";
 import { isSandboxed } from "./sandbox/index.mjs";
 
@@ -513,6 +514,12 @@ export function createDelegateExecutor({
     rec.events.push(evt);
     if (rec.events.length > MAX_EVENTS_PER_TASK) rec.events.shift();
     rec.updatedAt = evt.at;
+    sendEvent(tokenId, rec, evt);
+    return evt;
+  }
+
+  /** Send `evt` to the delegating host's open connections. */
+  function sendEvent(tokenId, rec, evt) {
     const sockets = tokenSockets.get(tokenId);
     if (sockets && sockets.size > 0) {
       const frameText = JSON.stringify({
@@ -525,7 +532,6 @@ export function createDelegateExecutor({
         } catch {}
       }
     }
-    return evt;
   }
 
   function clearPromptTimer(tokenId, ref) {
@@ -1052,7 +1058,7 @@ export function createDelegateExecutor({
   // ---------- turn signal routing from the runner ----------
 
   function onProxyTurnEvent(rawWorkerPubkey, name, args = {}) {
-    if (name !== "_acp_turn_start" && name !== "_acp_turn_done") return null;
+    if (name !== "_acp_turn_start" && name !== "_acp_turn_step" && name !== "_acp_turn_done") return null;
     const workerPubkey = String(rawWorkerPubkey || "").toLowerCase();
     const channelId = typeof args.channel === "string" ? args.channel.trim() : "";
     if (!UUID_RE.test(channelId)) return null;
@@ -1070,6 +1076,13 @@ export function createDelegateExecutor({
         effort: args.effort || rec.effort || "",
       });
       void persistToken(rec.tokenId);
+      return JSON.stringify({ ok: true });
+    }
+
+    if (name === "_acp_turn_step") {
+      // What it is doing right now: worth nothing later, so it is not saved, numbered or replayed.
+      const title = compactLabel(args.title);
+      if (title) sendEvent(rec.tokenId, rec, { type: "turn_step", turnId: String(args.turnId ?? ""), title, at: Number(args.at) || 0 });
       return JSON.stringify({ ok: true });
     }
 

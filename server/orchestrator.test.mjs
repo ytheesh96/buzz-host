@@ -110,7 +110,7 @@ async function listWakes(dataDir, pubkey) {
   );
 }
 
-async function setupHarness({ orchestrate = true, limits = {}, realCancel = false, sidebarWorkspaces = null, customRuntimes = undefined, customRuntimesFor = undefined } = {}) {
+async function setupHarness({ orchestrate = true, limits = {}, realCancel = false, sidebarWorkspaces = null, customRuntimes = undefined, customRuntimesFor = undefined, onChange = undefined } = {}) {
   const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "buzz-orch-solo-"));
   const dataDir = path.join(tmp, "agents");
   const stateDir = path.join(tmp, "orchestrator");
@@ -193,6 +193,7 @@ async function setupHarness({ orchestrate = true, limits = {}, realCancel = fals
     ...(customRuntimes ? { customRuntimes } : {}),
     ...(customRuntimesFor ? { customRuntimesFor } : {}),
     limits,
+    ...(onChange ? { onChange } : {}),
   });
 
   const call = async (name, args = {}, pubkey = CONDUCTOR) => JSON.parse(await orch.call(pubkey, name, args));
@@ -1213,6 +1214,47 @@ test("sidebarWorkspace: refused before anything starts for an agent that can't f
       /aren't available to sandboxed/,
     );
     assert.equal(h.relay.created.length, 0);
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test("a worker's step: shown while it runs, in memory only, the newest of step and message", async () => {
+  let notices = 0;
+  const h = await setupHarness({ limits: { stepNoticeMs: 20 }, onChange: () => { notices++; } });
+  try {
+    const task = await h.call("orch_delegate", { runtime: "claude", agent: "Giraffe", prompt: "long job", chat: CHAT, cwd: h.workDir });
+    const shown = async () => (await h.orch.tasks({ pubkey: CONDUCTOR })).tasks[0].latestStep;
+    const step = (title, more = {}) => h.call("_acp_turn_step", { channel: task.workerChannelId, turnId: "t", title, at: 1, ...more }, GIRAFFE);
+    assert.equal(await shown(), null, "not running yet");
+    await h.call("_acp_turn_start", { channel: task.workerChannelId, runtime: "claude" }, GIRAFFE);
+    assert.equal((await shown()).title, "Working", "running, and nothing known");
+
+    await new Promise((r) => setTimeout(r, 400)); // the save of the start
+    const file = path.join(h.stateDir, `${CONDUCTOR}.json`);
+    const saved = await fs.stat(file);
+    const before = notices;
+    for (let i = 0; i < 50; i++) await step(`Step ${i}`, { at: i });
+    assert.deepEqual([(await shown()).kind, (await shown()).title], ["tool", "Step 49"]);
+    await new Promise((r) => setTimeout(r, 400));
+    assert.equal(notices - before, 1, "one notice for the burst");
+    assert.equal((await fs.stat(file)).ino, saved.ino, "steps never save the tasks file");
+    await step("Step 49", { at: 49 });
+    await new Promise((r) => setTimeout(r, 60));
+    assert.equal(notices - before, 1, "the same step sent again changes nothing");
+
+    h.relay.deliver(task.workerChannelId, GIRAFFE, "Halfway there");
+    assert.equal((await shown()).title, "Halfway there");
+    await new Promise((r) => setTimeout(r, 5));
+    await step(`Run\u202e tests\n${"x".repeat(200)}`, { at: 60 });
+    assert.match((await shown()).title, /^Run tests x+…$/);
+    assert.equal((await shown()).title.length, 80);
+    assert.equal(JSON.parse(await h.orch.call(CONDUCTOR, "_acp_turn_step", { channel: task.workerChannelId, title: "Not mine" })).ok, false, "only the task's worker");
+
+    await h.call("_acp_turn_done", { channel: task.workerChannelId, stopReason: "end_turn" }, GIRAFFE);
+    await h.call("orch_wait", { taskId: task.taskId, timeoutMs: 2000 });
+    assert.equal((await shown()).title, "Halfway there", "a finished task keeps what it said");
+    assert.equal((await fs.readFile(file, "utf8")).includes("Step 49"), false);
   } finally {
     await h.cleanup();
   }

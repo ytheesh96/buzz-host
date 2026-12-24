@@ -28,7 +28,7 @@ import { createAttention } from "./attention.mjs";
 import { createUpdateService } from "./host-update.mjs";
 import { createMcpServer } from "./mcp-server.mjs";
 import { createMemory } from "./memory.mjs";
-import { createOrchestrator, ORCHESTRATOR_TOOLS } from "./orchestrator.mjs";
+import { createOrchestrator, ORCHESTRATOR_TOOLS, TURN_SIGNALS } from "./orchestrator.mjs";
 import { createSidebarWorkspaces } from "./sidebar-workspaces.mjs";
 import { createRelayWatcher } from "./attention-relay.mjs";
 import { createDelegateExecutor } from "./delegate-executor.mjs";
@@ -2511,12 +2511,12 @@ void orchestrator.resumeTasks().then(
   (n) => n && console.log(`orchestrator: picking up the live tasks of ${n} agent(s)`),
   (error) => console.warn(`orchestrator: picking up live tasks failed: ${error.message}`),
 );
-// Route _acp_turn_start / _acp_turn_done to delegateExecutor first for channels
+// Route _acp_turn_start / _acp_turn_step / _acp_turn_done to delegateExecutor first for channels
 // owned by a cross-machine delegate task, falling through to local orchestrator.
 const turnAndOrchExtra = {
   handles: (name) => orchestrator.handles(name),
   async call(pubkey, name, args) {
-    if (name === "_acp_turn_start" || name === "_acp_turn_done") {
+    if (TURN_SIGNALS.has(name)) {
       const delegated = delegateExecutor.onProxyTurnEvent(pubkey, name, args);
       if (delegated !== null) return delegated;
     }

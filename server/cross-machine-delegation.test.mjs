@@ -550,6 +550,12 @@ test("two-host delegate, steer, and release end-to-end", async (t) => {
   // 4. B signals turn_start; A queues a steer follow-up.
   const exB = h.getExecutorB();
   assert.ok(exB.onProxyTurnEvent(h.workerHost.pubkey, "_acp_turn_start", { channel: task.workerChannelId, runtime: "claude" }));
+  const stepOnA = async () => (await h.callA("orch_status", { taskId: task.taskId })).task.latestStep?.title;
+  for (let i = 0; i < 40 && (await stepOnA()) !== "Working"; i++) await new Promise((r) => setTimeout(r, 25));
+  assert.equal(await stepOnA(), "Working");
+  assert.ok(exB.onProxyTurnEvent(h.workerHost.pubkey, "_acp_turn_step", { channel: task.workerChannelId, turnId: "t", title: "Run the tests", at: 1 }));
+  for (let i = 0; i < 40 && (await stepOnA()) !== "Run the tests"; i++) await new Promise((r) => setTimeout(r, 25));
+  assert.equal(await stepOnA(), "Run the tests", "the worker's step reaches the delegating host");
   await h.callA("orch_steer", { taskId: task.taskId, prompt: "Also check 3+3" });
 
   // 5. Worker posts first reply over shared relay + B signals turn_done -> triggers follow-up wake on B.

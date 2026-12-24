@@ -45,7 +45,7 @@ const ATTENTION_TOOL_NAMES = new Set([
 ]);
 
 // Turn notices, and the runner's Claude-timer waiting list (runtime-timers-host.mjs).
-const TURN_NOTICE_NAMES = new Set(["_acp_turn_start", "_acp_turn_done", "_runtime_timers"]);
+const TURN_NOTICE_NAMES = new Set(["_acp_turn_start", "_acp_turn_step", "_acp_turn_done", "_runtime_timers"]);
 const ORCH_TOOL = /^orch_[a-z_]+$/;
 
 export function isAllowedSandboxTool(name, { attentionEnabled = false, orchestrateEnabled = false } = {}) {

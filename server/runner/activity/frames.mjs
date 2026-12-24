@@ -249,9 +249,21 @@ export function createActivityPublisher({ privateKey, agentPubkey, ownerPubkey, 
       if (!payload.triggeringEventIds) return null;
       return publish("turn_steered", payload, context);
     },
-    /** The turn is still running (a long tool call sends no other frame). */
-    async liveness(context = {}) {
-      return publish("turn_liveness", {}, context);
+    /**
+     * The turn is still running (a long tool call sends no other frame).
+     * `steps` are its unfinished tool calls (see openStepUpdate): an app opened
+     * mid-turn missed their start, and the relay keeps no frames. They go in the
+     * same envelope, a `batch` Buzz unpacks: one event and one kept record.
+     */
+    async liveness(context = {}, steps = []) {
+      if (!steps.length) return publish("turn_liveness", {}, context);
+      const child = (kind, payload) => ({ timestamp: timestampNanos(), kind, agentIndex, ...context, payload });
+      return publish("batch", {
+        events: [
+          child("turn_liveness", {}),
+          ...steps.map((step) => child("acp_read", { method: "session/update", params: { sessionId: context.sessionId, update: openStepUpdate(step) } })),
+        ],
+      }, context);
     },
     async promptWrite(prompt, context = {}, requestId = randomUUID()) {
       turnRequests.set(context.turnId, requestId);
@@ -288,7 +300,11 @@ export const TOOL_DESCRIPTION_MAX = 80;
  */
 export function toolDescription(kind, input) {
   if (!DESCRIBED_KINDS.has(kind) || !input || typeof input !== "object") return "";
-  const raw = input.description;
+  return compactLabel(input.description);
+}
+
+/** Untrusted text as one short line: no control or bidi characters, at most TOOL_DESCRIPTION_MAX characters. */
+export function compactLabel(raw) {
   if (typeof raw !== "string") return "";
   const text = raw
     .replace(/[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u2028-\u202e\u2060-\u206f\ufeff]/g, " ")
@@ -302,6 +318,35 @@ export function toolDescription(kind, input) {
 export function toolDescriptionMeta(kind, input) {
   const description = toolDescription(kind, input);
   return description ? { _meta: { buzz: { description } } } : {};
+}
+
+/** What a tool of each kind does, in Buzz's own words for its compact label. */
+const STEP_VERBS = new Map([
+  ["read", "Reading"],
+  ["edit", "Editing"],
+  ["delete", "Deleting"],
+  ["move", "Moving"],
+  ["search", "Searching"],
+  ["fetch", "Fetching"],
+  ["execute", "Running a command"],
+  ["think", "Working"],
+]);
+
+/** One short label for a turn's unfinished steps ({ kind, description }): never a command, argument or output. */
+export function stepLabel(steps) {
+  if (steps.length > 1) return `Running ${steps.length} tools`;
+  const [step] = steps;
+  if (!step) return "";
+  return step.description || STEP_VERBS.get(step.kind) || "Running a tool";
+}
+
+/**
+ * An unfinished tool call, sent again. An update, not a start, so Buzz folds it
+ * into the step it already shows and never reopens a finished one. It has no
+ * title: a title can hold the command.
+ */
+export function openStepUpdate({ id, kind, status, description }) {
+  return { sessionUpdate: "tool_call_update", toolCallId: id, status, kind, ...(description ? { _meta: { buzz: { description } } } : {}) };
 }
 
 export function buildAcpMessageUpdate(text) {

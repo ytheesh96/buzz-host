@@ -398,7 +398,7 @@ test("scoped MCP bridge pins pubkey server-side, allows memory/optional attentio
 
   // The runner's turn notices always pass (orchestrator.mjs only accepts them
   // for this agent's own worker chats), pinned to this agent.
-  for (const name of ["_acp_turn_start", "_acp_turn_done"]) {
+  for (const name of ["_acp_turn_start", "_acp_turn_step", "_acp_turn_done"]) {
     const res = await unixJsonLine(sockPath, { pubkey: PUBKEY_B, name, args: { channel: "c" } });
     assert.equal(res.result, `ok:${PUBKEY_A.slice(0, 4)}:${name}`);
     assert.equal(seenCalls.at(-1).pubkey, PUBKEY_A);
