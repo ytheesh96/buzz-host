@@ -37,6 +37,7 @@ import { createServer } from "node:net";
 import { randomBytes } from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
+import { replaceFile } from "./atomic-write.mjs";
 import * as core from "./attention-core.mjs";
 
 const TICK_MS = 5_000;
@@ -186,9 +187,7 @@ export function createAttention({ dataDir, runDir, log = console, extra }) {
 
   async function save(pubkey, state) {
     const file = stateFile(pubkey);
-    const tmp = `${file}.${randomBytes(4).toString("hex")}.tmp`;
-    await fs.writeFile(tmp, JSON.stringify({ schema: core.ATTENTION_SCHEMA, ...state }), { mode: 0o600 });
-    await fs.rename(tmp, file);
+    await replaceFile(file, JSON.stringify({ schema: core.ATTENTION_SCHEMA, ...state }));
     await writeNote(pubkey, state.record);
   }
 
@@ -379,9 +378,7 @@ export function createAttention({ dataDir, runDir, log = console, extra }) {
       ...(wake.channel && wake.root ? { root: wake.root } : {}),
       ...(wake.channel && observed.length ? { observed } : {}),
     };
-    const tmp = path.join(wakeDir, `.${id}.tmp`);
-    await fs.writeFile(tmp, JSON.stringify(request), { mode: 0o600 });
-    await fs.rename(tmp, path.join(wakeDir, `${Date.now()}-${id}.json`));
+    await replaceFile(path.join(wakeDir, `${Date.now()}-${id}.json`), JSON.stringify(request), { tmp: path.join(wakeDir, `.${id}.tmp`) });
     const at = seconds();
     state.wakes[id] = { ...wake, at };
     record(state, { id, ...wake, at });

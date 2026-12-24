@@ -18,6 +18,7 @@ import { randomBytes, randomUUID } from "node:crypto";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { replaceFile } from "./atomic-write.mjs";
 import { signEvent } from "./attention-relay.mjs";
 import { proxyControl } from "./control.mjs";
 import { deliverWake } from "./wake-delivery.mjs";
@@ -352,10 +353,7 @@ async function readJson(file, fallback) {
 
 async function writePrivateAtomic(file, obj) {
   await fs.mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
-  const tmp = `${file}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
-  await fs.writeFile(tmp, `${JSON.stringify(obj, null, 2)}\n`, { mode: 0o600 });
-  await fs.chmod(tmp, 0o600);
-  await fs.rename(tmp, file);
+  await replaceFile(file, `${JSON.stringify(obj, null, 2)}\n`);
 }
 
 function sleep(ms) {

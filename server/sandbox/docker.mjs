@@ -21,10 +21,10 @@
 //     flows through 127.0.0.1:18461 -> /run/buzz-sandbox/proxy.sock -> host proxy
 
 import { execFile } from "node:child_process";
-import { randomBytes } from "node:crypto";
 import { promisify } from "node:util";
 import fs from "node:fs/promises";
 import path from "node:path";
+import { replaceFile } from "../atomic-write.mjs";
 import { quotaRecoveryEnv, storedQuotaRecovery } from "../quota-recovery.mjs";
 
 const run = promisify(execFile);
@@ -62,9 +62,7 @@ export function containerName(pubkey) {
 
 async function writePrivate(file, text) {
   await fs.mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
-  const tmp = `${file}.${randomBytes(4).toString("hex")}.tmp`;
-  await fs.writeFile(tmp, text, { mode: 0o600 });
-  await fs.rename(tmp, file);
+  await replaceFile(file, text);
 }
 
 /** Write isolated container-side config files for Hermes, Claude Code and Antigravity.

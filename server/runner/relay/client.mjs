@@ -5,7 +5,16 @@ import { MENTION_KINDS } from "../intake/admission.mjs";
 const RECONNECT_MIN_MS = 1_000;
 const RECONNECT_MAX_MS = 60_000;
 const AUTH_WAIT_MS = 5_000;
-const PRESENCE_INTERVAL_MS = 60_000;
+const PRESENCE_INTERVAL_MS = 45_000;
+/**
+ * A sign of life (presence) with no answer for this long, and nothing else heard from the relay
+ * since, means the connection is dead: a dropped network or a relay that vanished closes nothing,
+ * and Linux gives up on it only after a quarter of an hour. With the interval above, a dead
+ * connection is replaced after about a minute.
+ */
+const PRESENCE_TIMEOUT_MS = 15_000;
+/** A connection attempt that gets no answer is given up after this. */
+const CONNECT_TIMEOUT_MS = 20_000;
 const GENERATION_SIZE = 2_000;
 // Same kinds buzz-acp subscribes to by default; never reactions (kind:7), except
 // option picks (subscribeChannel).
@@ -83,6 +92,8 @@ export class RelayClient {
     this.backoff = RECONNECT_MIN_MS;
     this.retryTimer = null;
     this.presenceTimer = null;
+    this.heardAt = 0; // when the relay last sent anything
+    this.dropConnection = null; // gives the current connection up at once
     this.generations = [new Set(), new Set()];
     this.currentGeneration = 0;
     this.seenCount = 0;
@@ -99,17 +110,47 @@ export class RelayClient {
       this.ws = ws;
       let settled = false;
       let authTimer;
+      let openTimer;
       const done = (error) => {
         if (settled) return;
         settled = true;
         clearTimeout(authTimer);
+        clearTimeout(openTimer);
         if (error) reject(error); else resolve(this);
       };
+      // Once per connection, by its close event or before it: a dead one may never send that.
+      let dropped = false;
+      const drop = (error) => {
+        if (dropped) return;
+        dropped = true;
+        clearTimeout(authTimer);
+        clearTimeout(openTimer);
+        this.ready = false;
+        for (const query of [...this.queries.values()]) query.finish(new Error("relay connection closed"));
+        for (const [id, finish] of [...this.pendingPublishes.entries()]) {
+          this.pendingPublishes.delete(id);
+          finish(new Error("relay connection closed"));
+        }
+        if (!settled && error) done(error);
+        if (!this.closed && this.ws === ws) this.scheduleReconnect();
+      };
+      this.dropConnection = (reason) => {
+        if (dropped) return;
+        this.log.warn?.(`relay connection given up: ${reason}`);
+        drop(new Error(reason));
+        try { ws.close(); } catch {}
+      };
+      openTimer = setTimeout(() => { if (this.ws === ws) this.dropConnection?.("no answer to the connection attempt"); }, CONNECT_TIMEOUT_MS);
+      openTimer.unref?.();
       ws.addEventListener("open", () => {
+        if (dropped) return;
+        clearTimeout(openTimer);
         authTimer = setTimeout(() => { this.ready = true; this.backoff = RECONNECT_MIN_MS; this.replaySubscriptions(); done(); }, AUTH_WAIT_MS);
         authTimer.unref?.();
       });
       ws.addEventListener("message", (message) => {
+        if (dropped) return;
+        this.heardAt = Date.now();
         let frame;
         try { frame = JSON.parse(messageText(message.data)); } catch { return; }
         const [type, id, payload, extra] = frame;
@@ -164,16 +205,7 @@ export class RelayClient {
         }
       });
       ws.addEventListener("error", (error) => { if (!settled) done(error instanceof Error ? error : new Error("relay websocket error")); });
-      ws.addEventListener("close", () => {
-        clearTimeout(authTimer);
-        this.ready = false;
-        for (const query of [...this.queries.values()]) query.finish(new Error("relay connection closed"));
-        for (const [id, finish] of [...this.pendingPublishes.entries()]) {
-          this.pendingPublishes.delete(id);
-          finish(new Error("relay connection closed"));
-        }
-        if (!this.closed && this.ws === ws) this.scheduleReconnect();
-      });
+      ws.addEventListener("close", () => drop());
     }).finally(() => { this.connectPromise = null; });
     return this.connectPromise;
   }
@@ -351,18 +383,26 @@ export class RelayClient {
     if (this.ready) this.send(["CLOSE", id]);
   }
 
-  async publishPresence() {
+  async publishPresence(timeoutMs = PRESENCE_TIMEOUT_MS) {
     if (this.noPresence || !this.privateKey) return null;
     const event = signEvent(this.privateKey, { kind: 20001, tags: [], content: "" });
-    return this.publish(event);
+    await this.connect();
+    const ws = this.ws;
+    const sentAt = Date.now();
+    try {
+      return await this.publish(event, timeoutMs);
+    } catch (error) {
+      // Refused, or closed meanwhile: that is an answer. Silence is not.
+      if (error.code === "TIMEOUT" && this.ws === ws && this.heardAt <= sentAt) this.dropConnection?.(`no sign of life from the relay for ${Math.round(timeoutMs / 1000)}s`);
+      throw error;
+    }
   }
 
-  startPresence(intervalMs = PRESENCE_INTERVAL_MS) {
+  startPresence(intervalMs = PRESENCE_INTERVAL_MS, timeoutMs = PRESENCE_TIMEOUT_MS) {
     if (this.noPresence || this.presenceTimer || this.closed) return;
-    void this.publishPresence().catch((error) => this.log.warn?.(`presence: ${error.message}`));
-    this.presenceTimer = setInterval(() => {
-      void this.publishPresence().catch((error) => this.log.warn?.(`presence: ${error.message}`));
-    }, intervalMs);
+    const beat = () => void this.publishPresence(timeoutMs).catch((error) => this.log.warn?.(`presence: ${error.message}`));
+    beat();
+    this.presenceTimer = setInterval(beat, intervalMs);
     this.presenceTimer.unref?.();
   }
 
@@ -406,7 +446,7 @@ export class RelayClient {
         this.pendingPublishes.delete(event.id);
         if (error) reject(error); else resolve({ accepted: true, id: event.id });
       };
-      const timer = setTimeout(() => finish(new Error("relay publish timed out")), timeoutMs);
+      const timer = setTimeout(() => finish(Object.assign(new Error("relay publish timed out"), { code: "TIMEOUT" })), timeoutMs);
       this.pendingPublishes.set(event.id, finish);
       this.send(["EVENT", event]);
     });

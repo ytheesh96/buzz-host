@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { agentAffecting, agentLoadedFiles, relativeImports } from "./agent-files.mjs";
@@ -85,4 +86,21 @@ test("agent-files: CLI prints the agent-loaded subset of stdin", () => {
     encoding: "utf8",
   });
   assert.equal(out, "server/runner/main.mjs\n");
+});
+
+test("deploy.sh ships every top-level server module that buzz-host or an agent loads", () => {
+  const listed = new Set(fs.readFileSync(path.join(REPO_ROOT, "deploy.sh"), "utf8").match(/^ {2}[\w-]+\.mjs$/gm).map((line) => line.trim()));
+  const seen = new Set();
+  const queue = ["server/buzz-host.mjs", ...agentLoadedFiles(REPO_ROOT)].filter((file) => file.endsWith(".mjs"));
+  while (queue.length) {
+    const file = queue.pop();
+    if (seen.has(file)) continue;
+    seen.add(file);
+    for (const spec of relativeImports(fs.readFileSync(path.join(REPO_ROOT, file), "utf8"))) {
+      const target = path.posix.join(path.posix.dirname(file), spec);
+      if (target.endsWith(".mjs") && fs.existsSync(path.join(REPO_ROOT, target))) queue.push(target);
+    }
+  }
+  const missing = [...seen].filter((file) => /^server\/[^/]+\.mjs$/.test(file)).map((file) => path.basename(file)).filter((name) => !listed.has(name));
+  assert.deepEqual(missing, []);
 });
