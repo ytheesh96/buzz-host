@@ -193,7 +193,7 @@ test("activity: liveness publishes a turn_liveness frame for the turn", async ()
 });
 
 /** A pool whose frames and buzz-host notices are kept; `emit` plays the driver's tool events. */
-async function withSteps(t) {
+async function withSteps(t, { scope = scopeOf(A), batch = { prompt: "long job" }, options } = {}) {
   t.mock.timers.enable({ apis: ["setInterval", "setTimeout", "Date"], now: 1_800_000_000_000 });
   const notices = [];
   const activity = createActivityPublisher({ privateKey: "1".repeat(64), agentPubkey: A, ownerPubkey: OWNER, relay: { async publish() {} } });
@@ -205,7 +205,7 @@ async function withSteps(t) {
     t.mock.timers.reset();
     pool.close();
   });
-  const turn = pool.runTurn(scopeOf(A), { prompt: "long job" });
+  const turn = pool.runTurn(scope, batch, options);
   await started(driver);
   const emit = driver.pending[0].options.onEvent;
   const tick = async (ms) => { t.mock.timers.tick(ms); await settle(); };
@@ -216,7 +216,7 @@ async function withSteps(t) {
   };
   const reported = () => notices.filter((n) => n.name === "_acp_turn_step");
   const end = async () => { driver.pending.shift().resolve({ stopReason: "end_turn", text: "" }); await turn; };
-  return { emit, tick, beat, reported, end };
+  return { activity, emit, tick, beat, reported, end };
 }
 const BASH = { type: "tool_start", id: "t1", name: "Bash", title: "Bash: ./secret-command --token", kind: "execute", input: { command: "./secret-command --token", description: "Run the long job" } };
 
@@ -231,6 +231,7 @@ test("heartbeat: a step still running is sent again with every liveness frame, w
     assert.equal(frame.kind, "batch");
     const [alive, step] = frame.payload.events;
     assert.equal(alive.kind, "turn_liveness");
+    assert.equal(new Set([frame.seq, alive.seq, step.seq].filter(Number.isSafeInteger)).size, 3, "Buzz can't place a turn whose frames share or lack a seq");
     for (const child of [alive, step]) {
       assert.equal(child.turnId, frame.turnId);
       assert.equal(child.channelId, A);
@@ -285,4 +286,24 @@ test("heartbeat: parallel and updated steps", async (t) => {
   await tick(STEP_REPORT_MS);
   assert.equal(reported().at(-1).title, "List files");
   await end();
+});
+
+test("heartbeat: the step says where its turn runs", async (t) => {
+  const [M1, M2, ROOT] = ["1", "2", "3"].map((c) => c.repeat(64));
+  const placed = async (setup, steer) => {
+    const h = await withSteps(t, setup);
+    h.emit(BASH);
+    if (steer) await h.activity.turnSteered({ turnId: h.activity.replay[0].turnId, channelId: A }, { triggeringEventIds: [steer] });
+    const [frame] = await h.beat();
+    await h.end();
+    t.mock.timers.reset();
+    return frame.payload.events.filter((e) => e.kind !== "acp_read").map((e) => [e.kind, e.payload]);
+  };
+  const message = (id, tags = []) => ({ events: [{ id, pubkey: OWNER, kind: 9, content: "go", tags, created_at: 1 }], prompt: "x" });
+  assert.deepEqual(await placed({ batch: message(M1) }, M2), [["turn_liveness", { threadRootEventId: null }], ["turn_steered", { triggeringEventIds: [M1, M2] }]], "a message at the top level, and one folded in later");
+  const inThread = { kind: "thread", channelId: A, root: M1, key: `${A}_${M1}` };
+  assert.deepEqual(await placed({ scope: inThread, batch: message(M1) }), [["turn_liveness", {}], ["turn_steered", { triggeringEventIds: [M1] }]], "a message that starts its own thread: as at its start, no thread is named");
+  assert.deepEqual(await placed({ batch: message(M1, [["e", ROOT, "", "root"]]) }), [["turn_liveness", { threadRootEventId: ROOT }], ["turn_steered", { triggeringEventIds: [M1] }]]);
+  assert.deepEqual(await placed({ options: { wake: true } }), [["turn_liveness", { threadRootEventId: null }]], "a wake at the top level");
+  assert.deepEqual(await placed({ scope: { ...inThread, root: ROOT, key: `${A}_${ROOT}` }, options: { wake: true } }), [["turn_liveness", { threadRootEventId: ROOT }]], "a wake in a thread");
 });

@@ -7,6 +7,8 @@ export const OBSERVER_KIND = 24200;
 export const OBSERVER_BYTE_BUDGET = 65_535;
 export const REPLAY_MAX_EVENTS = 1_000;
 export const REPLAY_MAX_BYTES = 4 * 1024 * 1024;
+/** Buzz drops a longer list of a turn's messages whole. */
+const TURN_TRIGGER_LIMIT = 64;
 /** Owner control frames older/newer than this are dropped (replay protection). */
 export const CONTROL_FRESHNESS_SECS = 120;
 export const CONTROL_REPLAY_TYPES = new Set(["replay", "replay_request", "request_replay"]);
@@ -166,6 +168,8 @@ export function createActivityPublisher({ privateKey, agentPubkey, ownerPubkey, 
   const replay = [];
   let replayBytes = 0;
   const turnRequests = new Map();
+  /** turnId → { messages, root } of each running turn: the message ids it answers and its thread (null: the chat's top level; undefined: not said). */
+  const turnPlaces = new Map();
   const conversationKey = ownerPubkey ? getConversationKey(hexToBytes(privateKey), ownerPubkey) : null;
   function envelope(frame) {
     return signEvent(privateKey, {
@@ -241,26 +245,37 @@ export function createActivityPublisher({ privateKey, agentPubkey, ownerPubkey, 
      * "Couldn't finish" outcome to the right chat message (buzz-acp parity).
      */
     async turnStarted(context = {}, triggers = {}) {
-      return publish("turn_started", triggerPayload(triggers), context);
+      const payload = triggerPayload(triggers);
+      const root = payload.threadRootEventId ?? triggers.wakeRoot;
+      turnPlaces.set(context.turnId, { messages: payload.triggeringEventIds ?? [], root: EVENT_ID.test(root ?? "") ? root : triggers.topLevel ? null : undefined });
+      return publish("turn_started", payload, context);
     },
     /** A message folded into a running turn (steer) joins that turn's triggers. */
     async turnSteered(context = {}, triggers = {}) {
       const payload = triggerPayload(triggers);
       if (!payload.triggeringEventIds) return null;
+      const place = turnPlaces.get(context.turnId);
+      if (place) place.messages = [...new Set([...place.messages, ...payload.triggeringEventIds])].slice(0, TURN_TRIGGER_LIMIT);
       return publish("turn_steered", payload, context);
     },
     /**
      * The turn is still running (a long tool call sends no other frame).
      * `steps` are its unfinished tool calls (see openStepUpdate): an app opened
-     * mid-turn missed their start, and the relay keeps no frames. They go in the
-     * same envelope, a `batch` Buzz unpacks: one event and one kept record.
+     * mid-turn missed their start, and the relay keeps no frames. Buzz shows a
+     * step only once it knows where the turn runs, so the messages it answers go
+     * along, as a steer (naming them again adds nothing), and its thread, or
+     * `null` for a turn at the chat's top level. All in one
+     * envelope, a `batch` Buzz unpacks: one event and one kept record.
      */
     async liveness(context = {}, steps = []) {
       if (!steps.length) return publish("turn_liveness", {}, context);
-      const child = (kind, payload) => ({ timestamp: timestampNanos(), kind, agentIndex, ...context, payload });
+      const { messages = [], root } = turnPlaces.get(context.turnId) ?? {};
+      // Buzz tells a turn's frames apart by seq, in a batch too.
+      const child = (kind, payload) => ({ seq: seq++, timestamp: timestampNanos(), kind, agentIndex, ...context, payload });
       return publish("batch", {
         events: [
-          child("turn_liveness", {}),
+          child("turn_liveness", root === undefined ? {} : { threadRootEventId: root }),
+          ...(messages.length ? [child("turn_steered", { triggeringEventIds: messages })] : []),
           ...steps.map((step) => child("acp_read", { method: "session/update", params: { sessionId: context.sessionId, update: openStepUpdate(step) } })),
         ],
       }, context);
@@ -279,6 +294,7 @@ export function createActivityPublisher({ privateKey, agentPubkey, ownerPubkey, 
     },
     async finish({ error, ...context } = {}) {
       turnRequests.delete(context.turnId);
+      turnPlaces.delete(context.turnId);
       if (error) return publish("turn_error", { error: String(error) }, context);
       return publish("turn_completed", {}, context);
     },
