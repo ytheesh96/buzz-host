@@ -496,6 +496,33 @@ test("agents that stopped with buzz-host start with it, or with the next on; one
   assert.deepEqual([s.status[pk(1)], s.status[pk(4)]], ["active", "inactive"]);
 });
 
+test("starting buzz-host starts an agent once, also when the app turns Claude on right after, and none while Claude is off", async (t) => {
+  const s = await setup(t, { metas: agents(), states: running() });
+  const down = async () => {
+    for (const p of [pk(1), pk(2)]) s.status[p] = "inactive";
+    await stoppedWithServer([pk(1), pk(2)], { env: s.vars });
+    s.calls.length = 0;
+  };
+  const once = [["start", pk(1)], ["start", pk(2)]];
+  const calls = () => s.calls.map(([w, p]) => [w, p]).sort();
+  await down();
+  await Promise.all([s.rpc.start(), s.call("claude.set", { enabled: true }), s.call("claude.set", { enabled: true })]);
+  assert.deepEqual(calls(), once);
+  await s.rpc.start(); // buzz-host restarts, its agents still run
+  assert.deepEqual(calls(), once);
+
+  // Off, then buzz-host stops and starts: also with agents noted before.
+  await down();
+  await s.call("claude.set", { enabled: false });
+  await stoppedWithServer([pk(1), pk(2)], { env: s.vars });
+  s.calls.length = 0;
+  await s.rpc.start();
+  assert.deepEqual(calls(), []);
+  await writeClaudeSwitch({ enabled: false, down: true, retry: [pk(1)], leftStopped: [] }, { env: s.vars });
+  await s.rpc.start();
+  assert.deepEqual([calls(), s.status[pk(1)]], [[], "inactive"]);
+});
+
 test("a choice that can't be saved: buzz-host starts, nobody goes silent, and a new Claude agent can be made", async (t) => {
   const s = await setup(t, { metas: agents(), states: running() });
   await fs.writeFile(path.join(s.home, ".config"), "not a folder");
