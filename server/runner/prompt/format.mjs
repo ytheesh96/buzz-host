@@ -167,6 +167,8 @@ export function formatPrompt(batch = {}, ctx = {}) {
   sections.push(contextBlock(batch, ctx));
   // A turn the usage limit cut short, and messages that came after it.
   if (batch.recoveryPrompt && events.length) sections.push(semanticSection("quota-recovery", `${batch.recoveryPrompt} Then answer the new message below.`));
+  // Messages from while the agent was off (intake/missed.mjs).
+  if (batch.missedNote && events.length) sections.push(semanticSection("late-messages", batch.missedNote));
   if (events.length >= 1 && batch.cancelledEvents?.length) {
     const tag = batch.cancelReason === "interrupt" ? "new-request-supersedes-previous" : "new-message-arrived-while-you-were-working";
     const formatted = events.map((event, i) => `--- Event ${i + 1} (${event.promptTag ?? "message"}) ---\n${eventBlock(event, ctx.channel ?? ctx.channelInfo ?? batch.channel, event.promptTag).text}`);

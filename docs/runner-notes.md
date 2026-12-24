@@ -152,9 +152,38 @@ effort) end a failover, and the commands also let what waits try at once.
 Worker chats (`noOrchestrate`) and heartbeat wakes are never failed over or
 resumed.
 
+A chat's wake (a delegated task that ended, a timer, a watch) that meets the
+limit waits in `<agentDir>/wake/.held-<id>.json` and runs after the reset,
+also after a restart; the chat gets no notice. While the limit is known, that
+costs no call. Of wakes with the same prompt in one conversation only the
+newest waits. At most 100 wait, for at most 8 days; `/stop` and Stop drop
+those of the chat. With auto-resume off, nothing waits.
+
 State lives in `<agentDir>/recovery-state.json` (0600), never in
 `chat-settings.json`. On restart, a resume due while the runner was down
-fires 5 s after start. Resumes more than 24 h overdue are dropped, as is
+fires 5 s after start. One whose turn was running when the agent crashed
+gets one new try; if that crashes too, the chat is told. Resumes more than 24 h overdue are dropped, as is
 anything for a feature that was turned off. Control ops:
 `recovery_status`, `recovery_cancel` and `recovery_release_hold` (the
 Settings card's "Cancel auto-resume" and "Try primary now").
+
+## Messages from while the agent was off
+
+`<agentDir>/inbox.json` (0600; ids and times, no text) records which messages
+the runner took, which are dealt with, and when the relay was last heard. At
+start the runner asks the relay for what came since then, and answers it
+(`intake/inbox.mjs`, `intake/missed.mjs`):
+
+- **How far back:** 12 hours, and never from before the agent had this file,
+  so the first start after an update answers nothing old. If the relay can't
+  be asked, the runner tries again after 5 s, 20 s, 60 s, then every 5 minutes.
+- **Which:** messages that would have started a turn. Not those of other
+  agents, not those the agent posted after, and no commands; a `/stop` or
+  `/new` also drops what was asked before it.
+- **How many:** the newest 10 per chat and 50 in all, the chat that waited
+  longest first. A chat where more was waiting is told. Everything one
+  conversation is owed is one turn, in order.
+- **Cut short by a crash:** one new try, which is told to check what it had
+  already done. If the agent crashes on that too, the chat is told and the
+  message is not tried again.
+- **Cut short by a restart:** goes on the same way, and doesn't count as a crash.

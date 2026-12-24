@@ -70,7 +70,7 @@ function fakeTime() {
   };
 }
 
-async function makeRunner(t, { dir, runtime, quota, drivers, time = fakeTime(), controlSock = "", sendReply }) {
+async function makeRunner(t, { dir, runtime, quota, drivers, time = fakeTime(), controlSock = "", sendReply, wakes = false }) {
   const env = {
     HOME: dir,
     BUZZ_HOST_HARNESS: "native",
@@ -97,7 +97,7 @@ async function makeRunner(t, { dir, runtime, quota, drivers, time = fakeTime(), 
     sendReply: async (text) => { replies.push(text); await sendReply?.(text); },
     replyFallback: async ({ result }) => { fallback.push(result.text); return false; },
     ...(controlSock ? {} : { control: false }),
-    wakes: false,
+    ...(wakes ? {} : { wakes: false }),
     batchWindowMs: 5,
     clock: time.clock,
     timers: time.timers,
@@ -109,7 +109,7 @@ async function makeRunner(t, { dir, runtime, quota, drivers, time = fakeTime(), 
 
 const tmp = async (t) => {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), "rec-int-"));
-  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  t.after(() => fs.rm(dir, { recursive: true, force: true, maxRetries: 5 }));
   return dir;
 };
 
@@ -262,4 +262,67 @@ test("recovery off (BUZZ_HOST_QUOTA_AUTO_RESUME=0, the opt-out): the banner is p
   assert.equal(done[0].stopReason, "end_turn");
   assert.deepEqual(fallback, ["⚠ Individual quota reached. Resets in 5m."]);
   await assert.rejects(fs.access(statePath(dir)));
+});
+
+test("work that ends during the usage limit: its wake waits without a call, and runs after the reset, also after a restart", async (t) => {
+  const dir = await tmp(t);
+  const quota = { BUZZ_HOST_QUOTA_AUTO_RESUME: "1" };
+  const time = fakeTime();
+  const agy = createMockDriver({ id: "antigravity", script: [{ text: "⚠ Individual quota reached. Resets in 5m." }] });
+  const prompts = (driver) => driver.calls.filter((c) => c.method === "prompt").map((c) => c.blocks[0]);
+  const { runner, replies } = await makeRunner(t, { dir, runtime: "antigravity", quota, drivers: { antigravity: agy }, time, wakes: true });
+  await runner.wakes.submit({ id: "orch-done-1", channel: SOLO, prompt: "task one ended" });
+  assert.ok(await until(() => runner.wakes.held.size === 1), "the first meets the limit");
+  await runner.wakes.submit({ id: "orch-done-2", channel: SOLO, prompt: "task two ended" });
+  assert.ok(await until(() => runner.wakes.held.size === 2));
+  assert.equal(prompts(agy).length, 1, "the second costs no call");
+  assert.deepEqual(replies, [], "nobody asked anything just now");
+  await runner.stop();
+
+  const again = createMockDriver({ id: "antigravity", script: [] });
+  const next = await makeRunner(t, { dir, runtime: "antigravity", quota, drivers: { antigravity: again }, time, wakes: true });
+  await next.runner.recovery.start();
+  await next.runner.wakes.scanOnce();
+  await tick(50);
+  assert.deepEqual(prompts(again), [], "still limited");
+  time.skip(5 * 60_000 + AFTER_RESET_GRACE_MS + 1_000);
+  await next.runner.wakes.scanOnce();
+  assert.ok(await until(() => prompts(again).length === 2));
+  assert.match(prompts(again)[0], /task one ended/);
+  assert.match(prompts(again)[1], /task two ended/);
+  await tick(50);
+  assert.equal(prompts(again).length, 2, "once each");
+});
+
+test("saved messages whose turn crashes the agent get one new try, then the person is told", async (t) => {
+  const dir = await tmp(t);
+  const quota = { BUZZ_HOST_QUOTA_AUTO_RESUME: "1" };
+  const time = fakeTime();
+  const limited = createMockDriver({ id: "antigravity", script: [{ text: "⚠ Individual quota reached. Resets in 5m." }] });
+  const first = await makeRunner(t, { dir, runtime: "antigravity", quota, drivers: { antigravity: limited }, time });
+  await first.runner.handleEvent(ownerMessage("the question"), { channelId: SOLO, channelInfo: SOLO_INFO });
+  assert.ok(await until(async () => (await readRecoveryState(dir)).pendingResumes[SOLO]));
+  await first.runner.stop();
+  time.skip(5 * 60_000 + AFTER_RESET_GRACE_MS + 1_000);
+  let from = dir;
+  for (let i = 0; i < 2; i++) {
+    const slow = createMockDriver({ id: "antigravity", script: [{ delayMs: 500 }] });
+    const run = await makeRunner(t, { dir: from, runtime: "antigravity", quota, drivers: { antigravity: slow }, time });
+    await run.runner.recovery.start();
+    time.skip(BOOT_RESUME_JITTER_MS + 1);
+    time.fireDue();
+    assert.ok(await until(() => slow.calls.some((c) => c.method === "prompt")), `try ${i + 1}`);
+    assert.match(slow.calls.find((c) => c.method === "prompt").blocks[0], /the question/);
+    // The folder as a crash leaves it.
+    const to = `${dir}/crash-${i}`;
+    await fs.mkdir(to);
+    await fs.copyFile(statePath(from), statePath(to));
+    from = to;
+    // Only the copy goes on.
+    await run.runner.stop();
+  }
+  const last = await makeRunner(t, { dir: from, runtime: "antigravity", quota, drivers: { antigravity: createMockDriver({ id: "antigravity" }) }, time });
+  await last.runner.recovery.start();
+  assert.ok(last.replies.some((text) => /stopped twice/.test(text)), last.replies.join(" | "));
+  assert.deepEqual((await readRecoveryState(from)).pendingResumes, {});
 });

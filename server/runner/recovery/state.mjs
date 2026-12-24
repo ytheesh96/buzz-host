@@ -97,6 +97,9 @@ export function normalizeState(raw, now = Date.now()) {
       target: cleanTarget(entry.target),
       replayEvents: replayEvents ?? [],
       sourceAuthor: String(entry.sourceAuthor ?? ""),
+      // A turn with it started, and how many of those never ended (the agent crashed).
+      began: entry.began === true,
+      starts: Math.max(0, Math.floor(finite(entry.starts) ?? 0)),
     };
   }
   for (const [key, entry] of Object.entries(isObject(raw.failovers) ? raw.failovers : {})) {

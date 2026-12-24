@@ -7,13 +7,15 @@ import { promisify } from "node:util";
 import { loadConfig } from "./config.mjs";
 import { createSchedulerDenials } from "./scheduler-denials.mjs";
 import { gitEnv, loadIdentity } from "./identity.mjs";
-import { RelayClient } from "./relay/client.mjs";
+import { CHAT_KINDS, RelayClient } from "./relay/client.mjs";
 import { ChannelDirectory } from "./relay/channels.mjs";
 import { choiceReaction, choiceTurnEvent, classify, hostsSoloChat, isOrchNudge, KIND_EDIT, KIND_REACTION, MENTION_KINDS, turnRoute } from "./intake/admission.mjs";
 import { createSiblingResolver } from "./intake/siblings.mjs";
 import { createAgentGuard } from "./intake/agent-guard.mjs";
-import { scopeFor, threadRoot } from "./intake/scope.mjs";
+import { eventChannelId, scopeFor, threadRoot } from "./intake/scope.mjs";
 import { EventQueue } from "./intake/queue.mjs";
+import { BEAT_MS, Inbox, LOOK_BACK_MS } from "./intake/inbox.mjs";
+import { missedNote, planMissed, readMissed, RESTART_NOTE } from "./intake/missed.mjs";
 import { formatPrompt, formatSteerMessage, formatTimestamp, bech32Npub } from "./prompt/format.mjs";
 import { createMockDriver } from "./drivers/mock/driver.mjs";
 import { CLAUDE_DRIVER_ID, createClaudeDriver } from "./drivers/claude/driver.mjs";
@@ -55,6 +57,8 @@ const CHOICE_OFFER_TIMEOUT_MS = 5_000;
 const MAX_ADMITTED_PICKS = 4_096;
 /** Waits before re-asking for the agent's channels when startup's kind:39002 query fails. */
 export const STARTUP_MEMBERSHIP_RETRY_DELAYS_MS = Object.freeze([2_000, 5_000, 10_000]);
+/** Waits before asking again for the messages sent while the agent was off; then every 5 minutes. */
+export const MISSED_RETRY_DELAYS_MS = Object.freeze([5_000, 20_000, 60_000, 300_000]);
 
 /** Map a pool turn result to a wake result outcome (ok | cancelled | timeout | error). */
 export function wakeOutcome(result = {}) {
@@ -369,6 +373,13 @@ export async function createRunner(options = {}) {
   const switches = new Map();
   /** scope key → the batch of its running message turn; messages folded into it are added to `steered`. */
   const runningBatches = new Map();
+  /** The messages taken and finished, for the next start (missed.mjs). */
+  const inbox = options.inbox ?? new Inbox({ agentDir: config.agentDir, clock: options.clock ?? Date.now, log });
+  const answersMissed = Boolean(config.agentDir) && typeof relay.query === "function";
+  let channelsKnown = false;
+  let beatTimer = null;
+  let missedTimer = null;
+  const wakeNeedsRetry = (result) => Boolean(result?.wakeHeldUntil);
   const chatReply = (scope, text) => (options.sendReply
     ? options.sendReply(text, { channelId: scope.channelId, replyTo: scope.replyTo || scope.root || "" })
     : sendBuzz(config, identity, scope.channelId, text, scope.replyTo || scope.root || "", env));
@@ -386,6 +397,9 @@ export async function createRunner(options = {}) {
       ? options.recoveryNote({ kind, scope, from, to, exclude })
       : buildRecoveryNote({ relay, kind, key: scope.key, from, to, ownerPubkey: identity.ownerPubkey, agentPubkey: identity.agentPubkey, exclude })),
     dispatchResume: (entry) => dispatchResume(entry),
+    // Wakes that wait for a usage limit: /stop drops them, and a hold that ends early lets them try now.
+    onCancel: (key) => wakeScanner?.dropHeld(key) ?? 0,
+    onRelease: () => wakeScanner?.retryHeld(),
     log,
   });
   const classifyLimit = recovery.enabled
@@ -482,7 +496,9 @@ export async function createRunner(options = {}) {
       const batch = { events: [], wake: request, wakePrompt: prompt, timerFire: fire, scope, channelInfo: channelDirectory.channelInfo(scope.channelId) ?? {} };
       return handlers.beginWake(scope.key, prompt, async (_batch, active) => {
         const pickResult = await wakePicks(scope);
-        return runRecoverable({ scope, batch, kind: "wake", pickResult, baseOptions: { wake: true, onHold: active.onHold, shouldYield: active.shouldYield, ...(pickResult ? { picks: pickResult } : {}) } });
+        const result = await runRecoverable({ scope, batch, kind: "wake", pickResult, baseOptions: { wake: true, onHold: active.onHold, shouldYield: active.shouldYield, ...(pickResult ? { picks: pickResult } : {}) } });
+        if (wakeNeedsRetry(result)) await wakeScanner?.hold({ id: `timer-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`, ...request }, { until: result.wakeHeldUntil, began: Boolean(result.hadTool) });
+        return result;
       });
     },
     // A guest's agent: at most 5 timers, none more often than every 5 minutes (a PreToolUse deny).
@@ -565,7 +581,8 @@ export async function createRunner(options = {}) {
         ? standingContextFor(env, config)
         : undefined;
       const rolledBack = switches.get(scope?.key)?.rolledBack === true;
-      return formatPrompt({ ...batch, ...(conversationContext ? { conversationContext } : {}), scope, channel: batch.channelInfo ?? batch.channel, wake: batch.wake }, {
+      const late = missedNote(batch.events);
+      return formatPrompt({ ...batch, ...(late ? { missedNote: late } : {}), ...(conversationContext ? { conversationContext } : {}), scope, channel: batch.channelInfo ?? batch.channel, wake: batch.wake }, {
         channel: batch.channelInfo ?? batch.channel,
         notes: injected,
         firstTurn,
@@ -628,6 +645,7 @@ export async function createRunner(options = {}) {
 
   const wakeScanner = options.wakes === false || !config.wakeDir ? null : new WakeScanner({
     wakeDir: config.wakeDir,
+    ...(options.clock ? { clock: options.clock } : {}),
     log: options.log ?? console,
     isStopping: () => pool.stopping === true,
     runWake: async (request, metadata) => {
@@ -638,13 +656,16 @@ export async function createRunner(options = {}) {
       if (request.channel && request.root) scope.replyTo = request.root;
       const execute = async (active = {}) => {
         try {
-          const batch = { events: [], wake: request, wakePrompt: request.prompt, scope, channelInfo: request.channel ? channelDirectory.channelInfo(request.channel) : {} };
+          const prompt = metadata.began ? `${RESTART_NOTE}\n\n${request.prompt}` : request.prompt;
+          const batch = { events: [], wake: request, wakePrompt: prompt, scope, channelInfo: request.channel ? channelDirectory.channelInfo(request.channel) : {} };
           // A chat wake runs on the chat's (or thread's) own model and effort, as a message there does.
           // The request's own model/effort win (the orchestrator sends them with the wake).
           const pickResult = request.channel ? await wakePicks(scope, request) : null;
           const baseOptions = { wake: true, turnId: metadata.id, fresh: !request.channel, onHold: active.onHold, shouldYield: active.shouldYield, ...(pickResult ? { picks: pickResult } : {}) };
           // Quota recovery: a chat wake may run on the backup runtime; a heartbeat only feeds the hold ledger.
           const result = await runRecoverable({ scope, batch, kind: request.channel ? "wake" : "heartbeat", pickResult, baseOptions });
+          if (wakeNeedsRetry(result)) return { outcome: "held", until: result.wakeHeldUntil, began: Boolean(result.hadTool || result.fallbackPosted) };
+          if (result.restarted) return { turnId: result.turnId, ...wakeOutcome(result), restarted: true };
           return { turnId: result.turnId, ...wakeOutcome(result) };
         } finally {
           // Heartbeat wakes get a one-off `wake-<id>` session: drop it once done.
@@ -699,7 +720,10 @@ export async function createRunner(options = {}) {
     // Agent-to-agent guards (hop cap, ping-pong, cooldown): in arrival order per channel (the
     // NIP-OA lookup is async), each event is checked before it is counted, and every chat event
     // in the channel is counted, addressed to us or not.
-    const { senderIsOwnerSibling, agentGuardVerdict } = await inChannelOrder(channelId, async () => {
+    // One sent while the agent was off: only people's are answered, so nothing is counted.
+    const missed = eventContext.missed === true;
+    if (missed && sender !== String(identity.ownerPubkey ?? "").toLowerCase() && await isOwnerSibling(sender)) return { type: "ignore", reason: "missed-agent" };
+    const { senderIsOwnerSibling, agentGuardVerdict } = missed ? { senderIsOwnerSibling: false } : await inChannelOrder(channelId, async () => {
       const owner = String(identity.ownerPubkey ?? "").toLowerCase();
       const isChat = MENTION_KINDS.includes(Number(event.kind)) || Boolean(event.choice);
       const sibling = isChat && sender !== owner && sender !== String(identity.agentPubkey ?? "").toLowerCase() && await isOwnerSibling(sender);
@@ -728,8 +752,8 @@ export async function createRunner(options = {}) {
       channelId,
       channelInfo,
       noMentionFilter: config.noMentionFilter,
-      inFlight: Boolean(qState?.active),
-      wakeInFlight,
+      inFlight: !missed && Boolean(qState?.active),
+      wakeInFlight: !missed && wakeInFlight,
       inFlightRoute: qState?.active?.route ?? "",
       steerable: qState?.active?.steerable ?? true,
     });
@@ -737,16 +761,23 @@ export async function createRunner(options = {}) {
       if (senderIsOwnerSibling && String(decision.reason ?? "").startsWith("agent-")) log.log?.(`intake: dropped ${sender.slice(0, 8)}'s message ${String(event.id).slice(0, 8)} in ${String(channelId).slice(0, 8)}: ${decision.reason}${decision.hop ? ` (hop ${decision.hop})` : ""}`);
       return decision;
     }
+    // The relay sends the last seconds again at a start: one whose turn a crash cut short is not a new one.
+    if (!missed && answersMissed && inbox.isLeft(event.id)) return { type: "ignore", reason: "left-over" };
+    // Dealt with before a restart, or sent twice by the relay.
+    if (missed ? !inbox.wants(event.id) : !inbox.accept(event)) return { type: "ignore", reason: "already-taken" };
     // A pick counts once per offer and person: a second tap (or a replay) can't swap the draft.
     if (event.choice) {
       const pickKey = `${event.choice.messageId}:${sender}`;
-      if (admittedPicks.has(pickKey)) return { type: "ignore", reason: "choice-repeat" };
+      if (admittedPicks.has(pickKey)) {
+        void inbox.finish([event.id]);
+        return { type: "ignore", reason: "choice-repeat" };
+      }
       admittedPicks.add(pickKey);
       if (admittedPicks.size > MAX_ADMITTED_PICKS) admittedPicks.delete(admittedPicks.values().next().value);
     }
     if (decision.fromAgent) agentGuard.admit(event, { channelId });
     // Quota recovery: an explicit runtime/model pick ends a failover.
-    if (recovery.enabled && !decision.fromAgent) await recovery.onOwnerMessage(scope.key, { picked: picksOf([event], identity.agentPubkey, identity.ownerPubkey) }).catch((error) => log.warn?.(`recovery: ${error.message}`));
+    if (recovery.enabled && !decision.fromAgent && !missed) await recovery.onOwnerMessage(scope.key, { picked: picksOf([event], identity.agentPubkey, identity.ownerPubkey) }).catch((error) => log.warn?.(`recovery: ${error.message}`));
     const editOf = event.kind === KIND_EDIT ? event.tags?.find((tag) => tag?.[0] === "e" && /^[0-9a-f]{64}$/i.test(tag?.[1] ?? ""))?.[1] : undefined;
     const promptEvent = {
       ...event,
@@ -758,7 +789,10 @@ export async function createRunner(options = {}) {
     const topLevel = !threadRoot(event);
     const settingsKey = topLevel ? channelId : scope.key;
     const command = commandOf(event, { ownerPubkey: identity.ownerPubkey, agentPubkey: identity.agentPubkey, agentName: options.agentName });
+    if (command && missed) return { type: "missed", event, scope, channelId, settingsKey, command: command.name };
     if (command) {
+      // Never run again after a restart.
+      await inbox.finish([event.id]);
       const control = {
         new: async (key) => pool.newSession(key),
         cancel: async (key) => pool.cancel(key),
@@ -778,6 +812,22 @@ export async function createRunner(options = {}) {
     const batchHandler = async (batch, active) => {
       const fullBatch = { ...batch, scope, channelInfo, events: batch.events, steered: [] };
       runningBatches.set(scope.key, fullBatch);
+      const taken = () => [...batch.events, ...fullBatch.steered].map((item) => item?.id).filter(Boolean);
+      await inbox.begin(taken());
+      let result;
+      try {
+        result = await runBatch(fullBatch, active);
+        return result;
+      } finally {
+        if (runningBatches.get(scope.key) === fullBatch) runningBatches.delete(scope.key);
+        // Cut short because this runner is stopping: the next one goes on with it.
+        const cutShort = pool.stopping === true && result?.stopReason !== "end_turn" && !result?.stopRequested && !result?.deferred && !result?.recovery;
+        // Not waited for: the conversation is free now. stop() sees to it that it is written.
+        void (cutShort ? inbox.release(taken()) : inbox.finish(taken()));
+      }
+    };
+    const runBatch = async (fullBatch, active) => {
+      const batch = fullBatch;
       const currentSettings = await settingsProvider(scope);
       const pickResult = await applyTurnPicks({
         events: batch.events,
@@ -833,7 +883,6 @@ export async function createRunner(options = {}) {
         });
       } finally {
         if (handoff) switches.delete(scope.key);
-        if (runningBatches.get(scope.key) === fullBatch) runningBatches.delete(scope.key);
       }
     };
     batchHandler.capabilities = { steer: true };
@@ -845,7 +894,10 @@ export async function createRunner(options = {}) {
       // The folded message joins the running turn: Buzz shows that turn's bubble/outcome under it too.
       const turnId = st.active?.turnId;
       // A usage limit later in this turn must not lose it either.
-      if (steered) runningBatches.get(scope.key)?.steered.push(ev);
+      if (steered) {
+        runningBatches.get(scope.key)?.steered.push(ev);
+        void inbox.begin([ev.id]);
+      }
       if (steered && turnId) {
         void Promise.resolve()
           .then(() => activity.turnSteered?.({ channelId: scope.channelId, sessionId: st.sessionId, turnId }, { triggeringEventIds: [ev?.id] }))
@@ -854,8 +906,82 @@ export async function createRunner(options = {}) {
       return steered;
     };
     const route = turnRoute(event, channelInfo);
+    if (missed) return { type: "missed", event: promptEvent, scope, channelId, settingsKey, route, handler: batchHandler };
     const queued = await handlers.enqueue(scope.key, promptEvent, { handler: batchHandler, route, steer: decision.type === "steer", scope });
     return { ...decision, queue: queued, scope };
+  }
+
+  /**
+   * Answers what was sent while no runner listened, and what a crash cut short (missed.mjs has the
+   * limits). Until the relay could be asked, `inbox.heardAt` stays put, so nothing is skipped.
+   */
+  async function answerMissed(attempt = 0) {
+    try {
+      const channelIds = [...channelDirectory.memberships];
+      if (!channelsKnown && !channelIds.length) throw new Error("the agent's channels aren't known yet");
+      const open = new Map([...inbox.open].filter(([id]) => !inbox.taken.has(id)));
+      const since = inbox.missedSince();
+      const filters = [{ kinds: [...CHAT_KINDS] }, { kinds: [KIND_REACTION], "#p": [identity.agentPubkey] }];
+      const events = channelIds.length || open.size ? await readMissed(relay, { channelIds, since, filters, ids: [...open.keys()] }) : [];
+      const me = String(identity.agentPubkey).toLowerCase();
+      const oldest = Math.min(since, ...[...open.values()].map((entry) => entry.at || since));
+      const posts = [];
+      const items = [];
+      for (const event of events) {
+        const channelId = eventChannelId(event);
+        if (!channelDirectory.memberships.has(channelId) || Number(event.created_at) < Math.max(oldest, (Date.now() - LOOK_BACK_MS) / 1000)) continue;
+        const own = String(event.pubkey).toLowerCase() === me;
+        if (!own && !inbox.wants(event.id)) continue;
+        const channelInfo = await channelDirectory.ensureChannelInfo(channelId) ?? {};
+        if (own) {
+          posts.push({ key: (await scopeFor(event, { sessionPolicy: config.sessionPolicy, channelInfo, channelId })).key, event });
+          continue;
+        }
+        const item = await handleEvent(event, { channelId, channelInfo, missed: true });
+        if (item?.type === "missed") items.push({ ...item, open: open.has(event.id), tries: open.get(event.id)?.tries ?? 0, began: open.get(event.id)?.began === true });
+      }
+      if (pool.stopping) return;
+      const { turns, gaveUp, left, drop } = planMissed(items, { posts });
+      const answering = new Set(turns.flat().map((item) => item.event.id));
+      // Gone from the relay, too old, or not for this agent any more.
+      const over = [...open.keys()].filter((id) => !answering.has(id));
+      await inbox.finish([...over, ...[...gaveUp, ...left, ...drop].map((item) => item.event.id)]);
+      if (items.length) log.log?.(`missed messages: ${answering.size} answered in ${turns.length} turn(s), ${gaveUp.length} given up, ${left.length} over the limit, ${drop.length} need nothing`);
+      for (const turn of turns) {
+        // All at once, without waiting: they become one batch.
+        for (const { event, scope, route, handler, began } of turn) {
+          if (inbox.accept(event)) void handlers.enqueue(scope.key, { ...event, missed: began ? "restart" : "off" }, { handler, route, scope }).catch((error) => log.warn?.(`missed message: ${error.message}`));
+        }
+      }
+      await tellMissed(gaveUp, () => "I stopped twice while working on your last message here, so I'm not trying it a third time. Send it again if you still need it.");
+      await tellMissed(left, (count) => `I was off, and more was waiting than I answer afterwards, so I left out ${count === 1 ? "one message" : `${count} messages`} here. Send again what you still need.`);
+      caughtUp();
+    } catch (error) {
+      if (pool.stopping) return;
+      const delay = MISSED_RETRY_DELAYS_MS[Math.min(attempt, MISSED_RETRY_DELAYS_MS.length - 1)];
+      log.warn?.(`missed messages: ${error.message}; asking again in ${Math.round(delay / 1000)}s`);
+      missedTimer = setTimeout(() => void answerMissed(attempt + 1), delay);
+      missedTimer.unref?.();
+    }
+  }
+
+  /** One line per conversation; a delegated worker chat gets none (it would read as the result). */
+  async function tellMissed(items, text) {
+    const byKey = new Map();
+    for (const item of items) byKey.set(item.scope.key, [...(byKey.get(item.scope.key) ?? []), item]);
+    for (const [key, group] of byKey) {
+      const { scope } = group[0];
+      if (config.noOrchestrate || wantedFor(await settingsProvider(scope).catch(() => ({})), key, scope.channelId).noOrchestrate === true) continue;
+      await chatReply(scope, text(group.length)).catch((error) => log.warn?.(`missed messages: ${error.message}`));
+    }
+  }
+
+  /** From now on this runner hears everything itself: note how far. */
+  function caughtUp() {
+    const beat = () => inbox.heard(relay.heardAt ?? 0);
+    void beat();
+    beatTimer = setInterval(beat, BEAT_MS);
+    beatTimer.unref?.();
   }
 
   /**
@@ -954,6 +1080,7 @@ export async function createRunner(options = {}) {
     wakes: wakeScanner,
     handleEvent,
     async start() {
+      await inbox.load();
       let channels = [];
       if (typeof relay.query === "function") {
         // An unreachable relay fails here, as before (systemd restarts the runner). Once connected,
@@ -965,6 +1092,7 @@ export async function createRunner(options = {}) {
             const records = await relay.query({ kinds: [39002], "#p": [identity.agentPubkey], limit: 500 });
             channels = records.filter((event) => (event.tags ?? []).some((tag) => tag?.[0] === "p" && tag[1] === identity.agentPubkey))
               .map((event) => event.tags?.find((tag) => tag?.[0] === "d")?.[1]).filter(Boolean);
+            channelsKnown = true;
             break;
           } catch (error) {
             if (attempt >= delays.length) { (options.log ?? console).warn?.(`channel memberships unavailable: ${error.message}`); break; }
@@ -983,10 +1111,21 @@ export async function createRunner(options = {}) {
       await pool.startTimers?.().catch((error) => log.warn?.(`runtime timers: ${error.message}`));
       // After the channel directory: a resume due while the runner was down needs live relay queries.
       if (recovery.enabled) await recovery.start().catch((error) => log.warn?.(`quota recovery: ${error.message}`));
+      // Not waited for: a slow relay must not keep the agent from starting. When startup couldn't
+      // read the channels, their list comes in through the membership subscription.
+      if (answersMissed) {
+        if (channelsKnown) void answerMissed();
+        else {
+          missedTimer = setTimeout(() => void answerMissed(), MISSED_RETRY_DELAYS_MS[1]);
+          missedTimer.unref?.();
+        }
+      }
       return this;
     },
     async stop() {
       pool.stopping = true;
+      clearInterval(beatTimer);
+      clearTimeout(missedTimer);
       await recovery.stop().catch(() => {});
       pool.stopMemoryWaits?.();
       await wakeScanner?.stop();
@@ -995,6 +1134,10 @@ export async function createRunner(options = {}) {
       await control?.close();
       await pool.close();
       await runtimeTimers.flush?.();
+      // The turns just closed still say how they ended.
+      await new Promise((resolve) => setImmediate(resolve));
+      if (beatTimer) void inbox.heard(relay.heardAt ?? 0);
+      await inbox.close();
       if (!options.driverSet) await driverSet.shutdown();
       await relay.close?.();
     },

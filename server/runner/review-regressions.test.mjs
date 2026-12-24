@@ -82,7 +82,7 @@ function runnerEnv(dir, extra = {}) {
 
 async function makeRunner(t, { script = [], relay = stubRelay(), env = {}, options = {} } = {}) {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), "runner-review-"));
-  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  t.after(() => fs.rm(dir, { recursive: true, force: true, maxRetries: 5 }));
   const driver = createMockDriver({ script });
   const done = [];
   const runner = await createRunner({
@@ -329,7 +329,7 @@ async function closedPort() {
 
 test("startup: an unreachable relay exits promptly with a non-78 code and removes its control socket", async (t) => {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), "rr-main-"));
-  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  t.after(() => fs.rm(dir, { recursive: true, force: true, maxRetries: 5 }));
   const sock = path.join(dir, "ctl.sock");
   const env = {
     PATH: process.env.PATH,
@@ -349,7 +349,7 @@ test("startup: an unreachable relay exits promptly with a non-78 code and remove
 
 test("startup: unusable identity/config exits 78 so systemd stops restarting", async (t) => {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), "rr-main-"));
-  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  t.after(() => fs.rm(dir, { recursive: true, force: true, maxRetries: 5 }));
   const result = await runMain({ PATH: process.env.PATH, HOME: dir, BUZZ_HOST_AGENT: AGENT_PK, BUZZ_ACP_AGENT_OWNER: OWNER_PK, BUZZ_PRIVATE_KEY: "nope" });
   assert.equal(result.code, EXIT_CONFIG, result.stderr);
   assert.match(result.stderr, /BUZZ_PRIVATE_KEY/);
@@ -579,7 +579,7 @@ test("native runner: BUZZ_RUNNER_DRIVER=mock selects the mock driver when no fac
 
 test("native runner: the default Claude factory publishes activity, usage, and structured quota telemetry", async (t) => {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), "runner-claude-native-"));
-  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  t.after(() => fs.rm(dir, { recursive: true, force: true, maxRetries: 5 }));
   const sessions = path.join(dir, "fake-sessions");
   await fs.mkdir(sessions);
   const relay = stubRelay();
@@ -744,7 +744,7 @@ test("activity: a failed turn's start names its request and its turn_error carri
 
 test("picks: restore point recorded when the runner never knew the model; nothing applied when setModel declines", async (t) => {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), "rr-picks-"));
-  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  t.after(() => fs.rm(dir, { recursive: true, force: true, maxRetries: 5 }));
   const driver = createMockDriver();
   const session = await driver.open({ model: "session-default" });
   const picks = { accepted: true, model: "one-off", effort: "" };
@@ -792,7 +792,7 @@ test("bounds: steer-delivered ids and control socket lines are capped", async (t
   assert.equal(queue.state("k").delivered.size, MAX_DELIVERED_IDS);
 
   const dir = await fs.mkdtemp(path.join("/tmp", "rr-ctl-"));
-  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  t.after(() => fs.rm(dir, { recursive: true, force: true, maxRetries: 5 }));
   const control = await serveControl({ pool: null, sockPath: path.join(dir, "c.sock") });
   t.after(() => control.close());
   const reply = await new Promise((resolve, reject) => {

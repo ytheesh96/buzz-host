@@ -28,6 +28,8 @@ export const MAX_OVERDUE_ARM_MS = 24 * 60 * 60_000;
 export const UNNAMED_LIMIT_MS = 60 * 60_000;
 export const HOLD_RETENTION_GRACE_MS = 10 * 60_000;
 export const BOOT_RESUME_JITTER_MS = 5_000;
+/** Turns with saved messages that may end in a crash; then they are given up, and the person is told. */
+export const MAX_CRASHED_STARTS = 2;
 /** A resume whose conversation is busy (or the runner is at its slot cap) tries again after this. */
 export const BUSY_RETRY_MS = 30_000;
 /** A provider reset this much later than the held one is a new window, not a boundary re-rejection. */
@@ -84,6 +86,8 @@ export class RecoveryCoordinator {
     notify = async () => {},
     buildNote = async () => "",
     dispatchResume = async () => "busy",
+    onCancel = () => 0,
+    onRelease = () => {},
     canFailover = true,
     timeZone = "",
     log = console,
@@ -95,6 +99,9 @@ export class RecoveryCoordinator {
     this.notify = notify;
     this.buildNote = buildNote;
     this.dispatchResume = dispatchResume;
+    /** The wakes that wait for a reset are the wake scanner's (wake.mjs): drop those of a chat ("" = all), or let all try now. */
+    this.onCancel = onCancel;
+    this.onRelease = onRelease;
     this.canFailover = canFailover;
     this.timeZone = timeZone || Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
     this.log = log;
@@ -157,11 +164,21 @@ export class RecoveryCoordinator {
   async start() {
     this.stopped = false;
     this.state = await readRecoveryState(this.agentDir, { now: this.clock(), log: this.log });
+    const gaveUp = [];
     await this.mutate((state, now) => {
       for (const [key, entry] of Object.entries(state.pendingResumes)) {
         if (!this.settings.autoResume || (entry.resetsAtMs != null && now - entry.resetsAtMs > MAX_OVERDUE_ARM_MS) || now - entry.resumeAtMs > MAX_OVERDUE_ARM_MS) {
           delete state.pendingResumes[key];
-        } else if (entry.resumeAtMs <= now) {
+          continue;
+        }
+        // The agent stopped while a turn with this ran: once more, going on from there; not a third time.
+        if (entry.starts >= MAX_CRASHED_STARTS) {
+          delete state.pendingResumes[key];
+          gaveUp.push(entry);
+          continue;
+        }
+        if (entry.began) entry.mode = "continue";
+        if (entry.resumeAtMs <= now) {
           // The reset passed while the runner was down: fire soon, once relay subscriptions are live.
           entry.resumeAtMs = now + BOOT_RESUME_JITTER_MS;
         }
@@ -177,6 +194,10 @@ export class RecoveryCoordinator {
       return state;
     });
     this.arm();
+    for (const entry of gaveUp) {
+      const scope = { key: entry.scopeKey, channelId: entry.channelId, root: entry.root, replyTo: entry.replyTo };
+      await this.say(scope, `crashed:${entry.deliveryId}`, "I stopped twice while going on with this after the usage limit, so I'm not trying it a third time. Send your message again if you still need it.");
+    }
     return this;
   }
 
@@ -203,7 +224,8 @@ export class RecoveryCoordinator {
   /** /stop, Buzz's Stop, an observer cancel_turn, or control `cancel`. */
   async onOwnerCancel(key, { all = false } = {}) {
     if (!this.enabled) return { cancelled: 0 };
-    return all ? this.cancelAll() : this.cancelFor(key);
+    const { cancelled } = await (all ? this.cancelAll() : this.cancelFor(key));
+    return { cancelled: cancelled + Number(await this.onCancel(all ? "" : key) || 0) };
   }
 
   /** /new or control `new`: cancel the resume; end the failover when the primary is no longer held. */
@@ -222,6 +244,7 @@ export class RecoveryCoordinator {
   async onOwnerOverride(key) {
     if (!this.enabled || !key) return;
     await this.forgetFailovers(key);
+    this.onRelease();
     if (!Object.keys(this.state.pendingResumes).some((k) => inScope(k, key))) return;
     await this.mutate((state, now) => {
       for (const [k, entry] of Object.entries(state.pendingResumes)) if (inScope(k, key)) { entry.holdKey = ""; entry.resumeAtMs = now; }
@@ -278,6 +301,7 @@ export class RecoveryCoordinator {
       return state;
     });
     this.arm();
+    this.onRelease();
     return { releasedKeys };
   }
 
@@ -345,8 +369,12 @@ export class RecoveryCoordinator {
     }
     if (plan.mode === "blocked") {
       const holds = [primaryHold, backup ? backupHold : null].filter(Boolean);
+      // Work that ended (or a timer): nobody asked just now, so it waits without a word (wake.mjs keeps it).
+      if (this.settings.autoResume && kind === "wake" && holds.length) {
+        return { stopReason: "deferred", deferred: true, wakeHeldUntil: Math.min(...holds.map((hold) => hold.nextProbeAtMs)) };
+      }
       const confirmed = holds.every((hold) => !hold.guessed && !hold.exhausted);
-      if (this.settings.autoResume && kind !== "wake" && confirmed) {
+      if (this.settings.autoResume && confirmed) {
         const deferred = await this.defer({ scope, batch, primary, backup, kind, resumeEntry, saved });
         if (deferred) return deferred;
       }
@@ -371,6 +399,8 @@ export class RecoveryCoordinator {
     const note = switching ? await this.note(plan.mode === "switchback" ? "switchback" : "failover", scope, plan.mode === "switchback" ? backup : primary, plan.target, batch) : "";
     let gap = null;
     const onLimit = turnId && backup && plan.target !== backup ? { onLimit: () => { gap = this.openGap(key, turnId); } } : {};
+    const counted = Boolean(this.state.pendingResumes[key]) && (kind === "resume" || Boolean(saved)); // proto-safe: keys are channel ids
+    if (counted) await this.countStart(key, 1);
     try {
       const result = await run({ target: plan.target, ...(saved ? { batch } : {}), ...onLimit, ...(switching ? { runtimeSwitch: true, historyNote: note } : {}) });
       return await this.settle({ scope, batch, primary, backup, plan, kind, resumeEntry, saved, run, result, depth: 0, gap });
@@ -382,6 +412,11 @@ export class RecoveryCoordinator {
   async settle({ scope, batch, primary, backup, plan, kind, resumeEntry, saved = null, run, result, depth, gap = null }) {
     const key = scope.key;
     if (saved && ["cancelled", "canceled"].includes(result?.stopReason)) await this.dropResume(key);
+    // The runner is stopping: what was saved stays for the next one.
+    if (result?.restarted && !result.stopRequested) {
+      if (this.state.pendingResumes[key]) await this.countStart(key, -1);
+      return result;
+    }
     if (!result || result.deferred || ["cancelled", "canceled"].includes(result.stopReason)) return result;
     const limit = result.recoveryLimit ?? null;
     const executed = plan.target;
@@ -445,6 +480,7 @@ export class RecoveryCoordinator {
     const backupHold = backup ? this.anyHold(backup) : null;
     let wait = primaryHold ?? hold;
     if (backupHold && wait && backupHold.nextProbeAtMs < wait.nextProbeAtMs) wait = backupHold;
+    if (this.settings.autoResume && kind === "wake") return { ...result, wakeHeldUntil: Math.max((wait ?? hold).nextProbeAtMs, this.clock()) };
     if (!this.settings.autoResume || kind === "wake") {
       if (kind !== "wake") await this.say(scope, `limit:${hold.holdKey}:${hold.resetsAtMs}:${hold.boundaryAttempts}:${messageIdOf(batch)}`, `${runtimeTitle(hold.target)} hit its usage limit${this.resetPhrase(hold)}. Send a message to try again${hold.resetsAtMs ? " after that" : ""}.`);
       return result;
@@ -482,6 +518,15 @@ export class RecoveryCoordinator {
   }
 
   fits(batch) { return compactReplayEvents(eventsOf(batch)) !== null; }
+
+  /** A turn with `key`'s saved messages starts (+1), or was stopped by a restart (-1). */
+  async countStart(key, by) {
+    await this.mutate((state) => {
+      const entry = state.pendingResumes[key];
+      if (entry) { entry.starts = Math.max(0, (entry.starts ?? 0) + by); entry.began = true; }
+      return state;
+    });
+  }
 
   async dropResume(key) {
     if (this.state.pendingResumes[key]) await this.mutate((state) => { delete state.pendingResumes[key]; return state; });
@@ -633,6 +678,7 @@ export class RecoveryCoordinator {
       return state;
     });
     this.arm();
+    this.onRelease();
   }
 
   continuationBatch(batch = {}) {
@@ -746,7 +792,7 @@ export class RecoveryCoordinator {
           if (current && current.deliveryId === entry.deliveryId) current.resumeAtMs = now + BUSY_RETRY_MS;
           return state;
         });
-      } else if (outcome?.stopReason === "error" && !outcome?.recoveryLimit && !outcome?.recovery) {
+      } else if (outcome?.stopReason === "error" && !outcome?.restarted && !outcome?.recoveryLimit && !outcome?.recovery) {
         // Not a quota failure: the resume ran and failed for another reason; don't retry it.
         await this.mutate((state) => {
           if (state.pendingResumes[entry.scopeKey]?.deliveryId === entry.deliveryId) delete state.pendingResumes[entry.scopeKey];
