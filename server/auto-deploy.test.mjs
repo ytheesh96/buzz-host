@@ -87,6 +87,7 @@ function makeFixture(t) {
     "sidebar-workspaces.mjs",
     "control.mjs",
     "file-lock.mjs",
+    "atomic-write.mjs",
     "fs.mjs",
     "ws-security.mjs",
     "service-manager.mjs",

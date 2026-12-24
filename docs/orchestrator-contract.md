@@ -135,7 +135,7 @@ Over `attention.sock` (internal only; never listed in `ORCHESTRATOR_TOOLS`):
 
 ## Guardrails
 
-- **Concurrency**: at most 4 live (`starting` + `running`) tasks per
+- **Concurrency**: at most 6 live (`starting` + `running`) tasks per
   orchestrator (`MAX_QUEUE = 16`). Note: when an orchestrator delegates to
   itself while waiting in `orch_wait`, its parent turn occupies 1 slot of its
   `BUZZ_ACP_AGENTS` pool.

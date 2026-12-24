@@ -22,6 +22,7 @@ import os from "node:os";
 import { Readable } from "node:stream";
 import { readClaudeKey } from "../runner/claude-key.mjs";
 import { CLAUDE_OFF_MESSAGE, claudeIsOff, claudeState } from "../runner/claude-switch.mjs";
+import { replaceFile } from "../atomic-write.mjs";
 import { readClaudeToken } from "../runner/claude-token.mjs";
 
 const HEX64 = /^[0-9a-f]{64}$/;
@@ -257,9 +258,7 @@ export function createSandboxProxy({
     if (/^bhs_[0-9a-f]{32}$/.test(saved)) return saved;
     const token = `bhs_${randomBytes(16).toString("hex")}`;
     await fs.mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
-    const tmp = `${file}.${randomBytes(4).toString("hex")}.tmp`;
-    await fs.writeFile(tmp, `${token}\n`, { mode: 0o600 });
-    await fs.rename(tmp, file);
+    await replaceFile(file, `${token}\n`);
     return token;
   }
 

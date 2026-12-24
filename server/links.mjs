@@ -10,6 +10,7 @@
 import { randomBytes } from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
+import { replaceFile } from "./atomic-write.mjs";
 import { withFileLock } from "./file-lock.mjs";
 import { createIrohLinkSupervisor } from "./iroh-supervisor.mjs";
 
@@ -209,10 +210,7 @@ export function createLinkStore({ filePath }) {
 
   async function writeAll(links) {
     await fs.mkdir(path.dirname(filePath), { recursive: true, mode: 0o700 });
-    const tmp = `${filePath}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
-    await fs.writeFile(tmp, `${JSON.stringify({ version: 1, links }, null, 2)}\n`, { mode: 0o600 });
-    await fs.chmod(tmp, 0o600);
-    await fs.rename(tmp, filePath);
+    await replaceFile(filePath, `${JSON.stringify({ version: 1, links }, null, 2)}\n`);
   }
 
   async function mutate(fn) {

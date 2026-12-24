@@ -2,9 +2,9 @@
 // auto-resume once a quota resets, and opt-in failover to a backup runtime
 // with automatic switchback. Each runs only when its setting is on
 // (BUZZ_HOST_QUOTA_*; buzz-host turns auto-resume on by default), and both give way to
-// the owner: any message, /stop, /new, /runtime, /model, /profile, /effort,
-// composer pick or Stop click cancels a pending resume, and an explicit
-// runtime/model/effort choice ends a failover. Recovery never writes
+// the owner: /stop, /new or a Stop click cancels a pending resume. A further message
+// joins it (both are answered, in order), and an explicit runtime/model/effort choice
+// ends a failover and lets the resume try at once. Recovery never writes
 // chat-settings.json; its state lives in recovery-state.json (state.mjs).
 //
 // The hold ledger per engine/meter, failover that keeps the original primary
@@ -17,6 +17,7 @@
 // ProviderRuntimeRecoveryService.ts).
 import { formatTarget, parseTarget, runtimeTitle } from "../drivers/acp/targets.mjs";
 import { inChannelScope } from "../intake/scope.mjs";
+import { MAX_WAIT_MS } from "../clock-timer.mjs";
 import { holdApplies } from "./limits.mjs";
 import { compactReplayEvents, deliveryIdFor, emptyState, readRecoveryState, updateRecoveryState } from "./state.mjs";
 
@@ -31,7 +32,6 @@ export const BOOT_RESUME_JITTER_MS = 5_000;
 export const BUSY_RETRY_MS = 30_000;
 /** A provider reset this much later than the held one is a new window, not a boundary re-rejection. */
 export const NEW_WINDOW_MS = 60_000;
-const MAX_TIMER_MS = 2 ** 31 - 1;
 
 export const CONTINUE_PROMPT = "Your previous turn in this conversation stopped because the runtime hit its usage limit. Continue where you left off: check what you already did (messages you posted, files you changed) and finish the request without repeating completed steps.";
 
@@ -63,6 +63,15 @@ export function targetSpec(target, { model = "", effort = "" } = {}) {
 
 /** The newest event id in a batch ("" for a continuation): per-message notice tags. */
 const messageIdOf = (batch) => String(batch?.events?.at?.(-1)?.id ?? "");
+
+/** `first`, then what `later` adds, each event once. */
+function joinEvents(first = [], later = []) {
+  const seen = new Set();
+  return [...first, ...later].filter((event) => event && !seen.has(event.id) && seen.add(event.id));
+}
+
+/** Every message a batch's turn took in, those folded into it while it ran included. */
+const eventsOf = (batch) => joinEvents(batch?.events, batch?.steered);
 
 const inScope = (entryKey, key) => entryKey === key || entryKey.startsWith(`${key}_`) || (!key.includes("_") && entryKey.split("_")[0] === key);
 
@@ -181,14 +190,14 @@ export class RecoveryCoordinator {
   // ---------- owner intervention ----------
 
   /**
-   * An admitted message reached `key`: cancel its pending resume. A composer
-   * pick (runtime, model or effort) also ends a failover, the same as the
-   * matching slash command (`onOwnerOverride`).
+   * An admitted message reached `key`. A pending resume stays: the message's own
+   * turn takes the saved ones with it, or joins them (`execute`). A composer
+   * pick (runtime, model or effort) ends a failover, as the matching slash
+   * command does (`onOwnerOverride`).
    */
   async onOwnerMessage(key, { picked = {} } = {}) {
-    if (!this.enabled || !key) return { cancelled: 0 };
-    const explicit = Boolean(picked?.runtime || picked?.model || picked?.effort);
-    return this.cancelFor(key, { forgetFailover: explicit });
+    if (!this.enabled || !key) return;
+    if (picked?.runtime || picked?.model || picked?.effort) await this.forgetFailovers(key);
   }
 
   /** /stop, Buzz's Stop, an observer cancel_turn, or control `cancel`. */
@@ -205,10 +214,28 @@ export class RecoveryCoordinator {
     return this.cancelFor(key, { forgetFailover: forget });
   }
 
-  /** /model, /effort, /runtime, /profile (with an argument): the owner chose; recovery stands back. */
+  /**
+   * /model, /effort, /runtime, /profile (with an argument): the owner chose, so a
+   * failover ends. What waits for the reset tries again now: the choice may have
+   * room, and if it hasn't, the turn is refused and saved again (`defer`).
+   */
   async onOwnerOverride(key) {
-    if (!this.enabled || !key) return { cancelled: 0 };
-    return this.cancelFor(key, { forgetFailover: true });
+    if (!this.enabled || !key) return;
+    await this.forgetFailovers(key);
+    if (!Object.keys(this.state.pendingResumes).some((k) => inScope(k, key))) return;
+    await this.mutate((state, now) => {
+      for (const [k, entry] of Object.entries(state.pendingResumes)) if (inScope(k, key)) { entry.holdKey = ""; entry.resumeAtMs = now; }
+      return state;
+    });
+    this.arm();
+  }
+
+  async forgetFailovers(key) {
+    if (!Object.keys(this.state.failovers).some((k) => inScope(k, key))) return;
+    await this.mutate((state) => {
+      for (const k of Object.keys(state.failovers)) if (inScope(k, key)) delete state.failovers[k];
+      return state;
+    });
   }
 
   async cancelFor(key, { forgetFailover = false } = {}) {
@@ -292,6 +319,9 @@ export class RecoveryCoordinator {
       if (this.enabled && primary) await this.observe(result, primary).catch((error) => this.log.warn?.(`recovery observe: ${error.message}`));
       return result;
     }
+    // Messages saved for the reset come first, in this turn: they wait no longer than it does.
+    const saved = (kind === "message" && this.state.pendingResumes[key]) || null; // proto-safe: keys are channel ids
+    if (saved) batch = { ...batch, events: joinEvents(saved.replayEvents, batch?.events), ...(saved.mode === "continue" ? { recoveryPrompt: CONTINUE_PROMPT } : {}) };
     const now = this.clock();
     let failover = this.state.failovers[key] ?? null;
     const backup = this.backupFor(primary);
@@ -317,7 +347,7 @@ export class RecoveryCoordinator {
       const holds = [primaryHold, backup ? backupHold : null].filter(Boolean);
       const confirmed = holds.every((hold) => !hold.guessed && !hold.exhausted);
       if (this.settings.autoResume && kind !== "wake" && confirmed) {
-        const deferred = await this.defer({ scope, batch, primary, backup, kind, resumeEntry });
+        const deferred = await this.defer({ scope, batch, primary, backup, kind, resumeEntry, saved });
         if (deferred) return deferred;
       }
       // No resume to queue (auto-resume off) and the provider named a reset that hasn't come
@@ -342,15 +372,16 @@ export class RecoveryCoordinator {
     let gap = null;
     const onLimit = turnId && backup && plan.target !== backup ? { onLimit: () => { gap = this.openGap(key, turnId); } } : {};
     try {
-      const result = await run({ target: plan.target, ...onLimit, ...(switching ? { runtimeSwitch: true, historyNote: note } : {}) });
-      return await this.settle({ scope, batch, primary, backup, plan, kind, resumeEntry, run, result, depth: 0, gap });
+      const result = await run({ target: plan.target, ...(saved ? { batch } : {}), ...onLimit, ...(switching ? { runtimeSwitch: true, historyNote: note } : {}) });
+      return await this.settle({ scope, batch, primary, backup, plan, kind, resumeEntry, saved, run, result, depth: 0, gap });
     } finally {
       gap?.close(false);
     }
   }
 
-  async settle({ scope, batch, primary, backup, plan, kind, resumeEntry, run, result, depth, gap = null }) {
+  async settle({ scope, batch, primary, backup, plan, kind, resumeEntry, saved = null, run, result, depth, gap = null }) {
     const key = scope.key;
+    if (saved && ["cancelled", "canceled"].includes(result?.stopReason)) await this.dropResume(key);
     if (!result || result.deferred || ["cancelled", "canceled"].includes(result.stopReason)) return result;
     const limit = result.recoveryLimit ?? null;
     const executed = plan.target;
@@ -359,7 +390,7 @@ export class RecoveryCoordinator {
         await this.releaseFor(executed);
         if (plan.mode === "switchback") await this.mutate((state) => { delete state.failovers[key]; return state; });
       }
-      if (kind === "resume") await this.mutate((state) => { delete state.pendingResumes[key]; return state; });
+      if (kind === "resume" || saved) await this.dropResume(key);
       return result;
     }
     const hold = await this.recordHold(limit);
@@ -388,18 +419,18 @@ export class RecoveryCoordinator {
         target: backup,
         runtimeSwitch: true,
         historyNote: note,
-        ...(replay ? {} : { batch: this.continuationBatch(batch) }),
+        ...(!replay ? { batch: this.continuationBatch(batch) } : saved ? { batch } : {}),
       });
       if ((second?.authFailed || second?.openFailed) && !second.stopRequested) {
         // The backup could not run at all (not signed in, failed to start): stay on the primary's hold.
         await this.mutate((state) => { delete state.failovers[key]; return state; });
-        return this.waitAndResume({ scope, batch, primary, backup: null, kind, resumeEntry, result, hold });
+        return this.waitAndResume({ scope, batch, primary, backup: null, kind, resumeEntry, saved, result, hold });
       }
-      return this.settle({ scope, batch, primary, backup, plan: { mode: "backup", target: backup }, kind, resumeEntry, run, result: second, depth: depth + 1 });
+      return this.settle({ scope, batch, primary, backup, plan: { mode: "backup", target: backup }, kind, resumeEntry, saved, run, result: second, depth: depth + 1 });
     }
     gap?.close(false);
     // Double quota (or a backup already held): resume at the earliest reset of the two.
-    return this.waitAndResume({ scope, batch, primary, backup, kind, resumeEntry, result, hold });
+    return this.waitAndResume({ scope, batch, primary, backup, kind, resumeEntry, saved, result, hold });
   }
 
   /** Worker / heartbeat turns: the ledger learns of a limit (or a success) but nothing else happens. */
@@ -409,7 +440,7 @@ export class RecoveryCoordinator {
   }
 
   /** Arm (or keep) a resume for the earliest reset among the held targets; else tell the chat. */
-  async waitAndResume({ scope, batch, primary, backup, kind, resumeEntry, result, hold }) {
+  async waitAndResume({ scope, batch, primary, backup, kind, resumeEntry, saved = null, result, hold }) {
     const primaryHold = this.anyHold(primary);
     const backupHold = backup ? this.anyHold(backup) : null;
     let wait = primaryHold ?? hold;
@@ -419,31 +450,47 @@ export class RecoveryCoordinator {
       return result;
     }
     if (!wait || wait.guessed || wait.exhausted) {
-      if (kind === "resume") await this.mutate((state) => { delete state.pendingResumes[scope.key]; return state; });
+      if (kind === "resume") await this.dropResume(scope.key);
       const text = wait?.exhausted
         ? `Auto-resume paused after ${MAX_BOUNDARY_RETRIES} retries at the reset boundary; reply, or use "Try primary now" in the agent's settings, when ready.`
         : `${runtimeTitle(hold.target)} hit its usage limit without saying when it resets, so auto-resume isn't armed. Send a message to try again later.`;
       await this.say(scope, `noreset:${hold.holdKey}:${hold.boundaryAttempts}:${wait?.exhausted ? 1 : 0}`, text);
       return result;
     }
+    if (saved && !result.hadTool && !result.fallbackPosted && !this.fits(batch)) return this.notSaved(scope, batch, saved, result);
     const entry = await this.upsertResume({ scope, batch, result, hold: wait, resumeEntry });
     if (kind !== "resume") {
-      await this.say(scope, `armed:${scope.key}:${wait.holdKey}:${wait.resetsAtMs}`, `${runtimeTitle(hold.target)} hit its usage limit${this.resetPhrase(hold)}. Auto-resume is armed and will continue here once it resets; send any message or /stop to cancel.`);
+      await this.say(scope, `armed:${scope.key}:${wait.holdKey}:${wait.resetsAtMs}`, `${runtimeTitle(hold.target)} hit its usage limit${this.resetPhrase(hold)}. Auto-resume is armed and will continue here once it resets. Messages you add until then are answered too, in order; /stop cancels.`);
     }
     return { ...result, recovery: { armed: true, resumeAtMs: entry.resumeAtMs, holdKey: entry.holdKey } };
   }
 
   /** Pre-turn deferral: the primary (and backup) are confirmed held, so don't spend a call; queue a resume. */
-  async defer({ scope, batch, primary, backup, kind, resumeEntry }) {
+  async defer({ scope, batch, primary, backup, kind, resumeEntry, saved = null }) {
     const holds = [this.activeHold(primary), backup ? this.activeHold(backup) : null].filter(Boolean);
     const wait = holds.sort((a, b) => a.nextProbeAtMs - b.nextProbeAtMs)[0];
     if (!wait) return null;
-    if (kind === "message" && compactReplayEvents(batch?.events) === null) return null; // too big to keep: let the turn run
+    if (kind === "message" && !this.fits(batch)) {
+      if (saved) return this.notSaved(scope, batch, saved, { stopReason: "deferred", deferred: true });
+      return null; // too big to keep: let the turn run
+    }
     const entry = await this.upsertResume({ scope, batch, result: { hadTool: false, fallbackPosted: false, turnId: "" }, hold: wait, resumeEntry });
     if (kind !== "resume") {
-      await this.say(scope, `armed:${scope.key}:${wait.holdKey}:${wait.resetsAtMs}`, `${runtimeTitle(wait.target)} is at its usage limit${this.resetPhrase(wait)}. This message will be answered automatically once it resets; send another message or /stop to cancel.`);
+      await this.say(scope, `armed:${scope.key}:${wait.holdKey}:${wait.resetsAtMs}`, `${runtimeTitle(wait.target)} is at its usage limit${this.resetPhrase(wait)}. This message will be answered automatically once it resets, and so will any you add until then, in order; /stop cancels.`);
     }
     return { stopReason: "deferred", deferred: true, recovery: { armed: true, resumeAtMs: entry.resumeAtMs, holdKey: entry.holdKey } };
+  }
+
+  fits(batch) { return compactReplayEvents(eventsOf(batch)) !== null; }
+
+  async dropResume(key) {
+    if (this.state.pendingResumes[key]) await this.mutate((state) => { delete state.pendingResumes[key]; return state; });
+  }
+
+  /** No room for one more message next to the saved ones: those stay, and the person is told. */
+  async notSaved(scope, batch, saved, result) {
+    await this.say(scope, `full:${messageIdOf(batch)}`, "Too much is waiting here for the usage limit to reset, so I couldn't keep your last message. Send it again after the reset; the earlier ones are answered then.");
+    return { ...result, recovery: { armed: true, resumeAtMs: saved.resumeAtMs, holdKey: saved.holdKey } };
   }
 
   /** A message that arrived while every usable target is held (auto-resume off): reply, don't run. */
@@ -461,9 +508,9 @@ export class RecoveryCoordinator {
     let saved;
     await this.mutate((state, now) => {
       const previous = state.pendingResumes[scope.key] ?? resumeEntry;
-      const replayEvents = !result.hadTool && !result.fallbackPosted ? compactReplayEvents(batch?.events) : null;
-      const keepPrevious = resumeEntry && previous;
-      const mode = keepPrevious ? previous.mode : (replayEvents && replayEvents.length ? "replay" : "continue");
+      // A turn that did something already goes on from there: its messages are never given again.
+      const replayEvents = !result.hadTool && !result.fallbackPosted ? compactReplayEvents(eventsOf(batch)) ?? [] : [];
+      const mode = replayEvents.length && !batch?.recoveryPrompt ? "replay" : "continue";
       // A boundary re-rejection already advanced the attempt (recordHold); a new window starts again.
       const attempt = previous && previous.holdKey === hold.holdKey && previous.resetsAtMs === hold.resetsAtMs ? Math.max(previous.attempt, hold.boundaryAttempts) : hold.boundaryAttempts;
       const entry = {
@@ -473,15 +520,15 @@ export class RecoveryCoordinator {
         replyTo: scope.replyTo ?? scope.root ?? "",
         scopeKind: scope.kind ?? (scope.root ? "thread" : "channel"),
         holdKey: hold.holdKey,
-        failedTurnId: keepPrevious ? previous.failedTurnId : String(result.turnId ?? ""),
-        failedAtMs: keepPrevious ? previous.failedAtMs : now,
+        failedTurnId: previous ? previous.failedTurnId : String(result.turnId ?? ""),
+        failedAtMs: previous ? previous.failedAtMs : now,
         resetsAtMs: hold.resetsAtMs,
         resumeAtMs: Math.max(now, hold.nextProbeAtMs),
         attempt,
         deliveryId: "",
         mode,
         target: { ...hold.target ? targetSpec(hold.target) : {} },
-        replayEvents: keepPrevious ? previous.replayEvents ?? [] : (mode === "replay" ? replayEvents : []),
+        replayEvents,
         sourceAuthor: String(batch?.events?.at?.(-1)?.pubkey ?? previous?.sourceAuthor ?? ""),
       };
       entry.deliveryId = deliveryIdFor(entry);
@@ -644,7 +691,8 @@ export class RecoveryCoordinator {
     const waiting = Object.values(this.state.pendingResumes).filter((entry) => !this.inFlight.has(entry.scopeKey) && !this.canaries.has(entry.holdKey));
     if (!waiting.length) return;
     const next = Math.min(...waiting.map((entry) => entry.resumeAtMs));
-    const delay = Math.max(0, Math.min(MAX_TIMER_MS, next - this.clock()));
+    // In short steps (fire() with nothing due arms again): a timer stands still while the computer sleeps.
+    const delay = Math.max(0, Math.min(MAX_WAIT_MS, next - this.clock()));
     this.timer = this.timers.setTimeout(() => { this.timer = null; void this.fire().catch((error) => this.log.warn?.(`recovery resume: ${error.message}`)); }, delay);
     this.timer?.unref?.();
   }

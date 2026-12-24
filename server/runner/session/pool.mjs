@@ -5,6 +5,7 @@ import { applyModelEffortToSession } from "./picks.mjs";
 import { UsageTracker, usageOfTurn } from "../activity/usage.mjs";
 import { toolDescriptionMeta } from "../activity/frames.mjs";
 import { consumeFreshMarker, inChannelScope, threadRoot } from "../intake/scope.mjs";
+import { atClockTime } from "../clock-timer.mjs";
 import { SESSION_BYTES } from "./memory.mjs";
 import { CLAUDE_OFF_MESSAGE } from "../claude-switch.mjs";
 
@@ -96,7 +97,8 @@ export class SessionPool {
     this.onAutonomousTurn = onAutonomousTurn;
     this.onLostWakeup = onLostWakeup;
     this.timerGuard = timerGuard;
-    this.setTimer = setTimer ?? ((ms, fn) => { const handle = setTimeout(fn, Math.min(Math.max(0, ms), 2_147_000_000)); handle.unref?.(); return handle; });
+    // By the clock, not by time awake: a laptop's sleep must not push Claude's timers back.
+    this.setTimer = setTimer ?? ((ms, fn) => atClockTime(this.clock() + ms, fn, { clock: this.clock }));
     /** Sessions with a live Claude process (it holds their timers). */
     this.liveSessions = new Set();
     /** sessionId → { reopen, wakeup } alarm handles. */
@@ -976,7 +978,7 @@ export class SessionPool {
     const alarms = this.alarms.get(sessionId);
     if (!alarms) return;
     for (const name of which ? [which] : ["reopen", "wakeup"]) {
-      clearTimeout(alarms[name]);
+      alarms[name]?.clear();
       delete alarms[name];
     }
     if (!alarms.reopen && !alarms.wakeup) this.alarms.delete(sessionId);

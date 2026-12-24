@@ -208,7 +208,7 @@ test("self-worker default lifecycle: capabilities, delegate, chat-settings + noO
   try {
     assert.equal(ORCHESTRATOR_TOOLS.length, 7);
     assert.equal(MAX_DEPTH, 1);
-    assert.equal(MAX_LIVE, 4);
+    assert.equal(MAX_LIVE, 6);
 
     const caps = await h.call("orch_capabilities");
     assert.equal(caps.mode, "solo");

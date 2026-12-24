@@ -14,6 +14,7 @@ import {
   normalizeRecoverySettings,
   targetSpec,
 } from "./coordinator.mjs";
+import { formatPrompt } from "../prompt/format.mjs";
 import { quotaRecoveryFrom } from "../config.mjs";
 import { classifyTurnLimit } from "./limits.mjs";
 import { readRecoveryState, updateRecoveryState } from "./state.mjs";
@@ -208,7 +209,7 @@ test("concurrent scopes: one canary probes; on refusal all shift together; on su
   assert.deepEqual(h.coordinator.state.pendingResumes, {});
 });
 
-test("owner intervention cancels a pending resume: message, /stop, /new, /model, /runtime, pick, control cancel", async () => {
+test("only /stop, /new and Stop cancel a pending resume; a message or a pick keeps it, /model, /runtime and /effort retry it", async () => {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), "rec-owner-"));
   const h = harness({ settings: { autoResume: true }, agentDir: dir, resumeRun: () => ok() });
   await h.coordinator.start();
@@ -221,16 +222,21 @@ test("owner intervention cancels a pending resume: message, /stop, /new, /model,
 
   await arm(`${CHANNEL}`);
   await h.coordinator.onOwnerMessage(CHANNEL, {});
-  assert.equal(h.coordinator.state.pendingResumes[CHANNEL], undefined, "(a) message");
-  for (const [label, content] of [["/stop", "/stop"], ["/new", "/new"], ["/model", "/model claude-opus-5"], ["/runtime", "/runtime hermes"], ["/effort", "/effort high"]]) {
+  assert.ok(h.coordinator.state.pendingResumes[CHANNEL], "(a) message");
+  for (const [label, content] of [["/stop", "/stop"], ["/new", "/new"]]) {
     await arm(CHANNEL);
     const done = await cmd(CHANNEL, content);
     assert.equal(done.handled, true);
     assert.equal(h.coordinator.state.pendingResumes[CHANNEL], undefined, label);
   }
   await arm(CHANNEL);
+  for (const [label, content] of [["/model", "/model claude-opus-5"], ["/runtime", "/runtime hermes"], ["/effort", "/effort high"]]) {
+    await cmd(CHANNEL, content);
+    assert.ok(h.coordinator.state.pendingResumes[CHANNEL].resumeAtMs <= h.now, `${label} retries now`);
+  }
+  await arm(CHANNEL);
   await h.coordinator.onOwnerMessage(CHANNEL, { picked: { model: "claude::claude-opus-5" } });
-  assert.equal(h.coordinator.state.pendingResumes[CHANNEL], undefined, "(f) composer pick");
+  assert.ok(h.coordinator.state.pendingResumes[CHANNEL], "(f) composer pick");
   await arm(CHANNEL);
   await h.coordinator.onOwnerCancel(CHANNEL);
   assert.equal(h.coordinator.state.pendingResumes[CHANNEL], undefined, "(g) observer cancel_turn");
@@ -538,4 +544,91 @@ test("auto-resume off, guessed hold (no reset named): later messages still run, 
   assert.equal(calls, 2, "a guessed hold never blocks the owner");
   assert.equal(h.notices.length, 2);
   assert.ok(h.notices.every((n) => /Antigravity hit its usage limit\. Send a message to try again\.$/.test(n.text)));
+});
+
+const contents = (events) => (events ?? []).map((event) => event.content);
+const said = (id, content) => ({ events: [{ ...msgBatch(id).events[0], content }] });
+
+test("messages sent while the limit lasts are all answered after the reset, in order, with one notice", async () => {
+  const answered = [];
+  const h = harness({ settings: { autoResume: true }, resumeRun: (entry) => { answered.push(contents(entry.replayEvents)); return ok(); } });
+  await h.coordinator.start();
+  const reset = h.now + 30 * MIN;
+  const send = (id, content, run) => h.coordinator.execute({ scope: scopeOf("c1"), batch: said(id, content), primary: h.primary, run });
+  await send("e1", "fix the login bug", async () => limited("claude", h.now, { resetMs: reset }));
+  let calls = 0;
+  for (const [id, content] of [["e2", "and use blue"], ["e3", "tests too"]]) {
+    await h.coordinator.onOwnerMessage("c1", {});
+    assert.equal((await send(id, content, async () => { calls++; return ok(); })).deferred, true);
+  }
+  assert.equal(calls, 0, "no call is spent while the limit lasts");
+  assert.equal(h.notices.length, 1);
+  assert.match(h.notices[0].text, /Messages you add until then are answered too, in order; \/stop cancels/);
+  await h.advance(31 * MIN);
+  assert.deepEqual(answered, [["fix the login bug", "and use blue", "tests too"]]);
+  assert.deepEqual(h.coordinator.state.pendingResumes, {});
+});
+
+test("a message that can run before the resume takes the saved ones along; they aren't answered again", async () => {
+  const h = harness({ settings: { autoResume: true }, resumeRun: () => ok() });
+  await h.coordinator.start();
+  await h.coordinator.execute({ scope: scopeOf("c1"), batch: said("e1", "one"), primary: h.primary, run: async () => limited("claude", h.now, { resetMs: h.now + 30 * MIN }) });
+  // The owner picks another runtime for the next message.
+  const hermes = targetSpec("hermes");
+  const seen = [];
+  const run = (result) => async (o) => { seen.push(contents(o.batch?.events)); return result; };
+  // A turn that only fails (no limit) counts as their turn; one stopped by a new limit keeps them.
+  await h.coordinator.execute({ scope: scopeOf("c1"), batch: said("e2", "two"), primary: hermes, run: run(limited("hermes", h.now, { resetMs: h.now + 60 * MIN })) });
+  assert.deepEqual(contents(h.coordinator.state.pendingResumes.c1.replayEvents), ["one", "two"]);
+  await h.coordinator.execute({ scope: scopeOf("c1"), batch: said("e3", "three"), primary: targetSpec("antigravity"), run: run(ok()) });
+  assert.deepEqual(seen, [["one", "two"], ["one", "two", "three"]]);
+  assert.deepEqual(h.coordinator.state.pendingResumes, {});
+  await h.advance(120 * MIN);
+  assert.deepEqual(h.dispatched, []);
+});
+
+test("a cut-off turn goes on, then answers what was added; the saved messages survive a restart", async () => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "rec-add-"));
+  const h = harness({ settings: { autoResume: true }, agentDir: dir });
+  await h.coordinator.start();
+  const reset = h.now + 30 * MIN;
+  await h.coordinator.execute({ scope: scopeOf("c1"), batch: said("e1", "one"), primary: h.primary, run: async () => limited("claude", h.now, { resetMs: reset, hadTool: true }) });
+  await h.coordinator.execute({ scope: scopeOf("c1"), batch: said("e2", "two"), primary: h.primary, run: async () => ok() });
+  const entry = (await readRecoveryState(dir)).pendingResumes.c1;
+  assert.equal(entry.mode, "continue", "the first request is never given twice");
+  assert.deepEqual(contents(entry.replayEvents), ["two"]);
+  const prompt = formatPrompt({ events: entry.replayEvents, recoveryPrompt: CONTINUE_PROMPT });
+  assert.ok(prompt.indexOf(CONTINUE_PROMPT) >= 0 && prompt.indexOf(CONTINUE_PROMPT) < prompt.indexOf("two"), "first the old work, then the new message");
+});
+
+test("messages folded into a turn that then hits the limit are saved with it", async () => {
+  const h = harness({ settings: { autoResume: true } });
+  await h.coordinator.start();
+  const batch = { ...said("e1", "one"), steered: [] };
+  await h.coordinator.execute({ scope: scopeOf("c1"), batch, primary: h.primary, run: async () => { batch.steered.push(said("e2", "two").events[0]); return limited("claude", h.now, { resetMs: h.now + MIN }); } });
+  assert.deepEqual(contents(h.coordinator.state.pendingResumes.c1.replayEvents), ["one", "two"]);
+});
+
+test("no room for one more message: the saved ones stay, and the person is told", async () => {
+  const h = harness({ settings: { autoResume: true } });
+  await h.coordinator.start();
+  const send = (id, content) => h.coordinator.execute({ scope: scopeOf("c1"), batch: said(id, content), primary: h.primary, run: async () => limited("claude", h.now, { resetMs: h.now + 30 * MIN }) });
+  await send("e1", "x".repeat(20_000));
+  await send("e2", "y".repeat(20_000));
+  assert.deepEqual(contents(h.coordinator.state.pendingResumes.c1.replayEvents), ["x".repeat(20_000)]);
+  assert.match(h.notices.at(-1).text, /couldn't keep your last message/);
+});
+
+test("a resume waits by the clock: after hours asleep it runs within half a minute", async () => {
+  let now = T0;
+  const waits = [];
+  const c = new RecoveryCoordinator({ settings: { autoResume: true }, clock: () => now, timers: { setTimeout(fn, ms) { waits.push({ fn, ms }); return waits.length; }, clearTimeout() {} }, dispatchResume: async () => { ran++; return "skipped"; }, log: { warn() {} } });
+  let ran = 0;
+  await c.start();
+  await c.execute({ scope: scopeOf("c1"), batch: msgBatch(), primary: targetSpec("claude"), run: async () => limited("claude", now, { resetMs: now + 60 * MIN }) });
+  assert.ok(waits.at(-1).ms <= 30_000, `waits ${waits.at(-1).ms} ms at a time`);
+  now += 8 * 60 * MIN; // the lid was closed
+  waits.at(-1).fn();
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(ran, 1);
 });

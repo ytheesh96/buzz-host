@@ -27,6 +27,7 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
+import { replaceFile } from "./atomic-write.mjs";
 import { withFileLock } from "./file-lock.mjs";
 import { enforceGuestQuotaRecovery } from "./quota-recovery.mjs";
 import { CODEX_UNSUPPORTED } from "./runner/drivers/registry.mjs";
@@ -409,9 +410,7 @@ export function createTokenStore({ filePath }) {
 
   async function writeAll(tokens) {
     await fs.mkdir(path.dirname(filePath), { recursive: true, mode: 0o700 });
-    const tmp = `${filePath}.${randomBytes(4).toString("hex")}.tmp`;
-    await fs.writeFile(tmp, `${JSON.stringify({ version: 1, tokens }, null, 2)}\n`, { mode: 0o600 });
-    await fs.rename(tmp, filePath);
+    await replaceFile(filePath, `${JSON.stringify({ version: 1, tokens }, null, 2)}\n`);
   }
 
   async function mutate(fn) {

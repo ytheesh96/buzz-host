@@ -125,7 +125,7 @@ function contextBlock(batch, ctx) {
     }
   }
   if (ctx.heartbeat || batch.heartbeat) lines.push("This is a heartbeat turn, not a reply to a new message.");
-  if (batch.recoveryPrompt) lines.push("This turn was started by quota recovery after a usage limit, not by a new message.");
+  if (batch.recoveryPrompt && !last) lines.push("This turn was started by quota recovery after a usage limit, not by a new message.");
   if (ctx.runtimeSwitch) lines.push("The conversation has switched runtime. Use the conversation history note to continue smoothly.");
   return semanticSection("context", lines.join("\n"));
 }
@@ -165,6 +165,8 @@ export function formatPrompt(batch = {}, ctx = {}) {
     sections.push(semanticSection(interrupt ? "previous-request-interrupted-before-completion" : "what-you-were-working-on", blocks.join("\n\n")));
   }
   sections.push(contextBlock(batch, ctx));
+  // A turn the usage limit cut short, and messages that came after it.
+  if (batch.recoveryPrompt && events.length) sections.push(semanticSection("quota-recovery", `${batch.recoveryPrompt} Then answer the new message below.`));
   if (events.length >= 1 && batch.cancelledEvents?.length) {
     const tag = batch.cancelReason === "interrupt" ? "new-request-supersedes-previous" : "new-message-arrived-while-you-were-working";
     const formatted = events.map((event, i) => `--- Event ${i + 1} (${event.promptTag ?? "message"}) ---\n${eventBlock(event, ctx.channel ?? ctx.channelInfo ?? batch.channel, event.promptTag).text}`);
