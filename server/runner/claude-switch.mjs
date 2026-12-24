@@ -5,8 +5,10 @@
 //   {"enabled": false, "changedAt": "…", "leftStopped": ["<pubkey>"],
 //    "retry": ["<pubkey>"], "offPeriods": [["<from>", "<to>"]]}
 //
-// `retry`: turning on didn't start these. `offPeriods`: when it was off, so a
-// timer that came due then is known from one that is simply old.
+// `retry`: turning on didn't start these, or they stopped with buzz-host. `offPeriods`:
+// when it was off, so a timer that came due then is known from one that is simply old.
+// `down`: `buzz-host down` stopped the agents and noted them, so one that isn't in
+// `retry` was stopped by hand before (a release older than this notes nothing).
 //
 // No file, or no `enabled`, means the owner never chose: nothing is held back.
 import { randomBytes } from "node:crypto";
@@ -29,6 +31,7 @@ export async function readClaudeSwitch({ env = process.env, fs = nodeFs } = {}) 
       ...(typeof raw?.changedAt === "string" ? { changedAt: raw.changedAt } : {}),
       leftStopped: Array.isArray(raw?.leftStopped) ? raw.leftStopped.filter((p) => typeof p === "string") : [],
       starting: raw?.starting === true,
+      ...(raw?.down === true ? { down: true } : {}),
       retry: Array.isArray(raw?.retry) ? raw.retry.filter((p) => typeof p === "string") : [],
       offPeriods: Array.isArray(raw?.offPeriods) ? raw.offPeriods.filter((p) => Array.isArray(p) && p.length === 2 && p.every((at) => Number.isFinite(Date.parse(at)))) : [],
     };
@@ -57,6 +60,20 @@ export async function forgetFailedStart(pubkeys, options = {}) {
   const retry = now.retry.filter((pubkey) => !pubkeys.includes(pubkey));
   if (retry.length === now.retry.length) return;
   await writeClaudeSwitch({ ...now, retry }, options);
+}
+
+/** `buzz-host down` stopped these Claude agents along with buzz-host: they start with it again. */
+export async function stoppedWithServer(pubkeys, options = {}) {
+  const now = await readClaudeSwitch(options);
+  // Off: they are down for that, and `leftStopped` has the ones stopped by hand.
+  if (now.enabled === false) return;
+  await writeClaudeSwitch({ ...now, enabled: true, down: true, retry: [...new Set([...now.retry, ...pubkeys])] }, options);
+}
+
+/** Whether a Claude agent that is down was stopped by hand; undefined when nothing tells. */
+export function wasLeftStopped({ enabled, leftStopped, starting, down, retry }, pubkey) {
+  if (enabled === false || starting) return leftStopped.includes(pubkey);
+  return down ? !retry.includes(pubkey) : undefined;
 }
 
 /**

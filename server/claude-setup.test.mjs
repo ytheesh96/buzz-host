@@ -14,7 +14,7 @@ import { createClaudeRpc, createClaudeSwitch } from "./claude-rpc.mjs";
 import { signInAddress } from "./claude-signin.mjs";
 import { createClaudeStatus } from "./claude-status.mjs";
 import { claudeCredentials, claudeKeyPath, normalizeClaudeKey } from "./runner/claude-key.mjs";
-import { claudeState, claudeSwitchPath, readClaudeSwitch, writeClaudeSwitch } from "./runner/claude-switch.mjs";
+import { claudeState, claudeSwitchPath, readClaudeSwitch, stoppedWithServer, writeClaudeSwitch } from "./runner/claude-switch.mjs";
 import { writeClaudeToken } from "./runner/claude-token.mjs";
 import { createClaudeDriver } from "./runner/drivers/claude/driver.mjs";
 import { createHostCredentialLoaders } from "./sandbox/proxy.mjs";
@@ -406,7 +406,9 @@ test("off stops only this computer's Claude agents and names them; on starts tho
   assert.deepEqual(off.stopped.map((a) => a.name).sort(), ["Ada", "Boxed"]);
   assert.deepEqual(off.failed, []);
   assert.deepEqual(s.calls.map(([what, p]) => [what, p]).sort(), [["stop", pk(1)], ["stop", pk(2)]]);
-  assert.equal((await s.call("claude.status")).on, false);
+  const { on: isOn, agents: down } = await s.call("claude.status");
+  assert.equal(isOn, false);
+  assert.deepEqual(down.map((a) => [a.name, a.leftStopped]), [["Ada", undefined], ["Boxed", undefined], ["Resting", true]]);
   assert.equal(await s.claudeSwitch.holds({ runtime: "claude" }), true);
   assert.equal(await s.claudeSwitch.holds({ runtime: "hermes" }), false);
   await assert.rejects(s.rpc.assertOn("claude"), /turned off/);
@@ -475,6 +477,23 @@ test("an agent that failed to start, ran later and was stopped by hand stays dow
   assert.deepEqual(await s.call("claude.set", { enabled: true }), { on: true, started: [], failed: [] });
   assert.deepEqual(s.calls, []);
   assert.equal((await readClaudeSwitch({ env: s.vars })).enabled, true);
+});
+
+test("agents that stopped with buzz-host start with it, or with the next on; one stopped by hand before doesn't", async (t) => {
+  const s = await setup(t, { metas: agents(), states: running() });
+  const down = async () => {
+    for (const p of [pk(1), pk(2)]) s.status[p] = "inactive";
+    await stoppedWithServer([pk(1), pk(2)], { env: s.vars });
+    s.calls.length = 0;
+  };
+  await down();
+  await s.rpc.start();
+  assert.deepEqual(s.calls.map(([w, p]) => [w, p]).sort(), [["start", pk(1)], ["start", pk(2)]]);
+  await down();
+  await s.call("claude.set", { enabled: false });
+  assert.deepEqual((await readClaudeSwitch({ env: s.vars })).leftStopped, [pk(4)]);
+  await s.call("claude.set", { enabled: true });
+  assert.deepEqual([s.status[pk(1)], s.status[pk(4)]], ["active", "inactive"]);
 });
 
 test("a choice that can't be saved: buzz-host starts, nobody goes silent, and a new Claude agent can be made", async (t) => {

@@ -488,7 +488,7 @@ a host without it is too old: show "Update this machine".
 
 | Method | Input | Answer |
 |---|---|---|
-| `claude.status` | `{refresh?: true}` | `{version, on, agents: [{pubkey, name, runner, running, startFailed?}], claude: {installed, version?, broken?}, signIn, install, attempt, pasteCode}` |
+| `claude.status` | `{refresh?: true}` | `{version, on, agents: [{pubkey, name, runner, running, startFailed?, leftStopped?}], claude: {installed, version?, broken?}, signIn, install, attempt, pasteCode}` |
 | `claude.progress` | | `{install, attempt}`, cheap: for polling while one of them runs |
 | `claude.install.start` / `.cancel` | | `install`, below. Already installed: `{state: "done", version, already: true}` |
 | `claude.signin.start` / `.cancel` | | `attempt`, below. A second start while one waits is an error |
@@ -541,8 +541,9 @@ runtimes keep running; a chat of theirs that was moved to Claude says that Claud
 it is in has ended. Claude's own timers stop too, and none is deleted. When Claude is on again, a
 recurring one goes on at its next run, without the ones it missed, and one that was due once meanwhile
 is delivered late, a chat at a time. An agent that was already stopped by hand isn't started by turning
-Claude on; one that didn't start is tried again by the next "on", or when buzz-host starts, unless it ran
-since or was stopped with `buzz-host down <agent>`. An agent whose runner is from before this switch is
+Claude on, nor by buzz-host starting: while Claude is off it is `leftStopped`. One that didn't start, or
+that stopped with buzz-host (`buzz-host down`), is started by the next "on", or when buzz-host starts, unless
+it ran since or was stopped with `buzz-host down <agent>`. An agent whose runner is from before this switch is
 restarted once its turn ends, so that off reaches its Claude chats too. The choice is in
 `~/.config/buzz-host/claude.json`. Without one, a computer with Claude agents counts as on and nothing is
 held back, and buzz-host also starts when it can't save one. Releases older than this don't know the
@@ -1215,7 +1216,7 @@ exits 2).
 |---|---|
 | `up` | Install/upgrade and start (above). Its `--json` contract is unchanged |
 | `status [--json]` | buzz-host's and every agent's unit state (`active`, `inactive`, `failed`…), listener `/health`, URL, iroh node id, discovery, version. Exit 0 when buzz-host is running, 3 when it isn't |
-| `down [agent] [--keep-agents]` | Stop buzz-host and all agents, or just one agent. Units stay installed: they start at the next login, `up` restarts buzz-host, `restart --agents` starts the agents |
+| `down [agent] [--keep-agents]` | Stop buzz-host and all agents, or just one agent. Units stay installed: they start at the next login, `up` restarts buzz-host and the Claude agents that stopped with it (not one stopped before, by name), `restart --agents` starts every agent. While down, `status --json` says `leftStopped` for each Claude agent |
 | `restart [agent] [--agents]` | Restart buzz-host and wait for `/health`; agents keep running unless `--agents`, or name one. Also starts a stopped unit |
 | `restart [agent] --when-idle [--max-wait <min>]` | Restart only agents (all running ones, or the named one), each once it has no turn in progress; buzz-host itself is left alone. Exit 1 if one timed out or failed |
 | `update [--check] [--channel prerelease] [--version vX.Y.Z] [--no-agents] [--no-doctor]` | Install the latest release, restart buzz-host (rolling back if it's unhealthy or doctor finds a new failure), then each agent once idle (see [Updates](#updates)) |

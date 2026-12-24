@@ -8,7 +8,7 @@ import { resolvePublicUrl } from "../server/tokens-cli.mjs";
 import { listenerPorts, parseArgs, printJson } from "./host.mjs";
 import { describeDiscovery, discoveryReport } from "./pair.mjs";
 import { waitForHealth } from "./up.mjs";
-import { forgetFailedStart } from "../server/runner/claude-switch.mjs";
+import { forgetFailedStart, readClaudeSwitch, stoppedWithServer, wasLeftStopped } from "../server/runner/claude-switch.mjs";
 import { restartAgentsWhenIdle } from "../server/agent-restart.mjs";
 
 export const STATUS_USAGE = `Usage: buzz-host status [--json]
@@ -27,8 +27,8 @@ export const DOWN_USAGE = `Usage: buzz-host down [agent] [--keep-agents] [--json
 
 Stop buzz-host and all of its agents. With an agent (name, or a pubkey prefix),
 stop only that agent. Units stay installed: they start again at the next login,
-\`buzz-host up\` restarts buzz-host, and \`buzz-host restart --agents\` starts the
-agents.
+\`buzz-host up\` restarts buzz-host and the Claude agents that stopped with it, and
+\`buzz-host restart --agents\` starts every agent.
 
 Options:
   --keep-agents   Stop only buzz-host; agents keep running
@@ -62,6 +62,8 @@ export async function collectStatus(host) {
     ...agents.map((a) => host.services.status(a.pubkey)),
   ]);
   const running = state === "active";
+  const claude = await readClaudeSwitch({ env: { HOME: host.home } });
+  const leftStopped = (a, i) => (a.runtime === "claude" && states[i] === "inactive" ? wasLeftStopped(claude, a.pubkey) : undefined);
   const [guestOk, tailnetOk, iroh, authorized, machineKey, gw] = await Promise.all([
     running ? host.healthy(ports.guest) : false,
     running && ports.tailnet ? host.healthy(ports.tailnet) : false,
@@ -81,7 +83,7 @@ export async function collectStatus(host) {
     gateway: gw.state === "none" ? null : gw,
     discovery: discoveryReport(config, authorized, machineKey?.pubkey),
     config,
-    agents: agents.map((a, i) => ({ pubkey: a.pubkey, name: a.name, runtime: a.runtime, runner: a.runner, unit: host.services.unit(a.pubkey), state: states[i] })),
+    agents: agents.map((a, i) => ({ pubkey: a.pubkey, name: a.name, runtime: a.runtime, runner: a.runner, unit: host.services.unit(a.pubkey), state: states[i], ...(leftStopped(a, i) === undefined ? {} : { leftStopped: leftStopped(a, i) }) })),
   };
 }
 
@@ -161,8 +163,15 @@ export async function runDown(argv, host, io) {
   } else if (!opts["keep-agents"]) agents = await host.agents();
   // Server first: nothing is left to react to the agents going away.
   const result = await change(host, { server, agents, action: "stop" });
-  // Stopped by hand: buzz-host doesn't start one that failed to start when Claude was turned on.
-  await forgetFailedStart(agents.map((a) => a.pubkey), { env: { HOME: host.home } }).catch((error) => io.err(`claude.json: ${error.message}`));
+  // The Claude agents that ran until now start with buzz-host again. One named here is stopped by hand: it doesn't.
+  try {
+    const env = { HOME: host.home };
+    const claude = agents.filter((a) => a.runtime === "claude" && a.activated).map((a) => a.pubkey);
+    if (!server) await forgetFailedStart(claude, { env });
+    else if (claude.length) await stoppedWithServer(result.agents.filter((a) => a.before !== "inactive" && claude.includes(a.pubkey)).map((a) => a.pubkey), { env });
+  } catch (error) {
+    io.err(`claude.json: ${error.message}`);
+  }
   if (opts.json) printJson(io, result);
   else printChange(io, result, "stopped");
   return 0;

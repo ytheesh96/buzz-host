@@ -92,13 +92,16 @@ export function createClaudeSwitch({ env, services, listMetas, onSwitched = asyn
       return m?.runtime === "claude" && (await read()).enabled === false;
     },
 
-    /** `{ on, agents: [{pubkey, name, runner, running, startFailed?}] }`. Never chosen: on when there are Claude agents. */
+    /**
+     * `{ on, agents: [{pubkey, name, runner, running, startFailed?, leftStopped?}] }`. Never chosen: on when there are
+     * Claude agents. `leftStopped`: turning Claude on doesn't start it, since it was stopped by hand before.
+     */
     async state() {
-      const [{ enabled, retry }, claude] = await Promise.all([read(), claudeAgents()]);
+      const [{ enabled, starting, retry, leftStopped }, claude] = await Promise.all([read(), claudeAgents()]);
       const agents = await Promise.all(
         claude.map(async (m) => {
           const running = RUNNING.has(await statusOf(m));
-          return { pubkey: m.pubkey, name: m.name, runner: m.runner || "host", running, ...(!running && retry.includes(m.pubkey) ? { startFailed: true } : {}) };
+          return { pubkey: m.pubkey, name: m.name, runner: m.runner || "host", running, ...(!running && retry.includes(m.pubkey) ? { startFailed: true } : {}), ...(!running && (enabled === false || starting) && leftStopped.includes(m.pubkey) ? { leftStopped: true } : {}) };
         }),
       );
       // Started after all: if it is stopped later, that is by hand.

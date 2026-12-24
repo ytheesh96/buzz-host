@@ -257,6 +257,36 @@ test("down <agent>: buzz-host won't start it for having failed to start when Cla
   assert.deepEqual([saved.enabled, saved.retry, saved.offPeriods], [true, [keys[1].pubkey], offPeriods]);
 });
 
+test("down notes which Claude agents stopped with buzz-host: one stopped by hand before isn't started again", async (t) => {
+  const { host, home, io, state, keys, unitName } = await setup(t, { agents: ["Harbor:claude", "Scout:claude", "Bob:hermes"], units: { "buzz-host.service": "active" } });
+  const [harbor, scout, bob] = keys.map((k) => k.pubkey);
+  for (const p of [harbor, scout, bob]) state.units[unitName(p)] = "active";
+  const left = async () => {
+    io.lines.length = 0;
+    await runStatus(["--json"], host, io);
+    return io.json().agents.map((a) => [a.name, a.leftStopped]).sort();
+  };
+  await runDown(["harbor"], host, io);
+  assert.deepEqual(await left(), [["Bob", undefined], ["Harbor", undefined], ["Scout", undefined]], "nothing noted yet");
+  await runDown([], host, io);
+  await runDown([], host, io); // again changes nothing
+  assert.deepEqual(await left(), [["Bob", undefined], ["Harbor", true], ["Scout", false]]);
+  const saved = await readClaudeSwitch({ env: { HOME: home } });
+  assert.deepEqual([saved.enabled, saved.retry], [true, [scout]], "buzz-host starts these when it starts");
+  await runDown(["scout"], host, io);
+  assert.deepEqual(await left(), [["Bob", undefined], ["Harbor", true], ["Scout", true]]);
+});
+
+test("down while Claude is off keeps who was stopped by hand", async (t) => {
+  const { host, home, io, keys } = await setup(t, { agents: ["Harbor:claude", "Scout:claude"], units: { "buzz-host.service": "active" } });
+  await writeClaudeSwitch({ enabled: false, leftStopped: [keys[0].pubkey] }, { env: { HOME: home } });
+  await runDown([], host, io);
+  assert.equal((await readClaudeSwitch({ env: { HOME: home } })).enabled, false);
+  io.lines.length = 0;
+  await runStatus(["--json"], host, io);
+  assert.deepEqual(io.json().agents.map((a) => [a.name, a.leftStopped]).sort(), [["Harbor", true], ["Scout", false]]);
+});
+
 test("down --keep-agents and down <agent>", async (t) => {
   const { host, io, state, keys, unitName } = await setup(t, { units: { "buzz-host.service": "active" } });
   state.units[unitName(keys[0].pubkey)] = "active";
