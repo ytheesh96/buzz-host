@@ -11,6 +11,7 @@
 import fs from "node:fs/promises";
 import path from "node:path";
 import { randomBytes } from "node:crypto";
+import { replaceFile } from "./atomic-write.mjs";
 import { listControlSockets, querySocket } from "./control.mjs";
 
 const SOCKET_WAKE_TIMEOUT_MS = 5_000;
@@ -26,9 +27,7 @@ export async function writeWakeFile(wakeDir, { id, channel, root, prompt }) {
   await fs.mkdir(path.join(wakeDir, "results"), { recursive: true, mode: 0o700 });
   const finalPath = path.join(wakeDir, `${id}.json`);
   const tmpPath = path.join(wakeDir, `.${id}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`);
-  await fs.writeFile(tmpPath, `${JSON.stringify({ id, channel, ...(root ? { root } : {}), prompt })}\n`, { mode: 0o600 });
-  await fs.chmod(tmpPath, 0o600);
-  await fs.rename(tmpPath, finalPath);
+  await replaceFile(finalPath, `${JSON.stringify({ id, channel, ...(root ? { root } : {}), prompt })}\n`, { tmp: tmpPath });
   return finalPath;
 }
 

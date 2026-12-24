@@ -4,10 +4,10 @@
 // <file>.lock.reap, so buzz-host and its agents' runners can safely share
 // per-agent JSON files like chat-settings.json.
 
-import { randomBytes } from "node:crypto";
 import { constants as fsc } from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
+import { replaceFile } from "./atomic-write.mjs";
 
 const DEFAULT_TIMEOUT_MS = 5_000;
 const DEFAULT_STALE_MS = 10_000;
@@ -183,12 +183,7 @@ export async function updateJsonLocked(filePath, mutator, options = {}) {
       const current = await readJsonObjectSafe(filePath, {});
       const next = await mutator(current);
       if (next === undefined) return current;
-      const tmp = `${filePath}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
-      // O_EXCL creates the file 0600 (umask only clears bits). No chmod after:
-      // in a sandbox-writable folder the temp name could be swapped for a
-      // symlink between write and chmod, and chmod would follow it.
-      await fs.writeFile(tmp, `${JSON.stringify(next, null, 2)}\n`, { mode: 0o600, flag: "wx" });
-      await fs.rename(tmp, filePath);
+      await replaceFile(filePath, `${JSON.stringify(next, null, 2)}\n`);
       return next;
     },
     options,

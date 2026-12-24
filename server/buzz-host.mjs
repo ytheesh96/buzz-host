@@ -24,6 +24,7 @@ import fs from "node:fs/promises";
 import { accessSync, constants } from "node:fs";
 import path from "node:path";
 import os from "node:os";
+import { replaceFile } from "./atomic-write.mjs";
 import { createAttention } from "./attention.mjs";
 import { createUpdateService } from "./host-update.mjs";
 import { createMcpServer } from "./mcp-server.mjs";
@@ -373,9 +374,7 @@ async function readJson(file, fallback) {
   }
 }
 async function writePrivate(file, text) {
-  const tmp = `${file}.${randomBytes(4).toString("hex")}.tmp`;
-  await fs.writeFile(tmp, text, { mode: 0o600 });
-  await fs.rename(tmp, file);
+  await replaceFile(file, text);
 }
 async function meta(pubkey) {
   const value = await readJson(path.join(dir(pubkey), "meta.json"), undefined);

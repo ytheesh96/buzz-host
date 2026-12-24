@@ -103,6 +103,12 @@ const LOG_LIMIT_MAX_CALLERS: usize = 1024;
 /// How often the accept loop checks for a due summary, so a summary comes at
 /// most this late after its window ends.
 const LOG_SUMMARY_TICK: Duration = Duration::from_secs(5);
+/// Late packets of iroh's own address checks (`late_address_check`) are only
+/// counted, in one line per this window.
+const LATE_CHECK_LOG_WINDOW: Duration = Duration::from_secs(24 * 60 * 60);
+/// The port iroh's relays answer address checks from (iroh's
+/// `DEFAULT_RELAY_QUIC_PORT`).
+const RELAY_ADDRESS_CHECK_PORT: u16 = 7842;
 
 pub const USAGE: &str = "\
 usage:
@@ -853,6 +859,12 @@ async fn accept_loop(
         LOG_LIMIT_WINDOW,
         LOG_LIMIT_MAX_LINES,
     )));
+    // No line of its own for any of these: only the count, once a day.
+    let late_check_log = Arc::new(StdMutex::new(LogLimiter::new(
+        "late packets of relay address checks",
+        LATE_CHECK_LOG_WINDOW,
+        0,
+    )));
     // Shared by every connection: one peer's refusals can't flood the log.
     let refusal_log = Arc::new(StdMutex::new(LogLimiter::new(
         "refused streams",
@@ -889,7 +901,7 @@ async fn accept_loop(
             },
             _ = summary_tick.tick() => {
                 let now = Instant::now();
-                for log in [&handshake_log, &refusal_log, &conn_refusal_log, &hello_log, &pair_log] {
+                for log in [&handshake_log, &late_check_log, &refusal_log, &conn_refusal_log, &hello_log, &pair_log] {
                     let summary = log.lock().ok().and_then(|mut l| l.flush(now));
                     if let Some(summary) = summary {
                         eprintln!("{}", summary.line());
@@ -906,6 +918,7 @@ async fn accept_loop(
         let alpn = alpn.clone();
         let allow = allow.clone();
         let handshake_log = handshake_log.clone();
+        let late_check_log = late_check_log.clone();
         let refusal_log = refusal_log.clone();
         let conn_refusal_log = conn_refusal_log.clone();
         let per_peer_conns = connections.per_peer.clone();
@@ -924,7 +937,12 @@ async fn accept_loop(
                 Ok(conn) => conn,
                 Err(e) => {
                     let caller = Caller::from_incoming_addr(&remote_addr, validated);
-                    log_limited(&handshake_log, &caller.key, |suppressed| {
+                    let log = if late_address_check(&remote_addr, validated, &e.to_string()) {
+                        &late_check_log
+                    } else {
+                        &handshake_log
+                    };
+                    log_limited(log, &caller.key, |suppressed| {
                         handshake_failed_line(&caller, &e, suppressed)
                     });
                     return;
@@ -1054,6 +1072,17 @@ impl Caller {
             },
         }
     }
+}
+
+/// Is this failed handshake a late packet of an address check? iroh asks its
+/// relays which public address it has, and a reply that arrives after that
+/// connection is gone looks like a new caller nobody can decrypt. A device
+/// turned away is never one: devices don't call from the relays' port, and the
+/// allowlist refuses them only after a completed handshake.
+pub(crate) fn late_address_check(addr: &IncomingAddr, validated: bool, error: &str) -> bool {
+    matches!(addr, IncomingAddr::Ip(sock) if sock.port() == RELAY_ADDRESS_CHECK_PORT)
+        && !validated
+        && error.contains("authentication failed")
 }
 
 /// `ip:<v4>` or `ip:<first 64 bits>::/64` for IPv6 (IPv4-mapped IPv6 counts as v4).
@@ -1994,6 +2023,42 @@ mod tests {
             handshake_failed_line(&direct, &"x", 0),
             "buzz-host-iroh: handshake failed (direct 127.0.0.1:4433 (unvalidated)): x"
         );
+    }
+
+    #[test]
+    fn late_address_checks_are_counted_once_a_day_and_nothing_else_is() {
+        const ERR: &str = "detected an error with protocol compliance that was not covered by more specific error codes: authentication failed";
+        let ip = |s: &str| IncomingAddr::Ip(s.parse().unwrap());
+        assert!(late_address_check(&ip("192.0.2.7:7842"), false, ERR));
+        assert!(late_address_check(&ip("[2001:db8::1]:7842"), false, ERR));
+        // Everybody else stays in the log.
+        assert!(!late_address_check(&ip("192.0.2.7:4433"), false, ERR));
+        assert!(!late_address_check(&ip("192.0.2.7:7842"), true, ERR));
+        assert!(!late_address_check(
+            &ip("192.0.2.7:7842"),
+            false,
+            "timed out"
+        ));
+        let relayed = IncomingAddr::Relay {
+            url: "https://relay.example.org./".parse().unwrap(),
+            endpoint_id: SecretKey::generate().public(),
+        };
+        assert!(!late_address_check(&relayed, false, ERR));
+
+        // One every three minutes from two callers: no line, one count a day.
+        let mut l = LogLimiter::new("late", LATE_CHECK_LOG_WINDOW, 0);
+        let t0 = Instant::now();
+        let mut summaries = Vec::new();
+        for i in 0..(2 * 480u64) {
+            let now = t0 + secs(i * 180);
+            summaries.extend(l.flush(now));
+            let key = if i % 2 == 0 { "ip:a" } else { "ip:b" };
+            assert_eq!(l.check(key, now), LogDecision::Suppress);
+        }
+        summaries.extend(l.flush(t0 + secs(2 * 86_400)));
+        summaries.extend(l.flush(t0 + secs(3 * 86_400)));
+        assert!(summaries.len() <= 3, "{summaries:?}");
+        assert_eq!(summaries.iter().map(|s| s.count).sum::<u64>(), 960);
     }
 
     #[test]

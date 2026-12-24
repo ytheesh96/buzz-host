@@ -398,6 +398,49 @@ test("relay reconnect resumes each subscription from max(original since, newest 
   await client.close();
 });
 
+test("a relay that stops answering is replaced; one that answers anything is kept", async () => {
+  const sockets = [];
+  const mode = { answerPresence: true, talks: false };
+  class FakeWS {
+    constructor() {
+      this.sent = [];
+      this.listeners = new Map();
+      this.index = sockets.push(this) - 1;
+      queueMicrotask(() => { this.emit("open", {}); this.emit("message", { data: JSON.stringify(["AUTH", "challenge"]) }); });
+    }
+    addEventListener(type, fn) { (this.listeners.get(type) ?? this.listeners.set(type, []).get(type)).push(fn); }
+    emit(type, ev) { for (const fn of this.listeners.get(type) ?? []) fn(ev); }
+    send(raw) {
+      const frame = JSON.parse(raw);
+      this.sent.push(frame);
+      const dead = this.index === 0 && !mode.answerPresence;
+      if (frame[0] === "AUTH" || (frame[0] === "EVENT" && !dead)) this.emit("message", { data: JSON.stringify(["OK", frame[1].id, true, ""]) });
+      else if (frame[0] === "EVENT" && mode.talks) setTimeout(() => this.emit("message", { data: JSON.stringify(["NOTICE", "busy"]) }), 5);
+    }
+    close() {} // a dead connection sends no close event
+  }
+  const client = new RelayClient({ url: "wss://x", privateKey: AGENT_SK, pubkey: AGENT_PK, WebSocketImpl: FakeWS, log: { warn() {} } });
+  const sub = client.subscribeChannel(CHANNEL, 1_000);
+  await client.connect();
+  client.startPresence(20, 40);
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  assert.equal(sockets.length, 1);
+  mode.answerPresence = false;
+  mode.talks = true; // slow to confirm, but alive
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  assert.equal(sockets.length, 1, "still the same connection");
+  mode.talks = false;
+  const query = assert.rejects(client.query({ kinds: [1] }), /connection closed/);
+  for (let i = 0; i < 300 && !(sockets.length === 2 && client.ready); i++) await new Promise((resolve) => setTimeout(resolve, 10));
+  await query;
+  assert.equal(sockets.length, 2, "one new connection");
+  assert.ok(sockets[1].sent.some((frame) => frame[0] === "REQ" && frame[1] === sub), "and its subscriptions are asked for again");
+  // The old one comes back to life: nobody listens to it any more.
+  sockets[0].emit("close", {});
+  assert.equal(client.ready, true);
+  await client.close();
+});
+
 test("relay CLOSED: a per-channel access denial drops that channel subscription (not replayed); other CLOSEDs keep theirs", async () => {
   const sockets = [];
   class FakeWS {

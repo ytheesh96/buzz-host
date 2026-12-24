@@ -2,6 +2,7 @@ import { mkdirSync, watch as watchDir } from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
+import { replaceFile } from "../../atomic-write.mjs";
 
 const ID_RE = /^[A-Za-z0-9._-]{1,128}$/;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -25,7 +26,29 @@ const SCAN_INTERVAL_MS = 10_000;
 const UNWATCHED_INTERVAL_MS = 2_000;
 const WATCH_SETTLE_MS = 20;
 
-/** Files are written as `.<name>.tmp`, renamed to `<name>.json`, then claimed as `.<name>.claimed`. */
+/**
+ * A claimed wake whose runner is gone (killed, crashed) was running or waiting then: the next
+ * runner takes it over, once. A second runner that dies with it doesn't get a third try, so a
+ * wake that crashes the agent can't do so in a loop. Older than this, it is recorded as lost,
+ * which is when Attention gives up on one too (attention.mjs LOST_AFTER_S).
+ */
+export const TAKEOVER_MAX_AGE_MS = 6 * 60 * 60_000;
+const CLAIM_RE = /^\.(.+\.json)\.(\d+)\.[0-9a-f-]{36}(\.again)?\.claimed$/;
+/** A delegated task's own turns: the orchestrator notices that their worker is gone and says how (worker-watch.mjs). */
+const isDelegatedTurn = (id) => id.startsWith("orch-") && !id.startsWith("orch-done-");
+/** Claims held by this process, whichever scanner took them. */
+const heldClaims = new Set();
+
+/** Is `pid` still this agent's runner? (In a container every runner can have the same pid, so its own says nothing.) */
+async function runnerAlive(pid, agent) {
+  if (pid === process.pid) return false;
+  try { process.kill(pid, 0); } catch (error) { if (error?.code !== "EPERM") return false; }
+  // The number may be another program's by now; a runner is started with its agent's key. Without /proc (macOS), assume it isn't.
+  const command = await fs.readFile(`/proc/${pid}/cmdline`, "utf8").catch(() => null);
+  return command === null || command.includes(agent);
+}
+
+/** Files are written as `.<name>.tmp`, renamed to `<name>.json`, then claimed as `.<name>.<pid>.<uuid>.claimed`. */
 const isWakeFile = (name) => !name.startsWith(".") && name.endsWith(".json") && name !== "wake-state.json";
 
 function isSafeId(id) {
@@ -34,10 +57,7 @@ function isSafeId(id) {
 
 async function writePrivateJson(file, value) {
   await fs.mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
-  const temp = `${file}.${process.pid}.${randomUUID()}.tmp`;
-  await fs.writeFile(temp, `${JSON.stringify(value, null, 2)}\n`, { mode: 0o600 });
-  await fs.chmod(temp, 0o600);
-  await fs.rename(temp, file);
+  await replaceFile(file, `${JSON.stringify(value, null, 2)}\n`);
 }
 
 function basenameId(name) {
@@ -91,6 +111,7 @@ export class WakeScanner {
     this.resultsDir = path.join(wakeDir, "results");
     this.acceptedDir = path.join(wakeDir, "accepted");
     this.lastPrune = 0;
+    this.tookOver = false;
     this.runWake = runWake;
     this.isStopping = isStopping;
     this.intervalMs = intervalMs;
@@ -187,7 +208,48 @@ export class WakeScanner {
     }
   }
 
+  /** Once, at the first read: the wakes a runner that is gone left behind (TAKEOVER_MAX_AGE_MS). */
+  async takeOver() {
+    for (const name of (await fs.readdir(this.wakeDir).catch(() => [])).sort()) {
+      const match = CLAIM_RE.exec(name);
+      const left = path.join(this.wakeDir, name);
+      if (!match || heldClaims.has(left) || await runnerAlive(Number(match[2]), path.basename(path.dirname(path.resolve(this.wakeDir))))) continue;
+      const [, file, , again] = match;
+      const stat = await fs.stat(left).catch(() => null);
+      if (!stat) continue;
+      const claim = path.join(this.wakeDir, `.${file}.${process.pid}.${randomUUID()}.again.claimed`);
+      heldClaims.add(claim);
+      // The rename decides: whoever does it has the wake.
+      if (!(await fs.rename(left, claim).then(() => true, () => false))) { heldClaims.delete(claim); continue; }
+      const parsed = await this.readClaim(claim, file);
+      if (!parsed) { heldClaims.delete(claim); continue; }
+      const { id } = parsed;
+      // It ended after all; only the file was left.
+      const ended = await fs.stat(path.join(this.resultsDir, `${id}.json`)).then(() => true, () => false);
+      const lost = again ? "the agent stopped twice while this was running"
+        : Date.now() - stat.mtimeMs > TAKEOVER_MAX_AGE_MS ? "the agent stopped while this was running, too long ago to run it again"
+          : "";
+      if (ended || lost || isDelegatedTurn(id)) {
+        if (!ended && !isDelegatedTurn(id)) {
+          this.log.warn?.(`wake ${id}: ${lost}; not run again`);
+          await this.writeResult({ id, turn_id: null, outcome: "lost", detail: lost, finished_at: Math.floor(Date.now() / 1000) });
+        }
+        await fs.rm(claim, { force: true });
+        heldClaims.delete(claim);
+        continue;
+      }
+      this.log.warn?.(`wake ${id}: the agent stopped while this was running; running it once more`);
+      await fs.rm(path.join(this.acceptedDir, id), { force: true }).catch(() => {});
+      await this.markAccepted(id);
+      this.track(this.enqueueClaim(claim, parsed));
+    }
+  }
+
   async scanDir() {
+    if (!this.tookOver) {
+      this.tookOver = true;
+      await this.takeOver();
+    }
     const files = (await fs.readdir(this.wakeDir, { withFileTypes: true }).catch(() => []))
       .filter((entry) => entry.isFile() && isWakeFile(entry.name))
       .map((entry) => entry.name)
@@ -196,14 +258,16 @@ export class WakeScanner {
       if (this.closed) break;
       const source = path.join(this.wakeDir, name);
       const claim = path.join(this.wakeDir, `.${name}.${process.pid}.${randomUUID()}.claimed`);
+      heldClaims.add(claim);
       try { await fs.rename(source, claim); }
-      catch (error) { if (error?.code === "ENOENT") continue; throw error; }
+      catch (error) { heldClaims.delete(claim); if (error?.code === "ENOENT") continue; throw error; }
       const parsed = await this.readClaim(claim, name);
-      if (!parsed) continue;
+      if (!parsed) { heldClaims.delete(claim); continue; }
       if (!(await this.markAccepted(parsed.id))) {
         // Already delivered over the control socket (the orchestrator wrote the
         // file after an ack it didn't get): drop the copy.
         await fs.rm(claim, { force: true });
+        heldClaims.delete(claim);
         continue;
       }
       this.track(this.enqueueClaim(claim, parsed));
@@ -247,7 +311,10 @@ export class WakeScanner {
         await this.writeResult({ id, turn_id: null, outcome: "error", detail: String(error?.message ?? error).slice(0, 2_000), finished_at: Math.floor(Date.now() / 1000) });
       } finally {
         if (scope) this.activeScopes.delete(scope);
-        if (claim) await fs.rm(claim, { force: true });
+        if (claim) {
+          await fs.rm(claim, { force: true });
+          heldClaims.delete(claim);
+        }
       }
     };
     if (!scope) {
