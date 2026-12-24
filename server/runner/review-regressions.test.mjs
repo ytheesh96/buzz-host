@@ -441,6 +441,39 @@ test("a relay that stops answering is replaced; one that answers anything is kep
   await client.close();
 });
 
+test("a relay that is only slow isn't dropped again and again; after a healthy while the wait is normal again", async () => {
+  let connections = 0;
+  let slowMs = 90;
+  class SlowWS {
+    constructor() {
+      connections++;
+      this.listeners = new Map();
+      queueMicrotask(() => { this.emit("open", {}); this.emit("message", { data: JSON.stringify(["AUTH", "challenge"]) }); });
+    }
+    addEventListener(type, fn) { (this.listeners.get(type) ?? this.listeners.set(type, []).get(type)).push(fn); }
+    emit(type, ev) { for (const fn of this.listeners.get(type) ?? []) fn(ev); }
+    send(raw) {
+      const [type, event] = JSON.parse(raw);
+      const answer = () => this.emit("message", { data: JSON.stringify(["OK", event.id, true, ""]) });
+      if (type === "AUTH") answer(); else if (type === "EVENT") setTimeout(answer, slowMs);
+    }
+    close() { this.emit("close", {}); }
+  }
+  const client = new RelayClient({ url: "wss://x", privateKey: AGENT_SK, pubkey: AGENT_PK, WebSocketImpl: SlowWS, log: { warn() {} } });
+  await client.connect();
+  const beat = () => client.publishPresence(40).then(() => true, () => false);
+  const beats = [];
+  for (let i = 0; i < 8; i++) beats.push(await beat());
+  assert.deepEqual(beats, [false, false, true, true, true, true, true, true], "given 40, 80, then 160 ms");
+  assert.equal(connections, 3);
+  slowMs = 1;
+  await beat();
+  assert.ok(client.patience > 1, "not back at the first quick answer");
+  for (let i = 0; i < 10; i++) await beat();
+  assert.equal(client.patience, 1);
+  await client.close();
+});
+
 test("relay CLOSED: a per-channel access denial drops that channel subscription (not replayed); other CLOSEDs keep theirs", async () => {
   const sockets = [];
   class FakeWS {

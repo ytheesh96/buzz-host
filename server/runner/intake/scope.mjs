@@ -30,6 +30,12 @@ export function inChannelScope(key, channel) {
   return Boolean(channel) && !channel.includes("_") && (key === channel || String(key ?? "").startsWith(`${channel}_`));
 }
 
+/** The channel and thread root ("" = none) of a conversation key. */
+export function conversationOf(key) {
+  const [channelId, root = ""] = String(key).split("_");
+  return { channelId, root };
+}
+
 export function scopeKey(scope) {
   return scope?.kind === "thread" ? `${scope.channelId}_${scope.root}` : scope?.channelId ?? "";
 }

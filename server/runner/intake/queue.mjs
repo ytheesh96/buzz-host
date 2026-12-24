@@ -25,12 +25,13 @@ export class EventQueue {
     return state;
   }
 
-  async enqueue(key, event, { handler, route = "", steer = true, wake = false, scope = null, fresh = false } = {}) {
+  /** `late`: from the catch-up of a start (catch-up.mjs). Never folded into a running turn, and nothing overtakes it. */
+  async enqueue(key, event, { handler, route = "", steer = true, wake = false, scope = null, fresh = false, late = false } = {}) {
     const state = this.state(key);
     if (handler) this.handlers.set(key, handler);
-    const item = { event, route, wake, fresh: fresh === true || scope?.fresh === true };
+    const item = { event, route, wake, fresh: fresh === true || scope?.fresh === true, ...(late ? { late } : {}) };
     if (state.active) {
-      if (!state.active.wake && !wake && steer && state.active.steerable && state.active.route === route) {
+      if (!late && !state.pending.some((waiting) => waiting.late) && !state.active.wake && !wake && steer && state.active.steerable && state.active.route === route) {
         const steerFn = typeof state.active.steer === "function"
           ? state.active.steer
           : typeof state.active.driver?.steer === "function"
@@ -138,6 +139,7 @@ export class EventQueue {
       shouldYield: () => this.isWaitedFor(key),
       turnId: `turn-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
       startedAt: Date.now(),
+      late: all.filter((item) => item.late).map((item) => item.event.id),
     };
     active.onHold = this.holdFor(active);
     state.active = active;
@@ -168,6 +170,7 @@ export class EventQueue {
     const wakeEvent = { id: `wake-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`, content: prompt, kind: "wake" };
     const savedPending = state.pending.splice(0);
     state.setAside = savedPending.length;
+    state.aside = savedPending;
     // A wake never inherits (or consumes) a message's fresh-session request.
     const savedFresh = state.pendingFresh;
     state.pendingFresh = false;
@@ -182,6 +185,7 @@ export class EventQueue {
         throw error;
       } finally {
         state.setAside = 0;
+        state.aside = null;
         if (savedPending.length) state.pending.unshift(...savedPending);
         state.pendingFresh = state.pendingFresh || savedFresh;
       }
@@ -237,6 +241,35 @@ export class EventQueue {
       }
       this.pumpWaitingScopes(key);
     }
+  }
+
+  /** Is something from the catch-up of a start still to be started in `key`? */
+  hasLate(key) {
+    return [...this.scopes].some(([scopeKey, state]) => (scopeKey === key || inChannelScope(scopeKey, key))
+      && ([...state.pending, ...(state.aside ?? [])].some((item) => item.late) || (state.active?.late?.length > 0 && !state.active.reachedPool)));
+  }
+
+  /**
+   * /stop, /new or Stop in `key` (a channel: all its conversations): what a start is still to
+   * answer there no longer runs. The ids taken back. A turn that didn't reach the pool yet ends
+   * by itself (`active.takenBack`).
+   */
+  takeBack(key) {
+    const ids = [];
+    for (const [scopeKey, state] of this.scopes) {
+      if (scopeKey !== key && !inChannelScope(scopeKey, key)) continue;
+      for (const list of [state.pending, state.aside ?? []]) {
+        const over = list.filter((item) => item.late);
+        if (!over.length) continue;
+        ids.push(...over.map((item) => item.event.id));
+        list.splice(0, list.length, ...list.filter((item) => !item.late));
+      }
+      if (state.active?.late?.length && !state.active.reachedPool && !state.active.takenBack) {
+        state.active.takenBack = true;
+        ids.push(...state.active.late);
+      }
+    }
+    return ids;
   }
 
   rememberDelivered(state, eventId) {

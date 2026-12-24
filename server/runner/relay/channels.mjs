@@ -46,10 +46,10 @@ export class ChannelDirectory {
    * channel's message is classified: channels joined after startup are not in
    * the startup metadata subscription.
    */
-  async ensureChannelInfo(channelId) {
+  async ensureChannelInfo(channelId, { again = false } = {}) {
     if (!channelId || this.channels.has(channelId) || typeof this.relay?.query !== "function") return this.channelInfo(channelId);
     // Short negative cache: a relay that just failed is not asked again for every message.
-    if ((this.metaFailures.get(channelId) ?? 0) > this.clock()) return this.channelInfo(channelId);
+    if (!again && (this.metaFailures.get(channelId) ?? 0) > this.clock()) return this.channelInfo(channelId);
     let pending = this.metaFetches.get(channelId);
     if (!pending) {
       pending = this.relay.query({ kinds: [39000], "#d": [channelId], limit: 1 }, METADATA_FETCH_TIMEOUT_MS)
@@ -79,6 +79,9 @@ export class ChannelDirectory {
   }
 
   channelInfo(id) { return this.channels.get(id) ?? null; }
+
+  /** Has the relay said what kind of chat this is? */
+  isKnown(id) { return Array.isArray(this.channels.get(id)?.tags); }
 
   recordLabels(channelId, tags, info = {}) {
     const labels = recordChannelLabels(channelId, tags).labels;

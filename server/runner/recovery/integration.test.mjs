@@ -287,11 +287,10 @@ test("work that ends during the usage limit: its wake waits without a call, and 
   assert.deepEqual(prompts(again), [], "still limited");
   time.skip(5 * 60_000 + AFTER_RESET_GRACE_MS + 1_000);
   await next.runner.wakes.scanOnce();
-  assert.ok(await until(() => prompts(again).length === 2));
-  assert.match(prompts(again)[0], /task one ended/);
-  assert.match(prompts(again)[1], /task two ended/);
+  assert.ok(await until(() => prompts(again).length === 1));
+  assert.match(prompts(again)[0], /task one ended[\s\S]*task two ended/, "together in one turn");
   await tick(50);
-  assert.equal(prompts(again).length, 2, "once each");
+  assert.equal(prompts(again).length, 1, "once");
 });
 
 test("saved messages whose turn crashes the agent get one new try, then the person is told", async (t) => {

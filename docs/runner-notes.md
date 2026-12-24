@@ -156,7 +156,8 @@ A chat's wake (a delegated task that ended, a timer, a watch) that meets the
 limit waits in `<agentDir>/wake/.held-<id>.json` and runs after the reset,
 also after a restart; the chat gets no notice. While the limit is known, that
 costs no call. Of wakes with the same prompt in one conversation only the
-newest waits. At most 100 wait, for at most 8 days; `/stop` and Stop drop
+newest waits. Several tasks that ended meanwhile are one turn, up to 25 (or
+64 KB) at a time. At most 100 wait, for at most 8 days; `/stop` and Stop drop
 those of the chat. With auto-resume off, nothing waits.
 
 State lives in `<agentDir>/recovery-state.json` (0600), never in
@@ -174,16 +175,34 @@ the runner took, which are dealt with, and when the relay was last heard. At
 start the runner asks the relay for what came since then, and answers it
 (`intake/inbox.mjs`, `intake/missed.mjs`):
 
+- **The rule:** when in doubt, an old request isn't run. Whoever sent it is told
+  and can send it again.
 - **How far back:** 12 hours, and never from before the agent had this file,
   so the first start after an update answers nothing old. If the relay can't
-  be asked, the runner tries again after 5 s, 20 s, 60 s, then every 5 minutes.
-- **Which:** messages that would have started a turn. Not those of other
-  agents, not those the agent posted after, and no commands; a `/stop` or
-  `/new` also drops what was asked before it.
+  be asked, the runner tries again after 5 s, 20 s, 60 s, then every 5 minutes,
+  or later if the relay says so, and asks only for what is still missing.
+- **Which:** messages from people that would have started a turn. Not those of
+  other agents, not those a post of the agent answers (a reply to the message, or
+  a later post in its thread), and no commands.
+- **Taken back:** `/stop`, `/new` and Buzz's Stop, sent while the agent was off
+  or while it starts, also cover what was asked there before them, read already
+  or not. That is kept in `inbox.json`, so a restart changes nothing.
+- **Order:** new messages wait up to 30 s for the relay's answer. Old and new of
+  one conversation are one turn, in order; the old ones carry a "Late" line, and
+  what their sender or the owner wrote in the chat since is shown too. If it
+  takes longer,
+  the new ones are answered, and an older one found afterwards is told, not run.
+- **Not known:** while the relay doesn't say what kind of chat it is, or whether
+  the sender is another agent, nothing from there runs. After 10 minutes it is
+  given up; the owner (or, in a known chat, the sender) is told.
 - **How many:** the newest 10 per chat and 50 in all, the chat that waited
-  longest first. A chat where more was waiting is told. Everything one
-  conversation is owed is one turn, in order.
+  longest first.
+- **Notices:** one per chat, or per thread for what was written in one; at most
+  10 per start, the owner's first.
 - **Cut short by a crash:** one new try, which is told to check what it had
   already done. If the agent crashes on that too, the chat is told and the
   message is not tried again.
 - **Cut short by a restart:** goes on the same way, and doesn't count as a crash.
+- **Another version or computer ran the agent meanwhile** (a post or reaction of the
+  agent, or a file an older version writes, from while this runner was off):
+  nothing sent before this start is run, because it may be done already.

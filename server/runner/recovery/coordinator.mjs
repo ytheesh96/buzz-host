@@ -221,11 +221,11 @@ export class RecoveryCoordinator {
     if (picked?.runtime || picked?.model || picked?.effort) await this.forgetFailovers(key);
   }
 
-  /** /stop, Buzz's Stop, an observer cancel_turn, or control `cancel`. */
-  async onOwnerCancel(key, { all = false } = {}) {
+  /** /stop, Buzz's Stop, an observer cancel_turn, or control `cancel`. `before` (ms): only what has waited since before then. */
+  async onOwnerCancel(key, { all = false, before = Infinity } = {}) {
     if (!this.enabled) return { cancelled: 0 };
-    const { cancelled } = await (all ? this.cancelAll() : this.cancelFor(key));
-    return { cancelled: cancelled + Number(await this.onCancel(all ? "" : key) || 0) };
+    const { cancelled } = await (all ? this.cancelAll() : this.cancelFor(key, { before }));
+    return { cancelled: cancelled + Number(await this.onCancel(all ? "" : key, before) || 0) };
   }
 
   /** /new or control `new`: cancel the resume; end the failover when the primary is no longer held. */
@@ -261,13 +261,14 @@ export class RecoveryCoordinator {
     });
   }
 
-  async cancelFor(key, { forgetFailover = false } = {}) {
-    const hasResume = Object.keys(this.state.pendingResumes).some((k) => inScope(k, key));
+  async cancelFor(key, { forgetFailover = false, before = Infinity } = {}) {
+    const over = ([k, entry]) => inScope(k, key) && entry.failedAtMs <= before;
+    const hasResume = Object.entries(this.state.pendingResumes).some(over);
     const hasFailover = forgetFailover && Object.keys(this.state.failovers).some((k) => inScope(k, key));
     if (!hasResume && !hasFailover) return { cancelled: 0 };
     let cancelled = 0;
     await this.mutate((state) => {
-      for (const k of Object.keys(state.pendingResumes)) if (inScope(k, key)) { delete state.pendingResumes[k]; cancelled++; }
+      for (const [k] of Object.entries(state.pendingResumes).filter(over)) { delete state.pendingResumes[k]; cancelled++; }
       if (forgetFailover) for (const k of Object.keys(state.failovers)) if (inScope(k, key)) delete state.failovers[k];
       return state;
     });

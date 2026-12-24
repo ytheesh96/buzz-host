@@ -39,20 +39,21 @@ export function createSiblingResolver({ relay, ownerPubkey, timeoutMs = LOOKUP_T
   const verdicts = new Map(); // author -> definitive boolean
   const backoff = new Map(); // author -> { failures, retryAtMs } after an indeterminate lookup
   const pending = new Map(); // author -> in-flight lookup, shared by concurrent events
+  const unread = new Set(); // authors whose last lookup got no answer
 
   async function lookup(key) {
     let events;
     try {
       events = await relay.query({ kinds: [0], authors: [key], limit: 1 }, timeoutMs);
     } catch (error) {
-      return { indeterminate: `lookup failed: ${error?.message || error}` };
+      return { indeterminate: `lookup failed: ${error?.message || error}`, unread: true };
     }
     const profile = (Array.isArray(events) ? events : []).find((event) => event && Number(event.kind) === 0 && String(event.pubkey).toLowerCase() === key);
     if (!profile) return { indeterminate: "no profile found" };
     return { sibling: (profile.tags ?? []).some((tag) => ownerAttests(key, tag, ownerPubkey)) };
   }
 
-  return async function isOwnerSibling(author) {
+  async function isOwnerSibling(author) {
     const key = String(author ?? "").toLowerCase();
     if (!HEX64.test(key) || !HEX64.test(String(ownerPubkey ?? "")) || typeof relay?.query !== "function") return false;
     if (verdicts.has(key)) return verdicts.get(key);
@@ -61,6 +62,8 @@ export function createSiblingResolver({ relay, ownerPubkey, timeoutMs = LOOKUP_T
     if (pending.has(key)) return pending.get(key);
     const run = lookup(key).then((outcome) => {
       if (outcome.indeterminate) {
+        if (unread.size >= cacheCap) unread.clear();
+        if (outcome.unread) unread.add(key); else unread.delete(key);
         const failures = (backoff.get(key)?.failures ?? 0) + 1;
         const delayMs = Math.min(BACKOFF_BASE_MS * 2 ** (failures - 1), BACKOFF_MAX_MS);
         remember(backoff, key, { failures, retryAtMs: now() + delayMs }, cacheCap);
@@ -68,10 +71,19 @@ export function createSiblingResolver({ relay, ownerPubkey, timeoutMs = LOOKUP_T
         return false;
       }
       backoff.delete(key);
+      unread.delete(key);
       remember(verdicts, key, outcome.sibling, cacheCap);
       return outcome.sibling;
     }).finally(() => pending.delete(key));
     pending.set(key, run);
     return run;
+  }
+  /** The same, asked now whatever the backoff says; null: the relay didn't answer. One without a profile is a person. */
+  isOwnerSibling.known = async (author) => {
+    const key = String(author ?? "").toLowerCase();
+    if (unread.has(key)) backoff.delete(key);
+    const sibling = await isOwnerSibling(key);
+    return !sibling && unread.has(key) ? null : sibling;
   };
+  return isOwnerSibling;
 }

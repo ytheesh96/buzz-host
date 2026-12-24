@@ -328,3 +328,42 @@ test("a wake cut short because the runner stops is left for the next one, and th
   await last.stop();
   assert.deepEqual(ran, ["done-1"]);
 });
+
+test("many tasks that ended while a chat waited come back in a few turns, each with its own result", async (t) => {
+  let now = 1_000_000;
+  const { dir, make } = await setup(t, { scanner: { log: { error() {}, warn() {} }, clock: () => now } });
+  const OTHER = "22222222-2222-4222-8222-222222222222";
+  const ran = [];
+  let limited = true;
+  let restarted = false;
+  const runWake = async (request) => {
+    if (limited) return { outcome: "held", until: 2_000_000 };
+    if (restarted) return { outcome: "error", restarted: true };
+    ran.push(request);
+    return { outcome: "ok", turnId: `turn-${ran.length}` };
+  };
+  const first = make({ runWake });
+  for (let i = 0; i < 60; i++) await first.submit({ id: `orch-done-${i}`, channel: CHAT, prompt: `task ${i} ended` });
+  await first.submit({ id: "orch-done-other", channel: OTHER, prompt: "elsewhere" });
+  await first.submit({ id: "watch-1", channel: CHAT, prompt: "a watch" });
+  await until(() => first.held.size === 62, "all wait");
+  // Cut short by a restart of the agent: none is lost.
+  now = 2_000_001;
+  limited = false;
+  restarted = true;
+  await first.scanOnce();
+  await first.stop();
+  assert.equal((await claimedIn(dir)).length, 62);
+  restarted = false;
+  const second = make({ runWake });
+  await second.scanOnce();
+  await until(() => ran.length === 5, "60 results in 3 turns, and two others");
+  await second.stop();
+  assert.equal(ran.length, 5);
+  const joined = ran.filter((request) => request.channel === CHAT && request.id !== "watch-1");
+  const seen = joined.flatMap((request) => [...request.prompt.matchAll(/^task (\d+) ended$/gm)].map((match) => Number(match[1])));
+  assert.deepEqual([...seen].sort((a, b) => a - b), Array.from({ length: 60 }, (_, i) => i), "each once");
+  assert.ok(ran.some((request) => request.prompt === "a watch") && ran.some((request) => request.prompt === "elsewhere"));
+  for (let i = 0; i < 60; i++) assert.equal((await resultOf(dir, `orch-done-${i}`)).outcome, "ok");
+  assert.deepEqual((await fs.readdir(dir)).filter((name) => name.startsWith(".")), []);
+});

@@ -13,6 +13,13 @@ const PRESENCE_INTERVAL_MS = 45_000;
  * connection is replaced after about a minute.
  */
 const PRESENCE_TIMEOUT_MS = 15_000;
+/**
+ * A relay that is only slow looks the same, and dropping it makes it slower: after each such drop
+ * the next connections get twice as long, up to this many times the timeout. Back to normal once
+ * the relay has answered within the normal time for HEALTHY_INTERVALS signs of life in a row.
+ */
+const MAX_PATIENCE = 8;
+const HEALTHY_INTERVALS = 10;
 /** A connection attempt that gets no answer is given up after this. */
 const CONNECT_TIMEOUT_MS = 20_000;
 const GENERATION_SIZE = 2_000;
@@ -93,6 +100,8 @@ export class RelayClient {
     this.retryTimer = null;
     this.presenceTimer = null;
     this.heardAt = 0; // when the relay last sent anything
+    this.patience = 1; // times the presence timeout, after drops for silence
+    this.promptAnswers = 0; // signs of life in a row answered within the normal time
     this.dropConnection = null; // gives the current connection up at once
     this.generations = [new Set(), new Set()];
     this.currentGeneration = 0;
@@ -389,11 +398,19 @@ export class RelayClient {
     await this.connect();
     const ws = this.ws;
     const sentAt = Date.now();
+    const waitMs = timeoutMs * this.patience;
     try {
-      return await this.publish(event, timeoutMs);
+      const result = await this.publish(event, waitMs);
+      this.promptAnswers = Date.now() - sentAt < timeoutMs ? this.promptAnswers + 1 : 0;
+      if (this.promptAnswers >= HEALTHY_INTERVALS) this.patience = 1;
+      return result;
     } catch (error) {
+      this.promptAnswers = 0;
       // Refused, or closed meanwhile: that is an answer. Silence is not.
-      if (error.code === "TIMEOUT" && this.ws === ws && this.heardAt <= sentAt) this.dropConnection?.(`no sign of life from the relay for ${Math.round(timeoutMs / 1000)}s`);
+      if (error.code === "TIMEOUT" && this.ws === ws && this.heardAt <= sentAt) {
+        this.patience = Math.min(this.patience * 2, MAX_PATIENCE);
+        this.dropConnection?.(`no sign of life from the relay for ${Math.round(waitMs / 1000)}s`);
+      }
       throw error;
     }
   }

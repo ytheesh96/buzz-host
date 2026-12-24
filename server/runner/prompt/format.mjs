@@ -60,6 +60,7 @@ function eventBlock(event, channel, promptTag = "message") {
     `From: ${event.name ? `${event.name} (npub: ${npub}, hex: ${pubkey})` : `${npub} (hex: ${pubkey})`}`,
     ...(event.trust === "owner-agent" ? [`Trust: owner-agent (another of your owner's agents sent this, not your owner${event.hop ? `; agent hop ${event.hop}` : ""})`] : []),
     `Time: ${timestamp}`,
+    ...(event.missed ? [`Late: sent while you were off${event.missed === "restart" ? ", or being worked on when you were stopped" : ""}; you see it only now`] : []),
     `Content: ${String(event.content ?? "")}`,
     `Tags: ${tags}`,
   ];
