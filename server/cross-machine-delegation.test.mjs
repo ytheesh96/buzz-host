@@ -553,7 +553,7 @@ test("two-host delegate, steer, and release end-to-end", async (t) => {
   const stepOnA = async () => (await h.callA("orch_status", { taskId: task.taskId })).task.latestStep?.title;
   for (let i = 0; i < 40 && (await stepOnA()) !== "Working"; i++) await new Promise((r) => setTimeout(r, 25));
   assert.equal(await stepOnA(), "Working");
-  assert.ok(exB.onProxyTurnEvent(h.workerHost.pubkey, "_acp_turn_step", { channel: task.workerChannelId, turnId: "t", title: "Run the tests", at: 1 }));
+  assert.ok(exB.onProxyTurnEvent(h.workerHost.pubkey, "_acp_turn_step", { channel: task.workerChannelId, turnId: "t".repeat(5_000), title: "Run the tests", at: 1 }));
   for (let i = 0; i < 40 && (await stepOnA()) !== "Run the tests"; i++) await new Promise((r) => setTimeout(r, 25));
   assert.equal(await stepOnA(), "Run the tests", "the worker's step reaches the delegating host");
   await h.callA("orch_steer", { taskId: task.taskId, prompt: "Also check 3+3" });
@@ -561,6 +561,13 @@ test("two-host delegate, steer, and release end-to-end", async (t) => {
   // 5. Worker posts first reply over shared relay + B signals turn_done -> triggers follow-up wake on B.
   const waitP = h.callA("orch_wait", { taskId: task.taskId, timeoutMs: 5_000 });
   await h.relay.postMessage({ pubkey: h.workerHost.pubkey, channelId: task.workerChannelId, content: "Answer 1: 4" });
+  const relayed = [];
+  exB.registerSocket(h.minted.record.id, (text) => { if (text.includes('"turn_step"')) relayed.push(JSON.parse(text).params); });
+  await new Promise((r) => setTimeout(r, 550));
+  for (let i = 0; i < 50; i++) exB.onProxyTurnEvent(h.workerHost.pubkey, "_acp_turn_step", { channel: task.workerChannelId, turnId: "t".repeat(5_000), title: `Flood ${i}`, at: i });
+  assert.deepEqual(relayed.map((p) => [p.title, p.turnId.length]), [["Flood 0", 128]], "a flood of steps goes out as one, its turn id cut");
+  for (let i = 0; i < 40 && (await stepOnA()) !== "Flood 0"; i++) await new Promise((r) => setTimeout(r, 25));
+  assert.equal(await stepOnA(), "Flood 0");
   exB.onProxyTurnEvent(h.workerHost.pubkey, "_acp_turn_done", {
     channel: task.workerChannelId,
     runtime: "claude",
@@ -572,6 +579,7 @@ test("two-host delegate, steer, and release end-to-end", async (t) => {
   assert.equal(h.wakesB.length, 2);
   assert.match(h.wakesB[1].prompt, /<delegated-worker-followup /);
   assert.match(h.wakesB[1].prompt, /Also check 3\+3/);
+  assert.equal(await stepOnA(), "Answer 1: 4", "the first turn's step ended with it");
 
   // 6. Worker posts second reply + B signals turn_done -> A settles completed and releases B's slot.
   await h.relay.postMessage({ pubkey: h.workerHost.pubkey, channelId: task.workerChannelId, content: "Answer 2: 6" });

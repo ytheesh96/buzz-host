@@ -285,6 +285,8 @@ test("heartbeat: parallel and updated steps", async (t) => {
   emit({ type: "tool_update", id: "b", status: "completed" });
   await tick(STEP_REPORT_MS);
   assert.equal(reported().at(-1).title, "List files");
+  emit({ type: "tool_update", id: "a", status: "cancelled" });
+  assert.deepEqual((await beat()).map((f) => f.kind), ["turn_liveness"], "a cancelled step is over too");
   await end();
 });
 
@@ -306,6 +308,8 @@ test("heartbeat: every beat says where its turn runs, also between two steps", a
   };
   const message = (id, tags = []) => ({ events: [{ id, pubkey: OWNER, kind: 9, content: "go", tags, created_at: 1 }], prompt: "x" });
   assert.deepEqual(await placed({ batch: message(M1) }, M2), [["turn_liveness", { threadRootEventId: null }], ["turn_steered", { triggeringEventIds: [M1, M2] }]], "a message at the top level, and one folded in later");
+  const many = Array.from({ length: 65 }, (_, i) => i.toString(16).padStart(64, "0"));
+  assert.deepEqual((await placed({ batch: { events: many.map((id) => message(id).events[0]), prompt: "x" } }))[1], ["turn_steered", { triggeringEventIds: many.slice(0, 64) }], "Buzz drops a longer list whole");
   const inThread = { kind: "thread", channelId: A, root: M1, key: `${A}_${M1}` };
   assert.deepEqual(await placed({ scope: inThread, batch: message(M1) }), [["turn_liveness", { threadRootEventId: M1 }], ["turn_steered", { triggeringEventIds: [M1] }]], "a message that starts its own thread, as its prompt names it");
   assert.deepEqual(await placed({ batch: message(M1, [["e", ROOT, "", "root"]]) }), [["turn_liveness", { threadRootEventId: ROOT }], ["turn_steered", { triggeringEventIds: [M1] }]]);

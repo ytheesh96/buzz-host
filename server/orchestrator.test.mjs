@@ -1259,3 +1259,47 @@ test("a worker's step: shown while it runs, in memory only, the newest of step a
     await h.cleanup();
   }
 });
+
+test("a follow-up turn never shows the last turn's step, and the list leaves the turns' full answers out", async () => {
+  const h = await setupHarness();
+  try {
+    const task = await h.call("orch_delegate", { runtime: "claude", agent: "Giraffe", prompt: "long job", chat: CHAT, cwd: h.workDir });
+    const signal = (name, args) => h.call(name, { channel: task.workerChannelId, ...args }, GIRAFFE);
+    const step = (turnId, title) => signal("_acp_turn_step", { turnId, title, at: 1 });
+    const shown = async () => (await h.orch.tasks({ pubkey: CONDUCTOR })).tasks[0].latestStep.title;
+    // Without a turn id (an older linked host) the turn's steps still count.
+    await signal("_acp_turn_start", {});
+    await step("T1", "Read the notes");
+    assert.equal(await shown(), "Read the notes");
+    const answer = "x".repeat(30_000);
+    h.relay.deliver(task.workerChannelId, GIRAFFE, answer);
+    await new Promise((r) => setTimeout(r, 5));
+    await step("T1", "Remove the worktree");
+    assert.equal(await shown(), "Remove the worktree");
+    await h.call("orch_steer", { taskId: task.taskId, chat: CHAT, prompt: "One more thing" });
+    await signal("_acp_turn_done", { turnId: "T1", stopReason: "end_turn" });
+    for (let i = 0; i < 80 && (await listWakes(h.dataDir, GIRAFFE)).length < 2; i++) await new Promise((r) => setTimeout(r, 25));
+
+    assert.match(await shown(), /^x+…$/, "between the turns: what it said");
+    await step("T1", "Late step of T1");
+    assert.match(await shown(), /^x+…$/);
+    await signal("_acp_turn_start", { turnId: "T2" });
+    assert.match(await shown(), /^x+…$/, "the new turn has no step yet");
+    await step("T2", "New step");
+    await step("T1", "Late step of T1");
+    assert.equal(await shown(), "New step");
+
+    const [listed] = (await h.orch.tasks({ pubkey: CONDUCTOR })).tasks;
+    assert.ok(JSON.stringify(listed).length < 5_000, "the app reads the list at every step");
+    const full = (await h.call("orch_status", { taskId: task.taskId })).task;
+    assert.ok(full.transcript.some((e) => e.kind === "message" && e.text.startsWith("xxx")));
+    await signal("_acp_turn_done", { turnId: "T2", stopReason: "end_turn", finalText: "All done" });
+    await h.call("orch_wait", { taskId: task.taskId, timeoutMs: 5000 });
+    const [ended] = (await h.call("orch_list", {})).tasks;
+    assert.equal(ended.result.text.length, 2_000, "agents still get the result text in orch_list");
+    assert.equal(ended.result.bytes, answer.length + 2 + "All done".length);
+    assert.deepEqual((await h.call("orch_status", { taskId: task.taskId })).task.turnOutputs, [answer, "All done"]);
+  } finally {
+    await h.cleanup();
+  }
+});

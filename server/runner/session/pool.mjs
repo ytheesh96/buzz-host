@@ -718,7 +718,8 @@ export class SessionPool {
       latest = { title, at: startedAt ?? latest?.at ?? this.clock() };
       report();
     };
-    const done = (status) => status === "completed" || status === "failed";
+    // Any other status ends the step, as in Buzz (an agent may say "cancelled").
+    const done = (status) => Boolean(status) && status !== "pending" && status !== "in_progress";
     const close = (id) => { if (open.delete(id)) changed(); };
     return {
       open: (step) => {

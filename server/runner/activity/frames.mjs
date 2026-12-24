@@ -156,7 +156,7 @@ function validSignature(event) {
 
 const EVENT_ID = /^[0-9a-f]{64}$/;
 function triggerPayload({ triggeringEventIds, threadRootEventId } = {}) {
-  const ids = [...new Set((Array.isArray(triggeringEventIds) ? triggeringEventIds : []).filter((id) => typeof id === "string" && EVENT_ID.test(id)))];
+  const ids = [...new Set((Array.isArray(triggeringEventIds) ? triggeringEventIds : []).filter((id) => typeof id === "string" && EVENT_ID.test(id)))].slice(0, TURN_TRIGGER_LIMIT);
   return {
     ...(ids.length ? { triggeringEventIds: ids } : {}),
     ...(typeof threadRootEventId === "string" && EVENT_ID.test(threadRootEventId) ? { threadRootEventId } : {}),
