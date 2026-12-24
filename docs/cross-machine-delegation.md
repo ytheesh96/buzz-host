@@ -195,8 +195,12 @@ with the prefix checked against the role, exactly like today.
 There is also a server push on the same socket:
 `{ method: "delegate.event", params: { ref, seq, type: "turn_start" | "turn_done" | "ended" | "wake_unclaimed", ...payload } }`.
 The `turn_*` payloads are the existing `_acp_turn_start` / `_acp_turn_done`
-fields (`runtime, model, effort, stopReason, error, finalText, fallbackPosted`).
+fields (`turnId, runtime, model, effort, stopReason, error, finalText, fallbackPosted`).
 `ended` reports a B-side stop (lease expiry, revocation).
+`turn_step` (`{ ref, type, turnId, title, at }`, from `_acp_turn_step`) is the
+worker's current step as a short label. It has no `seq` and is not saved or
+replayed, and goes out at most twice a second per task; a host that doesn't
+know it ignores it.
 `wake_unclaimed` (`{ wakeSeq, followUp }`) means the worker never picked up
 its wake file: an agent on `BUZZ_ACP_LAZY_POOL` only reads wake files while
 its pool is up, and a sleeping pool only wakes on a relay event. After 15 s B
@@ -243,7 +247,7 @@ path in `orchestrator.mjs`.
   expiresAt, delegatedBy: tokenId }` into the worker's `chat-settings.json`,
   builds the same `<delegated-worker-task>` header itself (A cannot replace
   it), and drops `wake/orch-<taskId>-<seq>.json`.
-- B routes `_acp_turn_start` / `_acp_turn_done` for channels it owns as a
+- B routes `_acp_turn_start` / `_acp_turn_step` / `_acp_turn_done` for channels it owns as a
   delegate task to the link socket instead of the local orchestrator.
 - **B's own lease:** B stops a task (cancel, then `ended`) if any of these
   happen:
