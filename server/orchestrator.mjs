@@ -29,6 +29,7 @@ import { createWorkerWatch } from "./worker-watch.mjs";
 import { CODEX_UNSUPPORTED, runtimeProblem } from "./runner/drivers/registry.mjs";
 import { pruneExpiredChatSettingsInPlace, updateChatSettings } from "./runner/session/chat-settings.mjs";
 import { choiceReaction } from "./runner/intake/admission.mjs";
+import { compactLabel } from "./runner/activity/frames.mjs";
 
 export const RUNTIMES = {
   claude: { title: "Claude Code" },
@@ -48,6 +49,8 @@ const SANDBOX_WORKSPACE = "/workspace";
 // A sandboxed agent writes its own turn-authors.json, so its "owner-initiated"
 // claim must name a real owner message in that channel, this recent.
 const SANDBOX_ORIGIN_MAX_AGE_SECS = 12 * 3600;
+/** What a runner tells buzz-host about its turns, over the attention socket. */
+export const TURN_SIGNALS = new Set(["_acp_turn_start", "_acp_turn_step", "_acp_turn_done"]);
 export const MAX_LIVE = 6;
 export const MAX_QUEUE = 16;
 export const MAX_STEERS = 16;
@@ -92,6 +95,11 @@ const RELAY_RECONNECT_MIN_MS = 1_000;
 const RELAY_RECONNECT_MAX_MS = 30_000;
 // A linked host out of reach this long has stopped our workers itself (its lease is 10 min).
 const LINK_LOST_MS = 15 * 60_000;
+
+// Steps change often: tell the app at most this often per orchestrator.
+const STEP_NOTICE_MS = 3_000;
+/** A longer turn id is cut (the runner's are UUIDs). */
+const TURN_ID_MAX = 128;
 
 const LIVE_STATUSES = new Set(["starting", "running"]);
 const ACTIVE_STATUSES = new Set(["queued", "starting", "running"]);
@@ -272,6 +280,37 @@ function snippet(text, max = 120) {
   return clean.length > max ? `${clean.slice(0, max - 1)}…` : clean;
 }
 
+/**
+ * What live tasks' workers are doing, by task record: { turnId, ended, key, step }.
+ * Never saved (the tasks file is large). `turnId` is the running turn, "" when
+ * unknown (after a restart, or a linked host that doesn't say); `ended` the last
+ * one that ended.
+ */
+const liveSteps = new WeakMap();
+const turnIdOf = (raw) => (typeof raw === "string" ? raw.slice(0, TURN_ID_MAX) : "");
+
+/** A turn's steps are its own: none stays once it ended or the next one started. */
+function noteTurnStart(task, rawTurnId) {
+  liveSteps.set(task, { turnId: turnIdOf(rawTurnId), ended: liveSteps.get(task)?.ended ?? "" });
+}
+
+function noteTurnEnd(task, rawTurnId) {
+  const { turnId = "", ended = "" } = liveSteps.get(task) ?? {};
+  const done = turnIdOf(rawTurnId);
+  if (turnId && done && done !== turnId) return; // not the turn that runs now
+  liveSteps.set(task, { turnId: "", ended: done || turnId || ended });
+}
+
+/** The newest of what the worker does and what it last said; "Working" when a running worker gave neither. */
+function latestStepOf(task) {
+  const said = task.latestStep ?? null;
+  if (TERMINAL_STATUSES.has(task.status)) return said ? { ...said } : null;
+  const doing = liveSteps.get(task)?.step;
+  if (doing && doing.at >= (said?.at ?? 0)) return { ...doing };
+  if (said) return { ...said };
+  return task.status === "running" ? { kind: "status", title: "Working", at: task.startedAt || 0 } : null;
+}
+
 function elapsedOf(task) {
   if (!task.startedAt) return 0;
   const end = task.endedAt || Date.now();
@@ -283,14 +322,15 @@ function fullView(task, { includeTranscript = false } = {}) {
   return {
     ...rest,
     elapsedMs: elapsedOf(task),
-    latestStep: task.latestStep ? { ...task.latestStep } : null,
+    latestStep: latestStepOf(task),
     result: task.result ? { ...task.result } : null,
     ...(includeTranscript ? { transcript: transcript.map((e) => ({ ...e })) } : {}),
   };
 }
 
 function summaryView(task) {
-  const { prompt: _prompt, context: _context, transcript: _transcript, ...rest } = task;
+  // The list is read again at every change: no field that grows with the work.
+  const { prompt: _prompt, context: _context, transcript: _transcript, turnOutputs: _turnOutputs, ...rest } = task;
   let result = null;
   let resultTruncated;
   if (task.result) {
@@ -305,7 +345,7 @@ function summaryView(task) {
   return {
     ...rest,
     elapsedMs: elapsedOf(task),
-    latestStep: task.latestStep ? { ...task.latestStep } : null,
+    latestStep: latestStepOf(task),
     result,
     ...(resultTruncated ? { resultTruncated: true } : {}),
   };
@@ -735,7 +775,7 @@ export function createOrchestrator({
   customRuntimesFor = (meta) => !isSandboxed(meta) && !meta?.createdByTokenId,
   log = console,
   limits = {},
-  // Called with the orchestrator's pubkey after its tasks are saved (server push, host-events.mjs).
+  // Called with the orchestrator's pubkey after its tasks are saved or a worker's step changed (server push, host-events.mjs).
   onChange = () => {},
 } = {}) {
   if (!dataDir) throw new Error("createOrchestrator: dataDir is required");
@@ -751,6 +791,7 @@ export function createOrchestrator({
   const authFailTtlMs = limits.authFailTtlMs ?? DEFAULT_AUTH_FAIL_TTL_MS;
   const catalogBudgetMs = limits.catalogBudgetMs ?? DEFAULT_CATALOG_BUDGET_MS;
   const linkLostMs = limits.linkLostMs ?? LINK_LOST_MS;
+  const stepNoticeMs = limits.stepNoticeMs ?? STEP_NOTICE_MS;
   const soloTtlSecs = limits.soloTtlSecs ?? DEFAULT_SOLO_TTL_SECS;
 
   const relay = customRelay ?? createRelayTransport({ dataDir, log });
@@ -770,6 +811,8 @@ export function createOrchestrator({
   const loaded = new Map();
   const saveChains = new Map();
   const saveTimers = new Map();
+  // Pending "a worker's step changed" notices: pubkey -> timer
+  const stepNotices = new Map();
   const pumpChains = new Map();
   // Per-task wall-clock timeout budgets
   const taskTimeouts = new Map();
@@ -1663,8 +1706,9 @@ export function createOrchestrator({
       workerPubkey: worker.pubkey,
       task,
 
-      onTurnStart({ model, effort } = {}) {
+      onTurnStart({ model, effort, turnId } = {}) {
         if (finished) return;
+        noteTurnStart(task, turnId);
         pendingWakePath = "";
         workerWatch.seen(task.taskId, { started: true });
         const now = Date.now();
@@ -1678,8 +1722,9 @@ export function createOrchestrator({
         persistSoon(pubkey, state);
       },
 
-      async onTurnDone({ stopReason = "", error = "", model = "", effort = "", finalText = "", fallbackPosted = false, restarted = false } = {}) {
+      async onTurnDone({ stopReason = "", error = "", model = "", effort = "", finalText = "", fallbackPosted = false, restarted = false, turnId } = {}) {
         if (finished || closed) return;
+        noteTurnEnd(task, turnId);
         pendingWakePath = "";
         workerWatch.unwatch(task.taskId); // a follow-up watches again
         if (turnTimer) {
@@ -2136,8 +2181,9 @@ export function createOrchestrator({
       remoteRef: ref,
       task,
 
-      onTurnStart({ model, effort } = {}) {
+      onTurnStart({ model, effort, turnId } = {}) {
         if (finished) return;
+        noteTurnStart(task, turnId);
         const now = Date.now();
         if (task.status === "starting") {
           task.status = "running";
@@ -2149,8 +2195,9 @@ export function createOrchestrator({
         persistSoon(pubkey, state);
       },
 
-      async onTurnDone({ stopReason = "", error = "", model = "", effort = "", finalText = "", fallbackPosted = false } = {}) {
+      async onTurnDone({ stopReason = "", error = "", model = "", effort = "", finalText = "", fallbackPosted = false, turnId } = {}) {
         if (finished || closed) return;
+        noteTurnEnd(task, turnId);
         if (turnTimer) {
           clearTimeout(turnTimer);
           turnTimer = null;
@@ -2611,6 +2658,32 @@ export function createOrchestrator({
 
   // ---------- internal runner lifecycle hooks ----------
 
+  /** A worker's current step (its short label only), kept in memory. The same step is sent again now and then. */
+  function noteStep({ task }, { turnId: rawTurnId, title: raw, at } = {}) {
+    const title = compactLabel(raw);
+    if (closed || !title || TERMINAL_STATUSES.has(task.status)) return;
+    const turnId = turnIdOf(rawTurnId);
+    const live = liveSteps.get(task) ?? { turnId: "", ended: "" };
+    // A late report of a turn that is over.
+    if (turnId && (turnId === live.ended || (live.turnId && turnId !== live.turnId))) return;
+    const key = JSON.stringify([turnId, at, title]);
+    if (live.key === key) return;
+    // This host's clock: the worker's may be another machine's.
+    liveSteps.set(task, { turnId: live.turnId || turnId, ended: live.ended, key, step: { kind: "tool", title, at: Date.now() } });
+    const pubkey = task.agentPubkey;
+    if (stepNotices.has(pubkey)) return;
+    const timer = setTimeout(() => {
+      stepNotices.delete(pubkey);
+      try {
+        if (!closed) onChange(pubkey);
+      } catch {
+        // A listener's failure is its own.
+      }
+    }, stepNoticeMs);
+    timer.unref?.();
+    stepNotices.set(pubkey, timer);
+  }
+
   function handleProxyTurnEvent(rawWorkerPubkey, name, args = {}) {
     const workerPubkey = checkPubkey(rawWorkerPubkey);
     const channelId = typeof args.channel === "string" ? args.channel.trim() : "";
@@ -2621,6 +2694,10 @@ export function createOrchestrator({
     }
     if (name === "_acp_turn_start") {
       driver.onTurnStart(args);
+      return JSON.stringify({ ok: true });
+    }
+    if (name === "_acp_turn_step") {
+      noteStep(driver, args);
       return JSON.stringify({ ok: true });
     }
     if (name === "_acp_turn_done") {
@@ -3340,6 +3417,8 @@ export function createOrchestrator({
       if (state) await persistNow(pk, state).catch(() => {});
     }));
     closed = true;
+    for (const t of stepNotices.values()) clearTimeout(t);
+    stepNotices.clear();
     workerWatch.close();
     const closingDrivers = [...drivers.values()];
     drivers.clear();
@@ -3374,7 +3453,9 @@ export function createOrchestrator({
     const applied = () => {
       if (!closed) driver.noteSeq?.(evt.seq);
     };
-    if (evt.type === "turn_start") {
+    if (evt.type === "turn_step") {
+      noteStep(driver, evt); // not numbered: never replayed
+    } else if (evt.type === "turn_start") {
       driver.onTurnStart(evt);
       applied();
     } else if (evt.type === "turn_done") {
@@ -3444,9 +3525,9 @@ export function createOrchestrator({
   }
 
   return {
-    handles: (name) => /^orch_/.test(String(name ?? "")) || name === "_acp_turn_start" || name === "_acp_turn_done",
+    handles: (name) => /^orch_/.test(String(name ?? "")) || TURN_SIGNALS.has(name),
     async call(rawPubkey, name, args = {}) {
-      if (name === "_acp_turn_start" || name === "_acp_turn_done") {
+      if (TURN_SIGNALS.has(name)) {
         return handleProxyTurnEvent(rawPubkey, name, args);
       }
       const pubkey = checkPubkey(rawPubkey);

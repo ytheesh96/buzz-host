@@ -3,8 +3,8 @@ import { forgetSessionChats, moveModelRestore, recordTurnAuthor, requestFresh, t
 import { splitNoReply } from "./fallback.mjs";
 import { applyModelEffortToSession } from "./picks.mjs";
 import { UsageTracker, usageOfTurn } from "../activity/usage.mjs";
-import { toolDescriptionMeta } from "../activity/frames.mjs";
-import { consumeFreshMarker, inChannelScope, threadRoot } from "../intake/scope.mjs";
+import { stepLabel, toolDescription, toolDescriptionMeta } from "../activity/frames.mjs";
+import { consumeFreshMarker, inChannelScope, threadRoot, turnRoot } from "../intake/scope.mjs";
 import { atClockTime } from "../clock-timer.mjs";
 import { SESSION_BYTES } from "./memory.mjs";
 
@@ -41,6 +41,10 @@ export const MEMORY_WAIT = Object.freeze({ pollMs: 3_000, noticeMs: 30_000, maxM
 export const TYPING_HEARTBEAT_MS = 5_000;
 /** Buzz treats a telemetry frame as fresh for 30 s. */
 export const LIVENESS_HEARTBEAT_MS = 15_000;
+/** At most one step report to buzz-host per turn in this time. */
+export const STEP_REPORT_MS = 2_000;
+/** Unfinished steps sent again with each liveness frame: the newest ones. */
+const OPEN_STEPS_RESENT = 8;
 /**
  * Claude's own timers (runtime-timers.mjs): an idle session whose next timer is
  * within `keepAliveMs` keeps its process; otherwise it is released and reopened
@@ -482,7 +486,8 @@ export class SessionPool {
       const active = { turnId, stop: turn.stop, driver: state.driver, session, wake: options.wake === true, compacting: false, route: options.route ?? "", startedAt: startedAtMs };
       state.active = active;
       state.waiting.delete(turn);
-      stopHeartbeat = this.startTurnHeartbeat(scope?.channelId, context);
+      const steps = this.trackSteps(scope, turnId);
+      stopHeartbeat = this.startTurnHeartbeat(scope?.channelId, context, steps);
       await this.bestEffort("host turn start", () => this.notifyHost("_acp_turn_start", { channel: scope?.channelId, root: scope?.root, runtime: state.runtime, model: state.model, effort: state.effort, turnId, startedAt }));
       const triggers = {
         triggeringEventIds: (Array.isArray(batch?.events) ? batch.events : []).map((event) => event?.id),
@@ -490,6 +495,8 @@ export class SessionPool {
         // request also gets a thread-scoped session rooted at itself, but its
         // outcome belongs under it in the channel, not inside a thread.
         threadRootEventId: threadRoot(batch?.events?.[0]),
+        // The thread it runs in, as its prompt's <context> names it (prompt/format.mjs): "" at the top level.
+        placeRoot: turnRoot({ ...batch, scope }),
       };
       await this.bestEffort("activity turnStarted", () => this.activity?.turnStarted?.(context, triggers));
       const text = options.adopt
@@ -514,12 +521,15 @@ export class SessionPool {
           const toolCallId = event.id ?? randomUUID();
           const kind = event.kind ?? "execute";
           toolKinds.set(toolCallId, kind);
+          steps.open({ id: toolCallId, kind, status: event.status ?? "in_progress", description: toolDescription(kind, event.input) });
           publishUpdate({ sessionUpdate: "tool_call", toolCallId, title: event.title ?? event.name ?? "tool", status: event.status ?? "in_progress", kind, ...toolDescriptionMeta(kind, event.input) });
         } else if (event?.type === "tool_update") {
           // ACP adapters often send the full rawInput only on the first update.
           const kind = event.kind ?? toolKinds.get(event.id);
+          steps.update({ id: event.id, kind, status: event.status, description: toolDescription(kind, event.input) });
           publishUpdate({ sessionUpdate: "tool_call_update", toolCallId: event.id, title: event.title, status: event.status, kind: event.kind, ...toolDescriptionMeta(kind, event.input) });
         } else if (event?.type === "tool_result") {
+          steps.close(event.id ?? event.tool_use_id);
           publishUpdate({ sessionUpdate: "tool_call_update", toolCallId: event.id ?? event.tool_use_id, status: event.is_error ? "failed" : "completed" });
         }
         if (this.runtimeTimers && (event?.type === "tool_start" || event?.type === "tool_result")) {
@@ -648,14 +658,18 @@ export class SessionPool {
    * frame for 30 s, so one of each at turn start goes stale during a long tool
    * call. Typing is re-sent every `typingHeartbeatMs` (in the turn's channel;
    * the relay client drops it under noTyping) and a `turn_liveness` frame every
-   * `livenessHeartbeatMs`. One timer per turn; the returned stop is idempotent.
+   * `livenessHeartbeatMs`, with the turn's unfinished steps. One timer per turn;
+   * the returned stop is idempotent.
    */
-  startTurnHeartbeat(channelId, context) {
+  startTurnHeartbeat(channelId, context, steps) {
     const typing = () => { void this.bestEffort("typing", () => this.relay?.publishTyping?.(channelId)); };
-    const liveness = () => { void this.bestEffort("activity liveness", () => this.activity?.liveness?.(context)); };
+    const liveness = () => {
+      void this.bestEffort("activity liveness", () => this.activity?.liveness?.(context, steps.unfinished()));
+      steps.report({ again: true });
+    };
     typing();
     const every = Number(this.typingHeartbeatMs);
-    if (!(every > 0)) return () => {};
+    if (!(every > 0)) return () => steps.stop();
     const livenessTicks = Number(this.livenessHeartbeatMs) > 0 ? Math.max(1, Math.round(this.livenessHeartbeatMs / every)) : 0;
     let ticks = 0;
     let stopped = false;
@@ -670,6 +684,62 @@ export class SessionPool {
       if (stopped) return;
       stopped = true;
       clearInterval(handle);
+      steps.stop();
+    };
+  }
+
+  /**
+   * A turn's unfinished tool calls, as { id, kind, status, description } only.
+   * Their short label goes to buzz-host as `_acp_turn_step` (a worker's step
+   * under "Tasks it handed out"): when it changes, at most every
+   * STEP_REPORT_MS, and again with each liveness frame, since buzz-host keeps
+   * it in memory only and may have restarted.
+   */
+  trackSteps(scope, turnId) {
+    const open = new Map();
+    let latest = null; // the last step started, kept when it is done
+    let sent = null;
+    let sentAt = -Infinity;
+    let timer = null;
+    let stopped = false;
+    const send = () => {
+      timer = null;
+      if (stopped || !latest) return;
+      sent = latest;
+      sentAt = this.clock();
+      void this.bestEffort("host turn step", () => this.notifyHost("_acp_turn_step", { channel: scope?.channelId, root: scope?.root, turnId, ...latest }));
+    };
+    const report = ({ again = false } = {}) => {
+      if (stopped || timer || !latest || (again ? !open.size : latest === sent)) return;
+      timer = setTimeout(send, Math.max(0, sentAt + STEP_REPORT_MS - this.clock()));
+      timer.unref?.();
+    };
+    const changed = (startedAt) => {
+      const title = stepLabel([...open.values()]);
+      if (!title || (title === latest?.title && startedAt === undefined)) return;
+      latest = { title, at: startedAt ?? latest?.at ?? this.clock() };
+      report();
+    };
+    // Any other status ends the step, as in Buzz (an agent may say "cancelled").
+    const done = (status) => Boolean(status) && status !== "pending" && status !== "in_progress";
+    const close = (id) => { if (open.delete(id)) changed(); };
+    return {
+      open: (step) => {
+        if (done(step.status)) return close(step.id);
+        open.set(step.id, step);
+        changed(this.clock());
+      },
+      update: ({ id, ...fields }) => {
+        const step = open.get(id);
+        if (!step) return;
+        if (done(fields.status)) return close(id);
+        open.set(id, { ...step, ...Object.fromEntries(Object.entries(fields).filter(([, value]) => value)) });
+        changed();
+      },
+      close,
+      unfinished: () => [...open.values()].slice(-OPEN_STEPS_RESENT),
+      report,
+      stop: () => { stopped = true; clearTimeout(timer); },
     };
   }
 

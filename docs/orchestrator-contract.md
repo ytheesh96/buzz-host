@@ -67,7 +67,7 @@ const orchestrator = createOrchestrator({
   log,          // optional: console-like
 });
 
-orchestrator.handles(name)                  // true for /^orch_/ plus _acp_turn_start / _acp_turn_done
+orchestrator.handles(name)                  // true for /^orch_/ plus _acp_turn_start / _acp_turn_step / _acp_turn_done
 await orchestrator.call(pubkey, name, args) // string (JSON) for attention.sock
 await orchestrator.capabilities(pubkey, { retry })
 await orchestrator.tasks({ pubkey, channelId, threadRootId, taskId, since, full })
@@ -80,7 +80,7 @@ await orchestrator.close()
 ## Task record
 
 `orch_list` and `orchestrator.tasks` without `full` return **summaries** (no
-`prompt` or `transcript`, `result.text` clipped to 2,000 chars with
+`prompt`, `transcript` or `turnOutputs`, `result.text` clipped to 2,000 chars with
 `resultTruncated: true`). `orch_status`, `orch_wait`, `orch_delegate`, and
 `orchestrator.tasks` with `full: true` return the full record (`transcript`
 included for `orch_status` and `full: true`).
@@ -110,7 +110,7 @@ included for `orch_status` and `full: true`).
   status: "queued" | "starting" | "running" | "completed" | "failed" | "cancelled" | "timed_out" | "interrupted",
   createdAt: 1763..., startedAt: 0, updatedAt: 1763..., endedAt: 0,
   elapsedMs: 0,
-  latestStep: { kind: "tool" | "message" | "thought", title: "...", at: 0 } | null,
+  latestStep: { kind: "tool" | "message" | "status", title: "...", at: 0 } | null, // running: never null; "tool" and "status" are not saved
   stopReason: "end_turn" | "max_tokens" | "refusal" | "cancelled" | "max_turn_requests" | "",
   steerQueued: 0,
   error: "",
@@ -126,6 +126,12 @@ Over `attention.sock` (internal only; never listed in `ORCHESTRATOR_TOOLS`):
 - `_acp_turn_start`: `{ channel, root, runtime, model, effort }` — transitions
   an active Solo task for `channel` (matching `workerPubkey`) from `starting`
   to `running` and fills in resolved `model` / `effort`.
+- `_acp_turn_step`: `{ channel, root, turnId, title, at }` — the turn's current
+  tool call as a short label (the tool's own description or "Running a
+  command"; never a command, argument or output). Sent when it changes, at most
+  every 2 s, and again every 15 s while the call runs. Kept in memory as the
+  live task's `latestStep` until its turn ends (a report of another turn is
+  ignored); without one, a running task reads "Working".
 - `_acp_turn_done`: `{ channel, root, runtime, stopReason, error, errorCode,
   model, effort, finalText, fallbackPosted }` — emitted after `session/prompt`
   finishes (and after `reply_fallback`, when applicable) or when `session/new`

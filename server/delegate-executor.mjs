@@ -18,6 +18,7 @@ import { assertNoSymlinkBelow } from "./file-lock.mjs";
 import { machineName as resolveMachineName, readRoutes, validAuthTag } from "./discovery.mjs";
 import { CODEX_UNSUPPORTED, runtimeProblem } from "./runner/drivers/registry.mjs";
 import { pruneExpiredChatSettingsInPlace, updateChatSettings } from "./runner/session/chat-settings.mjs";
+import { compactLabel } from "./runner/activity/frames.mjs";
 import { bytesToHex, hexToBytes, schnorr, sha256 } from "./noble.mjs";
 import { isSandboxed } from "./sandbox/index.mjs";
 
@@ -28,6 +29,9 @@ const DEFAULT_LEASE_MS = 10 * 60_000;
 const DEFAULT_SOLO_TTL_SECS = 24 * 3600;
 const MAX_PROMPT_BYTES = 60 * 1024;
 const MAX_EVENTS_PER_TASK = 200;
+/** At most one step of a task goes to the delegating host in this time. */
+const STEP_RELAY_MS = 500;
+const TURN_ID_MAX = 128;
 const RELAY_QUERY_TIMEOUT_MS = 15_000;
 const RELAY_AUTH_WAIT_MS = 5_000;
 // Wakes go over the worker runner's control socket (acked once queued); only
@@ -415,6 +419,8 @@ export function createDelegateExecutor({
   const byToken = new Map();
   // channelId -> taskRecord (for routing _acp_turn_start / _acp_turn_done)
   const byChannel = new Map();
+  // taskRecord -> when its last step was sent
+  const stepSentAt = new WeakMap();
   // tokenId -> Set<sendFn> (live authenticated delegate sockets)
   const tokenSockets = new Map();
   // tokenId -> timeout handle (disconnect lease timer)
@@ -511,6 +517,12 @@ export function createDelegateExecutor({
     rec.events.push(evt);
     if (rec.events.length > MAX_EVENTS_PER_TASK) rec.events.shift();
     rec.updatedAt = evt.at;
+    sendEvent(tokenId, rec, evt);
+    return evt;
+  }
+
+  /** Send `evt` to the delegating host's open connections. */
+  function sendEvent(tokenId, rec, evt) {
     const sockets = tokenSockets.get(tokenId);
     if (sockets && sockets.size > 0) {
       const frameText = JSON.stringify({
@@ -523,7 +535,6 @@ export function createDelegateExecutor({
         } catch {}
       }
     }
-    return evt;
   }
 
   function clearPromptTimer(tokenId, ref) {
@@ -1050,24 +1061,41 @@ export function createDelegateExecutor({
   // ---------- turn signal routing from the runner ----------
 
   function onProxyTurnEvent(rawWorkerPubkey, name, args = {}) {
-    if (name !== "_acp_turn_start" && name !== "_acp_turn_done") return null;
+    if (name !== "_acp_turn_start" && name !== "_acp_turn_step" && name !== "_acp_turn_done") return null;
     const workerPubkey = String(rawWorkerPubkey || "").toLowerCase();
     const channelId = typeof args.channel === "string" ? args.channel.trim() : "";
     if (!UUID_RE.test(channelId)) return null;
     const rec = byChannel.get(channelId);
     if (!rec || rec.workerPubkey !== workerPubkey) return null;
 
+    const turnId = typeof args.turnId === "string" ? args.turnId.slice(0, TURN_ID_MAX) : "";
+
     if (name === "_acp_turn_start") {
+      stepSentAt.delete(rec);
       clearWakeTimer(rec.tokenId, rec.ref);
       workerWatch.seen(taskKey(rec.tokenId, rec.ref), { started: true });
       rec.pendingWakePath = "";
       rec.phase = "running";
       pushEvent(rec.tokenId, rec, "turn_start", {
+        turnId,
         runtime: args.runtime || rec.runtime,
         model: args.model || rec.model || "",
         effort: args.effort || rec.effort || "",
       });
       void persistToken(rec.tokenId);
+      return JSON.stringify({ ok: true });
+    }
+
+    if (name === "_acp_turn_step") {
+      // What it is doing right now: worth nothing later, so it is not saved, numbered or replayed.
+      const title = compactLabel(args.title);
+      // The runner sends one per 2 s; a sandboxed agent can call this itself, at any rate.
+      const at = now();
+      const last = stepSentAt.get(rec);
+      if (title && !(Math.abs(at - last) < STEP_RELAY_MS)) {
+        stepSentAt.set(rec, at);
+        sendEvent(rec.tokenId, rec, { type: "turn_step", turnId, title, at: Number(args.at) || 0 });
+      }
       return JSON.stringify({ ok: true });
     }
 
@@ -1079,6 +1107,7 @@ export function createDelegateExecutor({
       const wasCancelling = rec.phase === "cancelling";
       rec.phase = wasCancelling || args.error || args.stopReason === "cancelled" ? "ended" : "idle";
       pushEvent(rec.tokenId, rec, "turn_done", {
+        turnId,
         runtime: args.runtime || rec.runtime,
         model: args.model || rec.model || "",
         effort: args.effort || rec.effort || "",
