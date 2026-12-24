@@ -168,7 +168,7 @@ export function createActivityPublisher({ privateKey, agentPubkey, ownerPubkey, 
   const replay = [];
   let replayBytes = 0;
   const turnRequests = new Map();
-  /** turnId → { messages, root } of each running turn: the message ids it answers and its thread (null: the chat's top level; undefined: not said). */
+  /** turnId → { messages, root } of each running turn: the message ids it answers and its thread (null: the chat's top level). */
   const turnPlaces = new Map();
   const conversationKey = ownerPubkey ? getConversationKey(hexToBytes(privateKey), ownerPubkey) : null;
   function envelope(frame) {
@@ -246,8 +246,8 @@ export function createActivityPublisher({ privateKey, agentPubkey, ownerPubkey, 
      */
     async turnStarted(context = {}, triggers = {}) {
       const payload = triggerPayload(triggers);
-      const root = payload.threadRootEventId ?? triggers.wakeRoot;
-      turnPlaces.set(context.turnId, { messages: payload.triggeringEventIds ?? [], root: EVENT_ID.test(root ?? "") ? root : triggers.topLevel ? null : undefined });
+      const root = triggers.placeRoot;
+      turnPlaces.set(context.turnId, { messages: payload.triggeringEventIds ?? [], root: EVENT_ID.test(root ?? "") ? root : null });
       return publish("turn_started", payload, context);
     },
     /** A message folded into a running turn (steer) joins that turn's triggers. */
@@ -259,22 +259,23 @@ export function createActivityPublisher({ privateKey, agentPubkey, ownerPubkey, 
       return publish("turn_steered", payload, context);
     },
     /**
-     * The turn is still running (a long tool call sends no other frame).
-     * `steps` are its unfinished tool calls (see openStepUpdate): an app opened
-     * mid-turn missed their start, and the relay keeps no frames. Buzz shows a
-     * step only once it knows where the turn runs, so the messages it answers go
-     * along, as a steer (naming them again adds nothing), and its thread, or
-     * `null` for a turn at the chat's top level. All in one
-     * envelope, a `batch` Buzz unpacks: one event and one kept record.
+     * The turn is still running (a long tool call sends no other frame), and
+     * what an app opened mid-turn missed, since the relay keeps no frames:
+     * - Where it runs. Until Buzz knows, it shows none of the turn's steps, not
+     *   even new ones. So always the thread (`null`: the chat's top level) and
+     *   the messages it answers, as a steer: naming them again adds nothing.
+     * - `steps`, its unfinished tool calls (see openStepUpdate).
+     * All in one envelope, a `batch` Buzz unpacks: one event and one kept record.
      */
     async liveness(context = {}, steps = []) {
-      if (!steps.length) return publish("turn_liveness", {}, context);
       const { messages = [], root } = turnPlaces.get(context.turnId) ?? {};
+      const alive = root === undefined ? {} : { threadRootEventId: root };
+      if (!steps.length && !messages.length) return publish("turn_liveness", alive, context);
       // Buzz tells a turn's frames apart by seq, in a batch too.
       const child = (kind, payload) => ({ seq: seq++, timestamp: timestampNanos(), kind, agentIndex, ...context, payload });
       return publish("batch", {
         events: [
-          child("turn_liveness", root === undefined ? {} : { threadRootEventId: root }),
+          child("turn_liveness", alive),
           ...(messages.length ? [child("turn_steered", { triggeringEventIds: messages })] : []),
           ...steps.map((step) => child("acp_read", { method: "session/update", params: { sessionId: context.sessionId, update: openStepUpdate(step) } })),
         ],

@@ -1,5 +1,5 @@
 import { semanticSection, semanticSectionWithAttributes } from "./framing.mjs";
-import { threadRoot } from "../intake/scope.mjs";
+import { threadRoot, turnRoot } from "../intake/scope.mjs";
 
 const BECH32 = "qpzry9x8gf2tvdw0s3jn54khce6mua7l";
 const HEX64 = /^[0-9a-f]{64}$/i;
@@ -93,7 +93,7 @@ function contextBlock(batch, ctx) {
   const channelId = batch.scope?.channelId ?? batch.channelId ?? channel.id ?? "unknown";
   const channelName = channel.name ? `${channel.name} (#${channelId})` : channelId;
   const last = batch.events?.at(-1) ?? null;
-  const eventRoot = (last ? threadRoot(last) : "") || (batch.wake?.root ?? batch.scope?.root ?? "");
+  const eventRoot = turnRoot(batch);
   const isDm = channel.type === "dm" || channel.channel_type === "dm" || batch.scope?.kind === "dm";
   const isSolo = channel.labels?.includes?.("buzz.solo") || batch.solo === true;
   const isWake = Boolean(ctx.startedByAttention || batch.wake);

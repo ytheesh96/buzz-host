@@ -4,7 +4,7 @@ import { splitNoReply } from "./fallback.mjs";
 import { applyModelEffortToSession } from "./picks.mjs";
 import { UsageTracker, usageOfTurn } from "../activity/usage.mjs";
 import { stepLabel, toolDescription, toolDescriptionMeta } from "../activity/frames.mjs";
-import { consumeFreshMarker, inChannelScope, threadRoot } from "../intake/scope.mjs";
+import { consumeFreshMarker, inChannelScope, threadRoot, turnRoot } from "../intake/scope.mjs";
 import { SESSION_BYTES } from "./memory.mjs";
 
 /** A turn the runner's own stop cut short (systemd ends the runtime's process along with the runner). */
@@ -493,9 +493,8 @@ export class SessionPool {
         // request also gets a thread-scoped session rooted at itself, but its
         // outcome belongs under it in the channel, not inside a thread.
         threadRootEventId: threadRoot(batch?.events?.[0]),
-        // A turn no message started (a wake, a timer) runs in its conversation's own thread, if any.
-        ...(events.length ? {} : { wakeRoot: batch?.wake?.root ?? scope?.root }),
-        topLevel: !scope?.root && !batch?.wake?.root && !threadRoot(events[0]),
+        // The thread it runs in, as its prompt's <context> names it (prompt/format.mjs): "" at the top level.
+        placeRoot: turnRoot({ ...batch, scope }),
       };
       await this.bestEffort("activity turnStarted", () => this.activity?.turnStarted?.(context, triggers));
       const text = options.adopt

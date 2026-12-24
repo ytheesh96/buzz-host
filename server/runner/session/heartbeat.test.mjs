@@ -288,21 +288,26 @@ test("heartbeat: parallel and updated steps", async (t) => {
   await end();
 });
 
-test("heartbeat: the step says where its turn runs", async (t) => {
+test("heartbeat: every beat says where its turn runs, also between two steps", async (t) => {
   const [M1, M2, ROOT] = ["1", "2", "3"].map((c) => c.repeat(64));
   const placed = async (setup, steer) => {
     const h = await withSteps(t, setup);
-    h.emit(BASH);
+    // Buzz shows no step of the turn, new ones included, until a beat has said this.
+    const placeOf = (frame) => (frame.kind === "batch" ? frame.payload.events : [frame]).filter((e) => e.kind !== "acp_read").map((e) => [e.kind, e.payload]);
     if (steer) await h.activity.turnSteered({ turnId: h.activity.replay[0].turnId, channelId: A }, { triggeringEventIds: [steer] });
-    const [frame] = await h.beat();
+    const [idle] = await h.beat();
+    h.emit(BASH);
+    await settle();
+    const [busy] = await h.beat();
     await h.end();
     t.mock.timers.reset();
-    return frame.payload.events.filter((e) => e.kind !== "acp_read").map((e) => [e.kind, e.payload]);
+    assert.deepEqual(placeOf(busy), placeOf(idle));
+    return placeOf(idle);
   };
   const message = (id, tags = []) => ({ events: [{ id, pubkey: OWNER, kind: 9, content: "go", tags, created_at: 1 }], prompt: "x" });
   assert.deepEqual(await placed({ batch: message(M1) }, M2), [["turn_liveness", { threadRootEventId: null }], ["turn_steered", { triggeringEventIds: [M1, M2] }]], "a message at the top level, and one folded in later");
   const inThread = { kind: "thread", channelId: A, root: M1, key: `${A}_${M1}` };
-  assert.deepEqual(await placed({ scope: inThread, batch: message(M1) }), [["turn_liveness", {}], ["turn_steered", { triggeringEventIds: [M1] }]], "a message that starts its own thread: as at its start, no thread is named");
+  assert.deepEqual(await placed({ scope: inThread, batch: message(M1) }), [["turn_liveness", { threadRootEventId: M1 }], ["turn_steered", { triggeringEventIds: [M1] }]], "a message that starts its own thread, as its prompt names it");
   assert.deepEqual(await placed({ batch: message(M1, [["e", ROOT, "", "root"]]) }), [["turn_liveness", { threadRootEventId: ROOT }], ["turn_steered", { triggeringEventIds: [M1] }]]);
   assert.deepEqual(await placed({ options: { wake: true } }), [["turn_liveness", { threadRootEventId: null }]], "a wake at the top level");
   assert.deepEqual(await placed({ scope: { ...inThread, root: ROOT, key: `${A}_${ROOT}` }, options: { wake: true } }), [["turn_liveness", { threadRootEventId: ROOT }]], "a wake in a thread");
