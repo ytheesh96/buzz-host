@@ -33,7 +33,7 @@ export class Inbox {
     /** When this file began, and when the relay last said anything (seconds). */
     this.since = seconds(clock() / 1000);
     this.heardAt = 0;
-    /** id → { at, tries, began }: taken, its turn not ended. `tries`: turns that never ended. */
+    /** id → { at, tries, began, beganAt }: taken, its turn not ended. `tries`: turns that never ended; `beganAt`: when the first began (seconds). */
     this.open = new Map();
     /** id → created_at of messages that are dealt with. */
     this.done = new Map();
@@ -65,7 +65,7 @@ export class Inbox {
       this.since = seconds(raw.since) || this.since;
       this.heardAt = seconds(raw.heardAt);
       for (const [id, entry] of Object.entries(raw.open ?? {})) {
-        if (HEX64.test(id)) this.open.set(id, { at: seconds(entry?.at), tries: seconds(entry?.tries), began: entry?.began === true });
+        if (HEX64.test(id)) this.open.set(id, { at: seconds(entry?.at), tries: seconds(entry?.tries), began: entry?.began === true, ...(entry?.beganAt ? { beganAt: seconds(entry.beganAt) } : {}) });
       }
       for (const [id, at] of Object.entries(raw.done ?? {})) if (HEX64.test(id)) this.done.set(id, seconds(at));
       for (const [key, stop] of Object.entries(raw.stops ?? {})) this.stops.set(key, { at: seconds(stop?.at), told: stop?.told === true, ...(stop?.sent ? { sent: seconds(stop.sent) } : {}) });
@@ -144,10 +144,17 @@ export class Inbox {
   begin(ids) {
     for (const id of ids) {
       const entry = this.open.get(id);
-      if (entry) { entry.tries++; entry.began = true; }
+      if (!entry) continue;
+      // Begun by an older version, or perhaps before this file: then it is only known when it was sent.
+      entry.beganAt ??= entry.began || (this.fresh && entry.at < this.since) ? entry.at : seconds(this.clock() / 1000);
+      entry.tries++;
+      entry.began = true;
     }
     return this.save();
   }
+
+  /** From when (seconds) a post of an earlier runner may be the answer to this message: when it began on it. */
+  answeredFrom(event) { return this.open.get(event?.id)?.beganAt ?? Infinity; }
 
   /** Their turn was stopped by a restart, which is no fault of theirs. */
   release(ids) {

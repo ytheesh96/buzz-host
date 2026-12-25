@@ -39,6 +39,7 @@ import { applyTurnPicks, picksOf } from "./session/picks.mjs";
 import { latestSessionFor, readChatSettings, readSessionChats, setChatSetting, wantedFor } from "./session/chat-settings.mjs";
 import { chatTarget, effectiveTarget, fetchHistoryRows, handoffNoteBody, historyLines, rollbackSwitch, switchChatRuntime, takeChatHandoff } from "./session/runtimes.mjs";
 import { createReplyFallback } from "./session/fallback.mjs";
+import { OwnPosts } from "./session/own-posts.mjs";
 import { createWorkspaceProvider } from "./session/workspace.mjs";
 import { readWorkspace } from "../workspace.mjs";
 import { prepareSessionMcp } from "../connectors/resolve.mjs";
@@ -119,10 +120,12 @@ async function runBuzz(config, identity, args, { timeout = 30_000, env: baseEnv 
   return String(stdout ?? "");
 }
 
+/** Posts as this agent; resolves with the message's id ("" if the CLI didn't say). */
 async function sendBuzz(config, identity, channelId, content, replyTo = "", env = process.env) {
   const args = ["messages", "send", "--channel", channelId, "--content", content];
   if (replyTo) args.push("--reply-to", replyTo);
-  await runBuzz(config, identity, args, { env });
+  const out = await runBuzz(config, identity, args, { env });
+  try { return String(JSON.parse(out)?.event_id ?? ""); } catch { return ""; }
 }
 
 /**
@@ -323,11 +326,19 @@ export async function createRunner(options = {}) {
     readCanvas: (channelId) => readWorkspace(channelId, identity.ownerPubkey, (args) => runBuzz(config, identity, ["--format", "json", ...args], { timeout: 8_000, env })),
     log,
   });
+  /** The messages taken and finished, for the next start (missed.mjs). */
+  const inbox = options.inbox ?? new Inbox({ agentDir: config.agentDir, clock: options.clock ?? Date.now, log });
+  const ownPosts = new OwnPosts({ agentPubkey: identity.agentPubkey, clock: options.clock ?? Date.now, answeredFrom: (event) => inbox.answeredFrom(event) });
+  /** What the runner itself says as the agent: never the answer of a turn. */
+  const sayAsAgent = (channelId, text, replyTo = "") => ownPosts.byRunner(channelId, options.sendReply
+    ? options.sendReply(text, { channelId, replyTo })
+    : sendBuzz(config, identity, channelId, text, replyTo, env));
   // Final text of an addressed turn the agent never posted itself goes to the chat (acp-proxy rule 7).
   const replyFallback = options.replyFallback ?? createReplyFallback({
     relay,
     agentPubkey: identity.agentPubkey,
-    post: (channelId, text, replyTo) => (options.sendReply ? options.sendReply(text, { channelId, replyTo }) : sendBuzz(config, identity, channelId, text, replyTo, env)),
+    ownPosts,
+    post: sayAsAgent,
     isWorkerChat: async (scope) => config.noOrchestrate || wantedFor(await settingsProvider(scope), scope.key, scope.channelId).noOrchestrate === true,
     log,
   });
@@ -378,15 +389,11 @@ export async function createRunner(options = {}) {
   const switches = new Map();
   /** scope key → the batch of its running message turn; messages folded into it are added to `steered`. */
   const runningBatches = new Map();
-  /** The messages taken and finished, for the next start (missed.mjs). */
-  const inbox = options.inbox ?? new Inbox({ agentDir: config.agentDir, clock: options.clock ?? Date.now, log });
   const answersMissed = Boolean(config.agentDir) && typeof relay.query === "function";
   let channelsKnown = false;
   let beatTimer = null;
   const wakeNeedsRetry = (result) => Boolean(result?.wakeHeldUntil);
-  const chatReply = (scope, text) => (options.sendReply
-    ? options.sendReply(text, { channelId: scope.channelId, replyTo: scope.replyTo || scope.root || "" })
-    : sendBuzz(config, identity, scope.channelId, text, scope.replyTo || scope.root || "", env));
+  const chatReply = (scope, text) => sayAsAgent(scope.channelId, text, scope.replyTo || scope.root || "");
   // Quota recovery (BUZZ_HOST_QUOTA_*; auto-resume on by default): auto-resume after a limit resets, and
   // failover to a backup runtime (only with real per-target drivers: not the single mock driver).
   const multiRuntime = !options.driverFactory && !mockDrivers;
@@ -517,6 +524,7 @@ export async function createRunner(options = {}) {
       })
       : null,
     replyFallback,
+    ownPosts,
     settingsProvider,
     sessionOptions: options.sessionOptions ?? (async (scope, _state, { fresh = false, target = "", model: modelOverride } = {}) => {
       const mcpEnv = [{ name: "BUZZHOST_CHAT", value: scope.key }];
@@ -612,6 +620,7 @@ export async function createRunner(options = {}) {
     onMessage: async (event, eventContext) => handleEvent(event, eventContext),
   });
   async function routeRelayEvent(event, subscription = {}) {
+    ownPosts.saw(event);
     if (subscription.type === "observer-control") {
       const outcome = await activity.handleControl?.(event, {
         cancel: (key) => stopClicked(key, async () => {
@@ -851,7 +860,9 @@ export async function createRunner(options = {}) {
         },
         state: async (key) => pool.getState(key),
       };
-      const replyFn = options.sendReply ?? (async (text) => sendBuzz(config, identity, channelId, text, threadRoot(event) || "", env));
+      const replyFn = options.sendReply
+        ? (...args) => ownPosts.byRunner(channelId, options.sendReply(...args))
+        : (text) => sayAsAgent(channelId, text, threadRoot(event) || "");
       return runCommand({
         events: [event], ownerPubkey: identity.ownerPubkey, agentPubkey: identity.agentPubkey,
         agentName: options.agentName, key: settingsKey, agentDir: config.agentDir, freshDir: config.freshDir, control,
@@ -951,6 +962,8 @@ export async function createRunner(options = {}) {
       if (steered) {
         runningBatches.get(scope.key)?.steered.push(ev);
         void inbox.begin([ev.id]);
+        // What was posted before it came doesn't answer it.
+        ownPosts.ask([ev]);
       }
       if (steered && turnId) {
         void Promise.resolve()
