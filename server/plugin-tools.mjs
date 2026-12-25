@@ -261,6 +261,8 @@ function startProcess({ core, node, pingMs, log, onEnd }) {
     run(details, { agent, signal, callMs }) {
       const id = ++lastId;
       return new Promise((resolve, reject) => {
+        if (ended) return reject(new Error(ended));
+        if (signal?.aborted) return reject(new Error("The call was stopped."));
         const finish = (settle) => (value) => {
           if (!calls.delete(id)) return;
           clearTimeout(timer);
@@ -274,8 +276,6 @@ function startProcess({ core, node, pingMs, log, onEnd }) {
         };
         const stopped = () => cut("The call was stopped.");
         const timer = setTimeout(() => cut("This took too long and was stopped. Try again; when making a doc, use the same id."), callMs);
-        if (ended) return reject(new Error(ended));
-        if (signal?.aborted) return reject(new Error("The call was stopped."));
         signal?.addEventListener("abort", stopped, { once: true });
         calls.set(id, call);
         send({ id, op: "call", tool: details.tool, args: details.args, agent });

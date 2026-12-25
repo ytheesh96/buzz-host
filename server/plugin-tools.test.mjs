@@ -1,19 +1,23 @@
 // node --test server/plugin-tools.test.mjs — the Docs plugin's own tools in their
 // process, against a fake relay HTTP API that signs its channel records as Buzz's does.
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import fs from "node:fs/promises";
 import os from "node:os";
+import { createConnection } from "node:net";
 import path from "node:path";
+import readline from "node:readline";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { createAttention } from "./attention.mjs";
 import { signEvent } from "./attention-relay.mjs";
+import { createMcpServer } from "./mcp-server.mjs";
 import { schnorr, bytesToHex, hexToBytes } from "./noble.mjs";
 import { communityOrigin, createPluginTools } from "./plugin-tools.mjs";
 import { BUILT_FROM, PLUGINS, PLUGIN_NOTES, PLUGIN_TOOLS } from "./plugin-tools-list.mjs";
 import { createTurnNotes } from "./runner/prompt/notes.mjs";
-import { isAllowedSandboxTool } from "./sandbox/mcp-bridge.mjs";
+import { createSandboxMcpBridge, isAllowedSandboxTool } from "./sandbox/mcp-bridge.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const CORE = path.join(here, "plugin-tools-core.mjs");
@@ -338,6 +342,60 @@ test("an idle process ends, and a stop ends the running call at once", async (t)
   await until(() => tools.pids().size === 0);
   relay.before = async () => {};
   assert.deepEqual((await call("doc_get")).docs, []);
+});
+
+test("a doc and a stop both get through every way an agent session reaches buzz-host", async (t) => {
+  const { relay, tools, agent } = await setup(t);
+  const runDir = await fs.mkdtemp(path.join(os.tmpdir(), "bh-run-"));
+  t.after(() => fs.rm(runDir, { recursive: true, force: true }));
+  const callTool = (...args) => tools.call(...args);
+
+  const mcp = createMcpServer({ runDir: path.join(runDir, "mcp"), callTool, log: quiet });
+  t.after(() => mcp.stop());
+  const attention = createAttention({ dataDir: path.join(runDir, "none"), runDir: path.join(runDir, "buzz-host"), extra: [tools] });
+  t.after(() => attention.stop?.());
+  const sandbox = createSandboxMcpBridge({ runDir, callTool, log: quiet });
+  t.after(() => sandbox.close());
+  await attention.start();
+  const { sockPath } = await sandbox.ensureAgent(agent.pubkey);
+  const script = (file, args, env) => {
+    const child = spawn(process.execPath, [path.join(here, file), ...args], { env: { PATH: process.env.PATH, ...env }, stdio: ["pipe", "pipe", "ignore"] });
+    t.after(() => child.kill());
+    return [child.stdin, child.stdout];
+  };
+  const socket = createConnection(await mcp.start());
+  t.after(() => socket.destroy());
+  socket.write(`${JSON.stringify({ _buzzMcpInit: true, pubkey: agent.pubkey, cwd: runDir })}\n`);
+  const ways = {
+    "the host's own session server": [socket, socket],
+    "the fallback without the compiled bridge": script("buzz-mcp.mjs", [agent.pubkey], { XDG_RUNTIME_DIR: runDir }),
+    "a sandboxed agent's box": script("sandbox/container-mcp.mjs", [], { BUZZ_HOST_MCP_SOCK: sockPath }),
+  };
+  for (const [way, [input, output]] of Object.entries(ways)) {
+    const answers = new Map();
+    readline.createInterface({ input: output }).on("line", (line) => {
+      const message = JSON.parse(line);
+      answers.set(message.id, message.result);
+    });
+    const send = (message) => input.write(`${JSON.stringify({ jsonrpc: "2.0", ...message })}\n`);
+    const docSet = (id, text) => send({ id, method: "tools/call", params: { name: "doc_set", arguments: { id: randomUUID(), title: way, text } } });
+    send({ id: 1, method: "tools/list" });
+    docSet(2, "x");
+    await until(() => answers.has(2));
+    assert.deepEqual(answers.get(1).tools.filter((tool) => tool.name.startsWith("doc_")), PLUGIN_TOOLS, way);
+    assert.equal(JSON.parse(answers.get(2).content[0].text).title, way);
+
+    let asked = false;
+    relay.before = () => new Promise(() => (asked = true));
+    const posts = relay.sent.length;
+    docSet(3, "stopped");
+    await until(() => asked);
+    send({ method: "notifications/cancelled", params: { requestId: 3 } });
+    await until(() => answers.has(3));
+    assert.match(answers.get(3).content[0].text, /The call was stopped/, way);
+    relay.before = async () => {};
+    assert.equal(relay.sent.length, posts);
+  }
 });
 
 /** Runs `body` in place of the plugins' code, in the same kind of process. `ask` is its way to buzz-host. */
