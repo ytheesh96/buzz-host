@@ -842,6 +842,32 @@ test("A restart: a follow-up queued with orch_steer before the restart is still 
   assert.match(waited.task.result.text, /Part one done[\s\S]*Part two done/);
 });
 
+test("A restart while a refused follow-up waits to be posted again: it is still sent, once", async (t) => {
+  const h = await setupTwoHosts(t, { access: "host", limitsA: { postRetryMs: 10 } });
+  const task = await h.callA("orch_delegate", { host: "m1", agent: "M1Host", runtime: "claude", prompt: "Part one" });
+  await h.callA("orch_steer", { taskId: task.taskId, prompt: "Part two" });
+  const turnDone = async (content) => {
+    await h.relay.postMessage({ pubkey: h.workerHost.pubkey, channelId: task.workerChannelId, content });
+    h.getExecutorB().onProxyTurnEvent(h.workerHost.pubkey, "_acp_turn_done", { channel: task.workerChannelId, stopReason: "end_turn" });
+  };
+  const real = h.relay.postMessage;
+  const refusals = ["retry in 20ms", "retry in 20ms", "retry in 60s"];
+  h.relay.postMessage = async (req) => {
+    if (req.pubkey === h.orchAgent.pubkey && refusals.length) throw new Error(`rate-limited: quota exceeded; ${refusals.shift()}`);
+    return real(req);
+  };
+  await turnDone("Part one done");
+  assert.ok(await waitFor(() => refusals.length === 0), "refused twice, then told to wait longer");
+  await h.restartA();
+  assert.ok(await waitFor(() => h.wakesB.length === 2), "the follow-up reached the worker");
+  assert.match(h.wakesB[1].prompt, /Part two/);
+  await turnDone("Part two done");
+  const { task: done } = await h.callA("orch_wait", { taskId: task.taskId, timeoutMs: 5_000 });
+  assert.equal(done.status, "completed");
+  assert.equal(done.result.text, "Part one done\n\nPart two done");
+  assert.equal(h.relay.chats.get(task.workerChannelId).messages.filter((m) => m.content === "Part two").length, 1);
+});
+
 test("A restart: a task saved before remoteSeq existed is interrupted as before (no whole-history replay)", async (t) => {
   const h = await setupTwoHosts(t, { access: "host" });
   const task = await h.callA("orch_delegate", { host: "m1", agent: "M1Host", runtime: "claude", prompt: "Old record" });

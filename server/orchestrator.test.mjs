@@ -83,7 +83,8 @@ function makeFakeRelay() {
           (!Number.isFinite(since) || (e.created_at || 0) >= since),
       );
     },
-    async watchChannel({ channelId, onMessage }) {
+    async watchChannel({ channelId, authorPubkey, onMessage: handle }) {
+      const onMessage = (ev) => ev.pubkey === authorPubkey && handle(ev); // as the real one's filter
       let set = watches.get(channelId);
       if (!set) watches.set(channelId, (set = new Set()));
       set.add(onMessage);
@@ -631,6 +632,126 @@ test("orch_steer queues follow-up, posts visible message + second wake file, and
     const res = await waitP;
     assert.equal(res.task.status, "completed");
     assert.equal(res.task.result.text, "answer 1\n\nanswer 2");
+  } finally {
+    await h.cleanup();
+  }
+});
+
+/** The relay refuses the next `times` sends of `name` for its rate limit. Returns every try's content or name. */
+function refuse(relay, name, times) {
+  const real = relay[name];
+  const tries = [];
+  relay[name] = async (req) => {
+    tries.push(req.content ?? req.name);
+    if (times-- > 0) throw new Error("rate-limited: quota exceeded; retry in 20ms");
+    return real(req);
+  };
+  return tries;
+}
+const until = async (check) => {
+  for (let i = 0; i < 200 && !(await check()); i++) await new Promise((r) => setTimeout(r, 10));
+  assert.ok(await check());
+};
+
+test("a relay that refuses twice: chat, first prompt, follow-ups and mention all get there, once each", async () => {
+  const h = await setupHarness({ limits: { postRetryMs: 5, wakeNudgeMs: 40 } });
+  try {
+    const chats = refuse(h.relay, "createSoloChat", 2);
+    const first = refuse(h.relay, "postMessage", 2);
+    const t = await h.call("orch_delegate", { runtime: "claude", agent: "Giraffe", prompt: "step 1", chat: CHAT, cwd: h.workDir });
+    assert.equal(chats.length, 3);
+    assert.equal(first.length, 3);
+    assert.equal(h.relay.created.length, 1);
+    assert.equal(h.relay.posted.length, 1);
+
+    refuse(h.relay, "postMessage", 2);
+    await until(() => h.relay.posted.length === 2);
+    assert.equal(h.relay.posted[1].mentionPubkey, GIRAFFE, "its pool is asleep: mentioned");
+
+    await h.call("orch_steer", { taskId: t.taskId, prompt: "step 2", chat: CHAT });
+    await h.call("orch_steer", { taskId: t.taskId, prompt: "step 3", chat: CHAT });
+    for (const [answer, next] of [["answer 1", "step 2"], ["answer 2", "step 3"]]) {
+      refuse(h.relay, "postMessage", 2);
+      h.relay.deliver(t.workerChannelId, GIRAFFE, answer);
+      await h.call("_acp_turn_done", { channel: t.workerChannelId, stopReason: "end_turn" }, GIRAFFE);
+      await until(() => h.relay.posted.at(-2).content === next && h.relay.posted.at(-1).mentionPubkey);
+      assert.equal(h.relay.posted.filter((m) => m.content === next).length, 1);
+    }
+    h.relay.deliver(t.workerChannelId, GIRAFFE, "answer 3");
+    await h.call("_acp_turn_done", { channel: t.workerChannelId, stopReason: "end_turn" }, GIRAFFE);
+    const res = await h.call("orch_wait", { taskId: t.taskId, timeoutMs: 5000 });
+    assert.equal(res.task.status, "completed");
+    assert.equal(res.task.result.text, "answer 1\n\nanswer 2\n\nanswer 3");
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test("another turn that ends while a refused follow-up waits doesn't end the task", async () => {
+  const h = await setupHarness({ limits: { postRetryMs: 100 } });
+  try {
+    const t = await h.call("orch_delegate", { runtime: "claude", prompt: "step 1", chat: CHAT, cwd: h.workDir });
+    await h.call("orch_steer", { taskId: t.taskId, prompt: "step 2", chat: CHAT });
+    const tries = refuse(h.relay, "postMessage", 1);
+    const turnDone = () => h.call("_acp_turn_done", { channel: t.workerChannelId, stopReason: "end_turn" }, CONDUCTOR);
+    h.relay.deliver(t.workerChannelId, CONDUCTOR, "answer 1");
+    const first = turnDone();
+    await until(() => tries.length === 1);
+    await turnDone();
+    await first;
+    await until(async () => (await listWakes(h.dataDir, CONDUCTOR)).length === 2);
+    assert.equal((await h.call("orch_status", { taskId: t.taskId })).task.status, "starting");
+    assert.deepEqual(tries, ["step 2", "step 2"]);
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test("a relay that keeps refusing: the task fails after a few tries and names the follow-ups not delivered", async () => {
+  const h = await setupHarness({ limits: { postRetryMs: 5 } });
+  try {
+    const t = await h.call("orch_delegate", { runtime: "claude", prompt: "step 1", chat: CHAT, cwd: h.workDir });
+    await h.call("orch_steer", { taskId: t.taskId, prompt: "step 2", chat: CHAT });
+    await h.call("orch_steer", { taskId: t.taskId, prompt: "step 3", chat: CHAT });
+    const tries = refuse(h.relay, "postMessage", Infinity);
+    h.relay.deliver(t.workerChannelId, CONDUCTOR, "answer 1");
+    await h.call("_acp_turn_done", { channel: t.workerChannelId, stopReason: "end_turn" }, CONDUCTOR);
+    const { task } = await h.call("orch_wait", { taskId: t.taskId, timeoutMs: 5000 });
+    assert.equal(task.status, "failed");
+    assert.match(task.error, /rate-limited.*Not delivered: "step 2", "step 3"$/);
+    assert.equal(task.result.text, "answer 1");
+    assert.deepEqual(tries, Array(5).fill("step 2"));
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test("a post the relay may have kept (no answer in time) is not sent again", async () => {
+  const h = await setupHarness({ limits: { postRetryMs: 5 } });
+  try {
+    let tries = 0;
+    h.relay.postMessage = async () => {
+      tries++;
+      throw new Error("Timed out waiting for relay OK");
+    };
+    await assert.rejects(h.call("orch_delegate", { runtime: "claude", prompt: "step 1", chat: CHAT, cwd: h.workDir }), /Timed out/);
+    assert.equal(tries, 1);
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test("cancelling a task while its first prompt waits for the relay: nothing is posted, no worker is woken", async () => {
+  const h = await setupHarness({ limits: { postRetryMs: 100, cancelGraceMs: 2_000 } });
+  try {
+    const tries = refuse(h.relay, "postMessage", 1);
+    const started = h.call("orch_delegate", { runtime: "claude", prompt: "step 1", chat: CHAT, cwd: h.workDir });
+    await until(() => tries.length === 1);
+    const [task] = (await h.call("orch_list", { chat: CHAT })).tasks;
+    assert.equal((await h.call("orch_cancel", { taskId: task.taskId, chat: CHAT })).status, "cancelled");
+    await started;
+    assert.equal(tries.length, 1);
+    assert.equal((await listWakes(h.dataDir, CONDUCTOR)).length, 0);
   } finally {
     await h.cleanup();
   }
