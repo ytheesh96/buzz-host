@@ -652,9 +652,10 @@ async function settle(pids, ms, group = false) {
 
 /** Stop the agent's cua-driver and desktop (Xvnc, Xfce, its browser), in order:
  *  the browser (it aborts if the session bus goes first), cua-driver and what
- *  it launched, the Xfce clients, the panel, and only then the bus and Xvnc. */
-export function stop(pubkey) {
-  return withDesktopLock(pubkey, () => stopLocked(pubkey));
+ *  it launched, the Xfce clients, the panel, and only then the bus and Xvnc.
+ *  `onlyIf` is asked once the lock is held: false leaves the desktop running. */
+export function stop(pubkey, { onlyIf } = {}) {
+  return withDesktopLock(pubkey, () => (onlyIf && !onlyIf() ? status(pubkey) : stopLocked(pubkey)));
 }
 
 /** After a stop: remove the launcher's pid, env and RFB socket only if

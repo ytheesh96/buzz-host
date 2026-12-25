@@ -995,21 +995,34 @@ async function assertGuestDesktopCapacity(cfg, pubkey, m) {
 const hostStartedAt = Date.now();
 async function stopIdleDesktops(cfg) {
   if (!DESKTOP_SUPPORTED || !(cfg.guestDesktopIdleMs > 0 || cfg.desktopIdleMs > 0)) return;
+  const idleOf = (metas) =>
+    findIdleDesktops({
+      metas,
+      isRunning: (pubkey) => desktop.status(pubkey).running,
+      activeViewers: (pubkey) => activeDesktopViewers.get(pubkey) ?? 0,
+      humanHolds: (pubkey) => desktop.status(pubkey).lease?.holder === "human",
+      lastActivityAt: (pubkey) =>
+        Math.max(desktop.lastUse(pubkey)?.at ?? 0, desktopLastActivity.get(pubkey) ?? 0, hostStartedAt),
+      guestIdleMs: cfg.guestDesktopIdleMs,
+      ownerIdleMs: cfg.desktopIdleMs,
+    });
   const metas = await listAllMetas();
-  const idle = findIdleDesktops({
-    metas,
-    isRunning: (pubkey) => desktop.status(pubkey).running,
-    activeViewers: (pubkey) => activeDesktopViewers.get(pubkey) ?? 0,
-    humanHolds: (pubkey) => desktop.status(pubkey).lease?.holder === "human",
-    lastActivityAt: (pubkey) =>
-      Math.max(desktop.lastUse(pubkey)?.at ?? 0, desktopLastActivity.get(pubkey) ?? 0, hostStartedAt),
-    guestIdleMs: cfg.guestDesktopIdleMs,
-    ownerIdleMs: cfg.desktopIdleMs,
-  });
-  for (const pubkey of idle) {
+  const idle = new Set(idleOf(metas));
+  for (const m of metas) {
+    const { pubkey } = m;
+    if (!idle.has(pubkey)) continue;
     console.log(`desktop idle stop: agent=${pubkey.slice(0, 8)}`);
-    desktopLastActivity.delete(pubkey);
-    await desktop.stop(pubkey).catch(() => {});
+    // Its turn can come much later: the stops before it take up to 20 s each,
+    // and a start holds its lock. Somebody may be using it by then.
+    const onlyIf = () => {
+      if (idleOf([m]).length) {
+        desktopLastActivity.delete(pubkey);
+        return true;
+      }
+      if (desktop.status(pubkey).running) console.log(`desktop in use again, not stopped: agent=${pubkey.slice(0, 8)}`);
+      return false;
+    };
+    await desktop.stop(pubkey, { onlyIf }).catch(() => {});
   }
 }
 function desktopView(pubkey) {
