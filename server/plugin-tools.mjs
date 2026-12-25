@@ -1,12 +1,16 @@
-// The agent tools of Buzz's own plugins (Docs so far), run from the plugins' own
-// code with the Buzz app closed. The code is server/plugin-tools-core.mjs, built
-// from buzz-app by plugin-tools/build.mjs (which says how to renew it).
+// The agent tools of Buzz's own plugins, run from the plugins' own code with the
+// Buzz app closed. The code is server/plugin-tools-core.mjs, built from buzz-app by
+// plugin-tools/build.mjs (which says how to renew it).
 //
 // It runs in a process of its own, one per owner, started on the first call and
 // ended when idle: no keys, files, network or programs (Node's --permission).
 // This side keeps the keys. The process asks for each read and post, and gets it
-// as the calling agent, only while that agent's call runs, and only what RULES
-// lets the plugin have.
+// as the calling agent, only while that agent's call runs, and only what the
+// plugin's rules let it have (ANY_PLUGIN, or its own in RULES).
+//
+// Programs run as this computer's user, with their sign-ins: `gh` reads GitHub as
+// they do. So a plugin that starts programs is only for the agents that may run
+// commands as that user themselves (fits, shell-access.mjs).
 //
 // A doc's channel is where this differs from the app. There the owner's key makes
 // it and adds the agent. Here is only the agent's key, so the agent makes it,
@@ -15,12 +19,15 @@
 // manage its sharing, and the agent can edit it.
 
 import { spawn } from "node:child_process";
+import { constants, readFileSync } from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { agentRelay } from "./memory.mjs";
 import { PLUGINS } from "./plugin-tools-list.mjs";
 import { PLUGINS_ON, WAIT_MS } from "./plugin-tools-on.mjs";
+import { isSandboxed } from "./sandbox/index.mjs";
+import { mayRunCommands } from "./shell-access.mjs";
 
 const CORE = path.join(path.dirname(fileURLToPath(import.meta.url)), "plugin-tools-core.mjs");
 const HEX64 = /^[0-9a-f]{64}$/;
@@ -28,8 +35,10 @@ const UUID = /^(?!00000000-0000-0000-0000-000000000000$)[0-9a-f]{8}-(?:[0-9a-f]{
 const IDLE_MS = 5 * 60_000;
 /** Under the MCP server's own limit for a call, so the agent gets this side's reason. */
 const CALL_MS = 55_000;
-/** A process that leaves two of these unanswered while a call runs is hung. */
+/** How often a process with a running call is asked whether it is still there (see startProcess). */
 const PING_MS = 5_000;
+/** Processor time without an answer that makes it stuck. Its start takes about 500. */
+const STUCK_MS = 2_500;
 const MEMORY_MB = 256;
 /** One line from the process: a doc is at most 256 KiB, a page of ten 2.5 MiB. */
 const MAX_LINE = 16 << 20;
@@ -37,7 +46,20 @@ const MAX_FILTERS = 50;
 const COMMUNITY_INFO_MS = 60 * 60_000;
 
 const DOC_LABEL = "buzz.docs";
-/** What each plugin may read and post. */
+/** Programs this host starts for plugins, of those their manifests name. */
+const PROGRAMS = new Set(["gh"]);
+const PROGRAM_MS = 25_000;
+const MAX_PROGRAM_OUTPUT = 8 << 20;
+/** What no plugin posts: who the agent is (0), deletions (5), sign-ins, its memory. */
+const NEVER_POSTED = new Set([0, 5, 22242, 24242, 27235, 30174]);
+
+/** What a plugin may read and post: what its agent may. The relay is the judge of that. */
+const ANY_PLUGIN = {
+  reads: { has: (kind) => Number.isSafeInteger(kind) },
+  mayPost: ({ template }) => Number.isSafeInteger(template.kind) && !NEVER_POSTED.has(template.kind),
+  turnOf: () => undefined,
+};
+/** Plugins held to less than ANY_PLUGIN. */
 const RULES = new Map([
   [
     "buzz.docs",
@@ -46,6 +68,7 @@ const RULES = new Map([
       reads: new Set([39000, 39001, 39002, 45010]),
       /** One new revision of the doc the agent named, where the agent said it is or `channel.join` found it. */
       mayPost: ({ call, template, tag }) =>
+        !call.posted &&
         ["doc_set", "doc_delete"].includes(call.tool) &&
         template.kind === 45010 &&
         tag("type") === "buzz.doc" &&
@@ -64,7 +87,22 @@ const [MAJOR, MINOR] = process.versions.node.split(".").map(Number);
 /** Node 25's --permission is the first that closes the network, and 25.3's the
  * first that closes unix sockets too: buzz-host's own, D-Bus, Docker. */
 const CAN_LOCK = MAJOR > 25 || (MAJOR === 25 && MINOR >= 3);
-const PLUGIN_OF = new Map(PLUGINS.flatMap(({ id, tools }) => tools.map((tool) => [tool.name, id])));
+const rulesOf = (id) => RULES.get(id) ?? ANY_PLUGIN;
+
+/** The plugins a friend's agents get. By name, so a new or changed plugin isn't theirs until it is put here. */
+const FOR_GUESTS = new Set(["buzz.docs"]);
+/** Whether an agent may have a plugin at all. A friend's agents on this computer get
+ * FOR_GUESTS. One that starts programs is only for its owner's agents that may start
+ * programs without it: not from a box, nor with their shell taken away. */
+const fits = ({ id, programs }, { guest, shell }) => (guest ? FOR_GUESTS.has(id) && !programs : !programs || shell);
+/** The plugins whose switches a friend's app is asked for (hello): no others. */
+export const GUEST_PLUGINS = PLUGINS.filter((plugin) => fits(plugin, { guest: true })).map(({ id }) => id);
+
+async function installed(program) {
+  for (const dir of (process.env.PATH ?? "").split(path.delimiter))
+    if (dir && (await fs.access(path.join(dir, program), constants.X_OK).then(() => true, () => false))) return true;
+  return false;
+}
 
 /** A tag that appears once with one value; anything else is not trusted. */
 const tagOf = (event, name) => {
@@ -130,7 +168,7 @@ const requests = {
     const { kind, content, tags } = template ?? {};
     if (typeof content !== "string" || !Array.isArray(tags) || !tags.every((t) => Array.isArray(t) && t.every((v) => typeof v === "string")))
       throw new Error("Bad post.");
-    if (call.posted || !call.rules.mayPost({ call, template, tag: (name) => tagOf(template, name) }))
+    if (!call.rules.mayPost({ call, template, tag: (name) => tagOf(template, name) }))
       throw new Error("This plugin may not post that.");
     call.posted = true;
     return call.relay.publish({ kind, content, tags });
@@ -139,8 +177,8 @@ const requests = {
    * always gives the same channel, so a retry can't make a second one: not while
    * the first try still runs, and not after buzz-host or the relay went away. */
   async "channel.create"({ relay, rules, args }, { input }) {
-    const labels = rules.channelLabels(args);
-    if (!UUID.test(args.id ?? "") || input?.visibility !== "private" || input.system !== true || input.labels?.join() !== labels.join() || typeof input.name !== "string")
+    const labels = rules.channelLabels?.(args);
+    if (!labels || !UUID.test(args.id ?? "") || input?.visibility !== "private" || input.system !== true || input.labels?.join() !== labels.join() || typeof input.name !== "string")
       throw new Error("This plugin may not make that channel.");
     const mine = { kinds: [39000], "#P": [relay.pubkey], limit: 1, consistency: "strong" };
     // By label first: docs made before channels had fixed ids.
@@ -167,7 +205,7 @@ const requests = {
   /** Makes the calling agent a member of the doc's channel, and lets this call post there. */
   async "channel.join"(call, { channel, pubkey }) {
     const { relay, rules, args } = call;
-    if (pubkey !== relay.pubkey || !UUID.test(channel ?? "")) throw new Error("This plugin may not add that member.");
+    if (!rules.channelLabels || pubkey !== relay.pubkey || !UUID.test(channel ?? "")) throw new Error("This plugin may not add that member.");
     const [meta] = await relay.query({ kinds: [39000], "#d": [channel], limit: 1, consistency: "strong" });
     const [type, ...labels] = (meta?.tags ?? []).filter(([key]) => key === "t").map((tag) => tag[1]);
     if (type !== "system" || !meta.tags.some(([key]) => key === "private") || !rules.channelLabels(args).every((label) => labels.includes(label)))
@@ -182,19 +220,55 @@ const requests = {
   },
 };
 
+/** Runs one of the programs a plugin's manifest names, to its end. */
+function runProgram({ program, args }, input = "") {
+  if (typeof input !== "string") throw new Error("Bad program call.");
+  return new Promise((resolve, reject) => {
+    const child = spawn(program, args, {
+      cwd: "/",
+      env: { ...process.env, GH_PROMPT_DISABLED: "1", GH_NO_UPDATE_NOTIFIER: "1", NO_COLOR: "1" },
+      stdio: ["pipe", "pipe", "pipe"],
+      timeout: PROGRAM_MS,
+      killSignal: "SIGKILL",
+    });
+    child.on("error", () => reject(new Error(`${program} can't be started on this computer.`)));
+    const out = { stdout: "", stderr: "" };
+    for (const name of ["stdout", "stderr"])
+      child[name]?.setEncoding("utf8").on("data", (text) => {
+        if (out[name].length + text.length > MAX_PROGRAM_OUTPUT) return void child.kill("SIGKILL");
+        out[name] += text;
+      });
+    child.on("close", (code) => resolve({ code, ...out }));
+    child.stdin?.on("error", () => {});
+    child.stdin?.end(input);
+  });
+}
+
 // ---------- the process ----------
 
+/** Processor time a process has had, in ms; undefined where the system doesn't say (macOS). */
+function processorMs(pid) {
+  try {
+    const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+    const [user, system] = stat.slice(stat.lastIndexOf(")") + 2).split(" ").slice(11, 13);
+    return (Number(user) + Number(system)) * 10; // in hundredths of a second
+  } catch {
+    return undefined;
+  }
+}
+
 /** One owner's plugin process. `onEnd` is called once, when it is gone. */
-function startProcess({ core, node, pingMs, log, onEnd }) {
+function startProcess({ core, node, pingMs, stuckMs, log, onEnd }) {
   const child = spawn(
     node,
-    // node:sqlite opens and makes files whatever --permission says.
-    ["--permission", `--allow-fs-read=${core}`, "--no-experimental-sqlite", `--max-old-space-size=${MEMORY_MB}`, core],
+    // node:sqlite opens and makes files whatever --permission says. The small room
+    // for new objects saves 12 MB of the 85 it otherwise takes.
+    ["--permission", `--allow-fs-read=${core}`, "--no-experimental-sqlite", `--max-old-space-size=${MEMORY_MB}`, "--max-semi-space-size=2", core],
     { cwd: "/", env: { LANG: "C.UTF-8" }, stdio: ["pipe", "pipe", "pipe"] },
   );
   const calls = new Map(); // id -> running call
   let lastId = 0;
-  let unanswered = 0;
+  let asked = null; // { times, processor }: "are you still there?", not answered yet
   let ended = null; // why it is gone, in words for the agent
 
   const send = (message) => {
@@ -214,21 +288,34 @@ function startProcess({ core, node, pingMs, log, onEnd }) {
     log.warn?.(`plugin tools: could not start: ${error.message}`);
     end("The plugin's tools could not be started on this host.");
   });
-  const pinging = setInterval(() => {
-    if (!calls.size) return void (unanswered = 0);
-    if (unanswered >= 2) {
-      log.warn?.("plugin tools: the process stopped answering");
-      return end("The plugin's tools stopped answering and were started again. Try this call again.");
+  /** A process that was silent for two rounds and busy is stuck, and would hold up the
+   * owner's other calls. One that is silent and had hardly any processor time is only
+   * waiting for its turn on a busy computer: stopping it would fail a call that was about
+   * to work. A call has its own limit either way (callMs). */
+  function look() {
+    if (ended) return;
+    if (!calls.size) return void (asked = null);
+    if (!asked) asked = { times: 0, processor: processorMs(child.pid) };
+    else {
+      const had = processorMs(child.pid) - asked.processor;
+      if (asked.times >= (Number.isNaN(had) ? 6 : 2) && !(had < stuckMs)) return hung();
     }
-    unanswered += 1;
+    asked.times += 1;
     send({ id: 0, op: "ping" });
-  }, pingMs);
+  }
+  function hung() {
+    log.warn?.("plugin tools: the process stopped answering");
+    end("The plugin's tools stopped answering and were started again. Try this call again.");
+  }
+  // After what the process already sent was read: buzz-host itself may have been late.
+  const pinging = setInterval(() => setImmediate(look), pingMs);
   pinging.unref();
 
   async function answer(message) {
     const { rid, op } = message;
     const call = calls.get(message.call);
     try {
+      if (op === "spawn") return send({ rid, result: await startProgram(message) });
       if (!call) throw new Error("This call has ended.");
       if (!Object.hasOwn(requests, op)) throw new Error(`Unknown request ${op}`);
       const result = await requests[op](call, message);
@@ -238,7 +325,16 @@ function startProcess({ core, node, pingMs, log, onEnd }) {
       send({ rid, error: text, ...(op === "publish" && isRefusal({ message: text }) ? { refused: true } : {}) });
     }
   }
+  /** For a plugin, not one call: it may share what it read between calls. */
+  async function startProgram({ plugin, program, args, input }) {
+    const wanted = [...calls.values()].find((call) => call.plugin.id === plugin)?.plugin.programs?.find(({ id }) => id === program);
+    if (!wanted || !PROGRAMS.has(wanted.program)) throw new Error("This plugin may not start that program here.");
+    // No tool here adds any, and one of gh's could name another host, or a file to send.
+    if (args?.length) throw new Error("This plugin may not add to that program's arguments here.");
+    return runProgram(wanted, input);
+  }
   function receive(line) {
+    asked = null; // it is there
     let message;
     try {
       message = JSON.parse(line);
@@ -248,7 +344,7 @@ function startProcess({ core, node, pingMs, log, onEnd }) {
       return end("The plugin's tools failed and were started again. Try this call again.");
     }
     if (message.rid !== undefined) return void answer(message);
-    if (message.id === 0) return void (unanswered = 0);
+    if (message.id === 0) return;
     const call = calls.get(message.id);
     if (message.error !== undefined) call?.fail(new Error(String(message.error)));
     else call?.done(message.result);
@@ -261,11 +357,13 @@ function startProcess({ core, node, pingMs, log, onEnd }) {
     const lines = chunk.split("\n");
     const rest = lines.pop();
     for (const line of lines) {
+      if (ended) return;
       const whole = buffered.join("") + line;
       buffered = [];
       size = 0;
       if (whole.trim()) receive(whole);
     }
+    if (ended) return;
     if (rest) buffered.push(rest);
     size += rest.length;
     if (size > MAX_LINE) end("The plugin's tools sent too much and were stopped. Try a smaller read.");
@@ -281,9 +379,10 @@ function startProcess({ core, node, pingMs, log, onEnd }) {
   return {
     pid: child.pid,
     busy: () => calls.size > 0,
-    /** Ends the running calls of one plugin. */
-    cut(plugin, reason) {
-      for (const call of [...calls.values()]) if (call.plugin === plugin) call.cut(reason);
+    /** Ends the running calls of one plugin, and the plugin. */
+    off(plugin, reason) {
+      for (const call of [...calls.values()]) if (call.plugin.id === plugin) call.cut(reason);
+      send({ op: "off", plugin });
     },
     end: () => end("buzz-host is stopping; try again in a moment."),
     /** Runs one tool. Rejects at once when `signal` aborts; the process is told to stop too. */
@@ -305,22 +404,38 @@ function startProcess({ core, node, pingMs, log, onEnd }) {
           send({ op: "stop", id });
         };
         const stopped = () => call.cut("The call was stopped.");
-        const timer = setTimeout(() => call.cut("This took too long and was stopped. Try again; when making a doc, use the same id."), callMs);
+        const timer = setTimeout(() => {
+          const silent = asked?.times > 2;
+          call.cut("This took too long and was stopped. Try again; when making a doc, use the same id.");
+          if (silent) hung();
+        }, callMs);
         signal?.addEventListener("abort", stopped, { once: true });
         calls.set(id, call);
-        send({ id, op: "call", tool: details.tool, args: details.args, agent });
+        send({ id, op: "call", plugin: details.plugin.id, tool: details.tool, args: details.args, agent, context: details.context });
       });
     },
   };
 }
 
-const switchedOff = (id) =>
-  `${PLUGINS.find((plugin) => plugin.id === id).name} is switched off in your owner's Buzz. They can switch it on under Plugins.`;
+const switchedOff = ({ name }) => `${name} is switched off in your owner's Buzz. They can switch it on under Plugins.`;
+/** What an agent would look for and can't have here, of the plugins that are on. */
+const awayNote = (on) => {
+  const away = on.map((plugin) => plugin.away).filter(Boolean);
+  return away.length && `<plugin-instructions>\nThese need your owner's open Buzz app and aren't available here: ${away.join(", ")}.\n</plugin-instructions>`;
+};
+/** The chat a call came from, "<channel>" or "<channel>_<thread>", as the app's tools know it. */
+function contextOf(chat) {
+  const [channel, root] = String(chat ?? "").split("_");
+  return UUID.test(channel) ? { channel, ...(HEX64.test(root ?? "") ? { root } : { topLevel: true }) } : {};
+}
 
 /** The service buzz-host runs: each call as the agent, from its files.
- * `switches` (plugin-switches.mjs) says which plugins each owner has on; without it, all. */
+ * `switches` (plugin-switches.mjs) says which plugins each owner has on; without it, all.
+ * `isGuest(meta)`: whether an agent is a friend's, someone's this computer is only shared with. */
 export function createPluginTools({
   dataDir,
+  plugins = PLUGINS,
+  isGuest = async (meta) => Boolean(meta.createdByTokenId),
   switches = { isOn: () => true, onChange() {} },
   fetch = globalThis.fetch,
   core = CORE,
@@ -329,8 +444,12 @@ export function createPluginTools({
   idleMs = IDLE_MS,
   callMs = CALL_MS,
   pingMs = PING_MS,
+  stuckMs = STUCK_MS,
   log = console,
 }) {
+  /** Those with tools here. The others are only named in a note (awayNote). */
+  const withTools = plugins.filter(({ tools }) => tools.length);
+  const pluginOf = new Map(plugins.flatMap((plugin) => plugin.tools.map((tool) => [tool.name, plugin])));
   const processes = new Map(); // owner -> { process, idle }
   const turns = new Map(); // agent and doc -> the last call that makes it
   const communities = new Map(); // relay url -> { at, info }
@@ -360,6 +479,7 @@ export function createPluginTools({
         core,
         node,
         pingMs,
+        stuckMs,
         log,
         onEnd: () => {
           clearTimeout(own.idle);
@@ -390,19 +510,38 @@ export function createPluginTools({
   let stopping = false;
   const waiting = new Set(); // { owner, wake }: questions answered when that owner's switches change
   switches.onChange((owner) => {
-    for (const { id } of PLUGINS) if (!switches.isOn(owner, id)) processes.get(owner)?.process.cut(id, switchedOff(id));
+    const process = processes.get(owner)?.process;
+    const off = plugins.filter(({ id }) => !switches.isOn(owner, id));
+    for (const plugin of off) process?.off(plugin.id, switchedOff(plugin));
+    if (withTools.every((plugin) => off.includes(plugin))) process?.end();
     for (const one of [...waiting]) if (one.owner === owner) one.wake();
   });
 
+  /** An agent's owner, and the plugins it may have here in this session. Fails when its
+   * file can't be read: without it a friend's boxed agent would look like one of the
+   * owner's own. */
+  async function agentOf(pubkey, { runtime, cwd }) {
+    const meta = JSON.parse(await fs.readFile(path.join(dataDir, pubkey, "meta.json"), "utf8").catch(() => "null"));
+    if (!meta?.owner) throw new Error("This agent's settings could not be read; try again.");
+    const guest = await isGuest(meta);
+    const place = { guest, shell: !guest && !isSandboxed(meta) && (await mayRunCommands({ runtime, cwd })) };
+    const may = [];
+    for (const plugin of plugins) {
+      const programs = (plugin.programs ?? []).map(({ program }) => program).filter((program) => PROGRAMS.has(program));
+      if (fits(plugin, place) && (await Promise.all(programs.map(installed))).every(Boolean)) may.push(plugin);
+    }
+    return { owner: meta.owner, may };
+  }
+
   /** The tools and standing notes an agent has now. None on a Node that can't lock the process. */
-  async function pluginsOn(pubkey, { known }, { signal }) {
-    const { owner } = JSON.parse(await fs.readFile(path.join(dataDir, pubkey, "meta.json"), "utf8").catch(() => "{}"));
+  async function pluginsOn(pubkey, { known }, { signal, ...session }) {
+    const { owner, may } = await agentOf(pubkey, session);
     const read = () => {
-      const on = canLock ? PLUGINS.filter(({ id }) => switches.isOn(owner, id)) : [];
+      const on = canLock ? may.filter(({ id }) => switches.isOn(owner, id)) : [];
       return {
-        key: on.map(({ id }) => id).join(),
+        key: on.filter(({ tools }) => tools.length).map(({ id }) => id).join(),
         tools: on.flatMap((plugin) => plugin.tools),
-        notes: on.map((plugin) => plugin.note).filter(Boolean),
+        notes: [...on.map((plugin) => plugin.note), awayNote(on)].filter(Boolean),
       };
     };
     if (known === read().key && !signal?.aborted && !stopping)
@@ -418,14 +557,15 @@ export function createPluginTools({
     return read();
   }
 
-  async function run(pubkey, name, args, { signal }) {
-    const plugin = PLUGIN_OF.get(name);
+  async function run(pubkey, name, args, { signal, chat, ...session }) {
+    const plugin = pluginOf.get(name);
     if (!plugin) throw new Error(`No tool ${name}`);
     if (!canLock) throw new Error("Plugin tools need Node 25.3 or newer on this host; ask your owner to update it.");
     if (JSON.stringify(args).length > MAX_ARGS) throw new Error("That is too much for one call; shorten it or split it up.");
     const relay = await agentRelay({ dataDir, pubkey, fetch });
+    if (!(await agentOf(pubkey, session)).may.includes(plugin)) throw new Error(`${plugin.name} isn't available to you on this computer.`);
     const assertOn = () => {
-      if (!switches.isOn(relay.owner, plugin)) throw new Error(switchedOff(plugin));
+      if (!switches.isOn(relay.owner, plugin.id)) throw new Error(switchedOff(plugin));
     };
     assertOn();
     const agent = { pubkey, owner: relay.owner, community: communityOrigin(relay.url), ...(await communityInfo(relay.url)) };
@@ -433,7 +573,8 @@ export function createPluginTools({
     const entry = processFor(relay.owner);
     try {
       return await entry.process.run(
-        { plugin, tool: name, args, relay, rules: RULES.get(plugin), channel: args.channel },
+        // Docs asks for what it needs of a chat itself.
+        { plugin, tool: name, args, relay, rules: rulesOf(plugin.id), channel: args.channel, context: RULES.has(plugin.id) ? {} : contextOf(chat) },
         { agent, signal, callMs },
       );
     } finally {
@@ -442,10 +583,10 @@ export function createPluginTools({
   }
 
   return {
-    handles: (name) => name === PLUGINS_ON || PLUGIN_OF.has(name),
+    handles: (name) => name === PLUGINS_ON || pluginOf.has(name),
     async call(pubkey, name, args = {}, options = {}) {
       if (name === PLUGINS_ON) return pluginsOn(pubkey, args, options);
-      const turn = RULES.get(PLUGIN_OF.get(name))?.turnOf(name, args);
+      const turn = rulesOf(pluginOf.get(name)?.id).turnOf(name, args);
       const work = () => run(pubkey, name, args, options);
       return turn === undefined ? work() : inTurn(`${pubkey}:${turn}`, work);
     },

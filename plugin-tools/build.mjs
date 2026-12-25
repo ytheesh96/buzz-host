@@ -1,79 +1,54 @@
 #!/usr/bin/env node
-// Bundles the agent tools of Buzz's Docs plugin (plugins.mjs) from a buzz-app
-// checkout into server/plugin-tools-core.mjs, so agents on buzz-host get the
-// plugin's own tools, texts and checks. Also writes server/plugin-tools-list.mjs:
-// the tools and notes that code reports, and the record of what it was built from.
+// Builds the agent tools of Buzz's bundled plugins, from a buzz-app checkout, into
+// server/plugin-tools-core.mjs, so agents on buzz-host get the plugins' own tools,
+// texts and checks. Also writes server/plugin-tools-list.mjs: the tools and notes
+// that code reports, and the record of what it was built from.
 //
 // TO RENEW, after a Buzz release is merged into buzz-app's `patched`:
 //
 //   git -C <buzz-app> checkout --detach origin/patched && (cd <buzz-app> && pnpm install)
-//   node plugin-tools/build.mjs <buzz-app>              default ~/Work/buzz-app
+//   node plugin-tools/check.mjs <buzz-app>              default ~/Work/buzz-app
+//   node plugin-tools/build.mjs <buzz-app>
 //   node --test server/plugin-tools.test.mjs            must pass; then commit both files
 //
-// Those tests are the check that the new code still fits process.mjs and what
-// buzz-host lets it do. `--check` builds and compares without writing.
-// Uses buzz-app's own Rolldown. Never edit the two files by hand.
+// check.mjs starts every plugin and calls each tool, and names the plugin that
+// needs something buzz-host doesn't have. `--check` builds and compares without
+// writing. Never edit the two files by hand.
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { fileURLToPath } from "node:url";
+import { bundle, bundledPlugins, listed } from "./bundle.mjs";
+import { offer } from "./offer.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const server = path.join(here, "../server");
 const check = process.argv.includes("--check");
 const app = path.resolve(process.argv.slice(2).find((arg) => arg !== "--check") ?? path.join(os.homedir(), "Work/buzz-app"));
 const git = (...args) => execFileSync("git", ["-C", app, ...args]).toString().trim();
-// %h is as long as this clone needs; the record must be the same from any clone.
-const commit = git("log", "-1", "--format=%H %cs").replace(/^(\w{10})\w+/, "$1");
-const dirty = git("status", "--porcelain", "--", "src");
-if (dirty) throw new Error(`buzz-app has uncommitted changes under src/:\n${dirty}`);
+const commit = git("log", "-1", "--format=%H %cs");
+const dirty = git("status", "--porcelain", "--", "src", "docs");
+if (dirty) throw new Error(`buzz-app has uncommitted changes:\n${dirty}`);
 
-/** The standing note a plugin's index.tsx gives every turn. */
-function noteOf(plugin) {
-  const source = fs.readFileSync(path.join(app, "src/bundled", plugin, "index.tsx"), "utf8");
-  const found = [...source.matchAll(/\.addInstructions\(\{\s*id: "[^"]*",\s*text: ("(?:[^"\\]|\\.)*"),?\s*\}\)/g)];
-  if (found.length !== 1 || source.split("addInstructions").length !== 2)
-    throw new Error(`${plugin}/index.tsx no longer adds one plain note; look at how it does and change noteOf`);
-  return JSON.parse(found[0][1]);
-}
-
-const pnpm = path.join(app, "node_modules/.pnpm");
-const rolldownDir = fs.readdirSync(pnpm).filter((name) => /^rolldown@\d/.test(name)).sort().at(-1);
-if (!rolldownDir) throw new Error("buzz-app has no rolldown; run pnpm install there");
-const { build } = await import(pathToFileURL(path.join(pnpm, rolldownDir, "node_modules/rolldown/dist/index.mjs")).href);
-
-const NOTE = "\0buzz-note/";
-const sources = {
-  name: "buzz-sources",
-  resolveId(id, importer) {
-    if (id.startsWith("buzz-note/")) return NOTE + id.slice("buzz-note/".length);
-    if (id.startsWith("buzz/")) return path.join(app, "src", id.slice("buzz/".length));
-    if (id.endsWith("?raw")) return `${path.resolve(path.dirname(importer), id.slice(0, -4))}?raw`;
-  },
-  load(id) {
-    if (id.startsWith(NOTE)) return `export default ${JSON.stringify(noteOf(id.slice(NOTE.length)))};`;
-    if (id.endsWith("?raw")) return { code: `export default ${JSON.stringify(fs.readFileSync(id.slice(0, -4), "utf8"))};`, moduleType: "js" };
-  },
+const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "plugin-tools-"));
+process.on("exit", () => fs.rmSync(tmp, { recursive: true, force: true }));
+const listOf = (code) => {
+  const file = path.join(tmp, "core.mjs");
+  fs.writeFileSync(file, code);
+  return listed(file);
 };
-const { output } = await build({
-  input: path.join(here, "process.mjs"),
-  platform: "node",
-  treeshake: true,
-  write: false,
-  plugins: [sources],
-  transform: { define: { "process.env.NODE_ENV": '"production"' } },
-  // Packages' JSDoc examples look like imports to agent-files.mjs.
-  // No comments naming the files by their path on this computer: the bundle must
-  // come out byte for byte the same anywhere, or nobody else can check it.
-  experimental: { attachDebugInfo: "none" },
-  output: { format: "esm", codeSplitting: false, minify: false, comments: { jsdoc: false } },
-});
+// Every plugin is started to see what it gives; only the code of those with a
+// tool or note for agents here goes in.
+const all = bundledPlugins(app);
+const plugins = offer(listOf((await bundle(app, all)).code));
+const working = plugins.filter(({ tools, note }) => tools.length || note);
+const output = await bundle(app, all.filter(({ manifest }) => working.some(({ id }) => id === manifest.id)));
 
 /** The npm packages in the bundle with their licences: "name version (MIT)". */
 const packages = new Set();
-for (const id of output[0].moduleIds) {
+for (const id of output.moduleIds) {
   const at = id.lastIndexOf("/node_modules/");
   if (at < 0) continue;
   const [first, second] = id.slice(at + "/node_modules/".length).split("/");
@@ -83,25 +58,19 @@ for (const id of output[0].moduleIds) {
 }
 const generated = `// GENERATED by plugin-tools/build.mjs from buzz-app ${commit}. Do not edit.`;
 const core = `${generated}
-// The agent tools of Buzz's own Docs plugin (block/buzz-app, Apache-2.0) and
+// Buzz's own plugins ${working.map(({ name }) => name).join(", ")} (block/buzz-app, Apache-2.0) and
 // plugin-tools/process.mjs, bundled for buzz-host. Contains these packages:
 ${[...packages].sort().map((name) => `//   ${name}`).join("\n")}
-${output[0].code}`;
-const named = core.match(/^.*(?:\.\.\/[^\n]*\/(?:src|node_modules)\/|\/node_modules\/\.pnpm\/).*$/m)?.[0];
+${output.code}`;
+const named = core.match(/^\s*\/\/.*\.\.\/.*\/(?:src|node_modules)\/.*$|^.*\/node_modules\/\.pnpm\/.*$/m)?.[0];
 if (named || core.includes(app) || core.includes(os.homedir()))
   throw new Error(`the bundle names a folder of this computer${named ? `: ${named.slice(0, 200)}` : ""}`);
 
 const sha256 = (text) => createHash("sha256").update(text).digest("hex");
-const built = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "plugin-tools-")), "core.mjs");
-fs.writeFileSync(built, core);
-const listed = execFileSync(process.execPath, ["--permission", `--allow-fs-read=${built}`, built], {
-  input: `${JSON.stringify({ id: 1, op: "list" })}\n`,
-}).toString();
-fs.rmSync(path.dirname(built), { recursive: true });
-const plugins = JSON.parse(listed).result;
-if (!plugins?.length) throw new Error(`the built tools don't start: ${listed}`);
+const again = offer(listOf(core));
+if (JSON.stringify(again) !== JSON.stringify(working)) throw new Error("the plugins give something else without the others");
 const list = `${generated}
-// What server/plugin-tools-core.mjs offers, so listing the tools starts nothing.
+// What agents are offered of Buzz's own plugins, so listing the tools starts nothing.
 
 /** What the bundle was built from; plugin-tools.test.mjs says when it no longer matches. */
 export const BUILT_FROM = ${JSON.stringify(
@@ -110,13 +79,15 @@ export const BUILT_FROM = ${JSON.stringify(
     core: sha256(core),
     // The files next to this script that went in.
     parts: Object.fromEntries(
-      ["lock.mjs", "plugins.mjs", "process.mjs"].map((name) => [name, sha256(fs.readFileSync(path.join(here, name)))]),
+      ["app.mjs", "globals.mjs", "lock.mjs", "offer.mjs", "plugins.mjs", "process.mjs"].map((name) => [name, sha256(fs.readFileSync(path.join(here, name)))]),
     ),
   },
   null,
   2,
 )};
 
+/** away: what agents are told needs the owner's open app while this plugin is on (plugins.mjs).
+ * programs: what its manifest lets it start on this computer. */
 export const PLUGINS = ${JSON.stringify(plugins, null, 2)};
 
 export const PLUGIN_TOOLS = PLUGINS.flatMap((plugin) => plugin.tools);

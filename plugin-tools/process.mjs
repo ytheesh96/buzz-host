@@ -1,52 +1,95 @@
-// The plugin process: runs the agent tools of the plugins in plugins.mjs from
-// Buzz's own code, with a stand-in for the parts of the app they use. Bundled by
-// build.mjs into server/plugin-tools-core.mjs and started by server/plugin-tools.mjs,
-// one per owner, without keys, files, network or programs. Whatever a tool reads
-// or posts it asks of buzz-host, one JSON object per line on stdin/stdout:
+// The plugin process: runs the agent tools of Buzz's bundled plugins from their own
+// code, in a stand-in for the app (app.mjs). Bundled by build.mjs into
+// server/plugin-tools-core.mjs and started by server/plugin-tools.mjs, one per
+// owner, without keys, files, network or programs. Whatever a tool reads, posts or
+// runs it asks of buzz-host, one JSON object per line on stdin/stdout:
 //
-//   buzz-host:  {id, op: "call", tool, args, agent}  {op: "stop", id}
-//               {id, op: "ping"}  {id, op: "list"}  {rid, result} | {rid, error, refused}
+//   buzz-host:  {id, op: "call", plugin, tool, args, agent, context}  {op: "stop", id}
+//               {op: "off", plugin}  {id, op: "ping"}  {id, op: "list"}
+//               {rid, result} | {rid, error, refused}
 //   here:       {id, result} | {id, error}   {rid, call, op, ...}
+//
+// A plugin starts with the first call of one of its tools. One that can't start
+// fails that call, and the others go on.
 import "./lock.mjs";
-import { AsyncLocalStorage } from "node:async_hooks";
+import "./globals.mjs";
 import { eventsDto } from "buzz/features/relay/events.ts";
 import { parseArtifactSummaries } from "buzz/features/relay/artifact-summaries.ts";
 import { PublishRejected } from "buzz/features/relay/outbox.ts";
 import { pluginInstructions } from "buzz/features/agent-harness/plugin-instructions.ts";
-import { PLUGINS } from "./plugins.mjs";
+import { channelIdentity } from "buzz/features/relay/channel-labels.ts";
+import * as app from "./app.mjs";
 
 const send = (message) => process.stdout.write(`${JSON.stringify(message)}\n`);
-// Only protocol lines may reach stdout.
-console.log = console.info = console.debug = (...args) => console.error(...args);
 
 const asked = new Map(); // rid -> { resolve, reject }
 let lastRid = 0;
 /** Asks buzz-host for something the running call may have. */
 function ask(call, op, data) {
-  call.signal.throwIfAborted();
+  call.signal?.throwIfAborted();
   const rid = ++lastRid;
   return new Promise((resolve, reject) => {
     const stop = () => settle(reject)(call.signal.reason);
     const settle = (done) => (value) => {
       asked.delete(rid);
-      call.signal.removeEventListener("abort", stop);
+      call.signal?.removeEventListener("abort", stop);
       done(value);
     };
-    call.signal.addEventListener("abort", stop, { once: true });
+    call.signal?.addEventListener("abort", stop, { once: true });
     asked.set(rid, { resolve: settle(resolve), reject: settle(reject) });
     send({ rid, call: call.id, op, ...data });
   });
 }
 
+/** A plugin's program. Not tied to a call: a plugin may share what one call read
+ * with another. buzz-host runs it only while a call of the plugin runs. */
+app.onSpawn(async (plugin, program, { args = [], onStdout, onStderr } = {}) => {
+  let input = "";
+  let ended;
+  const exited = new Promise((resolve, reject) => (ended = { resolve, reject }));
+  exited.catch(() => {});
+  return {
+    write: async (data) => void (input += data),
+    async end(data = "") {
+      ask({}, "spawn", { plugin, program, args, input: input + data }).then(({ code, stdout, stderr }) => {
+        onStdout?.(stdout);
+        onStderr?.(stderr);
+        ended.resolve(code);
+      }, ended.reject);
+    },
+    kill: async () => ended.resolve(null),
+    exited,
+  };
+});
+
+const tagOf = (event, name) => event.tags.find((tag) => tag[0] === name)?.[1];
+/** One channel as the app lists it, as far as tools look at it. */
+async function readChannel(read, id) {
+  const events = await read([39000, 39002].map((kind) => ({ kinds: [kind], "#d": [id], limit: 1, consistency: "strong" })));
+  const meta = events.find((event) => event.kind === 39000);
+  if (!meta) return [];
+  const { type = "stream", labels, creator } = channelIdentity(meta);
+  const roster = events.find((event) => event.kind === 39002);
+  return [{
+    id, labels, creator,
+    name: tagOf(meta, "name") ?? "",
+    visibility: meta.tags.some(([key]) => key === "private") ? "private" : "public",
+    channelType: labels.includes("buzz.solo") ? "solo" : type,
+    members: (roster?.tags ?? []).filter(([key]) => key === "p").map((tag) => tag[1]),
+  }];
+}
+
 /** One call's connection: the app's RelaySession and BuzzClient as far as the
- * tools use them. Reads and posts are the calling agent's own. Made for each
+ * tools use them; parts it lacks are left out, as an older app leaves them out. Reads and posts are the calling agent's own. Made for each
  * call, so nothing one agent read is there for the next. */
-function connect(call, agent) {
+async function connect(call, agent, context) {
   // Ids and signatures are checked here, as in the app: the tools refuse events that were not.
   const read = async (filters) => eventsDto(await ask(call, "query", { filters }));
   const summaries = agent.summaries
     ? async (filter) => parseArtifactSummaries(await ask(call, "summaries", { filter }), filter)
     : undefined;
+  // The chat the agent called from, where buzz-host names it.
+  const channels = context.channel ? await readChannel(read, context.channel) : [];
   const session = {
     viewer: agent.owner,
     relayAuthor: agent.relayAuthor,
@@ -58,12 +101,12 @@ function connect(call, agent) {
         ? eventsDto(await ask(call, "ownership", {}))
         : read(filters),
     ...(summaries ? { artifactSummaries: summaries } : {}),
-    // In the app this signs as the owner. The tools only look whether there is one.
+    // In the app this signs as the owner. Here only the agent can: buzz-host signs when it posts.
     configArtifactWriter: {
-      sign: async () => { throw new Error("Only your owner's app can do this."); },
-      publish: async () => { throw new Error("Only your owner's app can do this."); },
+      sign: async (template) => template,
+      publish: ({ kind, content, tags }) => ask(call, "publish", { template: { kind, content, tags } }),
     },
-    channels: {},
+    channels: { list: () => ({ status: "ready", channels }), get: (id) => channels.find((one) => one.id === id), subscribe: () => () => {} },
     agentChoices: {
       ensure() {},
       refresh: async () => {},
@@ -79,6 +122,7 @@ function connect(call, agent) {
     key: agent.pubkey,
     owner: agent.owner,
     relayAuthor: agent.relayAuthor,
+    communityOrigin: agent.community,
     signal: call.signal,
     query: read,
     ...(summaries ? { artifactSummaries: summaries } : {}),
@@ -89,40 +133,44 @@ function connect(call, agent) {
   return { session, client };
 }
 
-const calls = new AsyncLocalStorage();
-const plugins = PLUGINS.map((plugin) => ({
-  ...plugin,
-  tools: plugin.tools(() => {
-    const running = calls.getStore();
-    if (!running) throw new Error("No agent call is running.");
-    return running.session;
-  }),
-}));
-
 const running = new Map(); // call id -> AbortController
-async function run({ id, tool: name, args, agent }) {
-  const tool = plugins.flatMap((plugin) => plugin.tools).find((t) => t.name === name);
-  if (!tool) throw new Error(`No tool ${name}`);
+async function run({ id, plugin, tool: name, args, agent, context = {} }) {
   const stop = new AbortController();
   running.set(id, stop);
   try {
-    const { session, client } = connect({ id, signal: stop.signal }, agent);
+    await app.start(plugin).catch((error) => { throw new Error(`This plugin could not be started on this host: ${error.message}`); });
+    const tool = app.toolNamed(name);
+    if (tool?.plugin !== plugin) throw new Error(`No tool ${name}`);
+    const { session, client } = await connect({ id, signal: stop.signal }, agent, context);
+    const { community: origin, owner: viewer } = agent;
+    const call = { connection: { status: "ready", session, viewer, origin, scope: session.scope } };
     const stopped = new Promise((_, reject) =>
       stop.signal.addEventListener("abort", () => reject(stop.signal.reason), { once: true }));
-    return await calls.run({ session }, () => Promise.race([tool.call(client, {}, args), stopped]));
+    return await app.calls.run(call, () => Promise.race([tool.value.call(client, context, args), stopped]));
   } finally {
     running.delete(id);
     stop.abort(new Error("This call has ended.")); // ends whatever the tool left running
   }
 }
 
-const list = () =>
-  plugins.map(({ id, name, note, tools }) => ({
-    id,
-    name,
-    tools: tools.map(({ name, description, inputSchema }) => ({ name, description, inputSchema })),
-    note: pluginInstructions([{ plugin: id, text: note }]),
-  }));
+let listing;
+/** Every plugin of this bundle, started, with what it gives agents. For build.mjs and check.mjs. */
+async function list() {
+  const plugins = [];
+  for (const { id, name, host } of app.known()) {
+    const error = await app.start(id).then(() => undefined, (reason) => String(reason.message));
+    const given = app.givenBy(id);
+    const values = (kind) => given.filter((one) => one.kind === kind).map((one) => one.value);
+    plugins.push({
+      id, name, error,
+      tools: values("addTool").map(({ name, description, inputSchema }) => ({ name, description, inputSchema })),
+      note: pluginInstructions(values("addInstructions").map(({ text }) => ({ plugin: id, text }))),
+      programs: host?.processes,
+      gives: [...new Set(given.map((one) => one.kind))],
+    });
+  }
+  return plugins;
+}
 
 async function handle(message) {
   if (message.rid !== undefined) {
@@ -131,10 +179,11 @@ async function handle(message) {
     return waiting?.reject(message.refused ? new PublishRejected(message.error, message.error) : new Error(message.error));
   }
   if (message.op === "stop") return running.get(message.id)?.abort(new Error("The call was stopped."));
+  if (message.op === "off") return app.stop(message.plugin);
   try {
     let result = null;
     if (message.op === "call") result = await run(message);
-    else if (message.op === "list") result = list();
+    else if (message.op === "list") result = await (listing = list());
     else if (message.op !== "ping") throw new Error(`Unknown request ${message.op}`);
     send({ id: message.id, result });
   } catch (error) {
@@ -152,4 +201,10 @@ process.stdin.on("data", (chunk) => {
     if (line.trim()) void handle(JSON.parse(line));
   }
 });
-process.stdin.on("end", () => process.exit(0));
+process.stdin.on("end", async () => {
+  await listing;
+  setImmediate(() => process.exit(0));
+});
+// One plugin's loose end must not take the others down.
+process.on("uncaughtException", (error) => console.error("uncaught:", error));
+process.on("unhandledRejection", (error) => console.error("unhandled:", error));

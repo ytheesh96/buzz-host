@@ -381,6 +381,7 @@ int main(int argc, char **argv) {
   char cwd[4096];
   if (!getcwd(cwd, sizeof cwd)) snprintf(cwd, sizeof cwd, ".");
   const char *chat = getenv("BUZZHOST_CHAT");
+  const char *runs_on = getenv("BUZZHOST_RUNTIME");
   const char *runtime = getenv("XDG_RUNTIME_DIR");
   char fallback[64];
   if (!runtime || !*runtime) {
@@ -398,6 +399,7 @@ int main(int argc, char **argv) {
            attention ? "true" : "false", computer ? "true" : "false", orchestrate ? "true" : "false");
   if (push_str(&init, "{\"_buzzMcpInit\":true,\"pubkey\":\"") || push(&init, pubkey, 64) ||
       push_str(&init, flags) || push_str(&init, ",\"chat\":") || json_string(&init, chat ? chat : "") ||
+      push_str(&init, ",\"runtime\":") || json_string(&init, runs_on ? runs_on : "") ||
       push_str(&init, ",\"cwd\":") || json_string(&init, cwd) || push_str(&init, "}\n"))
     die("out of memory");
   init_line = init.data;

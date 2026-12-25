@@ -1,32 +1,37 @@
-// The Buzz plugins whose agent tools buzz-host runs. Each entry repeats the few
-// lines of the plugin's index.tsx that add its tools, without its screens.
-// `buzz/` is buzz-app's src/ (see build.mjs, which also fills in `buzz-note/`:
-// the standing note that index.tsx adds, read from its source).
-//
-// To add a plugin: an entry here, what it may ask for in server/plugin-tools.mjs
-// (RULES), and whatever its tools need from `session` in process.mjs.
-import { docTools } from "buzz/bundled/docs/tools.ts";
-import { createDocsWorkspace } from "buzz/bundled/docs/workspace.ts";
-import manifest from "buzz/bundled/docs/manifest.json";
-import docsNote from "buzz-note/docs";
+// The one list about Buzz's plugins: the agent tools that can't do their job in
+// buzz-host, and why. They are not offered. Every other tool a bundled plugin adds
+// is, from the plugin's own code, with nothing to write down here; check.mjs calls
+// each one, these too.
 
-/** One workspace per call: `session` is made for the call and ends with it. */
-const workspaces = new WeakMap();
-function docsWorkspace(session) {
-  let workspace = workspaces.get(session);
-  if (!workspace) {
-    workspaces.set(session, (workspace = createDocsWorkspace(session)));
-    session.lifetimeSignal.addEventListener("abort", workspace.dispose, { once: true });
-  }
-  return workspace;
-}
+/** tool -> why
+ *   "app"     it needs the owner's open Buzz app.
+ *   "inside"  it is about the app itself.
+ *   "long"    its answer is too long for a turn and sends the agent to a tool that isn't here.
+ *   "ours"    buzz-host has a tool of that name for the same thing, which stays.
+ *   "watch"   it sets up a watch that a plugin runs, which buzz-host can't do yet. */
+export const LIMITED = {
+  saved_item_add: "app", // the owner's Saved list is locked with their key
+  decisions_ask: "app", // decisions are answered in the app
+  plugin_status: "app",
+  plugin_reload: "app",
+  plugin_authoring_guide: "long", // 150,000 characters, and then plugin_reload
+  smart_routing_log: "inside", // answers with an empty log here
+  performance_snapshot: "inside", // measures the app
+  attention_sources: "watch",
+  github_watch_pr: "watch",
+};
 
-export const PLUGINS = [
-  {
-    id: manifest.id,
-    name: manifest.name,
-    note: docsNote,
-    /** `session()` is the running call's. */
-    tools: (session) => docTools(() => docsWorkspace(session())),
-  },
-];
+/** What the owner's own agents are told needs the open app, by the plugin that has to
+ * be on for it: only what a person is likely to ask an agent for. */
+export const AWAY = {
+  "buzz.reminders": "saving items",
+  "buzz.agents": "quick decisions",
+};
+
+/** What plugins may add to agents (`ctx.agents.add…`): tools and notes, which agents
+ * here get, and sources for watches, see above. check.mjs names the plugin that adds
+ * anything else. */
+export const KNOWN_KINDS = new Set(["addTool", "addInstructions", "addAttentionSource"]);
+
+/** Plugins that can't start without a page to draw on. They give agents nothing. */
+export const NEEDS_PAGE = new Set(["buzz.community-marketplace"]);

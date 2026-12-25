@@ -38,6 +38,25 @@ test("until an owner's app has said anything their plugins are on; then what it 
   assert.equal((await fs.stat(file)).mode & 0o777, 0o600);
 });
 
+test("each plugin follows its own switch; until the app has told one, only Docs is on", async (t) => {
+  const GITHUB = "buzz.github";
+  const { switches, start } = await setup(t, { plugins: [DOCS, GITHUB] });
+  const owner = person();
+  const now = (on = switches) => [DOCS, GITHUB].map((id) => on.isOn(owner.pubkey, id));
+  assert.deepEqual(now(), [true, false]);
+  // An app that knows only Docs, as before.
+  await switches.report(report(owner, true, 0), admin);
+  assert.deepEqual(now(), [true, false]);
+  // Switches nobody touched, as Buzz starts them: Docs off, GitHub on.
+  const untouched = JSON.stringify({ plugins: { [DOCS]: { on: false, at: 0 }, [GITHUB]: { on: true, at: 0 } } });
+  const other = person();
+  assert.deepEqual(await switches.report(report(other, true, 0, { content: untouched }), admin), { plugins: { [DOCS]: false, [GITHUB]: true } });
+  await switches.report(report(owner, true, 5, { id: GITHUB }), admin);
+  await switches.report(report(owner, false, 6), admin);
+  assert.deepEqual(now(), [false, true]);
+  assert.deepEqual(now(start()), [false, true]);
+});
+
 test("only the owner's own signature sets their switches", async (t) => {
   const { switches } = await setup(t);
   const [owner, guest] = [person(), person()];
