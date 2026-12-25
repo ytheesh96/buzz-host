@@ -59,7 +59,7 @@ const OPEN_STEPS_RESENT = 8;
 export const RUNTIME_TIMER_POLICY = Object.freeze({ keepAliveMs: 10 * 60_000, reopenLeadMs: 60_000, missedSpacingMs: 20_000, missedGraceMs: 30_000 });
 
 export class SessionPool {
-  constructor({ maxConcurrent = 4, idlePoolSleepMs = 0, agentDir = "", agentPubkey = "", ownerPubkey = "", driverFactory, promptBuilder, activity, usagePublisher, relay, freshDir = "", notifyHost = async () => {}, replyFallback = async () => false, settingsProvider = async () => ({}), sessionOptions = async () => ({}), workspace = async () => ({}), targetOf = null, onOpenFailed = null, onPicksApplied = null, classifyLimit = null, onToolEvent = null, memoryCheck = null, memoryWait = {}, onMemoryWait = null, runtimeTimers = null, timerPolicy = {}, onAutonomousTurn = null, onLostWakeup = null, timerGuard = null, claudeState = null, claudePollMs = CLAUDE_POLL_MS, setTimer = null, typingHeartbeatMs = TYPING_HEARTBEAT_MS, livenessHeartbeatMs = LIVENESS_HEARTBEAT_MS, clock = Date.now, log = console } = {}) {
+  constructor({ maxConcurrent = 4, idlePoolSleepMs = 0, agentDir = "", agentPubkey = "", ownerPubkey = "", driverFactory, promptBuilder, activity, usagePublisher, relay, freshDir = "", notifyHost = async () => {}, replyFallback = async () => false, ownPosts = null, settingsProvider = async () => ({}), sessionOptions = async () => ({}), workspace = async () => ({}), targetOf = null, onOpenFailed = null, onPicksApplied = null, classifyLimit = null, onToolEvent = null, memoryCheck = null, memoryWait = {}, onMemoryWait = null, runtimeTimers = null, timerPolicy = {}, onAutonomousTurn = null, onLostWakeup = null, timerGuard = null, claudeState = null, claudePollMs = CLAUDE_POLL_MS, setTimer = null, typingHeartbeatMs = TYPING_HEARTBEAT_MS, livenessHeartbeatMs = LIVENESS_HEARTBEAT_MS, clock = Date.now, log = console } = {}) {
     this.maxConcurrent = Math.max(1, Math.min(16, Number(maxConcurrent) || 4));
     this.idlePoolSleepMs = Math.max(0, Number(idlePoolSleepMs) || 0);
     this.agentDir = agentDir;
@@ -74,6 +74,8 @@ export class SessionPool {
     this.freshDir = freshDir;
     this.notifyHost = notifyHost;
     this.replyFallback = replyFallback;
+    /** Tells whose turn the agent's posts belong to (own-posts.mjs). */
+    this.ownPosts = ownPosts;
     this.settingsProvider = settingsProvider;
     this.sessionOptions = sessionOptions;
     this.workspace = workspace;
@@ -450,6 +452,7 @@ export class SessionPool {
     const startedAtMs = this.clock();
     const startedAt = new Date(startedAtMs).toISOString();
     const context = { channelId: scope?.channelId, sessionId: state.sessionId, turnId, startedAt };
+    const mark = this.ownPosts?.begin(key, batch?.events, options.adopt?.mark);
     let result = { stopReason: "error" };
     let error = null;
     let session;
@@ -642,7 +645,7 @@ export class SessionPool {
       if (usage) await this.bestEffort("usage publish", () => this.usagePublisher?.(usage));
       await this.bestEffort("activity result", () => this.activity?.result?.(stopReason === "error" ? { error: result.error ?? "turn error" } : { result: { stopReason } }, context));
       const fallbackPosted = stopReason === "end_turn" && result.text && !result.noReply
-        ? await this.replyFallback({ scope, batch, session, result, startedAtMs }).catch((fallbackError) => { this.log.warn?.(`reply fallback: ${fallbackError.message}`); return false; })
+        ? await this.replyFallback({ scope, batch, session, result, startedAtMs, mark }).catch((fallbackError) => { this.log.warn?.(`reply fallback: ${fallbackError.message}`); return false; })
         : false;
       // The session has seen the chat up to this turn's start (a switch back is given what came after).
       // Only for a turn the model really took in: an errored one may never have reached it.
@@ -663,6 +666,7 @@ export class SessionPool {
     } finally {
       stopHeartbeat();
       if (state.active?.turnId === turnId) state.active = null;
+      this.ownPosts?.end(key);
       state.lastUsed = this.clock();
       const finishError = error ? error.message : (result.stopReason === "error" ? (result.error ?? "turn error") : undefined);
       await this.bestEffort("activity finish", () => this.activity?.finish?.({ turnId, channelId: scope?.channelId, sessionId: state.sessionId, startedAt, ...(finishError ? { error: finishError } : {}) }));
@@ -969,6 +973,8 @@ export class SessionPool {
    * reach the chat that set the timer.
    */
   adoptAutonomous(state, auto) {
+    // It runs already, and may post before its turn here begins.
+    auto.mark = this.ownPosts?.here();
     clearTimeout(state.idleTimer);
     state.idleTimer = null;
     if (!this.claudeState || !state.driver?.outdated) return this.runAutonomous(state, auto);

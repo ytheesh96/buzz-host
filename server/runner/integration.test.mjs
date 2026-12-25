@@ -93,8 +93,8 @@ function createFakeRelay({ memberships = [CHANNEL], hScoped = false, failMembers
           }
           this.emit("message", { data: JSON.stringify(["EOSE", a]) });
         } else if (a.startsWith("q-")) {
-          // A read by id finds what the relay holds.
-          for (const event of b?.ids ? stored.filter((e) => b.ids.includes(e.id)) : []) this.emit("message", { data: JSON.stringify(["EVENT", a, event]) });
+          // A read by id or by author finds what the relay holds.
+          for (const event of b?.ids ? stored.filter((e) => b.ids.includes(e.id)) : b?.authors ? stored.filter((e) => b.authors.includes(e.pubkey) && matches(b, e)) : []) this.emit("message", { data: JSON.stringify(["EVENT", a, event]) });
           this.emit("message", { data: JSON.stringify(["EOSE", a]) });
         }
       } else if (type === "CLOSE") {
@@ -1153,4 +1153,206 @@ test("end-to-end: a tap on the agent's option (a kind:7 choice reaction) wakes i
   fakeRelay.deliver(react(OWNER_SK, "Ship it", [["choice", "ship"]]));
   await new Promise((r) => setTimeout(r, 150));
   assert.equal(driver.calls.filter((c) => c.method === "prompt").length, 1);
+});
+
+/**
+ * A runner on a fake relay that keeps what the agent posts. `answers`: what the model writes, turn by
+ * turn; `script` instead for more. `live: false`: the relay doesn't send the agent its own posts.
+ */
+async function chattingRunner(t, { answers = [], script = answers.map((text) => ({ text })), solo = true, live = true, capabilities = {}, env = {} } = {}) {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "runner-posts-"));
+  const relay = createFakeRelay({ memberships: [CHANNEL] });
+  const done = [];
+  const replies = [];
+  const post = (content, { at = Math.floor(Date.now() / 1000), root = "", tags = [] } = {}) => {
+    const event = signEvent(AGENT_SK, { kind: 9, created_at: at, tags: [["h", CHANNEL], ...(root ? [["e", root, "", "root"]] : []), ...tags], content });
+    relay.stored.push(event);
+    if (live) relay.deliver(event);
+    return event;
+  };
+  const driver = createMockDriver({ script, capabilities });
+  const runner = await createRunner({
+    env: {
+      HOME: dir, BUZZ_HOST_HARNESS: "native", BUZZ_HOST_AGENT: AGENT_PK, BUZZ_ACP_AGENT_OWNER: OWNER_PK, BUZZ_PRIVATE_KEY: AGENT_SK,
+      BUZZ_RELAY_URL: "wss://relay.local", BUZZ_HOST_AGENT_DIR: dir, BUZZ_ACP_NO_PRESENCE: "true", BUZZ_ACP_RELAY_OBSERVER: "false", ...env,
+    },
+    WebSocketImpl: relay.WebSocketImpl,
+    driverFactory: async () => driver,
+    notifyHost: async (name, args) => { if (name === "_acp_turn_done") done.push(args); },
+    sendReply: async (text, { replyTo } = {}) => {
+      const event = post(text, { root: replyTo });
+      replies.push(event);
+      return event.id;
+    },
+    control: false,
+    batchWindowMs: 5,
+    log: { warn() {}, error() {}, log() {} },
+  });
+  t.after(async () => {
+    await runner.stop();
+    await fs.rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  });
+  await runner.start();
+  if (solo) relay.deliver(signEvent(OWNER_SK, { kind: 39000, tags: [["d", CHANNEL], ["name", "Solo"], ["t", "buzz.solo"]], content: "" }));
+  const ask = (content, { at = Math.floor(Date.now() / 1000), tags = [] } = {}) => {
+    const event = signEvent(OWNER_SK, { kind: 9, created_at: at, tags: [["h", CHANNEL], ["p", AGENT_PK], ...tags], content });
+    relay.deliver(event);
+    return event;
+  };
+  const turns = async (count) => {
+    for (let i = 0; i < 250 && done.length < count; i++) await new Promise((r) => setTimeout(r, 20));
+    assert.equal(done.length, count, `${count} turns ended`);
+  };
+  return { relay, runner, driver, post, ask, turns, replies: () => replies.map((event) => event.content), posted: replies };
+}
+
+test("a question sent in the same second as the answer to the one before it gets its answer posted", async (t) => {
+  for (const live of [true, false]) {
+    const chat = await chattingRunner(t, { answers: ["first answer", "second answer"], live });
+    chat.ask("first question");
+    await chat.turns(1);
+    assert.deepEqual(chat.replies(), ["first answer"]);
+    chat.ask("second question", { at: chat.posted[0].created_at });
+    await chat.turns(2);
+    assert.deepEqual(chat.replies(), ["first answer", "second answer"], live ? "" : "the relay didn't send the agent's own posts");
+  }
+});
+
+const own = (relay) => relay.queries.filter((filter) => filter.authors?.includes(AGENT_PK));
+
+test("a question that waited behind the turn before it isn't taken as answered by that turn's post", async (t) => {
+  let chat;
+  const script = [
+    { text: "done", onStart: () => { chat.ask("second question", { at: Math.floor(Date.now() / 1000) - 30 }); chat.post("first answer, sent by the agent"); }, delayMs: 5 },
+    { text: "second answer" },
+  ];
+  // Its driver takes nothing into a running turn, so the second question waits. Its sender's clock is behind.
+  chat = await chattingRunner(t, { script, capabilities: { steer: false } });
+  chat.ask("first question");
+  await chat.turns(2);
+  assert.deepEqual(chat.replies(), ["second answer"], "and the first turn's closing words stay private");
+});
+
+test("what the agent sent itself in its turn is not posted twice, and heard live it costs no read", async (t) => {
+  for (const live of [true, false]) {
+    let chat;
+    const script = ["one", "two"].map((name) => ({ text: `closing words ${name}`, onStart: () => { chat.post(`answer ${name}`); } }));
+    chat = await chattingRunner(t, { script, live });
+    const { created_at: at } = chat.ask("first question");
+    await chat.turns(1);
+    chat.ask("second question", { at });
+    await chat.turns(2);
+    assert.deepEqual(chat.replies(), []);
+    assert.equal(own(chat.relay).length, live ? 0 : 2);
+  }
+});
+
+test("an answer in another thread, the runner's own words, edits and reactions don't stand in for an answer", async (t) => {
+  let chat;
+  let second;
+  let release;
+  const other = new Promise((resolve) => { release = resolve; });
+  const script = [
+    { text: "answer in the first thread" },
+    { text: "closing words", onStart: () => { chat.post("answer in the second thread", { root: second.id }); } },
+  ];
+  chat = await chattingRunner(t, { script, solo: false });
+  const prompt = chat.driver.prompt;
+  let started = 0;
+  chat.driver.prompt = async (...args) => {
+    const n = ++started;
+    const result = await prompt(...args);
+    if (n === 1) await other;
+    return result;
+  };
+  const first = chat.ask("first thread");
+  for (let i = 0; i < 100 && !started; i++) await new Promise((r) => setTimeout(r, 10));
+  second = chat.ask("second thread");
+  await chat.turns(1);
+  // The first thread's turn still runs. The owner asks for its state: the runner answers that itself.
+  chat.ask("/status", { tags: [["e", first.id, "", "root"]] });
+  for (let i = 0; i < 100 && chat.posted.length < 1; i++) await new Promise((r) => setTimeout(r, 10));
+  assert.equal(chat.posted.length, 1, "the command's reply");
+  for (const kind of [7, 40003]) {
+    const event = signEvent(AGENT_SK, { kind, tags: [["h", CHANNEL], ["e", first.id, "", "root"]], content: "+" });
+    chat.relay.stored.push(event);
+    chat.relay.deliver(event);
+  }
+  release();
+  await chat.turns(2);
+  assert.deepEqual(chat.replies().slice(1), ["answer in the first thread"]);
+});
+
+test("a message folded into a running turn gets its answer, though the agent had posted before it", async (t) => {
+  let chat;
+  let release;
+  const waiting = new Promise((resolve) => { release = resolve; });
+  chat = await chattingRunner(t, { script: [{ text: "answer to the second" }] });
+  const prompt = chat.driver.prompt;
+  chat.driver.prompt = async (...args) => {
+    chat.post("answer to the first");
+    chat.ask("second question");
+    await waiting;
+    return prompt(...args);
+  };
+  chat.ask("first question");
+  for (let i = 0; i < 100 && !chat.driver.calls.some((call) => call.method === "steer"); i++) await new Promise((r) => setTimeout(r, 10));
+  await new Promise((r) => setTimeout(r, 20));
+  release();
+  await chat.turns(1);
+  assert.deepEqual(chat.replies(), ["answer to the second"]);
+});
+
+test("a timer or watch of a thread that works at the same time: the answer in that thread is still the asker's", async (t) => {
+  for (const live of [true, false]) {
+    const R = "ab".repeat(32);
+    let chat;
+    let woken;
+    let release;
+    const started = new Promise((resolve) => { woken = resolve; });
+    const waiting = new Promise((resolve) => { release = resolve; });
+    chat = await chattingRunner(t, { live });
+    chat.driver.prompt = async (session, blocks) => {
+      if (blocks.join("\n").includes("WATCH")) { woken(); await waiting; return { stopReason: "end_turn", text: "", sessionId: session.id }; }
+      chat.post("the answer", { root: R });
+      return { stopReason: "end_turn", text: "closing words", sessionId: session.id };
+    };
+    await chat.runner.wakes.submit({ id: "watch-1", channel: CHANNEL, root: R, prompt: "WATCH" });
+    await started;
+    chat.ask("question in the thread", { tags: [["e", R, "", "root"]] });
+    await chat.turns(1);
+    release();
+    await chat.turns(2);
+    assert.deepEqual(chat.replies(), [], `live: ${live}`);
+  }
+});
+
+test("a wake that posts with the CLI and ends with a remark posts once; a message that waited behind it is answered", async (t) => {
+  for (const live of [true, false]) {
+    let chat;
+    chat = await chattingRunner(t, { live, env: { BUZZHOST_NO_ORCHESTRATE: "1" } });
+    chat.driver.prompt = async (session, blocks) => {
+      if (!blocks.join("\n").includes("WATCH")) return { stopReason: "end_turn", text: "the answer", sessionId: session.id };
+      chat.ask("question");
+      await new Promise((r) => setTimeout(r, 30));
+      chat.post("the report");
+      return { stopReason: "end_turn", text: "a remark", sessionId: session.id };
+    };
+    await chat.runner.wakes.submit({ id: "watch-2", channel: CHANNEL, prompt: "WATCH" });
+    await chat.turns(2);
+    assert.deepEqual(chat.replies(), ["the answer"], `live: ${live}`);
+  }
+});
+
+test("a turn Claude started by itself (its timer) that posts before it is taken over", async (t) => {
+  for (const live of [true, false]) for (const posts of [true, false]) {
+    const chat = await chattingRunner(t, { live, answers: ["hello"] });
+    chat.ask("first");
+    await chat.turns(1);
+    const state = chat.runner.pool.scopes.get(CHANNEL);
+    chat.runner.pool.adoptAutonomous(state, { id: "auto-1", sessionId: state.sessionId, source: "schedule_wakeup", startedAt: Date.now(), attach: async () => ({ stopReason: "end_turn", text: "timer words" }) });
+    if (posts) chat.post("timer report");
+    await chat.turns(2);
+    assert.deepEqual(chat.replies(), posts ? ["hello"] : ["hello", "timer words"], `live ${live} posts ${posts}`);
+  }
 });
