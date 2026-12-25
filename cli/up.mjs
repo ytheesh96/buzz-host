@@ -430,6 +430,7 @@ export async function ensureService({ platform, run, uid, paths, restart, log })
       await run("launchctl", ["bootout", target], { timeout: 60_000 }).catch(() => {});
       for (let i = 0; i < 20 && (await loaded()); i++) await sleep(250);
     }
+    await run("launchctl", ["enable", target], { timeout: 60_000 }); // `down` disabled it
     await run("launchctl", ["bootstrap", domain, paths.serviceFile], { timeout: 60_000 });
     log(wasLoaded ? `reloaded ${SERVER_LABEL}` : `started ${SERVER_LABEL}`);
     return wasLoaded ? "restarted" : "started";

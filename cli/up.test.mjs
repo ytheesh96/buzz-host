@@ -360,6 +360,7 @@ test("darwin: the LaunchAgent is bootstrapped once, then left alone", async (t) 
   assert.equal(first.service, "started");
   assert.deepEqual(names(calls, "launchctl"), [
     "print gui/1000/com.buzz-host.server",
+    "enable gui/1000/com.buzz-host.server",
     `bootstrap gui/1000 ${path.join(home, "Library/LaunchAgents/com.buzz-host.server.plist")}`,
   ]);
   assert.deepEqual(names(calls, "loginctl"), []);

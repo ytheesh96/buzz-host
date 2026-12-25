@@ -53,6 +53,7 @@ SERVER_FILES=(
   runtime-timers-host.mjs
   host-events.mjs
   host-update.mjs
+  host-stopped.mjs
   agent-restart.mjs
   worker-watch.mjs
   wake-delivery.mjs
@@ -127,6 +128,7 @@ install_launch_agent() {
         sleep 0.5
       done
     fi
+    launchctl enable "$domain/$label" # `buzz-host down` disabled it
     launchctl bootstrap "$domain" "$plist"
     launchctl print "$domain/$label" | grep -E '^[[:space:]]*state = ' || true
   fi

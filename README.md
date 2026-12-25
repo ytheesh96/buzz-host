@@ -1076,6 +1076,10 @@ the `com.buzz-host.update` LaunchAgent (macOS: daily at 04:xx). Both run
 - does nothing on a git-deployed host (`.git-deploy`, `buzz-host-deploy.timer`, or no
   `runtime/current` matching the installed files);
 - with `autoUpdate: false` (`up --no-auto-update`), only refreshes the cached check;
+- leaves a buzz-host that was stopped on purpose (`buzz-host down`, Cancel in Buzz) as it is, not
+  updated; it updates again once it is started. By hand, `buzz-host update` and `--rollback`
+  install without starting it (so without the health and doctor checks), and say so. One that
+  crashed, or was restarting, comes back as always;
 - skips a version that already failed its health or doctor check here, or that you rolled
   back from (`buzz-host update` retries it);
 - retries the release check and downloads on network errors (DNS, connection refused or
@@ -1179,6 +1183,7 @@ back, 2 for a bad command line.
 | `agents` | no | `updated`: one row per activated agent, with `result` `restarted`, `not-running`, `unsupported`, `timeout` or `failed` (plus `error`) |
 | `reason` / `error` | no | Why it was skipped / why it failed. `rolled-back` also has `error`, and `rollbackError` if the rollback failed too |
 | `managed` | no | `false` on `--check` when this host can't update itself (`reason` says why) |
+| `stopped` | no | `true` when buzz-host was stopped on purpose (`buzz-host down`): it isn't started |
 | `gateway` | no | `updated`, when the optional iroh gateway unit (`buzz-host-iroh-gateway`, [docs/iroh-gateway.md](docs/iroh-gateway.md)) is running but not on the new `buzz-host-iroh`: `{"state":"stale","pid":…}` (restart it when convenient: `systemctl --user restart buzz-host-iroh-gateway`), `{"state":"restarted"}` / `{"state":"restart-failed","error":…}` with `--restart-gateway` or `BUZZ_HOST_RESTART_GATEWAY=1`, or `{"state":"unknown","error":…}`. Never restarted by default: it carries people's live chat |
 
 ### Update status for the app (RPC)
@@ -1235,7 +1240,7 @@ exits 2).
 |---|---|
 | `up` | Install/upgrade and start (above). Its `--json` contract is unchanged |
 | `status [--json]` | buzz-host's and every agent's unit state (`active`, `inactive`, `failed`…), listener `/health`, URL, iroh node id, discovery, version. Exit 0 when buzz-host is running, 3 when it isn't |
-| `down [agent] [--keep-agents]` | Stop buzz-host and all agents, or just one agent. Units stay installed: they start at the next login, `up` restarts buzz-host and the Claude agents that stopped with it (not one stopped before, by name), `restart --agents` starts every agent. While down, `status --json` says `leftStopped` for each Claude agent |
+| `down [agent] [--keep-agents]` | Stop buzz-host and all agents. They stay stopped, also after an update or a new login, until buzz-host is started again (the note is `~/.local/share/buzz-host/stopped.json`): `up` starts it and the Claude agents that stopped with it (not one stopped before, by name), `restart --agents` starts it and every agent. With `--keep-agents` the agents aren't touched. Naming an agent stops just that one, until the next login. While down, `status --json` says `leftStopped` for each Claude agent |
 | `restart [agent] [--agents]` | Restart buzz-host and wait for `/health`; agents keep running unless `--agents`, or name one. Also starts a stopped unit |
 | `restart [agent] --when-idle [--max-wait <min>]` | Restart only agents (all running ones, or the named one), each once it has no turn in progress; buzz-host itself is left alone. Exit 1 if one timed out or failed |
 | `update [--check] [--channel prerelease] [--version vX.Y.Z] [--no-agents] [--no-doctor]` | Install the latest release, restart buzz-host (rolling back if it's unhealthy or doctor finds a new failure), then each agent once idle (see [Updates](#updates)) |
@@ -1281,7 +1286,7 @@ gets release updates. To move one to the release install, see
 - **Manual deploy:** `./deploy.sh [host]` (default `omarchy`, over SSH) or `./deploy.sh --local` directly on the server (atomic temp-file + `mv` installs, preserving unmanaged binaries like `bin/buzz`).
 - **Pull-based auto-deploy on merge (`buzz-host-deploy.timer`):**
   - Enable once on the server: `./server/enable-auto-deploy.sh --seed` (or without `--seed` to deploy immediately).
-  - Every 2 minutes `server/auto-deploy.sh` fetches `origin/main` into a dedicated clean checkout (`~/.local/share/buzz-host-deploy/repo`, separate from `~/Work/buzz-host`; cloned from the public `https://github.com/ytheesh96/buzz-host.git` unless `BUZZ_HOST_REPO_URL` says otherwise), skips restarting if no files under `server/`, `hermes-plugin/`, `agy-plugin/` or `deploy.sh` changed, runs the local server test suites, snapshots managed files, installs atomically via `deploy.sh --local`, restarts `buzz-host.service`, and verifies `is-active` + `http://127.0.0.1:<port>/health` — rolling back automatically on failure.
+  - Every 2 minutes `server/auto-deploy.sh` fetches `origin/main` into a dedicated clean checkout (`~/.local/share/buzz-host-deploy/repo`, separate from `~/Work/buzz-host`; cloned from the public `https://github.com/ytheesh96/buzz-host.git` unless `BUZZ_HOST_REPO_URL` says otherwise), skips restarting if no files under `server/`, `hermes-plugin/`, `agy-plugin/` or `deploy.sh` changed, runs the local server test suites, snapshots managed files, installs atomically via `deploy.sh --local`, restarts `buzz-host.service`, and verifies `is-active` + `http://127.0.0.1:<port>/health` — rolling back automatically on failure. While buzz-host is stopped on purpose (`buzz-host down`) it deploys nothing.
   - **Agents restart too when their code changed.** If the deployed diff touches a file the agent units load (`server/agent-files.mjs` decides: `server/runner/`, `agy-plugin/`, `agent-run`, `buzz-agent@.service`, the MCP bridge, the sandbox's container side (`docker-run`, `container-*`, `docker.mjs`), and every top-level module those import, e.g. `noble.mjs`; tests excluded), auto-deploy starts `buzz-host restart --when-idle` in a transient unit, `buzz-host-agent-restart.service`. Each running agent restarts as soon as it has no turn in progress, so no turn is cut off. A deploy that only changes host-side files (`buzz-host.mjs`, `orchestrator.mjs`, `catalog.mjs`, …) leaves the agents running, as before. A restart still waiting on a busy agent is paused while the next deploy installs, then started again (also after a rollback, which now restores `runner/` too). Watch it with `journalctl --user -u buzz-host-agent-restart`.
   - Overrides go in `~/.config/buzz-host/auto-deploy.env` (read by `buzz-host-deploy.service`): `BUZZ_HOST_AGENT_RESTART=off` (never restart agents), `BUZZ_HOST_AGENT_RESTART_MAX_WAIT=<minutes>` (default 360: give up on an agent still mid-turn), `BUZZ_HOST_REPO_URL`, `BUZZ_HOST_BRANCH`.
   - Trigger on demand: `systemctl --user start buzz-host-deploy.service`; inspect logs with `journalctl --user -u buzz-host-deploy.service`.

@@ -228,7 +228,15 @@ function systemdBackend({ run }) {
     async disableAndStop(pubkey) {
       await systemctl("disable", "--now", unit(pubkey));
     },
-    // Stop now; the unit stays enabled, so it comes back at the next login.
+    // Whether it starts at login; enable and disable neither start nor stop it.
+    enabled: (pubkey) => systemctl("is-enabled", unit(pubkey)).then(({ stdout }) => stdout.trim() === "enabled", () => false),
+    async enable(pubkey) {
+      await systemctl("enable", unit(pubkey));
+    },
+    async disable(pubkey) {
+      await systemctl("disable", unit(pubkey));
+    },
+    // Stop now; an enabled unit comes back at the next login.
     async stop(pubkey) {
       await systemctl("stop", unit(pubkey));
     },
@@ -260,6 +268,12 @@ function systemdBackend({ run }) {
     server: {
       unit: SERVER_UNIT,
       status: () => isActive(SERVER_UNIT),
+      async enable() {
+        await systemctl("enable", SERVER_UNIT);
+      },
+      async disable() {
+        await systemctl("disable", SERVER_UNIT);
+      },
       async start() {
         await systemctl("start", SERVER_UNIT);
       },
@@ -328,6 +342,12 @@ function launchdBackend({ run, fs, home, libDir, uid, runtimeDir, launchAgentsDi
   }
   const unload = (pubkey) => unloadAt(target(pubkey));
 
+  /** launchd refuses to bootstrap a job that `down` disabled. */
+  async function bootstrapServer() {
+    await launchctl("enable", serverTarget);
+    await launchctl("bootstrap", domain, serverPlist);
+  }
+
   return {
     platform: "darwin",
     unit: label,
@@ -357,6 +377,14 @@ function launchdBackend({ run, fs, home, libDir, uid, runtimeDir, launchAgentsDi
       if (await loaded(pubkey)) await unload(pubkey);
       await fs.rm(plistPath(pubkey), { force: true });
     },
+    // Whether it starts at login: its plist is there. Neither starts nor stops it.
+    enabled: (pubkey) => fs.access(plistPath(pubkey)).then(() => true, () => false),
+    async enable(pubkey) {
+      await writePlist(pubkey);
+    },
+    async disable(pubkey) {
+      await fs.rm(plistPath(pubkey), { force: true });
+    },
     // Unload but keep the plist: RunAtLoad starts it again at the next login.
     async stop(pubkey) {
       if (await loaded(pubkey)) await unload(pubkey);
@@ -369,15 +397,22 @@ function launchdBackend({ run, fs, home, libDir, uid, runtimeDir, launchAgentsDi
     server: {
       unit: SERVER_LABEL,
       status: () => stateOf(serverTarget),
+      // launchd keeps this itself, so an update that rewrites the plist doesn't turn it on again.
+      async enable() {
+        await launchctl("enable", serverTarget);
+      },
+      async disable() {
+        await launchctl("disable", serverTarget);
+      },
       async start() {
-        if (!(await loadedAt(serverTarget))) await launchctl("bootstrap", domain, serverPlist);
+        if (!(await loadedAt(serverTarget))) await bootstrapServer();
       },
       async stop() {
         if (await loadedAt(serverTarget)) await unloadAt(serverTarget);
       },
       async restart() {
         if (await loadedAt(serverTarget)) await launchctl("kickstart", "-k", serverTarget);
-        else await launchctl("bootstrap", domain, serverPlist);
+        else await bootstrapServer();
       },
       logPath: path.join(logDir, "server.log"),
       logs: (lines = 80) => tailFile(path.join(logDir, "server.log"), clampLines(lines), { fs }),

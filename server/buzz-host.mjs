@@ -26,6 +26,7 @@ import path from "node:path";
 import os from "node:os";
 import { replaceFile } from "./atomic-write.mjs";
 import { createAttention } from "./attention.mjs";
+import { startedAgain } from "./host-stopped.mjs";
 import { createUpdateService } from "./host-update.mjs";
 import { createMcpServer } from "./mcp-server.mjs";
 import { createDocs } from "./docs.mjs";
@@ -2810,6 +2811,18 @@ async function reconcileOwnerMounts(m) {
   }
 }
 await reconcileCustomRuntimes(allAgentMetas);
+// `buzz-host down` had turned off starting at login.
+async function startAtLoginAgain() {
+  let done = false;
+  try {
+    const activated = (await listAllMetas()).filter((m) => m?.activated).map((m) => m.pubkey);
+    done = await startedAgain({ home: HOME, services: plainServices, activated });
+  } catch (error) {
+    console.error(`starting at login: ${error.message}`);
+  }
+  if (!done) setTimeout(startAtLoginAgain, 5 * 60_000).unref();
+}
+await startAtLoginAgain();
 await claudeRpc.start();
 // Agents whose wrapper still starts the Node buzz-mcp.mjs switch to the C
 // bridge once it is installed. Running sessions keep the process they have;
