@@ -19,6 +19,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { agentRelay } from "./memory.mjs";
 import { PLUGINS } from "./plugin-tools-list.mjs";
+import { PLUGINS_ON } from "./plugin-tools-on.mjs";
 
 const CORE = path.join(path.dirname(fileURLToPath(import.meta.url)), "plugin-tools-core.mjs");
 const HEX64 = /^[0-9a-f]{64}$/;
@@ -314,6 +315,7 @@ export function createPluginTools({
   fetch = globalThis.fetch,
   core = CORE,
   node = process.execPath,
+  canLock = CAN_LOCK,
   idleMs = IDLE_MS,
   callMs = CALL_MS,
   pingMs = PING_MS,
@@ -375,10 +377,16 @@ export function createPluginTools({
     return mine;
   }
 
+  /** The tools and standing notes an agent has now. None on a Node that can't lock the process. */
+  function pluginsOn() {
+    const on = canLock ? PLUGINS : [];
+    return { tools: on.flatMap((plugin) => plugin.tools), notes: on.map((plugin) => plugin.note).filter(Boolean) };
+  }
+
   async function run(pubkey, name, args, { signal }) {
     const plugin = PLUGIN_OF.get(name);
     if (!plugin) throw new Error(`No tool ${name}`);
-    if (!CAN_LOCK) throw new Error("Plugin tools need Node 25.3 or newer on this host; ask your owner to update it.");
+    if (!canLock) throw new Error("Plugin tools need Node 25.3 or newer on this host; ask your owner to update it.");
     if (JSON.stringify(args).length > MAX_ARGS) throw new Error("That is too much for one call; shorten it or split it up.");
     const relay = await agentRelay({ dataDir, pubkey, fetch });
     const agent = { pubkey, owner: relay.owner, community: communityOrigin(relay.url), ...(await communityInfo(relay.url)) };
@@ -394,8 +402,9 @@ export function createPluginTools({
   }
 
   return {
-    handles: (name) => PLUGIN_OF.has(name),
+    handles: (name) => name === PLUGINS_ON || PLUGIN_OF.has(name),
     async call(pubkey, name, args = {}, options = {}) {
+      if (name === PLUGINS_ON) return pluginsOn();
       const turn = RULES.get(PLUGIN_OF.get(name))?.turnOf(name, args);
       const work = () => run(pubkey, name, args, options);
       return turn === undefined ? work() : inTurn(`${pubkey}:${turn}`, work);

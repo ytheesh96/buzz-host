@@ -18,6 +18,7 @@ import { ATTENTION_TOOLS } from "./attention-core.mjs";
 import { MEMORY_TOOLS, readSessionFile } from "./memory.mjs";
 import { ORCHESTRATOR_TOOLS } from "./orchestrator.mjs";
 import { PLUGIN_TOOLS } from "./plugin-tools-list.mjs";
+import { listedTools } from "./plugin-tools-on.mjs";
 import { isWorkspaceTool, WORKSPACE_TOOLS } from "./sidebar-workspaces.mjs";
 
 const pubkey = process.argv[2] ?? process.env.BUZZHOST_AGENT ?? "";
@@ -160,7 +161,7 @@ async function handle(request, signal) {
     case "tools/list":
       return {
         tools: [
-          ...TOOLS.map(({ name, description, inputSchema }) => ({ name, description, inputSchema })),
+          ...(await listedTools(TOOLS, (name) => call(name, {}, CALL_TIMEOUT_MS, signal))),
           // A desktop that cannot start must not take memory and Attention down with it.
           ...(await computerTools().catch((error) => {
             process.stderr.write(`buzz-mcp: computer tools unavailable: ${error.message}\n`);

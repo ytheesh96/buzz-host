@@ -42,6 +42,7 @@ import { createReplyFallback } from "./session/fallback.mjs";
 import { createWorkspaceProvider } from "./session/workspace.mjs";
 import { readWorkspace } from "../workspace.mjs";
 import { prepareSessionMcp } from "../connectors/resolve.mjs";
+import { PLUGINS_ON } from "../plugin-tools-on.mjs";
 import { CONTINUE_PROMPT, RecoveryCoordinator, targetSpec } from "./recovery/coordinator.mjs";
 import { classifyTurnLimit } from "./recovery/limits.mjs";
 import { buildRecoveryNote } from "./recovery/handoff.mjs";
@@ -352,6 +353,10 @@ export async function createRunner(options = {}) {
     },
     workspace: workspaceProvider,
     attentionEnabled: options.attentionEnabled ?? true,
+    pluginNotes: async () => {
+      try { return (await callAttention(identity.agentPubkey, PLUGINS_ON)).notes; }
+      catch { return []; }
+    },
   });
   // Multi-runtime: the agent's own target, one driver per target, and each chat's target from its settings.
   const defaultTarget = options.defaultTarget ?? defaultTargetOf(config);

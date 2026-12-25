@@ -26,6 +26,7 @@ import { ATTENTION_TOOLS } from "./attention-core.mjs";
 import { MEMORY_TOOLS, readSessionFile } from "./memory.mjs";
 import { ORCHESTRATOR_TOOLS } from "./orchestrator.mjs";
 import { PLUGIN_TOOLS } from "./plugin-tools-list.mjs";
+import { listedTools } from "./plugin-tools-on.mjs";
 import { isWorkspaceTool, WORKSPACE_TOOLS } from "./sidebar-workspaces.mjs";
 
 const HEX64 = /^[0-9a-f]{64}$/;
@@ -168,7 +169,7 @@ export function createMcpServer({ runDir, callTool, computerModule = null, log =
       case "tools/list":
         return {
           tools: [
-            ...toolsFor(session).map(({ name, description, inputSchema }) => ({ name, description, inputSchema })),
+            ...(await listedTools(toolsFor(session), (name) => callTool(session.pubkey, name, {}, { signal }))),
             // A desktop that cannot start must not take memory and Attention down with it.
             ...(await computerTools(session).catch((error) => {
               log.warn?.(`buzz-mcp: computer tools unavailable: ${error.message}`);

@@ -4,9 +4,9 @@
 /** What the bundle was built from; plugin-tools.test.mjs says when it no longer matches. */
 export const BUILT_FROM = {
   "buzzApp": "241dfce456 2026-12-24",
-  "core": "4c10907dc2f0303f6abf21c4b6452957d872b9012175cc2a11e04f0db7d53dac",
+  "core": "4d6aa404d8763b34863f72e66173803107d4b5bd4320684e3d28684ed436ea28",
   "parts": {
-    "lock.mjs": "7f8baf7f96922595e6913d00befac1fc47c4a941901d976d175a2f978dfe51fb",
+    "lock.mjs": "bca4c273a7aa8043fee75d4921a5e280934411714dc8c6f5be6853cbec6f4f59",
     "plugins.mjs": "ea1183600a32cd2cec01554c2bf2663f4859b83bb739f19c4e73d22202152e5d",
     "process.mjs": "3d43fbcf3117d207f796e508a72b7e7a98292a806829d257745c6b18cb938f7a"
   }
@@ -170,5 +170,3 @@ export const PLUGINS = [
 ];
 
 export const PLUGIN_TOOLS = PLUGINS.flatMap((plugin) => plugin.tools);
-/** The plugins' standing notes, given to the agent in every turn. */
-export const PLUGIN_NOTES = PLUGINS.map((plugin) => plugin.note).filter(Boolean);

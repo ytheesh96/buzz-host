@@ -24,6 +24,7 @@ SERVER_FILES=(
   plugin-tools.mjs
   plugin-tools-core.mjs
   plugin-tools-list.mjs
+  plugin-tools-on.mjs
   nip44.mjs
   discovery.mjs
   attention-relay.mjs

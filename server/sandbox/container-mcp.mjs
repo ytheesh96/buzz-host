@@ -17,6 +17,7 @@ import readline from "node:readline";
 import { ATTENTION_TOOLS } from "../attention-core.mjs";
 import { MEMORY_TOOLS, readSessionFile } from "../memory.mjs";
 import { PLUGIN_TOOLS } from "../plugin-tools-list.mjs";
+import { listedTools } from "../plugin-tools-on.mjs";
 
 const SOCKET = process.env.BUZZ_HOST_MCP_SOCK || "/run/buzz-sandbox/mcp.sock";
 const withAttention = process.env.BUZZ_SANDBOX_ATTENTION === "1";
@@ -147,8 +148,8 @@ async function handle(request, signal) {
     case "ping":
       return {};
     case "tools/list": {
-      const own = TOOLS.map(({ name, description, inputSchema }) => ({ name, description, inputSchema }));
-      const ownNames = new Set(own.map((t) => t.name));
+      const own = await listedTools(TOOLS, (name) => call(name, {}, signal));
+      const ownNames = new Set(TOOLS.map((t) => t.name));
       const orch = (await orchestratorTools().catch(() => [])).filter((t) => !ownNames.has(t.name));
       for (const t of orch) ownNames.add(t.name);
       const desk = await computerTools().catch(() => null);

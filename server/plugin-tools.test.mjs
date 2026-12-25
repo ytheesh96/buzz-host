@@ -16,7 +16,8 @@ import { createMcpServer } from "./mcp-server.mjs";
 import { readSessionFile } from "./memory.mjs";
 import { schnorr, bytesToHex, hexToBytes } from "./noble.mjs";
 import { communityOrigin, createPluginTools } from "./plugin-tools.mjs";
-import { BUILT_FROM, PLUGINS, PLUGIN_NOTES, PLUGIN_TOOLS } from "./plugin-tools-list.mjs";
+import { BUILT_FROM, PLUGINS, PLUGIN_TOOLS } from "./plugin-tools-list.mjs";
+import { PLUGINS_ON } from "./plugin-tools-on.mjs";
 import { createTurnNotes } from "./runner/prompt/notes.mjs";
 import { createSandboxMcpBridge, isAllowedSandboxTool } from "./sandbox/mcp-bridge.mjs";
 
@@ -149,12 +150,16 @@ test("the bundle matches its record, and the list matches the bundle", async () 
   assert.ok(PLUGIN_TOOLS.find((tool) => tool.name === "doc_history").inputSchema.properties.cursor);
 });
 
-test("sandboxed agents get every plugin tool, and every turn carries the plugin's note", async () => {
+test("sandboxed agents get every plugin tool, and every turn carries the plugin's note", async (t) => {
   for (const { name } of PLUGIN_TOOLS) assert.ok(isAllowedSandboxTool(name), name);
-  assert.equal(PLUGIN_NOTES.length, 1);
-  assert.match(PLUGIN_NOTES[0], /^<plugin-instructions plugin="buzz\.docs">\n.*doc_help[^]*\n<\/plugin-instructions>$/);
-  const notes = createTurnNotes();
-  for (let turn = 0; turn < 2; turn += 1) assert.ok((await notes({ sessionId: "s" })).includes(PLUGIN_NOTES[0]));
+  const { tools, agent } = await setup(t);
+  const notes = createTurnNotes({ pluginNotes: async () => (await tools.call(agent.pubkey, PLUGINS_ON)).notes });
+  const of = (all) => all.filter((note) => note.startsWith("<plugin-instructions"));
+  for (let turn = 0; turn < 2; turn += 1) {
+    const given = of(await notes({ sessionId: "s" }));
+    assert.equal(given.length, 1);
+    assert.match(given[0], /^<plugin-instructions plugin="buzz\.docs">\n.*doc_help[^]*\n<\/plugin-instructions>$/);
+  }
 });
 
 test("creating a doc hands its storage to the owner before any content is written", async (t) => {
@@ -419,8 +424,8 @@ test("a tool's path must be a plain file of a sane size", { skip: process.platfo
   assert.equal(await readSessionFile(dir, "ok"), "hi");
 });
 
-test("a doc and a stop both get through every way an agent session reaches buzz-host", async (t) => {
-  const { relay, tools, agent } = await setup(t);
+/** Every way an agent session reaches buzz-host: its input and output streams. */
+async function ways(t, { tools, agent }) {
   const runDir = await fs.mkdtemp(path.join(os.tmpdir(), "bh-run-"));
   t.after(() => fs.rm(runDir, { recursive: true, force: true }));
   const callTool = (...args) => tools.call(...args);
@@ -441,18 +446,25 @@ test("a doc and a stop both get through every way an agent session reaches buzz-
   const socket = createConnection(await mcp.start());
   t.after(() => socket.destroy());
   socket.write(`${JSON.stringify({ _buzzMcpInit: true, pubkey: agent.pubkey, cwd: runDir })}\n`);
-  const ways = {
+  return {
     "the host's own session server": [socket, socket],
     "the fallback without the compiled bridge": script("buzz-mcp.mjs", [agent.pubkey], { XDG_RUNTIME_DIR: runDir }),
     "a sandboxed agent's box": script("sandbox/container-mcp.mjs", [], { BUZZ_HOST_MCP_SOCK: sockPath }),
   };
-  for (const [way, [input, output]] of Object.entries(ways)) {
-    const answers = new Map();
-    readline.createInterface({ input: output }).on("line", (line) => {
-      const message = JSON.parse(line);
-      answers.set(message.id, message.result);
-    });
-    const send = (message) => input.write(`${JSON.stringify({ jsonrpc: "2.0", ...message })}\n`);
+}
+function session([input, output]) {
+  const answers = new Map();
+  readline.createInterface({ input: output }).on("line", (line) => {
+    const message = JSON.parse(line);
+    answers.set(message.id, message.result);
+  });
+  return { answers, send: (message) => input.write(`${JSON.stringify({ jsonrpc: "2.0", ...message })}\n`) };
+}
+
+test("a doc and a stop both get through every way an agent session reaches buzz-host", async (t) => {
+  const { relay, tools, agent } = await setup(t);
+  for (const [way, streams] of Object.entries(await ways(t, { tools, agent }))) {
+    const { answers, send } = session(streams);
     const docSet = (id, text) => send({ id, method: "tools/call", params: { name: "doc_set", arguments: { id: randomUUID(), title: way, text } } });
     send({ id: 1, method: "tools/list" });
     docSet(2, "x");
@@ -471,6 +483,19 @@ test("a doc and a stop both get through every way an agent session reaches buzz-
     relay.before = async () => {};
     assert.equal(relay.sent.length, posts);
   }
+});
+
+test("a host whose Node can't lock the process offers no plugin tools and no note", async (t) => {
+  const { tools, agent, call } = await setup(t, { canLock: false });
+  assert.deepEqual(await tools.call(agent.pubkey, PLUGINS_ON), { tools: [], notes: [] });
+  for (const [way, streams] of Object.entries(await ways(t, { tools, agent }))) {
+    const { answers, send } = session(streams);
+    send({ id: 1, method: "tools/list" });
+    await until(() => answers.has(1));
+    const names = answers.get(1).tools.map((tool) => tool.name);
+    assert.ok(names.includes("mem_get") && !names.some((name) => name.startsWith("doc_") || name === PLUGINS_ON), way);
+  }
+  await assert.rejects(call("doc_get"), /need Node 25\.3 or newer/);
 });
 
 /** Runs `body` in place of the plugins' code, in the same kind of process. `ask` is its way to buzz-host. */
@@ -506,6 +531,8 @@ test("the process has no files, network, programs or environment", async (t) => 
     tcp: await attempt(() => new Promise((r, j) => get("net").connect(9, "127.0.0.1").on("connect", () => r(1)).on("error", j))),
     lookup: await attempt(() => get("dns/promises").lookup("localhost")),
     signal: typeof process.kill,
+    priority: typeof get("os").setPriority,
+    engineFlags: typeof get("v8").setFlagsFromString,
     socket: await attempt(() => new Promise((r, j) => get("net").connect(args.socket).on("connect", () => r(1)).on("error", j))),
     database: await attempt(() => typeof get("node:sqlite")),
   }) });`);
@@ -516,6 +543,7 @@ test("the process has no files, network, programs or environment", async (t) => 
   assert.deepEqual(await call("doc_get", { file: path.join(path.dirname(core), "x"), socket }), {
     env: "", read: "ERR_ACCESS_DENIED", write: "ERR_ACCESS_DENIED", program: "ERR_ACCESS_DENIED", thread: "ERR_ACCESS_DENIED",
     tcp: "ERR_ACCESS_DENIED", lookup: "ERR_ACCESS_DENIED", signal: "undefined",
+    priority: "undefined", engineFlags: "undefined",
     socket: "ERR_ACCESS_DENIED", database: 'GOT "undefined"',
   });
 });

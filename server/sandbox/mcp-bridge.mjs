@@ -28,10 +28,11 @@ import { createServer } from "node:net";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { PLUGIN_TOOLS } from "../plugin-tools-list.mjs";
+import { PLUGINS_ON } from "../plugin-tools-on.mjs";
 
 const HEX64 = /^[0-9a-f]{64}$/;
 const MEMORY_TOOL_NAMES = new Set(["mem_get", "mem_set", "mem_rm", "memory_core"]);
-const PLUGIN_TOOL_NAMES = new Set(PLUGIN_TOOLS.map((t) => t.name));
+const PLUGIN_TOOL_NAMES = new Set([PLUGINS_ON, ...PLUGIN_TOOLS.map((t) => t.name)]);
 const ATTENTION_TOOL_NAMES = new Set([
   "interest_list",
   "interest_show",
