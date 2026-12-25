@@ -607,7 +607,11 @@ export function processTable(procRoot = "/proc") {
  *  crashed" notification on the host). So:
  *    `clients` first: the panel's children (xfwm4, xfdesktop, anything opened
  *      from the desktop) and xfsettingsd, but not the panel's plugin wrappers
- *      (it would restart them) nor the bus services (it would start them again);
+ *      (it would restart them) nor the bus services (it would start them again)
+ *      nor any image loader (gdk-pixbuf's glycin: bwrap ─ bwrap ─ glycin-*, a
+ *      child of whichever program loads images). A program that loses its loader
+ *      halfway gets no icon, and libwnck aborts the panel and xfdesktop for that
+ *      too. Each loader goes with the program it belongs to;
  *    then `panel`: it takes its plugins with it, and when it exits
  *      dbus-run-session ends the bus and the launcher's EXIT trap stops Xvnc.
  *  The bus services and anything else left go with the launcher's group. */
@@ -617,11 +621,13 @@ export function stopPlan(procs, launcher) {
   const run = children(launcher).find((p) => p.comm === "dbus-run-sessio");
   const panel = run && children(run.pid).find((p) => p.comm !== "dbus-daemon");
   const clients = [];
+  // A bwrap with nothing else in it yet may be a loader that is still starting.
+  const isLoader = (p) => p.comm.startsWith("glycin-") || (p.comm === "bwrap" && children(p.pid).every(isLoader));
   const add = (pid) => {
     clients.push(pid);
-    for (const c of children(pid)) add(c.pid);
+    for (const c of children(pid)) if (!isLoader(c)) add(c.pid);
   };
-  if (panel) for (const c of children(panel.pid)) if (c.comm !== "wrapper-2.0") add(c.pid);
+  if (panel) for (const c of children(panel.pid)) if (c.comm !== "wrapper-2.0" && !isLoader(c)) add(c.pid);
   for (const p of inSession) if (p.comm === "xfsettingsd") add(p.pid);
   return { clients, panel: panel ? [panel.pid] : [] };
 }
