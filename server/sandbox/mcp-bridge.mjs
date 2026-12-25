@@ -133,7 +133,10 @@ export function createSandboxMcpBridge({
     await fs.mkdir(path.dirname(sockPath), { recursive: true, mode: 0o700 });
     await fs.rm(sockPath, { force: true });
 
+    const open = new Set();
     const server = createServer((socket) => {
+      open.add(socket);
+      socket.on("close", () => open.delete(socket));
       socket.setEncoding("utf8");
       let buf = "";
       // container-mcp.mjs hangs up on a call its runtime cancelled (a Stop).
@@ -183,7 +186,7 @@ export function createSandboxMcpBridge({
       server.listen(sockPath, resolve);
     });
     await fs.chmod(sockPath, 0o600);
-    servers.set(pubkey, { server, sockPath });
+    servers.set(pubkey, { server, sockPath, open });
     return { sockPath };
   }
 
@@ -201,7 +204,10 @@ export function createSandboxMcpBridge({
     const entry = servers.get(pubkey);
     servers.delete(pubkey);
     if (entry?.server) {
-      await new Promise((resolve) => entry.server.close(() => resolve()));
+      await new Promise((resolve) => {
+        entry.server.close(() => resolve());
+        for (const socket of entry.open) socket.destroy(); // a session waiting to hear of changes stays connected
+      });
     }
     await fs.rm(sockPathFor(pubkey), { force: true }).catch(() => {});
   }

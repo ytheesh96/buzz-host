@@ -117,8 +117,9 @@ async function run({ id, tool: name, args, agent }) {
 }
 
 const list = () =>
-  plugins.map(({ id, note, tools }) => ({
+  plugins.map(({ id, name, note, tools }) => ({
     id,
+    name,
     tools: tools.map(({ name, description, inputSchema }) => ({ name, description, inputSchema })),
     note: pluginInstructions([{ plugin: id, text: note }]),
   }));

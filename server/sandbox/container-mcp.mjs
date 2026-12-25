@@ -17,7 +17,7 @@ import readline from "node:readline";
 import { ATTENTION_TOOLS } from "../attention-core.mjs";
 import { MEMORY_TOOLS, readSessionFile } from "../memory.mjs";
 import { PLUGIN_TOOLS } from "../plugin-tools-list.mjs";
-import { listedTools } from "../plugin-tools-on.mjs";
+import { sessionPlugins } from "../plugin-tools-on.mjs";
 
 const SOCKET = process.env.BUZZ_HOST_MCP_SOCK || "/run/buzz-sandbox/mcp.sock";
 const withAttention = process.env.BUZZ_SANDBOX_ATTENTION === "1";
@@ -131,7 +131,7 @@ async function handle(request, signal) {
       const desk = await computerTools().catch(() => null);
       return {
         protocolVersion: params?.protocolVersion ?? "2025-06-18",
-        capabilities: { tools: {} },
+        capabilities: { tools: { listChanged: true } },
         serverInfo: { name: "buzz", version: "1.0.0" },
         instructions: [
           "Your memory: core, injected into your context, and cold mem/ entries you read on demand.",
@@ -148,7 +148,7 @@ async function handle(request, signal) {
     case "ping":
       return {};
     case "tools/list": {
-      const own = await listedTools(TOOLS, (name) => call(name, {}, signal));
+      const own = await plugins.list(TOOLS);
       const ownNames = new Set(TOOLS.map((t) => t.name));
       const orch = (await orchestratorTools().catch(() => [])).filter((t) => !ownNames.has(t.name));
       for (const t of orch) ownNames.add(t.name);
@@ -181,6 +181,11 @@ async function handle(request, signal) {
   }
 }
 
+const plugins = sessionPlugins({
+  ask: (name, args, { signal, timeoutMs }) => bridgeRequest({ name, args }, timeoutMs, signal).then((reply) => reply.result),
+  changed: () => send({ method: "notifications/tools/list_changed" }),
+  signal: new AbortController().signal, // for as long as this process runs
+});
 const running = new Map(); // request id -> AbortController
 const lines = readline.createInterface({ input: process.stdin });
 lines.on("line", async (line) => {

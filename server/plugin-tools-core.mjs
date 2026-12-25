@@ -21507,6 +21507,7 @@ var org_default = [
 ];
 
 var id = "buzz.docs";
+var name = "Docs";
 
 const PLUGIN_ID = id;
 const LEGACY_PLUGIN_ID = "com.squareup.docs";
@@ -25678,6 +25679,7 @@ function docsWorkspace(session) {
 }
 const PLUGINS = [{
 	id,
+	name,
 	note: docs_default,
 	tools: (session) => docTools(() => docsWorkspace(session()))
 }];
@@ -25786,8 +25788,9 @@ async function run({ id, tool: name, args, agent }) {
 		stop.abort(/* @__PURE__ */ new Error("This call has ended."));
 	}
 }
-const list = () => plugins.map(({ id, note, tools }) => ({
+const list = () => plugins.map(({ id, name, note, tools }) => ({
 	id,
+	name,
 	tools: tools.map(({ name, description, inputSchema }) => ({
 		name,
 		description,

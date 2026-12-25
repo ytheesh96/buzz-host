@@ -21,6 +21,7 @@ SERVER_FILES=(
   buzz-mcp.mjs
   mcp-server.mjs
   memory.mjs
+  plugin-switches.mjs
   plugin-tools.mjs
   plugin-tools-core.mjs
   plugin-tools-list.mjs

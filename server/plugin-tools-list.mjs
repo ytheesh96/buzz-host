@@ -4,17 +4,18 @@
 /** What the bundle was built from; plugin-tools.test.mjs says when it no longer matches. */
 export const BUILT_FROM = {
   "buzzApp": "241dfce456 2026-12-24",
-  "core": "4d6aa404d8763b34863f72e66173803107d4b5bd4320684e3d28684ed436ea28",
+  "core": "ede853398b6b292db487535625b6e75ba97b4b347ad1016053d6dbbf768a19d2",
   "parts": {
     "lock.mjs": "bca4c273a7aa8043fee75d4921a5e280934411714dc8c6f5be6853cbec6f4f59",
-    "plugins.mjs": "ea1183600a32cd2cec01554c2bf2663f4859b83bb739f19c4e73d22202152e5d",
-    "process.mjs": "3d43fbcf3117d207f796e508a72b7e7a98292a806829d257745c6b18cb938f7a"
+    "plugins.mjs": "af835d7fe5fe6c87904c42090f08e68da77001bb092db5f8f2459cda5609573f",
+    "process.mjs": "fd83389b6329961c3e347a582186bd27c74dbb0ec8dbbbf66ff11a66af5ac1c0"
   }
 };
 
 export const PLUGINS = [
   {
     "id": "buzz.docs",
+    "name": "Docs",
     "tools": [
       {
         "name": "doc_help",

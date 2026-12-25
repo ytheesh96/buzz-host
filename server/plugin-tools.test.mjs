@@ -15,6 +15,7 @@ import { signEvent } from "./attention-relay.mjs";
 import { createMcpServer } from "./mcp-server.mjs";
 import { readSessionFile } from "./memory.mjs";
 import { schnorr, bytesToHex, hexToBytes } from "./noble.mjs";
+import { createPluginSwitches } from "./plugin-switches.mjs";
 import { communityOrigin, createPluginTools } from "./plugin-tools.mjs";
 import { BUILT_FROM, PLUGINS, PLUGIN_TOOLS } from "./plugin-tools-list.mjs";
 import { PLUGINS_ON } from "./plugin-tools-on.mjs";
@@ -454,11 +455,13 @@ async function ways(t, { tools, agent }) {
 }
 function session([input, output]) {
   const answers = new Map();
+  const heard = []; // notifications
   readline.createInterface({ input: output }).on("line", (line) => {
     const message = JSON.parse(line);
-    answers.set(message.id, message.result);
+    if (message.id === undefined) heard.push(message.method);
+    else answers.set(message.id, message.result);
   });
-  return { answers, send: (message) => input.write(`${JSON.stringify({ jsonrpc: "2.0", ...message })}\n`) };
+  return { answers, heard, send: (message) => input.write(`${JSON.stringify({ jsonrpc: "2.0", ...message })}\n`) };
 }
 
 test("a doc and a stop both get through every way an agent session reaches buzz-host", async (t) => {
@@ -487,7 +490,7 @@ test("a doc and a stop both get through every way an agent session reaches buzz-
 
 test("a host whose Node can't lock the process offers no plugin tools and no note", async (t) => {
   const { tools, agent, call } = await setup(t, { canLock: false });
-  assert.deepEqual(await tools.call(agent.pubkey, PLUGINS_ON), { tools: [], notes: [] });
+  assert.deepEqual(await tools.call(agent.pubkey, PLUGINS_ON), { key: "", tools: [], notes: [] });
   for (const [way, streams] of Object.entries(await ways(t, { tools, agent }))) {
     const { answers, send } = session(streams);
     send({ id: 1, method: "tools/list" });
@@ -496,6 +499,93 @@ test("a host whose Node can't lock the process offers no plugin tools and no not
     assert.ok(names.includes("mem_get") && !names.some((name) => name.startsWith("doc_") || name === PLUGINS_ON), way);
   }
   await assert.rejects(call("doc_get"), /need Node 25\.3 or newer/);
+});
+
+test("switching a plugin off reaches running sessions everywhere, and only that owner's", async (t) => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "bh-switches-"));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const switches = createPluginSwitches({ file: path.join(dir, "s.json"), plugins: ["buzz.docs"] });
+  const { relay, tools, agent, owner, join, call, as } = await setup(t, { switches });
+  let at = 0;
+  const flip = (who, on) =>
+    switches.report(signEvent(who.secret, { kind: 45010, created_at: 1, tags: [["type", "buzz-host.plugins"]], content: JSON.stringify({ plugins: { "buzz.docs": { on, at: ++at } } }) }), { role: "admin" });
+  const guest = person();
+  const guests = await join(guest);
+  const notes = createTurnNotes({ pluginNotes: async () => (await tools.call(agent.pubkey, PLUGINS_ON)).notes });
+  const noted = async () => (await notes({ sessionId: "s" })).some((note) => note.includes("doc_help"));
+  const sessions = Object.entries(await ways(t, { tools, agent })).map(([way, streams]) => ({ way, ...session(streams) }));
+  const theirs = Object.values(await ways(t, { tools, agent: guests })).map(session);
+  let id = 0;
+  const rpc = async ({ answers, send }, method, params) => {
+    const mine = ++id;
+    send({ id: mine, method, params });
+    await until(() => answers.has(mine));
+    return answers.get(mine);
+  };
+  const docs = async (one) => (await rpc(one, "tools/list")).tools.filter((tool) => tool.name.startsWith("doc_")).length;
+  for (const one of sessions) {
+    assert.equal((await rpc(one, "initialize", {})).capabilities.tools.listChanged, true, one.way);
+    assert.equal(await docs(one), PLUGIN_TOOLS.length, one.way);
+  }
+  for (const one of theirs) {
+    await rpc(one, "initialize", {});
+    await docs(one);
+  }
+  assert.equal(await noted(), true);
+
+  // Off, also in the middle of a call.
+  let asked = false;
+  relay.before = () => new Promise(() => (asked = true));
+  const ended = assert.rejects(call("doc_set", { id: randomUUID(), title: "T", text: "x" }), /^Error: Docs is switched off in your owner's Buzz\./);
+  await until(() => asked);
+  await flip(owner, false);
+  await ended;
+  relay.before = async () => {};
+  assert.equal(relay.sent.length, 0);
+  assert.equal(await noted(), false);
+  for (const one of sessions) {
+    await until(() => one.heard.length === 1);
+    assert.equal(one.heard[0], "notifications/tools/list_changed", one.way);
+    assert.equal(await docs(one), 0, one.way);
+    const refused = await rpc(one, "tools/call", { name: "doc_get", arguments: {} });
+    assert.equal(refused.isError, true);
+    assert.match(refused.content[0].text, /^Docs is switched off in your owner's Buzz\./, one.way);
+  }
+  // The other owner's agents noticed nothing.
+  assert.ok(theirs.every((one) => one.heard.length === 0));
+  for (const one of theirs) assert.equal(await docs(one), PLUGIN_TOOLS.length);
+  assert.deepEqual((await as(guests)("doc_get")).docs, []);
+
+  // On again. Those that wait to hear of it don't keep buzz-host from stopping.
+  await flip(owner, true);
+  assert.equal(await noted(), true);
+  for (const one of sessions) {
+    await until(() => one.heard.length === 2);
+    assert.equal(await docs(one), PLUGIN_TOOLS.length, one.way);
+  }
+  assert.deepEqual((await call("doc_get")).docs, []);
+  const { key } = await tools.call(agent.pubkey, PLUGINS_ON);
+  const question = assert.rejects(tools.call(agent.pubkey, PLUGINS_ON, { known: key }), /stopping/);
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  tools.stop();
+  await question;
+});
+
+test("a session lists its tools again after buzz-host restarted", async (t) => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "bh-run-"));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const { tools, agent } = await setup(t);
+  const mcp = createMcpServer({ runDir: dir, callTool: tools.call, log: quiet });
+  t.after(() => mcp.stop());
+  const socket = createConnection(await mcp.start());
+  t.after(() => socket.destroy());
+  const { heard, answers, send } = session([socket, socket]);
+  // The bridge says who it is again, but the agent's runtime does not start over.
+  socket.write(`${JSON.stringify({ _buzzMcpInit: true, pubkey: agent.pubkey, cwd: dir })}\n`);
+  send({ id: 1, method: "ping" });
+  send({ id: 2, method: "ping" });
+  await until(() => answers.has(2));
+  assert.deepEqual(heard, ["notifications/tools/list_changed"]);
 });
 
 /** Runs `body` in place of the plugins' code, in the same kind of process. `ask` is its way to buzz-host. */

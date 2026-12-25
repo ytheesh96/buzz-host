@@ -30,7 +30,9 @@ import { startedAgain } from "./host-stopped.mjs";
 import { createUpdateService } from "./host-update.mjs";
 import { createMcpServer } from "./mcp-server.mjs";
 import { createMemory } from "./memory.mjs";
+import { createPluginSwitches } from "./plugin-switches.mjs";
 import { createPluginTools } from "./plugin-tools.mjs";
+import { PLUGINS } from "./plugin-tools-list.mjs";
 import { createOrchestrator, ORCHESTRATOR_TOOLS, TURN_SIGNALS } from "./orchestrator.mjs";
 import { createSidebarWorkspaces } from "./sidebar-workspaces.mjs";
 import { createRelayWatcher } from "./attention-relay.mjs";
@@ -1320,6 +1322,8 @@ const methods = {
         gatewayDevices: true,
         gatewayPairing: true,
         gatewayPersonPairing: true,
+        // plugins: the ones the owner's app reports the switches of (plugins.report).
+        plugins: pluginSwitches.plugins,
         // claude: the version of the owner's claude.* methods (absent on hosts older than them).
         ...(isGuest ? {} : { claude: CLAUDE_RPC_VERSION }),
       },
@@ -2021,6 +2025,9 @@ const methods = {
     return orchestrator.retry({ pubkey, taskId });
   },
 
+  // Which plugins someone has on, signed by them, so guests say it for themselves (plugin-switches.mjs).
+  "plugins.report": (config, { event }, session) => pluginSwitches.report(event, session),
+
   // The owner's sidebar Workspaces (sidebar-workspaces.mjs): their app takes
   // its agents' requests and answers them. Admin only: never a guest's app.
   "workspaces.next": (config, params) => sidebarWorkspaces.next(params),
@@ -2462,7 +2469,8 @@ const revokeSweepTimer = setInterval(() => {
 }, REVOKE_SWEEP_MS);
 revokeSweepTimer.unref();
 const memory = createMemory({ dataDir: DATA });
-const pluginTools = createPluginTools({ dataDir: DATA });
+const pluginSwitches = createPluginSwitches({ file: path.join(HOME, ".local/share/buzz-host/plugin-switches.json"), plugins: PLUGINS.map(({ id }) => id) });
+const pluginTools = createPluginTools({ dataDir: DATA, switches: pluginSwitches });
 const delegateExecutor = createDelegateExecutor({
   dataDir: DATA,
   stateDir: path.join(HOME, ".local/share/buzz-host/delegate"),
