@@ -615,7 +615,7 @@ test("orch_steer queues follow-up, posts visible message + second wake file, and
     // Complete turn 1 -> orchestrator posts step 2 + writes wake #2 in the SAME workerChannelId!
     h.relay.deliver(t.workerChannelId, CONDUCTOR, "answer 1");
     await h.call("_acp_turn_done", { channel: t.workerChannelId, stopReason: "end_turn" }, CONDUCTOR);
-    await new Promise((r) => setTimeout(r, 20));
+    for (const end = Date.now() + 5_000; (await listWakes(h.dataDir, CONDUCTOR)).length < 2 && Date.now() < end; ) await new Promise((r) => setTimeout(r, 10));
 
     assert.equal(h.relay.posted.length, 2);
     assert.equal(h.relay.posted[1].channelId, t.workerChannelId);

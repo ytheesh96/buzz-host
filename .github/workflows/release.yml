@@ -60,6 +60,8 @@ concurrency:
 jobs:
   test:
     runs-on: ubuntu-24.04
+    # As in ci.yml: a test that hangs must not hold the release for 6 hours.
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
