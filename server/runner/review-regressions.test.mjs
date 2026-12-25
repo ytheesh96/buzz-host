@@ -532,7 +532,7 @@ test("relay CLOSED: a per-channel access denial drops that channel subscription 
   await client.close();
 });
 
-test("relay CLOSED rate-limited: the subscription is re-sent after the relay's retry hint (jittered, doubling), not left dead", async (t) => {
+test("relay CLOSED rate-limited: the subscription is asked for again after the relay's retry hint (jittered, doubling), nothing else before, not left dead", async (t) => {
   const sockets = [];
   class FakeWS {
     constructor() {
@@ -574,20 +574,27 @@ test("relay CLOSED rate-limited: the subscription is re-sent after the relay's r
   assert.deepEqual(closed, [], "a rate limit is not an access denial");
   assert.equal(client.subscriptions.has(channel), true);
   assert.equal(reqsFor(channel), 1);
-  t.mock.timers.tick(5_999);
-  assert.equal(reqsFor(channel), 1, "not before the hint x jitter (4s x 1.5)");
+  const later = client.subscribeChannel("33333333-3333-4333-8333-333333333333", 1_000);
+  t.mock.timers.tick(4_499);
+  assert.deepEqual([reqsFor(channel), reqsFor(notices), reqsFor(later)], [1, 1, 0], "not before the hint and jitter (4s x 1.125)");
   t.mock.timers.tick(1);
   assert.equal(reqsFor(channel), 2, "re-sent under the same id");
-  assert.equal(reqsFor(gone), 1);
-  t.mock.timers.tick(1_500);
-  assert.equal(reqsFor(notices), 2, "no hint: the 5s default x 1.5");
-  // Limited again: the delay doubles (4s x 2 x 1.5).
+  assert.deepEqual([reqsFor(notices), reqsFor(later), reqsFor(gone)], [2, 1, 1]);
+  // Limited again, nothing accepted in between: the delay doubles (4s x 2 x 1.125).
   relayCloses(channel, "rate-limited: quota exceeded; retry in 4s");
-  t.mock.timers.tick(11_999);
+  t.mock.timers.tick(8_999);
   assert.equal(reqsFor(channel), 2);
   t.mock.timers.tick(1);
   assert.equal(reqsFor(channel), 3);
-  assert.ok(warnings.some((w) => w.includes("re-subscribing in 6000ms")), warnings.join("\n"));
+  assert.ok(warnings.some((w) => w.includes("going on in 4500ms")), warnings.join("\n"));
+  // Accepted: the next refusal starts over, by the 5s default without a hint.
+  sockets[0].emit("message", { data: JSON.stringify(["EOSE", channel]) });
+  relayCloses(channel, "rate-limited: quota exceeded");
+  t.mock.timers.tick(5_624);
+  assert.equal(reqsFor(channel), 3);
+  t.mock.timers.tick(1);
+  assert.equal(reqsFor(channel), 4);
+  sockets[0].emit("message", { data: JSON.stringify(["EOSE", channel]) });
   // "retry in 0s" still waits the 500ms floor instead of looping on the round trip.
   relayCloses(notices, "rate-limited: quota exceeded; retry in 0s");
   t.mock.timers.tick(499);
@@ -598,7 +605,7 @@ test("relay CLOSED rate-limited: the subscription is re-sent after the relay's r
   relayCloses(channel, "rate-limited: quota exceeded; retry in 4s");
   await client.close();
   t.mock.timers.tick(60_000);
-  assert.equal(reqsFor(channel), 3);
+  assert.equal(reqsFor(channel), 4);
 });
 
 // --- Should-fix 7: the mock driver -----------------------------------------

@@ -1053,6 +1053,16 @@ export async function createRunner(options = {}) {
     }
   }
 
+  /** Channel → when (ms) the agent last worked there. */
+  async function chatUse() {
+    const used = new Map();
+    for (const { key, at, lastTurnAt } of Object.values(await readSessionChats(config.agentDir).catch(() => ({})))) {
+      const { channelId } = conversationOf(key ?? "");
+      used.set(channelId, Math.max(used.get(channelId) ?? 0, Number(lastTurnAt) || 0, Number(at) || 0));
+    }
+    return used;
+  }
+
   /**
    * What was sent while the agent was off can't be read: said once, in the chat used last (one with
    * the owner alone, if there is one). `started`: how many of the messages it had begun on;
@@ -1061,11 +1071,7 @@ export async function createRunner(options = {}) {
   async function tellUnread({ started = 0, dropped = [] } = {}) {
     await tellLost(dropped);
     const begun = started ? `${started === 1 ? "One message" : `${started} messages`} I had already started on; check what is done before you send ${started === 1 ? "it" : "them"} again. I haven't started on any of the others, in any chat.` : "I haven't started on any of it, in any chat.";
-    const used = new Map();
-    for (const { key, at, lastTurnAt } of Object.values(await readSessionChats(config.agentDir).catch(() => ({})))) {
-      const { channelId } = conversationOf(key ?? "");
-      if (channelDirectory.memberships.has(channelId)) used.set(channelId, Math.max(used.get(channelId) ?? 0, Number(lastTurnAt) || 0, Number(at) || 0));
-    }
+    const used = new Map([...await chatUse()].filter(([channelId]) => channelDirectory.memberships.has(channelId)));
     const latest = [...used].sort(([, a], [, b]) => b - a).slice(0, 5).map(([channelId]) => channelId);
     await Promise.all(latest.map((channelId) => channelDirectory.ensureChannelInfo(channelId)));
     const isPrivate = (channelId) => { const info = channelDirectory.channelInfo(channelId); return info?.solo === true || info?.type === "dm" ? 1 : 0; };
@@ -1237,11 +1243,14 @@ export async function createRunner(options = {}) {
           }
         }
       }
-      await channelDirectory.start({ channelIds: [...new Set(channels)], replayFloor: config.replayFloor });
+      // Buzz's Stop comes in through this one, so it is asked for first; then the chats by latest use.
       if (config.observerEnabled && identity.ownerPubkey && typeof activity.handleControl === "function") {
         const id = relay.subscribeObserverControl?.(observerControlFilter({ agentPubkey: identity.agentPubkey, ownerPubkey: identity.ownerPubkey }));
         if (id) observerSubIds.push(id);
       }
+      const used = await chatUse();
+      const channelIds = [...new Set(channels)].sort((a, b) => (used.get(b) ?? 0) - (used.get(a) ?? 0));
+      await channelDirectory.start({ channelIds, replayFloor: config.replayFloor });
       relay.startPresence?.();
       wakeScanner?.start();
       // Claude timers saved before a restart: reopen their sessions before they are due, deliver lost wakeups.
