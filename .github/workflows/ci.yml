@@ -13,6 +13,8 @@ permissions:
 jobs:
   test:
     runs-on: ubuntu-24.04
+    # Normally 2 minutes; without a limit a test that hangs holds it for 6 hours.
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
