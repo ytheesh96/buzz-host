@@ -280,6 +280,17 @@ export class EventQueue {
     return ids;
   }
 
+  /** /stop: a turn that didn't reach the pool yet ends by itself, as in takeBack. Was there one? */
+  stopPreparing(key, { inChannel = false } = {}) {
+    let found = false;
+    for (const [scopeKey, { active }] of this.scopes) {
+      if (!(inChannel ? inChannelScope(scopeKey, key) : scopeKey === key) || !active?.stoppedBefore || active.reachedPool || active.takenBack) continue;
+      active.takenBack = true;
+      found = true;
+    }
+    return found;
+  }
+
   rememberDelivered(state, eventId) {
     state.delivered.add(eventId);
     while (state.delivered.size > MAX_DELIVERED_IDS) {

@@ -168,8 +168,8 @@ test("update service: summary refreshes a stale check in the background; start r
   const svc = createUpdateService({ paths, run, platform: "linux", uid: 1000, fetchImpl, env: {}, log: () => {} });
   const first = await svc.summary({});
   assert.equal(first.latest, null);
-  await new Promise((r) => setTimeout(r, 50));
-  const second = await svc.summary({});
+  let second;
+  for (const end = Date.now() + 5_000; !(second = await svc.summary({})).latest && Date.now() < end; ) await new Promise((r) => setTimeout(r, 10));
   assert.equal(second.latest, "0.2.0");
   assert.equal(second.available, true);
 
