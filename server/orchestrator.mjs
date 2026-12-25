@@ -101,6 +101,8 @@ const STEP_NOTICE_MS = 3_000;
 /** A longer turn id is cut (the runner's are UUIDs). */
 const TURN_ID_MAX = 128;
 
+/** What a peer's delegate.sync says of a task it doesn't have (delegate-executor.mjs). */
+const PEER_LOST_TASK = /has no record of task/;
 const LIVE_STATUSES = new Set(["starting", "running"]);
 const ACTIVE_STATUSES = new Set(["queued", "starting", "running"]);
 const TERMINAL_STATUSES = new Set(["completed", "failed", "cancelled", "timed_out", "interrupted"]);
@@ -2487,7 +2489,7 @@ export function createOrchestrator({
         workerPubkey: worker.pubkey,
       });
 
-      links.trackRef(link.id, ref, 0);
+      links.trackRef(link.id, ref, 0, { starting: true });
       const started = await links.call(link.id, "delegate.start", {
         ref,
         auth,
@@ -2500,6 +2502,7 @@ export function createOrchestrator({
         label: task.label,
         prompt: brief,
       });
+      if (!finished) links.trackRef(link.id, ref);
       if (started?.workspace) {
         task.workspace = started.workspace;
         persistSoon(pubkey, state);
@@ -2573,6 +2576,26 @@ export function createOrchestrator({
     } catch (error) {
       await finishTask(pubkey, state, task, { status: "interrupted", error: `Resume after restart failed: ${error?.message || error}` });
       void releaseRemoteRef(link.id, task.remoteRef);
+    }
+  }
+
+  /**
+   * The peer reports on a task that ended here because the peer had no record of it: it runs there
+   * after all. Follow it again, with all the peer has on it.
+   */
+  async function reviveRemoteTask(linkId, ref) {
+    for (const [pubkey, loading] of loaded) {
+      const state = await loading.catch(() => null);
+      const task = [...(state?.tasks.values() ?? [])].find((t) => t.remoteRef === ref);
+      if (!task) continue;
+      if (closed || task.status !== "interrupted" || task.host?.linkId !== linkId || !PEER_LOST_TASK.test(task.error)) return;
+      task.status = "starting";
+      task.error = "";
+      task.endedAt = 0;
+      task.updatedAt = Date.now();
+      appendTranscript(task, "status", `${task.host.name} is working on it after all; waiting for the result.`);
+      await persistNow(pubkey, state);
+      return resumeRemoteTask(pubkey, state, task);
     }
   }
 
@@ -3444,6 +3467,7 @@ export function createOrchestrator({
   function handleDelegateEvent(linkId, evt) {
     if (!evt || typeof evt.ref !== "string") return;
     const driver = remoteByRef.get(evt.ref);
+    if (!driver && !PEER_LOST_TASK.test(evt.error)) void reviveRemoteTask(linkId, evt.ref);
     if (!driver || driver.linkId !== linkId) {
       if (evt.type === "turn_done" || evt.type === "ended") pumpAllLoaded();
       return;
@@ -3451,7 +3475,7 @@ export function createOrchestrator({
     // The seq a resume replays after is saved only once its event is fully applied: if this
     // host stops mid-way (closed), the peer replays that event to the next run.
     const applied = () => {
-      if (!closed) driver.noteSeq?.(evt.seq);
+      if (!closed && !PEER_LOST_TASK.test(evt.error)) driver.noteSeq?.(evt.seq);
     };
     if (evt.type === "turn_step") {
       noteStep(driver, evt); // not numbered: never replayed

@@ -411,6 +411,7 @@ export function createLinkManager({
         connecting: null,
         pending: new Map(), // rpcId -> { resolve, reject, timer }
         activeRefs: new Map(), // ref -> lastSeq
+        startingRefs: new Set(), // refs whose delegate.start isn't answered yet: the peer may not know them
         idleTimer: null,
         reconnectTimer: null,
         backoffMs: reconnectMinMs,
@@ -829,9 +830,11 @@ export function createLinkManager({
       // Replay missed events if reconnecting with active tasks.
       if (wasReconnect && s.activeRefs.size > 0) {
         try {
-          const refs = [...s.activeRefs.keys()];
-          const after = Object.fromEntries(s.activeRefs);
-          const synced = await rawRpc(ws, s.pending, "delegate.sync", { refs, after }, rpcTimeoutMs);
+          // Not a task still being started: this connection may be the one its start goes out on,
+          // and the peer would answer that it has no such task.
+          const known = [...s.activeRefs].filter(([ref]) => !s.startingRefs.has(ref));
+          const refs = known.map(([ref]) => ref);
+          const synced = refs.length ? await rawRpc(ws, s.pending, "delegate.sync", { refs, after: Object.fromEntries(known) }, rpcTimeoutMs) : null;
           for (const item of Array.isArray(synced?.tasks) ? synced.tasks : []) {
             for (const evt of Array.isArray(item.events) ? item.events : []) {
               dispatchEvent({ ref: item.ref, ...evt });
@@ -900,9 +903,12 @@ export function createLinkManager({
     return synced;
   }
 
-  function trackRef(linkId, ref, lastSeq = 0) {
+  /** Follow `ref`'s events. `starting`: its delegate.start isn't answered yet (track it again once it is). */
+  function trackRef(linkId, ref, lastSeq = 0, { starting = false } = {}) {
     const s = getSession(linkId);
     clearIdleTimer(s);
+    if (starting) s.startingRefs.add(ref);
+    else s.startingRefs.delete(ref);
     const prev = s.activeRefs.get(ref) ?? 0;
     s.activeRefs.set(ref, Math.max(prev, lastSeq));
   }
@@ -911,6 +917,7 @@ export function createLinkManager({
     const s = sessions.get(linkId);
     if (!s) return;
     s.activeRefs.delete(ref);
+    s.startingRefs.delete(ref);
     if (s.activeRefs.size === 0) armIdleTimer(s);
   }
 
