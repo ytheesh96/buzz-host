@@ -162,7 +162,10 @@ test("what a plugin had seen is kept over a restart: a check that failed meanwhi
 test("many watches are looked after together, by one process that ends", posix, async (t) => {
   const it = await setup(t);
   await it.interest("pr");
-  for (let number = 1; number <= WATCH_LIMIT; number += 1) await it.watch(number);
+  await it.watch(3);
+  for (let number = 1; number <= WATCH_LIMIT; number += 1)
+    if (number !== 3)
+      await it.call("watch_add", { id: `pull-${number}`, interest: "pr", type: "source", provider: "attention/github-pr", config: { pr: pull(number) }, channel: it.chat, enabled: true, expected_state: ABSENT });
   await assert.rejects(it.watch(WATCH_LIMIT + 1), /at most 20 watches/);
   assert.equal((await it.watches()).length, WATCH_LIMIT);
   await it.watch(3); // one it has may be set again

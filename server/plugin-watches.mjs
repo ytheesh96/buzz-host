@@ -104,11 +104,16 @@ export function createPluginWatches({ tools, attention, runtimeNow, log = consol
     running.set(pubkey, { stop, done: done.then(() => {}, () => {}).finally(() => running.delete(pubkey)) });
     return done;
   }
-  /** One check at a time on this computer. */
-  const inTurn = (work) => {
-    const mine = turn.then(work);
+  /** One check at a time on this computer. One that is stopped before its turn doesn't wait for it. */
+  const inTurn = (signal, work) => {
+    let begun = false;
+    const mine = turn.then(() => {
+      if (signal.aborted) return;
+      begun = true;
+      return work();
+    });
     turn = mine.catch(() => {});
-    return mine;
+    return Promise.race([mine, new Promise((leave) => signal.addEventListener("abort", () => begun || leave(), { once: true }))]);
   };
 
   /** Why a watch may not run now; undefined: it may. */
@@ -240,7 +245,7 @@ export function createPluginWatches({ tools, attention, runtimeNow, log = consol
       const key = alone ? object.slug : object.value.provider;
       groups.set(key, [...(groups.get(key) ?? []), object]);
     }
-    for (const group of groups.values()) await inTurn(() => (signal.aborted ? undefined : check(pubkey, group, signal)));
+    for (const group of groups.values()) await inTurn(signal, () => check(pubkey, group, signal));
   }
 
   /** One check of watches with the same source, and what comes of it. */
