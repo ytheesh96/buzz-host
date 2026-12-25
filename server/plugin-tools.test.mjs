@@ -483,7 +483,7 @@ test("a process that hangs, or says nonsense, is replaced", async (t) => {
     if (args.q === "nonsense") return process.stdout.write("oops\\n");
     if (args.q === "silent") return;
     send({ id: m.id, result: "{}" });`);
-  const { call, tools } = await setup(t, { core, pingMs: 50, callMs: 1_000 });
+  const { call, tools, start, as, agent } = await setup(t, { core, pingMs: 700 });
   const alongside = call("doc_get", { q: "silent" });
   await assert.rejects(Promise.all([alongside, call("doc_get", { q: "loop" })]), /stopped answering and were started again/);
   assert.equal(tools.pids().size, 0);
@@ -491,7 +491,11 @@ test("a process that hangs, or says nonsense, is replaced", async (t) => {
   await assert.rejects(call("doc_get", { q: "nonsense" }), /failed and were started again/);
   assert.deepEqual(await call("doc_get"), {});
   // It still answers, only this call never ends: the call is given up, the process stays.
-  const pid = [...tools.pids().values()][0];
-  await assert.rejects(call("doc_get", { q: "silent" }), /took too long/);
-  assert.equal([...tools.pids().values()][0], pid);
+  const patient = start({ callMs: 700 });
+  const slow = as(agent, patient);
+  await assert.rejects(slow("doc_get", { q: "silent" }), /took too long/);
+  const pid = [...patient.pids().values()][0];
+  assert.ok(pid);
+  await assert.rejects(slow("doc_get", { q: "silent" }), /took too long/);
+  assert.equal([...patient.pids().values()][0], pid);
 });
