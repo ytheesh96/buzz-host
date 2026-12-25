@@ -492,7 +492,7 @@ test("a correction written elsewhere in the chat, without naming the agent, is s
 
 // ---------- a turn that a restart cut short, and what was written meanwhile ----------
 
-const TASK = "Delegated task \"a\" ended: merge its PR";
+const TASK = "Delegated task \"a\" (t1) ended: merge its PR";
 /** A task result's turn, cut short politely or killed; then `messages` are sent. Its folder. */
 async function cutShort({ dir, start, crash }, relay, { kill = false, channel = SOLO } = {}) {
   await fs.writeFile(path.join(dir, "inbox.json"), JSON.stringify({ version: 1, since: now() - 600, heardAt: now() - 300, open: {}, done: {} }));
@@ -577,7 +577,7 @@ test("a task result given up after two crashes is told in its chat, and results 
   await settle();
   assert.match(prompts()[0], /Task b ended/);
   assert.doesNotMatch(prompts()[0], /stopped partway/);
-  assert.match(told[0].text, /merge its PR.*I stopped twice while working on it/);
+  assert.match(told[0].text, /delegated task "a": I stopped twice while working on it/);
   assert.equal(told.length, 1);
 });
 
@@ -658,7 +658,7 @@ test("the look back is refused for good: given up after a while, the owner told 
   await settle();
   // A /stop or a correction for it may be what couldn't be read.
   assert.deepEqual(prompts(), []);
-  assert.match(told[0].text, /not going on with this:[\s\S]*merge its PR.*I had already started on it/);
+  assert.match(told[0].text, /not going on with this:\n- the result of the delegated task "a": I had already started on it/);
   assert.equal(told[0].channelId, SOLO, "in its own chat");
   assert.match(told[1].text, /couldn't read what was sent to me while I was off.*I haven't started on any of it/);
   assert.equal(told[1].channelId, SOLO2, "a chat with the owner alone");
@@ -671,6 +671,61 @@ test("the look back is refused for good: given up after a while, the owner told 
   const next = await all.start(dir, relayWith(relay.stored));
   await settle();
   assert.deepEqual([next.prompts(), next.told], [[], []]);
+});
+
+/** A wake that a runner which is gone was working on, `hours` ago. */
+async function leftWake(dir, id, prompt, hours) {
+  const wake = path.join(dir, "wake");
+  const file = path.join(wake, `.1-${id}.json.4194999.${crypto.randomUUID()}.cut.claimed`);
+  await fs.mkdir(wake, { recursive: true });
+  await fs.writeFile(file, JSON.stringify({ id, channel: SOLO, prompt }));
+  const at = new Date(Date.now() - hours * 3_600_000);
+  await fs.utimes(file, at, at);
+}
+const TIMER = "<buzz-timer>\nTimer: daily-look\nPrompt: look around\n</buzz-timer>";
+const gone = async (dir) => (await fs.readdir(path.join(dir, "wake", "results")).catch(() => [])).sort();
+
+test("work from too long ago: the owner is told of a delegated task's result by its name; the agent's own timer is only logged", async (t) => {
+  const { dir, start, wasHere } = await setup(t);
+  await wasHere();
+  await leftWake(dir, "att-1", TIMER, 8);
+  await leftWake(dir, "orch-done-a", TASK, 8);
+  const logged = [];
+  const { prompts, told } = await start(dir, relayWith(), { options: { log: { warn: (line) => logged.push(line), error() {}, log() {} } } });
+  await until(() => told.length, "told");
+  await settle();
+  assert.deepEqual(told, [{ channelId: SOLO, text: "I'm not going on with this:\n- the result of the delegated task \"a\": I was off for too long\nTell me if you still need it." }]);
+  assert.deepEqual(prompts(), []);
+  assert.ok(logged.some((line) => line.includes("att-1")));
+  assert.deepEqual(await gone(dir), ["att-1.json", "orch-done-a.json"]);
+});
+
+test("the look back is refused for good: the agent's own timer that waited is only logged", async (t) => {
+  const { dir, start, wasHere } = await setup(t);
+  await wasHere();
+  await leftWake(dir, "att-1", TIMER, 1);
+  await fs.writeFile(path.join(dir, "session-chats.json"), JSON.stringify({ b: { key: SOLO, at: Date.now() - 9_000 } }));
+  const { prompts, told } = await start(dir, relayWith([], { refuse: 1e9 }), { catchUp: { delays: [40], holdMs: 100, giveUpMs: 300 } });
+  await until(() => told.length, "told that messages couldn't be read");
+  await settle();
+  assert.equal(told.length, 1);
+  assert.match(told[0].text, /couldn't read what was sent to me/);
+  assert.deepEqual(prompts(), []);
+  assert.deepEqual(await gone(dir), ["att-1.json"]);
+});
+
+test("the first start after an update: what an older version left behind is cleared away without a notice", async (t) => {
+  const { dir, start } = await setup(t);
+  await leftWake(dir, "att-1", TIMER, 96);
+  await leftWake(dir, "orch-done-a", TASK, 96);
+  for (let i = 0; i < 2; i++) {
+    const { runner, prompts, told } = await start(dir, relayWith());
+    await until(async () => (await gone(dir)).length === 2, "recorded as lost");
+    await settle();
+    assert.deepEqual([prompts(), told], [[], []]);
+    assert.deepEqual(await claims(dir), []);
+    await runner.stop();
+  }
 });
 
 test("the look back is refused for good: a message half done before is said to be started, and a turn saved for the usage limit isn't run", async (t) => {

@@ -32,7 +32,7 @@ import { memoryCheckFrom } from "./session/memory.mjs";
 import { createActivityPublisher, observerControlFilter } from "./activity/frames.mjs";
 import { createUsagePublisher } from "./activity/usage.mjs";
 import { serveControl } from "./session/control.mjs";
-import { WakeScanner } from "./session/wake.mjs";
+import { WakeScanner, isTaskResult } from "./session/wake.mjs";
 import { commandForOther, commandOf, runCommand } from "./session/commands.mjs";
 import { applyTurnPicks, picksOf } from "./session/picks.mjs";
 import { latestSessionFor, readChatSettings, readSessionChats, setChatSetting, wantedFor } from "./session/chat-settings.mjs";
@@ -652,7 +652,8 @@ export async function createRunner(options = {}) {
     // A /stop or a correction sent while the agent was off counts for what was cut short: not before that was read.
     whenRead: (channelId) => catchUp.wasRead(channelId),
     isStopped: (key, ms) => Boolean(key && inbox.stopOver(key, Math.floor(ms / 1000))),
-    onLost: (items) => tellLost(items),
+    // From before this agent had an inbox, so left by an older version: that is only logged.
+    onLost: (items) => tellLost(items.filter(({ at }) => at >= inbox.since * 1000)),
     runWake: async (request, metadata) => {
       const scope = request.channel
         ? { kind: request.root ? "thread" : "channel", channelId: request.channel, root: request.root, key: metadata.scope }
@@ -984,7 +985,7 @@ export async function createRunner(options = {}) {
     dropOld: async (before) => {
       if (wakeScanner?.started) await wakeScanner.taken;
       const why = "I couldn't read whether you wrote anything about it while I was off";
-      const dropped = (await wakeScanner?.dropFrom(before) ?? []).map(({ request, began }) => ({ request, why: `${began ? "I had already started on it, and " : ""}${why}` }));
+      const dropped = (await wakeScanner?.dropFrom(before) ?? []).map(({ request, id, began }) => ({ request, id, why: `${began ? "I had already started on it, and " : ""}${why}` }));
       for (const entry of Object.values(recovery.state?.pendingResumes ?? {}).filter(({ failedAtMs }) => failedAtMs <= before)) {
         await recovery.onOwnerCancel(entry.scopeKey, { before });
         dropped.push({ request: { channel: entry.channelId, root: entry.root, prompt: entry.replayEvents?.at(-1)?.content || "What waited for the usage limit" }, why });
@@ -1038,16 +1039,27 @@ export async function createRunner(options = {}) {
     await chatReply({ channelId, replyTo: root }, text);
   }
 
-  /** Wakes that aren't tried again: their chat is told, once. */
+  /**
+   * Work that isn't tried again: its chat is told, once. Of wakes (`id`) only a delegated task's
+   * result: the agent's own timers and watches are for the log, nobody waits for one of them.
+   */
   async function tellLost(items) {
     const chats = new Map();
-    for (const { request, twice, why = twice ? "I stopped twice while working on it" : "I was off for too long" } of items) {
+    for (const { request, id, twice, why = twice ? "I stopped twice while working on it" : "I was off for too long" } of items) {
+      if (id && !isTaskResult(id)) {
+        log.warn?.(`wake ${id}: ${why}; not going on with it`);
+        continue;
+      }
       if (!request.channel) continue;
+      const quote = (text) => JSON.stringify(text.replaceAll("@", "").slice(0, 120));
+      const line = String(request.prompt).trim().split("\n", 1)[0];
+      const task = id && /^Delegated task "(.+)" \(/.exec(line)?.[1];
+      const about = !id ? quote(line) : task ? `the result of the delegated task ${quote(task)}` : "the result of a delegated task";
       const key = request.root ? `${request.channel}_${request.root}` : request.channel;
-      chats.set(key, [...(chats.get(key) ?? []), { why, about: String(request.prompt).trim().split("\n", 1)[0].replaceAll("@", "").slice(0, 120) }]);
+      chats.set(key, [...(chats.get(key) ?? []), { why, about }]);
     }
     for (const [key, lost] of chats) {
-      const text = lost.slice(0, 5).map(({ why, about }) => `- ${JSON.stringify(about)}: ${why}`);
+      const text = lost.slice(0, 5).map(({ why, about }) => `- ${about}: ${why}`);
       if (lost.length > text.length) text.push(`- and ${lost.length - text.length} more`);
       await tellChat(key, `I'm not going on with this:\n${text.join("\n")}\nTell me if you still need it.`).catch((error) => log.warn?.(`wake notice: ${error.message}`));
     }
