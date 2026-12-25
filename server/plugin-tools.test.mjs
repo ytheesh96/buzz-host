@@ -1,8 +1,8 @@
-// node --test server/plugin-tools.test.mjs — the Docs plugin's own tools in their
+// node --test server/plugin-tools.test.mjs — Buzz's plugins' own tools in their
 // process, against a fake relay HTTP API that signs its channel records as Buzz's does.
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
-import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs/promises";
 import os from "node:os";
 import { createConnection, createServer } from "node:net";
@@ -11,104 +11,30 @@ import readline from "node:readline";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { createAttention } from "./attention.mjs";
+import { ATTENTION_TOOLS } from "./attention-core.mjs";
 import { signEvent } from "./attention-relay.mjs";
 import { createMcpServer } from "./mcp-server.mjs";
-import { readSessionFile } from "./memory.mjs";
-import { schnorr, bytesToHex, hexToBytes } from "./noble.mjs";
+import { MEMORY_TOOLS, readSessionFile } from "./memory.mjs";
+import { ORCHESTRATOR_TOOLS } from "./orchestrator.mjs";
 import { createPluginSwitches } from "./plugin-switches.mjs";
-import { communityOrigin, createPluginTools } from "./plugin-tools.mjs";
+import { listed } from "../plugin-tools/bundle.mjs";
+import { offer } from "../plugin-tools/offer.mjs";
+import { communityOrigin, createPluginTools, GUEST_PLUGINS } from "./plugin-tools.mjs";
 import { BUILT_FROM, PLUGINS, PLUGIN_TOOLS } from "./plugin-tools-list.mjs";
 import { PLUGINS_ON } from "./plugin-tools-on.mjs";
+import { WORKSPACE_TOOLS } from "./sidebar-workspaces.mjs";
+import { addAgent, fakeGh, fakeRelay, person, soloChat, tag } from "./testing/plugin-relay.mjs";
 import { createTurnNotes } from "./runner/prompt/notes.mjs";
 import { createSandboxMcpBridge, isAllowedSandboxTool } from "./sandbox/mcp-bridge.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const CORE = path.join(here, "plugin-tools-core.mjs");
+const DOC_TOOLS = PLUGINS.find((plugin) => plugin.id === "buzz.docs").tools.length;
 const quiet = { log() {}, warn() {}, error() {} };
-const tag = (e, name) => e.tags.find(([k]) => k === name)?.[1];
 const until = async (what, ms = 5_000) => {
   for (const end = Date.now() + ms; Date.now() < end; await new Promise((r) => setTimeout(r, 10))) if (what()) return;
   assert.fail(`never happened: ${what}`);
 };
-
-function person() {
-  const secret = bytesToHex(randomBytes(32));
-  return { secret, pubkey: bytesToHex(schnorr.getPublicKey(hexToBytes(secret))) };
-}
-/** NIP-OA: the owner's signature that `agent` is theirs. */
-const attest = (owner, agent) => {
-  const digest = createHash("sha256").update(`nostr:agent-auth:${agent}:`).digest();
-  return ["auth", owner.pubkey, "", bytesToHex(schnorr.sign(new Uint8Array(digest), hexToBytes(owner.secret)))];
-};
-
-/** The relay's channels, roles and artifact chains, as far as Docs uses them. */
-function fakeRelay({ summaries = false } = {}) {
-  const self = person();
-  const channels = new Map(); // id -> { creator, tags, roles, at }
-  const revisions = [];
-  const sent = [];
-  const state = { self, channels, revisions, sent, reads: [], refuse: () => undefined, before: async () => {}, summaries };
-  const reply = (status, body) => new Response(JSON.stringify(body), { status });
-  const headOf = (h, d) => revisions.filter((e) => tag(e, "h") === h && tag(e, "d") === d).at(-1);
-  const record = (kind, id, tags, at) => signEvent(self.secret, { kind, content: "", tags: [["d", id], ...tags], created_at: at });
-  const meta = (id, c) => record(39000, id, [["name", c.name], ["private"], ...c.tags, ["P", c.creator]], c.at);
-  const roster = (id, c) => record(39002, id, [...c.roles].map(([p, role]) => ["p", p, "", role]), c.at);
-  const admins = (id, c) => record(39001, id, [...c.roles].filter(([, role]) => role === "owner").map(([p, role]) => ["p", p, role]), c.at);
-
-  function post(event) {
-    const h = tag(event, "h");
-    const c = channels.get(h);
-    if (event.kind === 9007) {
-      if (c) return [409, { error: "duplicate: channel already exists" }];
-      channels.set(h, {
-        name: tag(event, "name"), creator: event.pubkey, at: event.created_at, roles: new Map([[event.pubkey, "owner"]]),
-        tags: [["t", tag(event, "channel_type")], ...event.tags.filter(([k]) => k === "t")],
-      });
-    } else if (event.kind === 9000) {
-      if (c?.roles.get(event.pubkey) !== "owner") return [403, { error: "restricted" }];
-      c.roles.set(tag(event, "p"), tag(event, "role"));
-    } else {
-      if (!c?.roles.has(event.pubkey)) return [403, { error: "restricted" }];
-      if (headOf(h, tag(event, "d"))?.id !== tag(event, "prev")) return [409, { error: "conflict: artifact head changed" }];
-      revisions.push(event);
-    }
-    sent.push(event);
-    return [200, { accepted: true, message: "" }];
-  }
-  function find(f, reader) {
-    const mine = [...channels].filter(([, c]) => c.roles.has(reader));
-    const wanted = (id, c) =>
-      (!f["#d"] || f["#d"].includes(id)) && (!f["#P"] || f["#P"].includes(c.creator)) &&
-      (!f["#t"] || f["#t"].every((v) => c.tags.some(([, t]) => t === v)));
-    const lists = { 39000: meta, 39001: admins, 39002: roster };
-    if (Object.hasOwn(lists, f.kinds[0])) return mine.filter(([id, c]) => wanted(id, c)).map(([id, c]) => lists[f.kinds[0]](id, c));
-    const open = revisions.filter((e) => mine.some(([id]) => id === tag(e, "h")) && (!f["#h"] || f["#h"].includes(tag(e, "h"))));
-    if (f.ids) return open.filter((e) => f.ids.includes(e.id));
-    const chain = open.filter((e) => !f["#d"] || f["#d"].includes(tag(e, "d")));
-    if (f.artifact === "history") return chain.reverse().slice(f.offset, f.offset + f.limit);
-    return chain.filter((e) => headOf(tag(e, "h"), tag(e, "d")) === e);
-  }
-  /** The compact history, with its opaque cursor. */
-  function summarize({ query, cursor }, reader) {
-    let rows = find({ ...query, artifact: "history", offset: 0, limit: Infinity }, reader);
-    if (cursor) rows = rows.slice(rows.findIndex((e) => cursor.endsWith(e.id)) + 1);
-    return rows.slice(0, query.limit).map((e) => ({
-      artifactId: tag(e, "d"), channelId: tag(e, "h"), artifactType: "buzz.doc", revision: e.id, editor: e.pubkey, createdAt: e.created_at,
-      deleted: tag(e, "op") === "delete", title: tag(e, "title") ?? null, preview: null, previousRevision: tag(e, "prev") ?? null, cursor: `${e.created_at}:${e.id}`,
-    }));
-  }
-  state.fetch = async (url, init) => {
-    if (init.headers.accept) return reply(200, { self: self.pubkey, ...(summaries ? { artifacts: { summary: { version: 1 } } } : {}) });
-    const reader = JSON.parse(Buffer.from(init.headers.authorization.slice(6), "base64")).pubkey;
-    const body = JSON.parse(init.body);
-    await state.before(url, body);
-    if (url.endsWith("/events")) return reply(...(state.refuse(body) ?? post(body)));
-    state.reads.push(...body);
-    if (body[0].artifact === "summary") return reply(200, { summaries: summarize(body[0], reader) });
-    return reply(200, body.flatMap((f) => find(f, reader)));
-  };
-  return state;
-}
 
 async function setup(t, { relay = fakeRelay(), ...options } = {}) {
   const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), "buzz-host-plugins-"));
@@ -118,15 +44,7 @@ async function setup(t, { relay = fakeRelay(), ...options } = {}) {
     t.after(() => tools.stop());
     return tools;
   };
-  const join = async (owner) => {
-    const agent = person();
-    await fs.mkdir(path.join(dataDir, agent.pubkey));
-    const write = (name, text) => fs.writeFile(path.join(dataDir, agent.pubkey, name), text);
-    await write("meta.json", JSON.stringify({ owner: owner.pubkey, community: "wss://relay.test:8446" }));
-    await write("key", agent.secret);
-    await write("auth.json", JSON.stringify(attest(owner, agent.pubkey)));
-    return agent;
-  };
+  const join = (owner, meta) => addAgent(dataDir, owner, meta);
   const tools = start();
   const as = (agent, on = tools) => async (name, args = {}, call) => {
     const text = await on.call(agent.pubkey, name, args, call);
@@ -144,10 +62,16 @@ test("the bundle matches its record, and the list matches the bundle", async () 
   for (const [name, hash] of Object.entries(BUILT_FROM.parts))
     assert.equal(await sha256(path.join(here, "../plugin-tools", name)), hash, `${name} changed since the build: ${renew}`);
   assert.match(await fs.readFile(CORE, "utf8"), new RegExp(`^// GENERATED .* from buzz-app ${BUILT_FROM.buzzApp}\\.`));
-  const { stdout } = spawnSync(process.execPath, ["--permission", `--allow-fs-read=${CORE}`, CORE], { input: `${JSON.stringify({ id: 1, op: "list" })}\n`, encoding: "utf8" });
-  assert.deepEqual(JSON.parse(stdout).result, PLUGINS, `plugin-tools-list.mjs was changed by hand: ${renew}`);
-  assert.deepEqual(PLUGINS.map((p) => p.id), ["buzz.docs"]);
-  assert.deepEqual(PLUGIN_TOOLS.map((tool) => tool.name), ["doc_help", "doc_get", "doc_set", "doc_history", "doc_delete"]);
+  // Those with only tools that need the app have no code in it.
+  assert.deepEqual(offer(listed(CORE)), PLUGINS.filter((p) => p.tools.length > (p.needsApp?.length ?? 0)), `plugin-tools-list.mjs was changed by hand: ${renew}`);
+  assert.deepEqual(Object.fromEntries(PLUGINS.map((p) => [p.id, p.tools.map((tool) => tool.name).join(" ")])), {
+    "buzz.agents": "decisions_ask",
+    "buzz.docs": "doc_help doc_get doc_set doc_history doc_delete",
+    "buzz.github": "github_link_pr github_pr_state",
+    "buzz.plugin-development": "plugin_authoring_guide plugin_status plugin_reload",
+    "buzz.reminders": "saved_item_add",
+  });
+  assert.ok(JSON.stringify(PLUGIN_TOOLS).length < 7_000, "agents read this in every turn");
   assert.ok(PLUGIN_TOOLS.find((tool) => tool.name === "doc_history").inputSchema.properties.cursor);
 });
 
@@ -472,7 +396,7 @@ test("a doc and a stop both get through every way an agent session reaches buzz-
     send({ id: 1, method: "tools/list" });
     docSet(2, "x");
     await until(() => answers.has(2));
-    assert.deepEqual(answers.get(1).tools.filter((tool) => tool.name.startsWith("doc_")), PLUGIN_TOOLS, way);
+    assert.deepEqual(answers.get(1).tools.filter((tool) => PLUGIN_TOOLS.some(({ name }) => name === tool.name)), PLUGIN_TOOLS, way);
     assert.equal(JSON.parse(answers.get(2).content[0].text).title, way);
 
     let asked = false;
@@ -525,7 +449,7 @@ test("switching a plugin off reaches running sessions everywhere, and only that 
   const docs = async (one) => (await rpc(one, "tools/list")).tools.filter((tool) => tool.name.startsWith("doc_")).length;
   for (const one of sessions) {
     assert.equal((await rpc(one, "initialize", {})).capabilities.tools.listChanged, true, one.way);
-    assert.equal(await docs(one), PLUGIN_TOOLS.length, one.way);
+    assert.equal(await docs(one), DOC_TOOLS, one.way);
   }
   for (const one of theirs) {
     await rpc(one, "initialize", {});
@@ -553,7 +477,7 @@ test("switching a plugin off reaches running sessions everywhere, and only that 
   }
   // The other owner's agents noticed nothing.
   assert.ok(theirs.every((one) => one.heard.length === 0));
-  for (const one of theirs) assert.equal(await docs(one), PLUGIN_TOOLS.length);
+  for (const one of theirs) assert.equal(await docs(one), DOC_TOOLS);
   assert.deepEqual((await as(guests)("doc_get")).docs, []);
 
   // On again. Those that wait to hear of it don't keep buzz-host from stopping.
@@ -561,7 +485,7 @@ test("switching a plugin off reaches running sessions everywhere, and only that 
   assert.equal(await noted(), true);
   for (const one of sessions) {
     await until(() => one.heard.length === 2);
-    assert.equal(await docs(one), PLUGIN_TOOLS.length, one.way);
+    assert.equal(await docs(one), DOC_TOOLS, one.way);
   }
   assert.deepEqual((await call("doc_get")).docs, []);
   const { key } = await tools.call(agent.pubkey, PLUGINS_ON);
@@ -697,4 +621,157 @@ test("a process that hangs, or says nonsense, is replaced", async (t) => {
   assert.ok(pid);
   await assert.rejects(slow("doc_get", { q: "silent" }), /took too long/);
   assert.equal([...patient.pids().values()][0], pid);
+});
+
+/** Sets PATH for one test to a folder with a made-up `gh`, or with nothing. */
+async function programs(t, { gh = true } = {}) {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "buzz-host-gh-"));
+  const before = process.env.PATH;
+  t.after(() => {
+    process.env.PATH = before;
+    return fs.rm(dir, { recursive: true, force: true });
+  });
+  const made = gh ? await fakeGh(dir) : null;
+  process.env.PATH = gh ? `${dir}:/usr/bin:/bin` : dir;
+  return made;
+}
+const offered = async (tools, agent) => (await tools.call(agent.pubkey, PLUGINS_ON)).tools.map((tool) => tool.name);
+const PULL = "https://github.com/example-org/demo/pull/7";
+
+test("GitHub's tools read with this computer's gh, and link the chat they were called in", { skip: process.platform === "win32" }, async (t) => {
+  const gh = await programs(t);
+  const { relay, tools, agent, owner } = await setup(t);
+  const chat = soloChat(relay, owner, agent);
+  const state = JSON.parse(await tools.call(agent.pubkey, "github_pr_state", { url: PULL }, { chat }));
+  assert.match(JSON.stringify(state), /"open"[^]*tests/);
+  assert.match(await gh.log(), /^api graphql --hostname github\.com --input -\n/);
+  assert.match(await tools.call(agent.pubkey, "github_link_pr", { url: PULL }, { chat }), /^Linked /);
+  const [link] = relay.sent;
+  assert.deepEqual([link.pubkey, link.kind, tag(link, "h"), JSON.parse(link.content).url], [agent.pubkey, 45010, chat, PULL]);
+  await assert.rejects(tools.call(agent.pubkey, "github_link_pr", { url: PULL }), /needs this conversation's community/);
+});
+
+test("nobody else reaches GitHub through this computer's sign-in", { skip: process.platform === "win32" }, async (t) => {
+  const gh = await programs(t);
+  // Not even told to ask for the switch: it would change nothing.
+  const switches = { isOn: (_, id) => id !== "buzz.github", onChange() {} };
+  const { tools, owner, join } = await setup(t, { switches, isGuest: async (meta) => meta.guest === true });
+  const boxed = await join(owner, { runner: "docker" });
+  const friends = await join(person(), { guest: true });
+  const boxedFriends = await join(person(), { guest: true, runner: "docker" });
+  for (const agent of [boxed, friends, boxedFriends]) {
+    const names = await offered(tools, agent);
+    assert.ok(names.includes("doc_get") && !names.some((name) => name.startsWith("github_")), names.join());
+    for (const name of ["github_pr_state", "github_link_pr"])
+      await assert.rejects(tools.call(agent.pubkey, name, { url: PULL }), /^Error: GitHub isn't available to you on this computer\.$/);
+  }
+  assert.equal(tools.pids().size, 0);
+  assert.equal(await gh.log(), "");
+  // A friend's agents get what works here in full, and their app is asked about no other switch.
+  assert.deepEqual(GUEST_PLUGINS, ["buzz.docs"]);
+  assert.deepEqual((await offered(tools, friends)).filter((name) => !name.startsWith("doc_")), []);
+});
+
+test("without gh there are no GitHub tools", async (t) => {
+  await programs(t, { gh: false });
+  const { tools, agent } = await setup(t);
+  const names = await offered(tools, agent);
+  assert.ok(names.includes("doc_get") && !names.includes("github_pr_state"));
+});
+
+test("a tool that needs the owner's open app says so, does nothing and starts nothing", async (t) => {
+  const { relay, tools, agent } = await setup(t);
+  for (const name of PLUGINS.flatMap((plugin) => plugin.needsApp ?? []))
+    await assert.rejects(tools.call(agent.pubkey, name, { note: "x" }), { message: `${name} needs your owner's open Buzz app and can't reach it from this computer. Nothing was done.` });
+  assert.equal(relay.sent.length, 0);
+  assert.equal(tools.pids().size, 0);
+});
+
+test("no plugin has a tool of a name buzz-host uses itself", () => {
+  const ours = [...ATTENTION_TOOLS, ...MEMORY_TOOLS, ...ORCHESTRATOR_TOOLS, ...WORKSPACE_TOOLS].map((tool) => tool.name);
+  const names = [...ours, ...PLUGIN_TOOLS.map((tool) => tool.name)];
+  assert.equal(new Set(names).size, names.length);
+  const plugin = { id: "x.y", name: "Y", tools: [{ name: "watch_add", description: "Mine.", inputSchema: {} }], gives: [] };
+  assert.throws(() => offer([plugin]), /Y \(x\.y\) has a tool watch_add, and buzz-host has its own/);
+  assert.throws(() => offer([{ ...plugin, error: "Error: no" }]), /Y \(x\.y\) doesn't start: Error: no/);
+});
+
+test("a plugin that can't start fails alone", async (t) => {
+  await programs(t);
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "buzz-host-core-"));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const text = await fs.readFile(CORE, "utf8");
+  const broken = text.replace("(init_github(), github_exports)", '{ throw new Error("a part is missing"); }');
+  assert.notEqual(broken, text);
+  await fs.writeFile(path.join(dir, "core.mjs"), broken);
+  const { tools, call, agent, owner } = await setup(t, { core: path.join(dir, "core.mjs") });
+  const slow = call("doc_get");
+  for (let i = 0; i < 2; i += 1)
+    await assert.rejects(tools.call(agent.pubkey, "github_pr_state", { url: PULL }), /could not be started on this host: .*a part is missing/);
+  await slow;
+  const pid = tools.pids().get(owner.pubkey);
+  assert.equal((await call("doc_set", { id: randomUUID(), title: "T", text: "x" })).markdown, "x");
+  assert.equal(tools.pids().get(owner.pubkey), pid);
+});
+
+test("a plugin posts as its agent, never who the agent is, and starts only gh as its manifest has it", { skip: process.platform === "win32" }, async (t) => {
+  const gh = await programs(t);
+  const core = await stranger(t, `
+    if (m.tool === "doc_get") return send({ id: m.id, result: JSON.stringify(await attempt(() => ask("spawn", { plugin: "buzz.docs", program: "graphql" }))) });
+    const post = (kind) => attempt(async () => (await ask("publish", { template: { kind, content: "x", tags: [["h", args.chat]] } })).pubkey);
+    const run = (plugin, program, more) => attempt(async () => (await ask("spawn", { plugin, program, ...more })).code);
+    send({ id: m.id, result: JSON.stringify({
+      own: await post(45010), never: await Promise.all([0, 5, 22242, 24242, 27235, 30174, "1", null].map(post)),
+      channel: await attempt(() => ask("channel.create", { input: { name: "x", visibility: "private", system: true, labels: [] } })),
+      gh: await run("buzz.github", "graphql", { input: "{}" }), unnamed: await run("buzz.github", "sh"), other: await run("buzz.agents", "attention-command"),
+    }) });`);
+  const { relay, tools, agent, owner } = await setup(t, { core });
+  const chat = soloChat(relay, owner, agent);
+  const post = "This plugin may not post that.";
+  const program = "This plugin may not start that program here.";
+  assert.deepEqual(JSON.parse(await tools.call(agent.pubkey, "github_pr_state", { url: PULL, chat })), {
+    own: `GOT "${agent.pubkey}"`, never: Array(8).fill(post), channel: "This plugin may not make that channel.",
+    gh: "GOT 0", unnamed: program, other: program,
+  });
+  assert.equal(JSON.parse(await tools.call(agent.pubkey, "doc_get")), program);
+  assert.equal(relay.sent.length, 1);
+  assert.equal((await gh.log()).split("\n").filter((line) => line.startsWith("api")).length, 1);
+});
+
+test("a process that only waits for its turn on a busy computer is not stopped", { skip: process.platform !== "linux" }, async (t) => {
+  const { tools, call, owner } = await setup(t, { pingMs: 100 });
+  await call("doc_get");
+  const pid = tools.pids().get(owner.pubkey);
+  process.kill(pid, "SIGSTOP"); // no processor time at all, for eight questions
+  const waiting = call("doc_get");
+  await new Promise((resolve) => setTimeout(resolve, 900));
+  process.kill(pid, "SIGCONT");
+  assert.deepEqual((await waiting).docs, []);
+  assert.equal(tools.pids().get(owner.pubkey), pid);
+});
+
+test("garbage from one owner's process leaves the others alone", async (t) => {
+  const core = await stranger(t, `
+    if (args.q === "garbage") return process.stdout.write("oops\\n".repeat(200_000));
+    setTimeout(() => send({ id: m.id, result: "{}" }), 300);`);
+  const warned = [];
+  const { call, join, as, tools } = await setup(t, { core, pingMs: 100, log: { warn: (text) => warned.push(text) } });
+  const theirs = as(await join(person()), tools);
+  const running = call("doc_get");
+  await assert.rejects(theirs("doc_get", { q: "garbage" }), /failed and were started again/);
+  assert.deepEqual(await running, {});
+  assert.equal(warned.length, 1, "said once, not for each line");
+});
+
+test("with every plugin switched off nothing runs", async (t) => {
+  const listeners = [];
+  let on = true;
+  const { tools, call, owner } = await setup(t, { switches: { isOn: () => on, onChange: (listener) => listeners.push(listener) } });
+  await call("doc_get");
+  assert.equal(tools.pids().size, 1);
+  on = false;
+  for (const listener of listeners) listener(owner.pubkey);
+  assert.equal(tools.pids().size, 0);
+  await assert.rejects(call("doc_get"), /Docs is switched off/);
+  assert.equal(tools.pids().size, 0);
 });

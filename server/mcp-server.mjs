@@ -63,7 +63,7 @@ function withTimeout(promise, ms, message) {
 /**
  * @param {object} options
  * @param {string} options.runDir       buzz-host's runtime dir (holds mcp.sock)
- * @param {(pubkey: string, name: string, args: object, call: {signal: AbortSignal}) => Promise<unknown>} options.callTool
+ * @param {(pubkey: string, name: string, args: object, call: {signal: AbortSignal, chat: string}) => Promise<unknown>} options.callTool
  *   `signal` aborts when the agent's runtime cancels the call (a Stop) or its session goes away
  * @param {() => Promise<any>} [options.computerModule]  lazy desktop/computer.mjs
  * @param {Console} [options.log]
@@ -192,7 +192,7 @@ export function createMcpServer({ runDir, callTool, computerModule = null, log =
           if (!toolsFor(session).some((t) => t.name === name)) throw new Error(`No tool ${name}`);
           const prepared = await prepareArgs(session, name, args);
           const text = await withTimeout(
-            Promise.resolve(callTool(session.pubkey, name, prepared, { signal })),
+            Promise.resolve(callTool(session.pubkey, name, prepared, { signal, chat: session.chat })),
             timeoutFor(name, prepared),
             "buzz-host did not answer",
           );

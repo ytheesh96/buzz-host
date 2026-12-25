@@ -1,7 +1,9 @@
 // Which of Buzz's plugins each owner has on, for the plugin tools of their agents
 // here (plugin-tools.mjs). The owner's app says it, when it connects and when they
-// flip a switch, and it is kept, so it also holds with the app closed. Nobody has
-// said anything for an owner: the plugin is on, as before there were switches.
+// flip a switch, and it is kept, so it also holds with the app closed. The app tells
+// what each switch shows, so a plugin that starts on or off in Buzz does here too.
+// While nobody has said anything of a plugin for an owner, all is as it was before
+// there were switches: Docs is on, the others are off.
 //
 // The report is an event signed with the owner's key and never published, so who
 // sent it doesn't matter: nobody can set what is on for someone else. Contract:
@@ -15,6 +17,7 @@
 import fs from "node:fs";
 import { replaceFile } from "./atomic-write.mjs";
 import { verifySignedEvent } from "./delegate-executor.mjs";
+import { ON_UNTOLD } from "./plugin-tools-on.mjs";
 
 const KIND = 45010; // what Buzz's app lets its owner's key sign for a plugin: an artifact
 const TYPE = "buzz-host.plugins";
@@ -45,7 +48,7 @@ export function createPluginSwitches({ file, plugins, now = Date.now, log = cons
   }
   let saved = JSON.stringify(Object.fromEntries(owners));
   const listeners = new Set();
-  const isOn = (owner, id) => owners.get(owner)?.plugins[id]?.on ?? true;
+  const isOn = (owner, id) => owners.get(owner)?.plugins[id]?.on ?? ON_UNTOLD.has(id);
   let saving = Promise.resolve();
   const save = () => {
     const next = saving.then(async () => {

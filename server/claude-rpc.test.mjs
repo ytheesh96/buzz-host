@@ -95,6 +95,9 @@ esac
   // hello tells the owner's app that the methods are here; a guest's isn't told.
   assert.equal((await owner.call("hello")).capabilities.claude, 1);
   assert.equal("claude" in (await guest.call("hello")).capabilities, false);
+  // Each app is asked about the switches of the plugins its agents can have here.
+  assert.deepEqual((await owner.call("hello")).capabilities.plugins, ["buzz.agents", "buzz.docs", "buzz.github", "buzz.plugin-development", "buzz.reminders"]);
+  assert.deepEqual((await guest.call("hello")).capabilities.plugins, ["buzz.docs"]);
   // The guest even owns these agents (same owner pubkey): still refused.
   const names = ["claude.status", "claude.progress", "claude.install.start", "claude.install.cancel", "claude.signin.start", "claude.signin.cancel", "claude.signin.code", "claude.key.set", "claude.key.remove", "claude.set"];
   for (const name of names) {
