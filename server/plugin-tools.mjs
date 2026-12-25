@@ -8,6 +8,9 @@
 // as the calling agent, only while that agent's call runs, and only what the
 // plugin's rules let it have (ANY_PLUGIN, or its own in RULES).
 //
+// Plugins' watches (plugin-watches.mjs) run here too, each check, and each call of a tool
+// that sets one up, in a process of its own for that one agent, ended right after.
+//
 // Programs run as this computer's user, with their sign-ins: `gh` reads GitHub as
 // they do. So a plugin that starts programs is only for the agents that may run
 // commands as that user themselves (fits, shell-access.mjs).
@@ -49,6 +52,10 @@ const DOC_LABEL = "buzz.docs";
 /** Programs this host starts for plugins, of those their manifests name. */
 const PROGRAMS = new Set(["gh"]);
 const PROGRAM_MS = 25_000;
+/** What a program that failed is about, in words for the owner; else its own first line. */
+const TROUBLE = new Map([
+  ["gh", [[/auth login|bad credentials|HTTP 401/i, "gh isn't signed in to GitHub on this computer. `gh auth login` signs it in."]]],
+]);
 const MAX_PROGRAM_OUTPUT = 8 << 20;
 /** What no plugin posts: who the agent is (0), deletions (5), sign-ins, its memory. */
 const NEVER_POSTED = new Set([0, 5, 22242, 24242, 27235, 30174]);
@@ -202,6 +209,18 @@ const requests = {
       await grant(relay, channel, relay.owner, "owner");
     return channel;
   },
+  /** The agent's own Attention, for a tool that sets up a watch: its Interests, and the
+   * watches of this plugin. */
+  async "attention.show"({ watching }, { slug, interest }) {
+    if (!watching) throw new Error("This plugin sets up no watches.");
+    return watching.handle.show(slug, interest);
+  },
+  async "attention.write"({ watching, plugin }, { slug, value, options }) {
+    const mine = (one) => one?.type === "source" && plugin.sources.includes(one.provider);
+    const had = watching && (await watching.handle.show(slug)).object;
+    if (!watching || (had && !mine(had)) || (value ? !mine(value) : !had)) throw new Error("This plugin may only change its own watches.");
+    return watching.handle.write(slug, value, options);
+  },
   /** Makes the calling agent a member of the doc's channel, and lets this call post there. */
   async "channel.join"(call, { channel, pubkey }) {
     const { relay, rules, args } = call;
@@ -255,6 +274,19 @@ function processorMs(pid) {
   } catch {
     return undefined;
   }
+}
+
+/** Why a program that ended couldn't do its job, and whether it still answered in part, as
+ * GitHub does when it can't show one of several pull requests. null: it could. */
+function troubleOf(program, { code, stdout, stderr }) {
+  if (code === 0) return null;
+  let data;
+  try {
+    ({ data } = JSON.parse(stdout));
+  } catch {}
+  const known = TROUBLE.get(program)?.find(([pattern]) => pattern.test(stderr) || (!data && pattern.test(stdout)))?.[1];
+  const line = stderr.trim().split("\n")[0].slice(0, 200);
+  return { reason: known ?? (line || `${program} gave no answer.`), partly: Boolean(data && typeof data === "object") };
 }
 
 /** One owner's plugin process. `onEnd` is called once, when it is gone. */
@@ -327,11 +359,15 @@ function startProcess({ core, node, pingMs, stuckMs, log, onEnd }) {
   }
   /** For a plugin, not one call: it may share what it read between calls. */
   async function startProgram({ plugin, program, args, input }) {
-    const wanted = [...calls.values()].find((call) => call.plugin.id === plugin)?.plugin.programs?.find(({ id }) => id === program);
+    const call = [...calls.values()].find((one) => one.plugin.id === plugin);
+    const wanted = call?.plugin.programs?.find(({ id }) => id === program);
     if (!wanted || !PROGRAMS.has(wanted.program)) throw new Error("This plugin may not start that program here.");
     // No tool here adds any, and one of gh's could name another host, or a file to send.
     if (args?.length) throw new Error("This plugin may not add to that program's arguments here.");
-    return runProgram(wanted, input);
+    const ran = runProgram(wanted, input);
+    // A check hears what became of the programs it needed.
+    call.ran?.push(ran.then((result) => troubleOf(wanted.program, result), (error) => ({ reason: error.message, partly: false })));
+    return ran;
   }
   function receive(line) {
     asked = null; // it is there
@@ -347,7 +383,7 @@ function startProcess({ core, node, pingMs, stuckMs, log, onEnd }) {
     if (message.id === 0) return;
     const call = calls.get(message.id);
     if (message.error !== undefined) call?.fail(new Error(String(message.error)));
-    else call?.done(message.result);
+    else call?.done(call.watching ? { result: message.result, storage: message.storage } : message.result);
   }
 
   let buffered = [];
@@ -397,7 +433,7 @@ function startProcess({ core, node, pingMs, stuckMs, log, onEnd }) {
           signal?.removeEventListener("abort", stopped);
           settle(value);
         };
-        const relay = whileRunning(details.relay, () => calls.has(id));
+        const relay = details.relay && whileRunning(details.relay, () => calls.has(id));
         const call = { ...details, relay, posted: false, done: finish(resolve), fail: finish(reject) };
         call.cut = (reason) => {
           call.fail(new Error(reason));
@@ -411,7 +447,11 @@ function startProcess({ core, node, pingMs, stuckMs, log, onEnd }) {
         }, callMs);
         signal?.addEventListener("abort", stopped, { once: true });
         calls.set(id, call);
-        send({ id, op: "call", plugin: details.plugin.id, tool: details.tool, args: details.args, agent, context: details.context });
+        const { plugin, tool, args, context, slugs, watching } = details;
+        send({
+          id, op: slugs ? "check" : "call", plugin: plugin.id, tool, args, agent, context, slugs,
+          ...(watching ? { watching: { enabled: watching.enabled, attention: watching.attention, storage: watching.storage } } : {}),
+        });
       });
     },
   };
@@ -431,12 +471,14 @@ function contextOf(chat) {
 
 /** The service buzz-host runs: each call as the agent, from its files.
  * `switches` (plugin-switches.mjs) says which plugins each owner has on; without it, all.
- * `isGuest(meta)`: whether an agent is a friend's, someone's this computer is only shared with. */
+ * `isGuest(meta)`: whether an agent is a friend's, someone's this computer is only shared with.
+ * `watches()`: plugin-watches.mjs, for the tools that set up a watch. */
 export function createPluginTools({
   dataDir,
   plugins = PLUGINS,
   isGuest = async (meta) => Boolean(meta.createdByTokenId),
   switches = { isOn: () => true, onChange() {} },
+  watches = () => undefined,
   fetch = globalThis.fetch,
   core = CORE,
   node = process.execPath,
@@ -450,7 +492,9 @@ export function createPluginTools({
   /** Those with tools here. The others are only named in a note (awayNote). */
   const withTools = plugins.filter(({ tools }) => tools.length);
   const pluginOf = new Map(plugins.flatMap((plugin) => plugin.tools.map((tool) => [tool.name, plugin])));
+  const sourceOf = new Map(plugins.flatMap((plugin) => (plugin.sources ?? []).map((provider) => [provider, plugin])));
   const processes = new Map(); // owner -> { process, idle }
+  const alone = new Set(); // { owner, process }: those of one check or call
   const turns = new Map(); // agent and doc -> the last call that makes it
   const communities = new Map(); // relay url -> { at, info }
 
@@ -491,6 +535,17 @@ export function createPluginTools({
     clearTimeout(entry.idle);
     return entry;
   }
+  /** A process for one call or check that keeps what its plugin stores, ended with it. */
+  async function runAlone(owner, details, options) {
+    const own = { owner };
+    own.process = startProcess({ core, node, pingMs, stuckMs, log, onEnd: () => alone.delete(own) });
+    alone.add(own);
+    try {
+      return await own.process.run(details, options);
+    } finally {
+      own.process.end();
+    }
+  }
   function rest(entry) {
     clearTimeout(entry.idle);
     if (entry.process.busy()) return;
@@ -512,25 +567,59 @@ export function createPluginTools({
   switches.onChange((owner) => {
     const process = processes.get(owner)?.process;
     const off = plugins.filter(({ id }) => !switches.isOn(owner, id));
-    for (const plugin of off) process?.off(plugin.id, switchedOff(plugin));
+    const all = [process, ...[...alone].filter((one) => one.owner === owner).map((one) => one.process)];
+    for (const plugin of off) for (const one of all) one?.off(plugin.id, switchedOff(plugin));
     if (withTools.every((plugin) => off.includes(plugin))) process?.end();
     for (const one of [...waiting]) if (one.owner === owner) one.wake();
   });
 
-  /** An agent's owner, and the plugins it may have here in this session. Fails when its
-   * file can't be read: without it a friend's boxed agent would look like one of the
-   * owner's own. */
-  async function agentOf(pubkey, { runtime, cwd }) {
+  /** Whose agent it is, and what it may do in this session. Fails when its file can't
+   * be read: without it a friend's boxed agent would look like one of the owner's own. */
+  async function placeOf(pubkey, { runtime, cwd }) {
     const meta = JSON.parse(await fs.readFile(path.join(dataDir, pubkey, "meta.json"), "utf8").catch(() => "null"));
     if (!meta?.owner) throw new Error("This agent's settings could not be read; try again.");
     const guest = await isGuest(meta);
-    const place = { guest, shell: !guest && !isSandboxed(meta) && (await mayRunCommands({ runtime, cwd })) };
+    return { owner: meta.owner, guest, shell: !guest && !isSandboxed(meta) && (await mayRunCommands({ runtime, cwd })) };
+  }
+  /** The programs a plugin needs that aren't installed here. */
+  async function missingFor(plugin) {
+    const programs = [...new Set((plugin.programs ?? []).map(({ program }) => program))].filter((program) => PROGRAMS.has(program));
+    const found = await Promise.all(programs.map(installed));
+    return programs.filter((_, i) => !found[i]);
+  }
+  /** An agent's owner, and the plugins it may have here in this session. */
+  async function agentOf(pubkey, session) {
+    const place = await placeOf(pubkey, session);
     const may = [];
-    for (const plugin of plugins) {
-      const programs = (plugin.programs ?? []).map(({ program }) => program).filter((program) => PROGRAMS.has(program));
-      if (fits(plugin, place) && (await Promise.all(programs.map(installed))).every(Boolean)) may.push(plugin);
-    }
-    return { owner: meta.owner, may };
+    for (const plugin of plugins) if (fits(plugin, place) && !(await missingFor(plugin)).length) may.push(plugin);
+    return { owner: place.owner, may };
+  }
+  /** Why an agent's watch of `provider` can't run now, in words for its owner; undefined: it can. */
+  async function whyNot(pubkey, provider, session) {
+    const plugin = sourceOf.get(provider);
+    if (!plugin) return `${provider} can't be watched on this computer.`;
+    if (!canLock) return "Plugins need Node 25.3 or newer on this computer.";
+    const place = await placeOf(pubkey, session);
+    if (!switches.isOn(place.owner, plugin.id)) return `${plugin.name} is switched off in Buzz, under Plugins.`;
+    if (!fits(plugin, place)) return `${plugin.name} isn't available to this agent on this computer: only to its owner's own agents that may run commands themselves.`;
+    const [missing] = await missingFor(plugin);
+    return missing && `${missing} isn't installed on this computer, and ${plugin.name} needs it.`;
+  }
+  /** Looks once after an agent's watches `slugs` of one plugin. `watching`: {attention, storage}.
+   * -> { said: [{slug, text}], over: [slug], failed: [{slug, reason}], storage, trouble }
+   * trouble: the first {reason, partly} of a program that failed, or that none ran. */
+  async function check(pubkey, provider, { slugs, signal, ...watching }) {
+    const plugin = sourceOf.get(provider);
+    const meta = JSON.parse(await fs.readFile(path.join(dataDir, pubkey, "meta.json"), "utf8"));
+    const ran = [];
+    const { result, storage } = await runAlone(
+      meta.owner,
+      { plugin, slugs, ran, watching: { enabled: true, ...watching } },
+      { agent: { pubkey, owner: meta.owner }, signal, callMs },
+    );
+    const became = await Promise.all(ran);
+    const trouble = became.length ? became.find(Boolean) : { reason: `${plugin.name} didn't look.`, partly: false };
+    return { ...result, storage, trouble };
   }
 
   /** The tools and standing notes an agent has now. None on a Node that can't lock the process. */
@@ -570,13 +659,13 @@ export function createPluginTools({
     assertOn();
     const agent = { pubkey, owner: relay.owner, community: communityOrigin(relay.url), ...(await communityInfo(relay.url)) };
     assertOn(); // reading the community's details took a while
+    // Docs asks for what it needs of a chat itself.
+    const details = { plugin, tool: name, args, relay, rules: rulesOf(plugin.id), channel: args.channel, context: RULES.has(plugin.id) ? {} : contextOf(chat) };
+    if (plugin.watchTools?.includes(name))
+      return watches().set(pubkey, plugin.id, session, (watching) => runAlone(relay.owner, { ...details, watching }, { agent, signal, callMs }));
     const entry = processFor(relay.owner);
     try {
-      return await entry.process.run(
-        // Docs asks for what it needs of a chat itself.
-        { plugin, tool: name, args, relay, rules: rulesOf(plugin.id), channel: args.channel, context: RULES.has(plugin.id) ? {} : contextOf(chat) },
-        { agent, signal, callMs },
-      );
+      return await entry.process.run(details, { agent, signal, callMs });
     } finally {
       rest(entry);
     }
@@ -590,12 +679,16 @@ export function createPluginTools({
       const work = () => run(pubkey, name, args, options);
       return turn === undefined ? work() : inTurn(`${pubkey}:${turn}`, work);
     },
+    whyNot,
+    check,
+    /** The plugin that looks after the watches of a source. */
+    pluginOf: (provider) => sourceOf.get(provider)?.id,
     /** For tests and logs: the running processes by owner. */
     pids: () => new Map([...processes].map(([owner, entry]) => [owner, entry.process.pid])),
     stop() {
       stopping = true;
       for (const one of [...waiting]) one.wake();
-      for (const entry of [...processes.values()]) entry.process.end();
+      for (const entry of [...processes.values(), ...alone]) entry.process.end();
     },
   };
 }

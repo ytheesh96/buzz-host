@@ -121,3 +121,52 @@ export async function fakeGh(dir) {
   await fs.writeFile(path.join(dir, "gh"), `#!/bin/sh\n{ echo "$@"; cat; echo; } >> "${log}"\ncat "${dir}/answer.json"\n`, { mode: 0o755 });
   return { log: () => fs.readFile(log, "utf8").catch(() => "") };
 }
+
+/** A made-up `gh` in `dir` for watches: any pull request there is, as `set` says it is now. */
+export async function fakePulls(dir) {
+  const file = path.join(dir, "pulls.json");
+  const now = { login: "example", signedOut: false, down: false, pulls: {} };
+  const save = async () => {
+    await fs.writeFile(`${file}.new`, JSON.stringify(now));
+    await fs.rename(`${file}.new`, file);
+  };
+  await save();
+  await fs.writeFile(path.join(dir, "gh"), `#!${process.execPath}
+import("node:fs").then(({ appendFileSync, readFileSync }) => {
+  const { query, variables = {} } = JSON.parse(readFileSync(0, "utf8"));
+  appendFileSync(${JSON.stringify(path.join(dir, "gh.log"))}, (variables.ids ? "text" : "pulls " + Object.keys(variables).filter((key) => key[0] === "p").map((key) => variables[key])) + "\\n");
+  const now = JSON.parse(readFileSync(${JSON.stringify(file)}, "utf8"));
+  if (now.signedOut) { console.error("To get started with GitHub CLI, please run:  gh auth login"); process.exit(4); }
+  if (now.down) { console.error("error connecting to api.github.com"); process.exit(1); }
+  const comments = Object.values(now.pulls).flatMap((pull) => pull.said ?? []);
+  if (variables.ids)
+    return console.log(JSON.stringify({ data: { nodes: variables.ids.map((id) => {
+      const { by, text } = comments.find((one) => one.id === id);
+      return { __typename: "IssueComment", id, author: { __typename: "User", login: by }, body: text, url: "https://github.com/example-org/demo/pull/7#" + id };
+    }) } }));
+  const data = { viewer: { login: now.login } };
+  const errors = [];
+  for (const [key, number] of Object.entries(variables).filter(([key]) => key[0] === "p")) {
+    const pull = now.pulls[number] ?? {}; // proto-safe: a number
+    const alias = "r" + key.slice(1);
+    if (pull.gone) { data[alias] = { pullRequest: null }; errors.push({ type: "NOT_FOUND", path: [alias], message: "Could not resolve to a PullRequest with the number of " + number + "." }); continue; }
+    const checks = Object.entries(pull.checks ?? { tests: "SUCCESS" }).map(([name, conclusion]) => ({ __typename: "CheckRun", name, status: conclusion ? "COMPLETED" : "IN_PROGRESS", conclusion }));
+    data[alias] = { pullRequest: {
+      state: pull.state ?? "OPEN", title: "Add a kettle", isDraft: false, mergeStateStatus: "BLOCKED", headRefOid: (pull.head ?? "a").repeat(40), reviewDecision: "REVIEW_REQUIRED",
+      latestOpinionatedReviews: { nodes: [], pageInfo: { hasNextPage: false } }, reviews: { nodes: [] }, comments: { nodes: (pull.said ?? []).map(({ id }) => ({ id })) },
+      isInMergeQueue: false, autoMergeRequest: null, reviewThreads: { totalCount: 0, nodes: [] },
+      commits: { nodes: [{ commit: { statusCheckRollup: { state: checks.some((one) => !one.conclusion) ? "PENDING" : checks.every((one) => one.conclusion === "SUCCESS") ? "SUCCESS" : "FAILURE", contexts: { totalCount: checks.length, nodes: checks } } } }] },
+    } };
+  }
+  console.log(JSON.stringify({ data, ...(errors.length ? { errors } : {}) }));
+  if (errors.length) { console.error("gh: " + errors[0].message); process.exitCode = 1; }
+});
+`, { mode: 0o755 });
+  return {
+    /** `change`: signedOut, down. */
+    all: (change) => (Object.assign(now, change), save()),
+    set: (number, change) => ((now.pulls[number] = { ...now.pulls[number], ...change }), save()), // proto-safe: a number
+    /** What it was asked, a line for each start. */
+    log: async () => (await fs.readFile(path.join(dir, "gh.log"), "utf8").catch(() => "")).split("\n").filter(Boolean),
+  };
+}

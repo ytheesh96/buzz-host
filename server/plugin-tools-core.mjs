@@ -218,6 +218,17 @@ for (const name of ["localStorage", "sessionStorage"]) Object.defineProperty(glo
 	configurable: true,
 	value: storage$1()
 });
+const kept = () => Object.fromEntries(Array.from({ length: localStorage.length }, (_, i) => localStorage.key(i)).map((key) => [key, localStorage.getItem(key)]));
+const keep = (saved) => {
+	for (const [key, value] of Object.entries(saved)) localStorage.setItem(key, value);
+};
+const page = () => {
+	globalThis.document ??= {
+		visibilityState: "visible",
+		addEventListener() {},
+		removeEventListener() {}
+	};
+};
 console.log = console.info = console.debug = (...args) => console.error(...args);
 globalThis.noPictures = () => ({});
 globalThis.fetch = async () => {
@@ -15108,6 +15119,16 @@ var Service = class Service {
 	}
 };
 
+const bundledAttention = { providers: [{
+	plugin: "buzz.agents",
+	id: "command",
+	provider: "attention/command"
+}, {
+	plugin: "buzz.github",
+	id: "github-pr",
+	provider: "attention/github-pr"
+}] };
+
 async function withTimeout(operation, message, milliseconds = 1e4) {
 	let timer;
 	try {
@@ -17614,7 +17635,7 @@ async function retryRead(read, signal, retryable = isRetryableRead) {
 			const ceiling = RECOVERY_DELAYS_MS[attempt] ?? 0;
 			const hint = error instanceof ReadError ? error.retryAfterMs ?? 0 : 0;
 			const delay = Math.max(ceiling * (.5 + Math.random() / 2), hint);
-			if (attempt === 3 || !retryable(error) || hint > ceiling || performance.now() - began + delay > QUIET_MS$1) throw error;
+			if (attempt === 3 || !retryable(error) || hint > ceiling || performance.now() - began + delay > QUIET_MS$2) throw error;
 			await new Promise((resolve, reject) => {
 				const abort = () => {
 					clearTimeout(timer);
@@ -17629,11 +17650,11 @@ async function retryRead(read, signal, retryable = isRetryableRead) {
 		}
 	}
 }
-var QUIET_MS$1;
+var QUIET_MS$2;
 var init_read_retry = __esmMin((() => {
 	init_errors$1();
 	init_recovery();
-	QUIET_MS$1 = 1e4;
+	QUIET_MS$2 = 1e4;
 }));
 
 function toString$1(value, options) {
@@ -25409,7 +25430,7 @@ function candidates$1(tokens, involved, runOf) {
 	ordered.reverse();
 	return ordered;
 }
-function check$1(tokens, before, after) {
+function check$2(tokens, before, after) {
 	const runs = [];
 	const wrong = /* @__PURE__ */ new Map();
 	const runOf = /* @__PURE__ */ new Map();
@@ -25482,7 +25503,7 @@ function improve(items, chosen, mistake, before, after) {
 			const trial = new Map(chosen);
 			trial.set(attention, sequence);
 			const tokens = render$1(items, trial, before, after);
-			const next = check$1(tokens, before, after);
+			const next = check$2(tokens, before, after);
 			if (!next || next.index > mistake.index) return {
 				chosen: trial,
 				mistake: next,
@@ -25614,7 +25635,7 @@ function attentionItem(node, attention, state, tracker) {
 }
 function fix(items, chosen, before, after) {
 	let tokens = render$1(items, chosen, before, after);
-	let mistake = check$1(tokens, before, after);
+	let mistake = check$2(tokens, before, after);
 	while (mistake) {
 		const next = improve(items, chosen, mistake, before, after);
 		if (!next) return;
@@ -35437,7 +35458,7 @@ var init_avatar = __esmMin((() => {
 	init_stateAttributesMapping$7();
 }));
 
-function remember(src, outcome) {
+function remember$1(src, outcome) {
 	outcomes.delete(src);
 	outcomes.set(src, outcome);
 	if (outcomes.size > 1024) {
@@ -35455,7 +35476,7 @@ function useReadyImage(src, loading) {
 	const ref = (0, import_react$394.useRef)(null);
 	(0, import_react$394.useLayoutEffect)(() => {
 		if (ref.current?.complete && ref.current.naturalWidth > 0) {
-			remember(src, "loaded");
+			remember$1(src, "loaded");
 			setReadyAtMount(true);
 			setStatus("loaded");
 		}
@@ -35490,11 +35511,11 @@ function useReadyImage(src, loading) {
 			loading: loading ?? (outcome === "loaded" ? "eager" : "lazy"),
 			decoding: readyAtMount ? "sync" : "async",
 			onLoad: () => {
-				remember(src, "loaded");
+				remember$1(src, "loaded");
 				setStatus("loaded");
 			},
 			onError: () => {
-				remember(src, "failed");
+				remember$1(src, "failed");
 				setStatus("failed");
 			}
 		}
@@ -53853,7 +53874,7 @@ function finishTrack(track) {
 	track.pooled && forgetLayer(track);
 	track.plan.transition.onComplete?.();
 	group && !group.isFinishing && group.release(track);
-	(track.native || group) && check(parent);
+	(track.native || group) && check$1(parent);
 }
 function endTrack(track) {
 	const { options } = track;
@@ -53928,7 +53949,7 @@ function release$2(anim, track) {
 	}
 	isPseudo || native.cancel();
 }
-function check(anim) {
+function check$1(anim) {
 	if (anim.numDone < anim.tracks.length - anim.numOut) return;
 	if (anim.startTime !== null) {
 		anim.currentTime = anim.playbackSpeed < 0 ? 0 : anim.totalDuration;
@@ -54237,7 +54258,7 @@ var init_MultiValueAnimation = __esmMin((() => {
 		}
 		finish() {
 			teardown(this, "finished");
-			check(this);
+			check$1(this);
 		}
 		stopAnimation() {
 			for (const track of this.tracks) track.isStopped || leave(this, track);
@@ -124512,7 +124533,7 @@ function scheduleTimers(manager) {
 }
 function highlightWorker() {
 	if (failed) return void 0;
-	if (pool === void 0) pool = typeof Worker === "undefined" ? null : start$1();
+	if (pool === void 0) pool = typeof Worker === "undefined" ? null : start$2();
 	if (!pool) return void 0;
 	clearTimeout(idle);
 	idle = void 0;
@@ -124526,7 +124547,7 @@ function useHighlightWorker() {
 	(0, import_react$34.useState)(highlightWorker);
 	return (0, import_react$34.useSyncExternalStore)(subscribe$2, currentWorker, () => void 0);
 }
-function start$1() {
+function start$2() {
 	const manager = new WorkerPoolManager({
 		poolSize: 1,
 		workerFactory: () => new Worker("", { type: "module" }),
@@ -126953,10 +126974,10 @@ function snapshotOf(state, seen, isManual) {
 		unresolved: feedback.unresolved
 	};
 }
-var QUIET_MS, SPACING_MS, DAILY_WAKES, DAY_MS, STUCK_MS, MERGEABLE, LISTED, CHECKS, NAME_CHARS, LINK, plural, clip, quote, quoteNames, onHead, DECISIONS, MERGES, wrapper;
+var QUIET_MS$1, SPACING_MS, DAILY_WAKES, DAY_MS, STUCK_MS, MERGEABLE, LISTED, CHECKS, NAME_CHARS, LINK, plural, clip, quote, quoteNames, onHead, DECISIONS, MERGES, wrapper;
 var init_watch = __esmMin((() => {
 	init_pull_states();
-	QUIET_MS = 9e4;
+	QUIET_MS$1 = 9e4;
 	SPACING_MS = 3e5;
 	DAILY_WAKES = 48;
 	DAY_MS = 864e5;
@@ -127494,7 +127515,7 @@ function watchPulls(ctx, states, gh, { present, isManual }) {
 					}
 					persist();
 					clearTimeout(quiet);
-					const due = (watch.arrived ?? 0) + QUIET_MS - Date.now();
+					const due = (watch.arrived ?? 0) + QUIET_MS$1 - Date.now();
 					if (watch.pending?.length && due > 0) quiet = setTimeout(() => look(false), due);
 				};
 				const tick = () => {
@@ -131537,6 +131558,9 @@ const screen = (path) => new Proxy(nothing, {
 });
 const orScreen = (known, path) => new Proxy(known, { get: (_, key) => key in known ? known[key] : passes(key) ? void 0 : screen(`${path}.${key}`) });
 let contributions = [];
+let agents = [];
+const setAgents = (running) => void (agents = running);
+const providerOf = (plugin, id) => bundledAttention.providers.find((one) => one.plugin === plugin && one.id === id)?.provider ?? `${plugin}/${id}`;
 function agentsFor(ctx) {
 	const plugin = ctx.pluginOwner?.id;
 	const contribute = (kind) => (value) => ctx.effect(() => {
@@ -131557,8 +131581,8 @@ function agentsFor(ctx) {
 			};
 		},
 		snapshot: () => ({
-			running: [],
-			agents: [],
+			running: agents,
+			agents,
 			types: []
 		}),
 		subscribe: () => nothing,
@@ -131566,8 +131590,8 @@ function agentsFor(ctx) {
 			...one.value,
 			pluginId: one.plugin
 		})),
-		attentionProviders: () => of("addAttentionSource").map(({ plugin, value }) => ({
-			provider: `${plugin}/${value.id}`,
+		attentionProviders: () => sources().map(({ provider, value }) => ({
+			provider,
 			description: value.description,
 			configExample: value.configExample
 		})),
@@ -131582,6 +131606,10 @@ function agentsFor(ctx) {
 	} });
 }
 const of = (kind) => contributions.filter((one) => one.kind === kind);
+const sources = () => of("addAttentionSource").map((one) => ({
+	...one,
+	provider: providerOf(one.plugin, one.value.id)
+}));
 let spawn;
 const hostFor = (ctx) => orScreen({
 	spawn: (id, options) => spawn(ctx.pluginOwner?.id, id, options),
@@ -131653,7 +131681,7 @@ const reconcile = (retry) => runtime.reconcile(buzz_plugins_default.filter(({ ma
 	revision: "bundled"
 })), retry);
 const known = () => buzz_plugins_default.map(({ manifest }) => manifest);
-async function start(id) {
+async function start$1(id) {
 	if (!buzz_plugins_default.some(({ manifest }) => manifest.id === id)) throw new Error(`No plugin ${id}`);
 	const state = () => runtime.snapshot()[id];
 	if (state()?.status === "active") return;
@@ -131708,6 +131736,10 @@ function ask(call, op, data) {
 		});
 	});
 }
+const programs = {
+	running: 0,
+	ended: 0
+};
 onSpawn(async (plugin, program, { args = [], onStdout, onStderr } = {}) => {
 	let input = "";
 	let ended;
@@ -131719,11 +131751,15 @@ onSpawn(async (plugin, program, { args = [], onStdout, onStderr } = {}) => {
 	return {
 		write: async (data) => void (input += data),
 		async end(data = "") {
+			programs.running += 1;
 			ask({}, "spawn", {
 				plugin,
 				program,
 				args,
 				input: input + data
+			}).finally(() => {
+				programs.running -= 1;
+				programs.ended = Date.now();
 			}).then(({ code, stdout, stderr }) => {
 				onStdout?.(stdout);
 				onStderr?.(stderr);
@@ -131756,7 +131792,7 @@ async function readChannel(read, id) {
 		members: (roster?.tags ?? []).filter(([key]) => key === "p").map((tag) => tag[1])
 	}];
 }
-async function connect(call, agent, context) {
+async function connect(call, agent, context, watching) {
 	const read = async (filters) => eventsDto(await ask(call, "query", { filters }));
 	const summaries = agent.summaries ? async (filter) => parseArtifactSummaries(await ask(call, "summaries", { filter }), filter) : void 0;
 	const channels = context.channel ? await readChannel(read, context.channel) : [];
@@ -131809,6 +131845,19 @@ async function connect(call, agent, context) {
 			query: read,
 			...summaries ? { artifactSummaries: summaries } : {},
 			publish: (template) => ask(call, "publish", { template }),
+			...watching ? { attention: {
+				enabled: () => watching.enabled,
+				classifier: () => "unavailable",
+				show: (slug, interest) => ask(call, "attention.show", {
+					slug,
+					interest
+				}),
+				write: (slug, value, options) => ask(call, "attention.write", {
+					slug,
+					value,
+					options
+				})
+			} } : {},
 			read: async () => {
 				throw new Error("Files are read before the call gets here.");
 			}
@@ -131816,19 +131865,29 @@ async function connect(call, agent, context) {
 	};
 }
 const running = /* @__PURE__ */ new Map();
-async function run({ id, plugin, tool: name, args, agent, context = {} }) {
+const start = (plugin) => start$1(plugin).catch((error) => {
+	throw new Error(`This plugin could not be started on this host: ${error.message}`);
+});
+function remember({ pubkey }, { attention, storage }) {
+	keep(storage);
+	setAgents([{
+		key: pubkey,
+		pubkey,
+		attention
+	}]);
+}
+async function run({ id, plugin, tool: name, args, agent, context = {}, watching }) {
 	const stop = new AbortController();
 	running.set(id, stop);
 	try {
-		await start(plugin).catch((error) => {
-			throw new Error(`This plugin could not be started on this host: ${error.message}`);
-		});
+		if (watching) remember(agent, watching);
+		await start(plugin);
 		const tool = toolNamed(name);
 		if (tool?.plugin !== plugin) throw new Error(`No tool ${name}`);
 		const { session, client } = await connect({
 			id,
 			signal: stop.signal
-		}, agent, context);
+		}, agent, context, watching);
 		const { community: origin, owner: viewer } = agent;
 		const call = { connection: {
 			status: "ready",
@@ -131844,11 +131903,67 @@ async function run({ id, plugin, tool: name, args, agent, context = {} }) {
 		stop.abort(/* @__PURE__ */ new Error("This call has ended."));
 	}
 }
+const QUIET_MS = 200;
+async function quiet(signal) {
+	for (let since = Date.now();; await new Promise((resolve) => setTimeout(resolve, 20))) {
+		signal.throwIfAborted();
+		if (!programs.running && Date.now() - Math.max(since, programs.ended) >= QUIET_MS) return;
+	}
+}
+async function check({ id, plugin, agent, watching, slugs }) {
+	const stop = new AbortController();
+	running.set(id, stop);
+	const said = [];
+	const over = [];
+	const failed = [];
+	try {
+		remember(agent, watching);
+		await start(plugin);
+		page();
+		for (const slug of slugs) {
+			const watch = watching.attention[slug].value;
+			const source = sources().find((one) => one.plugin === plugin && one.provider === watch.provider);
+			const emit = (text) => {
+				if (stop.signal.aborted) throw new Error("This source watch is no longer running");
+				if (text.trim()) said.push({
+					slug,
+					text
+				});
+			};
+			const spawn = async () => {
+				throw new Error("Commands don't run for watches here.");
+			};
+			Promise.resolve().then(() => {
+				if (!source) throw new Error(`${watch.provider} isn't there any more.`);
+				return source.value.run({
+					id: slug,
+					agent: agent.pubkey,
+					watch,
+					signal: stop.signal,
+					emit,
+					spawn
+				});
+			}).then(() => stop.signal.aborted || over.push(slug), (error) => failed.push({
+				slug,
+				reason: String(error?.message ?? error)
+			}));
+		}
+		await quiet(stop.signal);
+		return {
+			said: [...said],
+			over: [...over],
+			failed: [...failed]
+		};
+	} finally {
+		running.delete(id);
+		stop.abort(/* @__PURE__ */ new Error("This check has ended."));
+	}
+}
 let listing;
 async function list() {
 	const plugins = [];
 	for (const { id, name, host } of known()) {
-		const error = await start(id).then(() => void 0, (reason) => String(reason.message));
+		const error = await start$1(id).then(() => void 0, (reason) => String(reason.message));
 		const given = givenBy(id);
 		const values = (kind) => given.filter((one) => one.kind === kind).map((one) => one.value);
 		plugins.push({
@@ -131864,6 +131979,7 @@ async function list() {
 				plugin: id,
 				text
 			}))),
+			sources: sources().filter((one) => one.plugin === id).map(({ provider }) => provider),
 			programs: host?.processes,
 			gives: [...new Set(given.map((one) => one.kind))]
 		});
@@ -131881,11 +131997,13 @@ async function handle(message) {
 	try {
 		let result = null;
 		if (message.op === "call") result = await run(message);
+		else if (message.op === "check") result = await check(message);
 		else if (message.op === "list") result = await (listing = list());
 		else if (message.op !== "ping") throw new Error(`Unknown request ${message.op}`);
 		send({
 			id: message.id,
-			result
+			result,
+			...message.watching ? { storage: kept() } : {}
 		});
 	} catch (error) {
 		send({

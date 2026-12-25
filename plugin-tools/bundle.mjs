@@ -22,8 +22,8 @@ export function bundledPlugins(app) {
 
 const ASSET = /\.(css|png|svg|jpe?g|gif|webp|avif|mp3|wav|ogg|woff2?)(\?.*)?$|\?(.*&)?(worker|url)\b/;
 
-/** -> {code, moduleIds} */
-export async function bundle(app, plugins) {
+/** -> {code, moduleIds}. `input`: a file of this folder. */
+export async function bundle(app, plugins, input = "process.mjs") {
   const pnpm = path.join(app, "node_modules/.pnpm");
   const rolldownDir = fs.existsSync(pnpm) && fs.readdirSync(pnpm).filter((name) => /^rolldown@\d/.test(name)).sort().at(-1);
   if (!rolldownDir) throw new Error("buzz-app has no rolldown; run pnpm install there");
@@ -54,7 +54,7 @@ export async function bundle(app, plugins) {
     },
   };
   const { output } = await build({
-    input: path.join(here, "process.mjs"),
+    input: path.join(here, input),
     platform: "node",
     treeshake: true,
     write: false,

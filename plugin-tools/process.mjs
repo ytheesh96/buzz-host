@@ -4,15 +4,20 @@
 // owner, without keys, files, network or programs. Whatever a tool reads, posts or
 // runs it asks of buzz-host, one JSON object per line on stdin/stdout:
 //
-//   buzz-host:  {id, op: "call", plugin, tool, args, agent, context}  {op: "stop", id}
+//   buzz-host:  {id, op: "call", plugin, tool, args, agent, context, watching}  {op: "stop", id}
+//               {id, op: "check", plugin, agent, watching, slugs}
 //               {op: "off", plugin}  {id, op: "ping"}  {id, op: "list"}
 //               {rid, result} | {rid, error, refused}
 //   here:       {id, result} | {id, error}   {rid, call, op, ...}
 //
 // A plugin starts with the first call of one of its tools. One that can't start
 // fails that call, and the others go on.
+//
+// Watches (server/plugin-watches.mjs) have a process of their own for one agent and one
+// call or check. `watching` is that agent's Attention and what its plugin had in storage;
+// what it has there afterwards goes back with the result.
 import "./lock.mjs";
-import "./globals.mjs";
+import { keep, kept, page } from "./globals.mjs";
 import { eventsDto } from "buzz/features/relay/events.ts";
 import { parseArtifactSummaries } from "buzz/features/relay/artifact-summaries.ts";
 import { PublishRejected } from "buzz/features/relay/outbox.ts";
@@ -41,6 +46,8 @@ function ask(call, op, data) {
   });
 }
 
+/** Programs running now, and when the last one ended. */
+const programs = { running: 0, ended: 0 };
 /** A plugin's program. Not tied to a call: a plugin may share what one call read
  * with another. buzz-host runs it only while a call of the plugin runs. */
 app.onSpawn(async (plugin, program, { args = [], onStdout, onStderr } = {}) => {
@@ -51,7 +58,11 @@ app.onSpawn(async (plugin, program, { args = [], onStdout, onStderr } = {}) => {
   return {
     write: async (data) => void (input += data),
     async end(data = "") {
-      ask({}, "spawn", { plugin, program, args, input: input + data }).then(({ code, stdout, stderr }) => {
+      programs.running += 1;
+      ask({}, "spawn", { plugin, program, args, input: input + data }).finally(() => {
+        programs.running -= 1;
+        programs.ended = Date.now();
+      }).then(({ code, stdout, stderr }) => {
         onStdout?.(stdout);
         onStderr?.(stderr);
         ended.resolve(code);
@@ -82,7 +93,7 @@ async function readChannel(read, id) {
 /** One call's connection: the app's RelaySession and BuzzClient as far as the
  * tools use them; parts it lacks are left out, as an older app leaves them out. Reads and posts are the calling agent's own. Made for each
  * call, so nothing one agent read is there for the next. */
-async function connect(call, agent, context) {
+async function connect(call, agent, context, watching) {
   // Ids and signatures are checked here, as in the app: the tools refuse events that were not.
   const read = async (filters) => eventsDto(await ask(call, "query", { filters }));
   const summaries = agent.summaries
@@ -127,6 +138,14 @@ async function connect(call, agent, context) {
     query: read,
     ...(summaries ? { artifactSummaries: summaries } : {}),
     publish: (template) => ask(call, "publish", { template }),
+    // The agent's own Interests and watches, for tools that set up a watch. buzz-host
+    // checks each write as it does the agent's.
+    ...(watching ? { attention: {
+      enabled: () => watching.enabled,
+      classifier: () => "unavailable",
+      show: (slug, interest) => ask(call, "attention.show", { slug, interest }),
+      write: (slug, value, options) => ask(call, "attention.write", { slug, value, options }),
+    } } : {}),
     // buzz-host reads a tool's `path` in the agent's own folder or box and sends the text.
     read: async () => { throw new Error("Files are read before the call gets here."); },
   };
@@ -134,14 +153,22 @@ async function connect(call, agent, context) {
 }
 
 const running = new Map(); // call id -> AbortController
-async function run({ id, plugin, tool: name, args, agent, context = {} }) {
+const start = (plugin) =>
+  app.start(plugin).catch((error) => { throw new Error(`This plugin could not be started on this host: ${error.message}`); });
+/** Before the plugin starts: it reads its storage then. */
+function remember({ pubkey }, { attention, storage }) {
+  keep(storage);
+  app.setAgents([{ key: pubkey, pubkey, attention }]);
+}
+async function run({ id, plugin, tool: name, args, agent, context = {}, watching }) {
   const stop = new AbortController();
   running.set(id, stop);
   try {
-    await app.start(plugin).catch((error) => { throw new Error(`This plugin could not be started on this host: ${error.message}`); });
+    if (watching) remember(agent, watching);
+    await start(plugin);
     const tool = app.toolNamed(name);
     if (tool?.plugin !== plugin) throw new Error(`No tool ${name}`);
-    const { session, client } = await connect({ id, signal: stop.signal }, agent, context);
+    const { session, client } = await connect({ id, signal: stop.signal }, agent, context, watching);
     const { community: origin, owner: viewer } = agent;
     const call = { connection: { status: "ready", session, viewer, origin, scope: session.scope } };
     const stopped = new Promise((_, reject) =>
@@ -150,6 +177,50 @@ async function run({ id, plugin, tool: name, args, agent, context = {} }) {
   } finally {
     running.delete(id);
     stop.abort(new Error("This call has ended.")); // ends whatever the tool left running
+  }
+}
+
+/** Without a program running for this long, a plugin is done with what it read. */
+const QUIET_MS = 200;
+async function quiet(signal) {
+  for (let since = Date.now(); ; await new Promise((resolve) => setTimeout(resolve, 20))) {
+    signal.throwIfAborted();
+    if (!programs.running && Date.now() - Math.max(since, programs.ended) >= QUIET_MS) return;
+  }
+}
+/** Runs an agent's watches until their plugin has looked once, and stops them there. A
+ * watch goes on from what the plugin put in storage, as it does after the app was closed.
+ * -> what each said, and those that are over or could not run. */
+async function check({ id, plugin, agent, watching, slugs }) {
+  const stop = new AbortController();
+  running.set(id, stop);
+  const said = [];
+  const over = [];
+  const failed = [];
+  try {
+    remember(agent, watching);
+    await start(plugin);
+    page();
+    for (const slug of slugs) {
+      const watch = watching.attention[slug].value; // proto-safe: buzz-host names its own watches
+      const source = app.sources().find((one) => one.plugin === plugin && one.provider === watch.provider);
+      const emit = (text) => {
+        if (stop.signal.aborted) throw new Error("This source watch is no longer running");
+        if (text.trim()) said.push({ slug, text });
+      };
+      const spawn = async () => { throw new Error("Commands don't run for watches here."); };
+      void Promise.resolve()
+        .then(() => {
+          if (!source) throw new Error(`${watch.provider} isn't there any more.`);
+          return source.value.run({ id: slug, agent: agent.pubkey, watch, signal: stop.signal, emit, spawn });
+        })
+        .then(() => stop.signal.aborted || over.push(slug), (error) => failed.push({ slug, reason: String(error?.message ?? error) }));
+    }
+    await quiet(stop.signal);
+    return { said: [...said], over: [...over], failed: [...failed] };
+  } finally {
+    running.delete(id);
+    stop.abort(new Error("This check has ended."));
   }
 }
 
@@ -165,6 +236,7 @@ async function list() {
       id, name, error,
       tools: values("addTool").map(({ name, description, inputSchema }) => ({ name, description, inputSchema })),
       note: pluginInstructions(values("addInstructions").map(({ text }) => ({ plugin: id, text }))),
+      sources: app.sources().filter((one) => one.plugin === id).map(({ provider }) => provider),
       programs: host?.processes,
       gives: [...new Set(given.map((one) => one.kind))],
     });
@@ -183,9 +255,10 @@ async function handle(message) {
   try {
     let result = null;
     if (message.op === "call") result = await run(message);
+    else if (message.op === "check") result = await check(message);
     else if (message.op === "list") result = await (listing = list());
     else if (message.op !== "ping") throw new Error(`Unknown request ${message.op}`);
-    send({ id: message.id, result });
+    send({ id: message.id, result, ...(message.watching ? { storage: kept() } : {}) });
   } catch (error) {
     send({ id: message.id, error: String(error?.message ?? error) });
   }

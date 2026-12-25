@@ -6,6 +6,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { Context } from "@deepseek-ai/cordis";
 import * as React from "react";
+import { bundledAttention } from "buzz/features/agents/attention-command.ts";
 import { PluginRuntime } from "buzz/plugins/runtime.ts";
 import PLUGINS from "buzz-plugins"; // [{manifest, load}], filled in by bundle.mjs
 
@@ -43,6 +44,12 @@ const orScreen = (known, path) =>
 
 /** What the running plugins gave agents: { plugin, kind: "addTool", value }. */
 let contributions = [];
+/** The agents a plugin sees running: the one whose watches this process is for, with its Attention. */
+let agents = [];
+export const setAgents = (running) => void (agents = running);
+/** The name saved watches have for a plugin's source. */
+const providerOf = (plugin, id) =>
+  bundledAttention.providers.find((one) => one.plugin === plugin && one.id === id)?.provider ?? `${plugin}/${id}`;
 function agentsFor(ctx) {
   const plugin = ctx.pluginOwner?.id;
   const contribute = (kind) => (value) =>
@@ -57,11 +64,11 @@ function agentsFor(ctx) {
       const connection = calls.getStore()?.connection;
       return connection && { snapshot: () => connection, subscribe: () => nothing };
     },
-    snapshot: () => ({ running: [], agents: [], types: [] }),
+    snapshot: () => ({ running: agents, agents, types: [] }),
     subscribe: () => nothing,
     tools: () => of("addTool").map((one) => ({ ...one.value, pluginId: one.plugin })),
     attentionProviders: () =>
-      of("addAttentionSource").map(({ plugin, value }) => ({ provider: `${plugin}/${value.id}`, description: value.description, configExample: value.configExample })),
+      sources().map(({ provider, value }) => ({ provider, description: value.description, configExample: value.configExample })),
     types: () => [],
     addedTabs: () => [],
     avatarSources: () => [],
@@ -75,6 +82,8 @@ function agentsFor(ctx) {
   });
 }
 const of = (kind) => contributions.filter((one) => one.kind === kind);
+/** What watches can follow, of the running plugins: { plugin, provider, value }. */
+export const sources = () => of("addAttentionSource").map((one) => ({ ...one, provider: providerOf(one.plugin, one.value.id) }));
 
 let spawn;
 /** Programs run in buzz-host, which holds each plugin to its manifest. */

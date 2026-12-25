@@ -74,10 +74,10 @@ test("the bundle matches its record, and the list matches the bundle", async () 
   assert.deepEqual(Object.fromEntries(PLUGINS.map((p) => [p.id, p.tools.map((tool) => tool.name).join(" ")])), {
     "buzz.agents": "",
     "buzz.docs": "doc_help doc_get doc_set doc_history doc_delete",
-    "buzz.github": "github_link_pr github_pr_state",
+    "buzz.github": "github_link_pr github_pr_state github_watch_pr",
     "buzz.reminders": "",
   });
-  assert.ok(JSON.stringify(PLUGIN_TOOLS).length < 5_500, "agents read this in every turn");
+  assert.ok(JSON.stringify(PLUGIN_TOOLS).length < 7_500, "agents read this in every turn");
   assert.ok(PLUGIN_TOOLS.find((tool) => tool.name === "doc_history").inputSchema.properties.cursor);
 });
 
@@ -671,7 +671,7 @@ test("nobody else reaches GitHub through this computer's sign-in", { skip: proce
   for (const agent of [boxed, friends, boxedFriends]) {
     const names = await offered(tools, agent);
     assert.ok(names.includes("doc_get") && !names.some((name) => name.startsWith("github_")), names.join());
-    for (const name of ["github_pr_state", "github_link_pr"])
+    for (const name of ["github_pr_state", "github_link_pr", "github_watch_pr"])
       await assert.rejects(tools.call(agent.pubkey, name, { url: PULL }, CLAUDE), /^Error: GitHub isn't available to you on this computer\.$/);
   }
   assert.equal(tools.pids().size, 0);

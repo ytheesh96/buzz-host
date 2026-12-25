@@ -23,6 +23,7 @@
 //   - wakes: a JSON file in <agent dir>/wake for the runner, whose
 //     outcome comes back in wake/results/<id>.json. A spent timer is removed
 //     once its last wake succeeds, unless it changed meanwhile;
+//   - plugins' watches, such as GitHub's on a pull request: plugin-watches.mjs;
 //   - attention-note.txt: Buzz's end-of-turn review note, which the runner adds
 //     to each of the agent's turns.
 //
@@ -39,6 +40,7 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { replaceFile } from "./atomic-write.mjs";
 import * as core from "./attention-core.mjs";
+import { createPluginWatches } from "./plugin-watches.mjs";
 
 const TICK_MS = 5_000;
 const HISTORY_LIMIT = 100;
@@ -112,11 +114,12 @@ const emptyRecord = (pubkey) => ({
   timers: {},
 });
 
-export function createAttention({ dataDir, runDir, log = console, extra }) {
+/** `pluginTools`, `runtimeNow`: for plugins' watches (plugin-watches.mjs). Without, they rest. */
+export function createAttention({ dataDir, runDir, log = console, extra, pluginTools, runtimeNow }) {
   const extras = Array.isArray(extra) ? extra.filter(Boolean) : extra ? [extra] : [];
   const agentDir = (pubkey) => path.join(dataDir, pubkey);
   const stateFile = (pubkey) => path.join(agentDir(pubkey), "attention.json");
-  /** pubkey → Promise of { record, checkpoints, wakes, history }, as saved. */
+  /** pubkey → Promise of { record, checkpoints, wakes, history, sources }, as saved. */
   const states = new Map();
   const queues = new Map();
   /** pubkey → in-memory runtime: queue, rate, catch-up pass, held live events. */
@@ -177,6 +180,7 @@ export function createAttention({ dataDir, runDir, log = console, extra }) {
           checkpoints: saved?.checkpoints ?? {},
           wakes: saved?.wakes ?? {},
           history: saved?.history ?? [],
+          sources: { watches: {}, storage: {}, ...saved?.sources },
         };
       })();
       states.set(pubkey, loading);
@@ -232,24 +236,43 @@ export function createAttention({ dataDir, runDir, log = console, extra }) {
 
   // ---------- the agent's tools ----------
 
-  /** Buzz's AgentAttention handle over this agent's record. */
-  function handle(pubkey, state) {
+  /** A write that takes a watch to another Interest, which Buzz's code of then refuses
+   * (later: WriteOptions.move). */
+  async function moved(record, slug, value, { expected, interest }, now) {
+    if ((await core.show(record, slug, now, interest)).expected_state !== expected)
+      throw new core.AttentionError("conflict", `${slug} changed since it was read; show it again`);
+    if (record.attention[core.interestSlug(value.interest_id)]?.value.type !== "interest")
+      throw new core.AttentionError("not-found", `Interest ${value.interest_id} does not exist; set it first`);
+    return core.setAttention(record, slug, value, now);
+  }
+
+  /** Buzz's AgentAttention handle over this agent's record. `session`: {runtime, cwd}. */
+  function handle(pubkey, state, session) {
+    const why = (slug) => pluginWatches?.reasonOf(state, slug);
     return {
       enabled: () => state.record.attentionEnabled === true,
       classifier: () => "unavailable",
-      show: async (slug, interest) => core.show(state.record, slug, seconds(), interest),
+      show: async (slug, interest) => ({
+        ...(await core.show(state.record, slug, seconds(), interest)),
+        ...(why(slug) ? { not_watching_now: why(slug) } : {}),
+      }),
       interests: (search) => core.interestIds(state.record, search),
       watches: (filter = {}) => core.watchSummaries(state.record, filter, seconds()),
       write: async (slug, value, options) => {
         let existed = false;
-        const after = await mutate(pubkey, (current) => {
+        await pluginWatches?.admit(pubkey, state.record.attention[slug]?.value, value, session);
+        const after = await mutate(pubkey, async (current) => {
           const now = seconds();
           existed = core.objectAt(current.record, slug, now) !== null;
           // As Buzz (238f52d77): removing what is already gone is done, whatever
           // token it carries, so a retried remove whose first call succeeded
           // does not report a conflict. Every other check still applies.
           const gone = value === null && !existed && options?.expected?.startsWith("object-v1:");
-          return core.checkedWrite(current.record, slug, value, gone ? { ...options, expected: core.ABSENT } : options, now);
+          const next = options?.move && value && existed
+            ? await moved(current.record, slug, value, options, now)
+            : await core.checkedWrite(current.record, slug, value, gone ? { ...options, expected: core.ABSENT } : options, now);
+          pluginWatches?.saved(current, next, slug, session);
+          return next;
         });
         const shown = await core.show(after, slug, seconds());
         // A remove says it succeeded. The show after it finds nothing, and its
@@ -261,7 +284,7 @@ export function createAttention({ dataDir, runDir, log = console, extra }) {
     };
   }
 
-  async function callTool(pubkey, name, args) {
+  async function callTool(pubkey, name, args, session) {
     checkPubkey(pubkey);
     if (!core.isAttentionTool(name)) throw new Error(`No tool ${name}`);
     if (!(await exists(pubkey))) throw new Error("This agent is not on this host");
@@ -270,7 +293,7 @@ export function createAttention({ dataDir, runDir, log = console, extra }) {
       throw new Error(
         "Attention is off for this agent: its owner can turn it on in the agent's Attention tab. Nothing was changed.",
       );
-    return core.callAttentionTool(handle(pubkey, state), name, args ?? {});
+    return core.callAttentionTool(handle(pubkey, state, session), name, args ?? {});
   }
 
   /** JSON lines on attention.sock: {pubkey, name, args, chat?, runtime?, cwd?} → {result} | {error}.
@@ -299,7 +322,7 @@ export function createAttention({ dataDir, runDir, log = console, extra }) {
             reply = {
               result: handler
                 ? await handler.call(pubkey, name, args ?? {}, { signal: gone.signal, chat, runtime, cwd })
-                : await callTool(pubkey, name, args),
+                : await callTool(pubkey, name, args, { runtime, cwd }),
             };
           } catch (error) {
             reply = { error: String(error?.message ?? error) };
@@ -329,6 +352,14 @@ export function createAttention({ dataDir, runDir, log = console, extra }) {
       rt.rate.admitted = 0;
     }
     return rt.rate.admitted;
+  }
+
+  /** Takes room for a wake of `interest` that starts now, if there is any. */
+  function room(pubkey, state, interest) {
+    const rt = runtime(pubkey);
+    if (interestBusy(state, interest) || lanesFull(state) || rateAdmitted(rt) + 1 > RATE_LIMIT) return false;
+    rt.rate.admitted++;
+    return true;
   }
 
   /** Whether the agent's queue takes one more job of `interest` now. */
@@ -497,6 +528,13 @@ export function createAttention({ dataDir, runDir, log = console, extra }) {
       .slice(-10);
     const entry = { ...prior, lastWokeAt: at, ...(kept.length ? { events: kept } : output !== undefined ? { output } : {}) };
     return { ...record, attentionHistory: { ...record.attentionHistory, [slug]: entry } };
+  }
+  /** A line in the Activity of a watch in Buzz's Attention tab that is not about a wake. */
+  function noted(record, slug, text, at) {
+    const last = record.attentionHistory?.[slug]?.lastWokeAt;
+    const after = woke(record, slug, [{ at, text }], at);
+    const { lastWokeAt, ...entry } = after.attentionHistory[slug];
+    return { ...after, attentionHistory: { ...after.attentionHistory, [slug]: { ...entry, ...(last ? { lastWokeAt: last } : {}) } } };
   }
   const entryOf = (event) => {
     const channel = event.tags.find(([name]) => name === "h")?.[1];
@@ -858,7 +896,8 @@ export function createAttention({ dataDir, runDir, log = console, extra }) {
         let record = current.record;
         // Buzz: a spent timer is removed after its last turn succeeds, unless
         // the agent changed or rearmed it meanwhile.
-        if (wake.type === "timer" && wake.spent && result.outcome === "ok") {
+        // A plugin's watch that is over goes the same way.
+        if (((wake.type === "timer" && wake.spent) || wake.over) && result.outcome === "ok") {
           const object = record.attention[wake.slug];
           if (object && object.modifiedAt === wake.modifiedAt) record = core.setAttention(record, wake.slug, null);
         }
@@ -882,6 +921,7 @@ export function createAttention({ dataDir, runDir, log = console, extra }) {
           await collect(pubkey);
           await drain(pubkey);
           for (let i = 0; i < 10 && (await timerPass(pubkey)); i++);
+          pluginWatches?.pass(pubkey);
           await catchUp(pubkey, true);
         } catch (error) {
           log.warn(`attention: ${pubkey.slice(0, 8)}: ${error.message}`);
@@ -894,8 +934,9 @@ export function createAttention({ dataDir, runDir, log = console, extra }) {
 
   // ---------- the owner's controls (buzz-host methods) ----------
 
-  function describe(record, slug, object, rt, history = []) {
-    const value = object.value;
+  function describe(state, object, rt) {
+    const { record, history } = state;
+    const { slug, value } = object;
     if (value.type === "interest") return undefined;
     const shown = core.objectAt(record, slug, seconds());
     // Its wakes, newest first, as Buzz's per-watch Activity lists them.
@@ -932,6 +973,7 @@ export function createAttention({ dataDir, runDir, log = console, extra }) {
             waiting: rt.queue.filter((job) => job.slug === slug).length,
           }
         : {}),
+      ...(value.type === "source" ? { provider: value.provider, notWatchingNow: pluginWatches?.reasonOf(state, slug) } : {}),
       modifiedAt: object.modifiedAt,
     };
   }
@@ -951,9 +993,9 @@ export function createAttention({ dataDir, runDir, log = console, extra }) {
         paused: value.paused === true,
         modifiedAt,
       })),
-      watches: watches.map((object) => describe(state.record, object.slug, object, rt, state.history)),
+      watches: watches.map((object) => describe(state, object, rt)),
       orphans: orphans.map((object) => core.parseSlug(object.slug).id),
-      inFlight: Object.entries(state.wakes).map(([id, wake]) => ({ id, ...wake })),
+      inFlight: Object.entries(state.wakes).map(([id, { request, ...wake }]) => ({ id, ...wake })),
       queued: rt.queue.length,
       history: state.history.slice(0, 30),
     };
@@ -1077,6 +1119,7 @@ export function createAttention({ dataDir, runDir, log = console, extra }) {
   function forget(pubkey) {
     const rt = runtimes.get(pubkey);
     if (rt?.pass) rt.pass.aborted = true;
+    pluginWatches?.forget(pubkey);
     runtimes.delete(pubkey);
     states.delete(pubkey);
     queues.delete(pubkey);
@@ -1091,10 +1134,19 @@ export function createAttention({ dataDir, runDir, log = console, extra }) {
   async function stop() {
     clearInterval(tickTimer);
     for (const rt of runtimes.values()) if (rt.pass) rt.pass.aborted = true;
+    await pluginWatches?.stop();
     await new Promise((resolve) => (socketServer ? socketServer.close(resolve) : resolve()));
   }
 
+  const pluginWatches = pluginTools && createPluginWatches({
+    tools: pluginTools,
+    runtimeNow,
+    log,
+    attention: { load, mutate, handle, room, busy: interestBusy, woke, noted, history: record, finishPrompt, wakeDir: (pubkey) => path.join(agentDir(pubkey), "wake") },
+  });
+
   return {
+    pluginWatches,
     start,
     stop,
     tick,

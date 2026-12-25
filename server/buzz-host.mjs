@@ -2471,7 +2471,7 @@ const revokeSweepTimer = setInterval(() => {
 revokeSweepTimer.unref();
 const memory = createMemory({ dataDir: DATA });
 const pluginSwitches = createPluginSwitches({ file: path.join(HOME, ".local/share/buzz-host/plugin-switches.json"), plugins: PLUGINS.map(({ id }) => id) });
-const pluginTools = createPluginTools({ dataDir: DATA, switches: pluginSwitches, isGuest: isGuestAgent });
+const pluginTools = createPluginTools({ dataDir: DATA, switches: pluginSwitches, isGuest: isGuestAgent, watches: () => attention.pluginWatches });
 const delegateExecutor = createDelegateExecutor({
   dataDir: DATA,
   stateDir: path.join(HOME, ".local/share/buzz-host/delegate"),
@@ -2644,6 +2644,12 @@ const attention = createAttention({
   dataDir: DATA,
   runDir: RUN_DIR,
   extra: [memory, pluginTools, sidebarWorkspaces, turnAndOrchExtra, hermesHostExtra, runtimeTimersHost],
+  pluginTools,
+  runtimeNow: async (pubkey, { channel, root }) => {
+    const m = await meta(pubkey);
+    const { runtime, profile } = runtimeOf(m);
+    return channel ? (await chatSettingsFor(pubkey, channel, root, runtime, profile, isSandboxed(m), await customRuntimesFor(m))).runtime : runtime;
+  },
 });
 const runnerManager = createRunnerManager({
   dataDir: DATA,
@@ -2656,7 +2662,7 @@ const runnerManager = createRunnerManager({
   // Hermes profile tools).
   callTool: (pubkey, name, args, call) => {
     const handler = [memory, pluginTools, turnAndOrchExtra, runtimeTimersHost].find((h) => h?.handles?.(name));
-    return handler ? handler.call(pubkey, name, args ?? {}, call) : attention.callTool(pubkey, name, args);
+    return handler ? handler.call(pubkey, name, args ?? {}, call) : attention.callTool(pubkey, name, args, call);
   },
   isAttentionEnabled: async (pubkey) => (await attention.load(pubkey)).record.attentionEnabled,
   isOrchestrateEnabled: async (pubkey) => (await meta(pubkey).catch(() => ({}))).orchestrate === true,
@@ -2691,7 +2697,7 @@ const mcpServer = createMcpServer({
   runDir: RUN_DIR,
   callTool: async (pubkey, name, args, call) => {
     const handler = [memory, pluginTools, sidebarWorkspaces, orchestrator, hermesHostExtra].find((h) => h?.handles?.(name));
-    return handler ? handler.call(pubkey, name, args ?? {}, call) : attention.callTool(pubkey, name, args);
+    return handler ? handler.call(pubkey, name, args ?? {}, call) : attention.callTool(pubkey, name, args, call);
   },
   computerModule: () => import("./desktop/computer.mjs"),
 });
@@ -3164,6 +3170,7 @@ async function shutdown(signal) {
   server?.close();
   guestServer?.close();
   await mcpServer.stop().catch(() => {});
+  await attention.pluginWatches.stop();
   pluginTools.stop();
   await runnerManager.close().catch(() => {});
   await linkManager.close().catch(() => {});

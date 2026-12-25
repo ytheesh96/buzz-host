@@ -7,16 +7,19 @@
 //   node plugin-tools/check.mjs <buzz-app>              default ~/Work/buzz-app
 //
 // Fails with the plugin's name when one doesn't start, a tool asks for something
-// buzz-host doesn't have, or there is a tool this file has no call for.
+// buzz-host doesn't have, a watch doesn't do its job, or there is a tool or a source for
+// watches this file doesn't know.
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
+import { createAttention } from "../server/attention.mjs";
+import { ABSENT } from "../server/attention-core.mjs";
 import { createPluginTools } from "../server/plugin-tools.mjs";
-import { addAgent, fakeGh, fakeRelay, person, soloChat } from "../server/testing/plugin-relay.mjs";
+import { addAgent, fakeGh, fakePulls, fakeRelay, person, soloChat } from "../server/testing/plugin-relay.mjs";
 import { bundle, bundledPlugins, listed } from "./bundle.mjs";
 import { offer } from "./offer.mjs";
-import { AWAY, KNOWN_KINDS, LIMITED, NEEDS_PAGE } from "./plugins.mjs";
+import { AWAY, KNOWN_KINDS, LIMITED, NEEDS_PAGE, NOT_FOLLOWED } from "./plugins.mjs";
 
 const app = path.resolve(process.argv[2] ?? path.join(os.homedir(), "Work/buzz-app"));
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "plugin-check-"));
@@ -64,6 +67,10 @@ const CALLS = [
   ["github_pr_state", () => ({ url, details: true }), /Add a kettle/],
   ["github_link_pr", () => ({ url }), /Linked/],
 ];
+/** Each source for watches: the tool that sets one up, something that happens, and what wakes the agent. */
+const WATCHED = [
+  { source: "attention/github-pr", tool: "github_watch_pr", args: { url }, change: () => gh.set(7, { state: "MERGED" }), expected: /merged/i },
+];
 /** Arguments that get a tool of LIMITED as far as the app. */
 const ARGS = {
   saved_item_add: { note: "Water the plants" },
@@ -74,7 +81,10 @@ const ARGS = {
 const SHORT = 20_000;
 process.env.HOME = tmp; // whose Claude settings say whether an agent may run commands
 const session = { chat, runtime: "claude", cwd: tmp };
-const host = createPluginTools({ dataDir, core, fetch: relay.fetch, plugins: plugins.filter(({ tools }) => tools.length), log: { warn: (text) => console.error(text) } });
+const log = { log() {}, warn: (text) => console.error(text) };
+const usable = plugins.filter(({ error }) => !error);
+let attention;
+const host = createPluginTools({ dataDir, core, fetch: relay.fetch, plugins: usable.map((plugin) => ({ ...plugin, ...offer([plugin])[0], tools: plugin.tools })), watches: () => attention.pluginWatches, log: { warn: (text) => console.error(text) } });
 const nameOf = (tool) => plugins.find((plugin) => plugin.tools.some(({ name }) => name === tool))?.name;
 for (const [tool, args, expected] of CALLS) {
   if (!tools.includes(tool)) problems.push(`check.mjs calls ${tool}, which no plugin has any more`);
@@ -88,7 +98,7 @@ for (const [tool, args, expected] of CALLS) {
     }
 }
 for (const tool of tools) {
-  if (CALLS.some(([name]) => name === tool)) continue;
+  if (CALLS.some(([name]) => name === tool) || WATCHED.some((one) => one.tool === tool)) continue;
   if (!Object.hasOwn(LIMITED, tool)) problems.push(`${nameOf(tool)}: ${tool} is new. Add a call to CALLS in check.mjs, or put it in LIMITED in plugins.mjs`);
   else if (LIMITED[tool] === "app") // proto-safe: an own key
     await host.call(agent.pubkey, tool, ARGS[tool] ?? {}, session).then( // proto-safe: a name from LIMITED
@@ -101,8 +111,41 @@ for (const tool of tools) {
       (error) => problems.push(`${nameOf(tool)}: ${tool} doesn't work here: ${error.message}`),
     );
 }
+
+// ---------- each source for watches once ----------
+
+const sources = plugins.flatMap((plugin) => plugin.sources);
+for (const source of NOT_FOLLOWED) if (!sources.includes(source)) problems.push(`plugins.mjs names ${source}, which no plugin has any more`);
+for (const source of sources)
+  if (!NOT_FOLLOWED.has(source) && !WATCHED.some((one) => one.source === source))
+    problems.push(`${plugins.find((plugin) => plugin.sources.includes(source)).name}: watches can follow ${source}, which is new. Add it to WATCHED in check.mjs, or put it in NOT_FOLLOWED in plugins.mjs`);
+const gh = await fakePulls(tmp);
+let ahead = 0; // the clock of buzz-host, not of the plugin
+const now = Date.now;
+Date.now = () => now() + ahead;
+attention = createAttention({ dataDir, runDir: tmp, log, pluginTools: host });
+await attention.setEnabled(agent.pubkey, true);
+await attention.callTool(agent.pubkey, "interest_set", { id: "check", instructions: "Look after it.", expected_state: ABSENT });
+for (const { source, tool, args, change, expected } of WATCHED) {
+  const name = `${nameOf(tool) ?? "?"}: ${tool}`;
+  try {
+    await host.call(agent.pubkey, tool, { ...args, interest: "check" }, session);
+    const [watch] = (await attention.get(agent.pubkey)).watches;
+    if (watch?.provider !== source) throw new Error(`it made no watch of ${source}`);
+    await change();
+    ahead += 2 * 60_000;
+    await attention.tick();
+    await attention.pluginWatches.settled(agent.pubkey);
+    const wakes = path.join(dataDir, agent.pubkey, "wake");
+    const files = fs.existsSync(wakes) ? fs.readdirSync(wakes).filter((file) => file.endsWith(".json")) : [];
+    const said = files.map((file) => JSON.parse(fs.readFileSync(path.join(wakes, file), "utf8")).prompt);
+    if (said.length !== 1 || !expected.test(said[0])) throw new Error(`its watch said something else: ${JSON.stringify(said).slice(0, 300)}, ${(await attention.get(agent.pubkey)).watches[0]?.notWatchingNow ?? "no reason"}`);
+  } catch (error) {
+    problems.push(`${name} doesn't work here: ${error.message}`);
+  }
+}
 host.stop();
 
 for (const problem of problems) console.error(`✖ ${problem}`);
-console.log(`${plugins.length} plugins, ${tools.length} tools, ${problems.length} problems`);
+console.log(`${plugins.length} plugins, ${tools.length} tools, ${sources.length} sources for watches, ${problems.length} problems`);
 process.exitCode = problems.length ? 1 : 0;
