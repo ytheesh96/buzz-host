@@ -1016,6 +1016,64 @@ test("end-to-end: Claude's own CronCreate is mirrored to buzz-host, and its fire
   assert.ok(await wait(() => hostEvents.filter((e) => e.name === "_runtime_timers").at(-1).args.timers.length === 0), "the fired one-shot leaves the list");
 });
 
+test("end-to-end: turning Claude off reaches another runtime's agent: its Claude chat's process and timer stop, and go on when it is on again", async (t) => {
+  const { createClaudeDriver } = await import("./drivers/claude/driver.mjs");
+  const { createClaudeSwitch } = await import("../claude-rpc.mjs");
+  const { proxyControl } = await import("../control.mjs");
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "runner-off-"));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const sessions = path.join(dir, "sessions");
+  await fs.mkdir(sessions);
+  await fs.mkdir(path.join(dir, "buzz-agents", AGENT_PK), { recursive: true });
+  const quietLog = { warn() {}, error() {}, log() {}, debug() {} };
+  let session = null;
+  const claude = createClaudeDriver({
+    command: path.join(REPO_ROOT, "server/runner/drivers/claude/testing/fake-claude.mjs"),
+    env: { PATH: process.env.PATH, HOME: dir, FAKE_CLAUDE_SESSIONS: sessions },
+    version: "2.1.354 (Claude Code)",
+    sessionExists: async (id) => (await fs.stat(path.join(sessions, id)).catch(() => null)) !== null,
+    killGraceMs: 300,
+    log: quietLog,
+  });
+  const open = claude.open;
+  claude.open = async (options) => (session = await open(options));
+  const fakeRelay = createFakeRelay({ memberships: [CHANNEL] });
+  const hostEvents = [];
+  const runner = await createRunner({
+    env: { ...startupRunnerEnv(dir), BUZZ_HOST_RUNTIME: "hermes", BUZZ_HOST_CONTROL_DIR: path.join(dir, `${AGENT_PK.slice(0, 16)}.d`) },
+    WebSocketImpl: fakeRelay.WebSocketImpl,
+    driverFactory: async () => claude,
+    notifyHost: async (name, args) => { hostEvents.push({ name, args }); },
+    replyFallback: async () => true,
+    batchWindowMs: 15,
+    log: quietLog,
+  });
+  t.after(() => runner.stop());
+  await runner.start();
+  const wait = async (predicate, ms = 5_000) => {
+    for (let i = 0; i < ms / 20 && !predicate(); i++) await new Promise((r) => setTimeout(r, 20));
+    return predicate();
+  };
+  const done = () => hostEvents.filter((e) => e.name === "_acp_turn_done");
+  fakeRelay.deliver(signEvent(OWNER_SK, { kind: 9, tags: [["h", CHANNEL], ["p", AGENT_PK]], content: "[wakeup:700]" }));
+  assert.ok(await wait(() => done().length === 1));
+  const claudeSwitch = createClaudeSwitch({
+    env: () => ({ HOME: dir }),
+    services: {},
+    listMetas: async () => [{ pubkey: AGENT_PK, name: "Hera", runtime: "hermes", activated: true }],
+    onSwitched: () => proxyControl(dir, AGENT_PK, { op: "claude_changed" }, 5_000, {}),
+    log: quietLog,
+  });
+  assert.equal(session.process.alive, true);
+  await claudeSwitch.set(false);
+  assert.equal(session.process.alive, false, "stopped when the owner has the answer");
+  await new Promise((r) => setTimeout(r, 1_000));
+  assert.equal(done().length, 1, "its timer came due and ran nothing");
+  await claudeSwitch.set(true);
+  assert.ok(await wait(() => done().length === 2), "and runs once Claude is on");
+  assert.equal(done()[1].args.stopReason, "end_turn");
+});
+
 test("end-to-end: a tap on the agent's option (a kind:7 choice reaction) wakes it in the offer's conversation; other reactions don't", async (t) => {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), "runner-choice-"));
   t.after(() => fs.rm(dir, { recursive: true, force: true, maxRetries: 5 }));

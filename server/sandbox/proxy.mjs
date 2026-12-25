@@ -9,6 +9,7 @@
 // the per-agent token, strips incoming auth headers, injects the real host credential,
 // and forwards only to strictly allowlisted upstream provider URLs:
 //   - /opencode-go/*  -> https://opencode.ai/zen/go/*        (Hermes + OpenCode Go)
+//   - /claude/state   -> {off, offPeriods}: whether the owner turned Claude off here
 //   - /anthropic/*    -> https://api.anthropic.com/*         (API key, setup-token, or Claude Code OAuth)
 //   - /agy/token      -> synthetic OAuth token exchange      (Antigravity CLI)
 //   - /agy/cloudcode/* -> https://daily-cloudcode-pa.googleapis.com/* (Antigravity CLI)
@@ -19,6 +20,8 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import os from "node:os";
 import { Readable } from "node:stream";
+import { readClaudeKey } from "../runner/claude-key.mjs";
+import { CLAUDE_OFF_MESSAGE, claudeIsOff, claudeState } from "../runner/claude-switch.mjs";
 import { replaceFile } from "../atomic-write.mjs";
 import { readClaudeToken } from "../runner/claude-token.mjs";
 
@@ -122,11 +125,14 @@ export function createHostCredentialLoaders({
     return { apiKey };
   }
 
-  // Claude: ANTHROPIC_API_KEY, else a long-lived `claude setup-token` token
+  // Claude, in Claude's own order: ANTHROPIC_API_KEY, else the owner's stored
+  // API key (`claude.key.set`), else a long-lived `claude setup-token` token
   // (CLAUDE_CODE_OAUTH_TOKEN in buzz-host's env, else the one stored with
   // `buzz-host claude-token set`), else the interactive login's access token.
   async function loadAnthropic() {
     if (env.ANTHROPIC_API_KEY) return { mode: "api-key", value: env.ANTHROPIC_API_KEY };
+    const key = await readClaudeKey({ env: { ...env, HOME: homeDir } });
+    if (key) return { mode: "api-key", value: key };
     if (env.CLAUDE_CODE_OAUTH_TOKEN) return { mode: "oauth", value: env.CLAUDE_CODE_OAUTH_TOKEN };
     const stored = await readClaudeToken({ env: { ...env, HOME: homeDir } });
     if (stored) return { mode: "oauth", value: stored };
@@ -229,6 +235,7 @@ export function createSandboxProxy({
   log = console,
 }) {
   const creds = credentials ?? createHostCredentialLoaders({ homeDir, env, fetchImpl });
+  const isClaudeOff = () => claudeIsOff({ env: { ...env, HOME: homeDir } });
   const endpoints = {
     opencodeGo: (upstreams.opencodeGo || OPENCODE_GO_DEFAULT_ENDPOINT).replace(/\/+$/, ""),
     anthropic: (upstreams.anthropic || ANTHROPIC_DEFAULT_ENDPOINT).replace(/\/+$/, ""),
@@ -371,9 +378,14 @@ export function createSandboxProxy({
         return;
       }
 
+      // Whether the owner turned Claude off: the runner keeps its Claude chats' timers meanwhile.
+      if (pathname === "/claude/state" && method === "GET") return sendJson(res, 200, await claudeState({ env: { ...env, HOME: homeDir } }));
+
       // 4. Claude Code: /anthropic/* -> https://api.anthropic.com/*
       if (pathname.startsWith("/anthropic/")) {
         const suffix = pathname.slice("/anthropic".length);
+        // Off for this computer: also for a sandboxed agent on another runtime with a Claude chat.
+        if (await isClaudeOff()) return sendJson(res, 403, { type: "error", error: { type: "permission_error", message: CLAUDE_OFF_MESSAGE } });
         const auth = await creds.anthropic();
         const extraHeaders =
           auth.mode === "api-key"

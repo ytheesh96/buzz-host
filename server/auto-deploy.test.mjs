@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -80,6 +80,10 @@ function makeFixture(t) {
     "noble.mjs",
     "workspace.mjs",
     "catalog.mjs",
+    "claude-rpc.mjs",
+    "claude-status.mjs",
+    "claude-install.mjs",
+    "claude-signin.mjs",
     "orchestrator.mjs",
     "sidebar-workspaces.mjs",
     "control.mjs",
@@ -101,6 +105,7 @@ function makeFixture(t) {
     "runtime-timers-host.mjs",
     "host-events.mjs",
     "host-update.mjs",
+    "host-stopped.mjs",
     "agent-restart.mjs",
     "worker-watch.mjs",
     "wake-delivery.mjs",
@@ -478,6 +483,29 @@ test("auto-deploy: a restart still waiting from an earlier deploy is paused duri
   assert.equal(r3.code, 1);
   assert.equal(fx.countLines(pauseLog), 2);
   assert.equal(fx.countLines(fx.agentRestartLog), 2);
+});
+
+test("a buzz-host that was stopped on purpose isn't deployed to until it runs again", (t) => {
+  const fx = makeFixture(t);
+  fx.runDeploy();
+  const before = fx.countLines(fx.restartLog);
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "buzz-stopped-home-"));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(home, ".local/share/buzz-host"), { recursive: true });
+  fs.writeFileSync(path.join(home, ".local/share/buzz-host/stopped.json"), "{}");
+  commitAndPush(fx, { "server/auth.mjs": "// auth v2\n" }, "v2");
+  assert.equal(fx.runDeploy({ HOME: home, BUZZ_HOST_ACTIVE_CMD: "false" }).code, 0);
+  assert.equal(fx.countLines(fx.restartLog), before);
+  assert.equal(fs.readFileSync(path.join(fx.libDir, "auth.mjs"), "utf8"), "// auth.mjs v1\n");
+  assert.equal(fx.runDeploy({ HOME: home }).code, 0);
+  assert.equal(fx.countLines(fx.restartLog), before + 1);
+});
+
+test("a leftover note doesn't keep a buzz-host that crashes at start-up from the deploy that fixes it", (t) => {
+  const script = fs.readFileSync(new URL("./auto-deploy.sh", import.meta.url), "utf8");
+  const fn = /^service_stopped\(\) \{\n[\s\S]*?^\}$/m.exec(script)[0];
+  const stopped = (state) => spawnSync("bash", ["-c", `set -euo pipefail\nsystemctl() { echo ${state}; [ ${state} = active ]; }\n${fn}\nif service_stopped; then echo stopped; else echo runs; fi`], { encoding: "utf8", env: { PATH: process.env.PATH } }).stdout.trim();
+  assert.deepEqual(["active", "activating", "reloading", "inactive", "failed"].map(stopped), ["runs", "runs", "runs", "stopped", "stopped"]);
 });
 
 test("health URL follows buzz-host's listeners: tailnet port with allowLogins, else the guest port", (t) => {

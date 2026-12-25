@@ -12,6 +12,9 @@ import { fileURLToPath } from "node:url";
 import { createClaudeDriver } from "../drivers/claude/driver.mjs";
 import { SessionPool, adoptedPromptText, lostWakeupPrompt } from "./pool.mjs";
 import { RuntimeTimers, TIMERS_FILE } from "../runtime-timers.mjs";
+import { removeClaudeKey, writeClaudeKey } from "../claude-key.mjs";
+import { claudeState, writeClaudeSwitch } from "../claude-switch.mjs";
+import { createControlHandler } from "./control.mjs";
 
 const FAKE = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "drivers", "claude", "testing", "fake-claude.mjs");
 const quiet = { warn() {}, debug() {}, log() {}, error() {} };
@@ -23,7 +26,7 @@ const waitFor = async (predicate, ms = 5_000) => {
   return false;
 };
 
-async function setup(t, { dir = null, timerPolicy = {}, idlePoolSleepMs = 100, lostWakeups = true, guard = null, env = {}, promptBuilder } = {}) {
+async function setup(t, { dir = null, timerPolicy = {}, idlePoolSleepMs = 100, lostWakeups = true, guard = null, env = {}, promptBuilder, claudePollMs = 0, readState = () => claudeState({ env }) } = {}) {
   const root = dir ?? await fs.mkdtemp(path.join(os.tmpdir(), "pool-timers-"));
   const sessions = path.join(root, "sessions");
   await fs.mkdir(sessions, { recursive: true });
@@ -45,6 +48,7 @@ async function setup(t, { dir = null, timerPolicy = {}, idlePoolSleepMs = 100, l
     idlePoolSleepMs,
     timerPolicy,
     runtimeTimers,
+    ...(env.HOME ? { claudeState: readState, claudePollMs } : {}),
     driverFactory: async () => driver,
     promptBuilder,
     sessionOptions: async (scope, state) => {
@@ -71,7 +75,7 @@ async function setup(t, { dir = null, timerPolicy = {}, idlePoolSleepMs = 100, l
       for (const slot of Object.values(sessions)) for (const entry of Object.values(slot.timers)) if (entry.kind === "cron") entry.nextFireAt = at;
     }
   };
-  return { root, sessions, pool, runtimeTimers, host, delivered, opens, state, done, fired, pin };
+  return { root, sessions, pool, driver, runtimeTimers, host, delivered, opens, state, done, fired, pin };
 }
 
 test("keep-alive: an idle session whose next timer is due soon keeps its process; the fire runs as a wake turn of its chat", async (t) => {
@@ -309,4 +313,310 @@ test("cancel: a cron Claude restores when the session is resumed for a message i
   assert.ok(await waitFor(() => interrupts.length === 1, 3_000), "the restored job's fire was stopped");
   await new Promise((r) => setTimeout(r, 200));
   assert.equal(h.fired().length, 0);
+});
+
+// ---------- Claude turned off or on, its key changed (claude-switch.mjs, claude-key.mjs) ----------
+
+const KEY = ["sk", "ant", "api03", "k".repeat(40)].join("-");
+
+/** A throwaway home with the switch and key files, the pool of a normal agent (idle sessions stay open) and what `claude` was started with. */
+async function claudeHome(t, options = {}) {
+  const dir = options.dir ?? await fs.mkdtemp(path.join(os.tmpdir(), "pool-claude-"));
+  const env = { HOME: dir, FAKE_CLAUDE_LOG: path.join(dir, "log"), ...options.env };
+  const h = await setup(t, { idlePoolSleepMs: 0, ...options, dir, env });
+  // After setup's own clean-up: until its pool is closed, files are still written here.
+  if (!options.dir) t.after(() => fs.rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }));
+  const starts = async () => (await fs.readFile(env.FAKE_CLAUDE_LOG, "utf8").catch(() => "")).split("\n").filter(Boolean).map((line) => JSON.parse(line)).filter((entry) => entry.argv);
+  const since = [];
+  const turn = async (enabled) => {
+    if (enabled) await writeClaudeSwitch({ enabled: true, offPeriods: since.splice(0).map((from) => [from, new Date().toISOString()]) }, { env });
+    else await writeClaudeSwitch({ enabled: false, changedAt: since[since.push(new Date().toISOString()) - 1] }, { env });
+  };
+  return { ...h, dir, env, starts, turn, alive: () => h.state()?.session?.process?.alive === true, control: createControlHandler({ pool: h.pool }) };
+}
+const pause = (ms) => new Promise((r) => setTimeout(r, ms));
+const withKey = (start) => start.argv.includes("--settings");
+
+test("a removed API key: an idle Claude process that holds it is closed at once, and its timer runs on a new one without it", async (t) => {
+  const h = await claudeHome(t, { timerPolicy: { reopenLeadMs: 60_000 } });
+  await writeClaudeKey(KEY, { env: h.env });
+  await h.pool.runTurn(SCOPE, { prompt: "[cron-once:1500]" });
+  h.pin(Date.now() + 1500);
+  const { sessionId } = h.state();
+  const old = h.state().session.process;
+  await removeClaudeKey({ env: h.env });
+  assert.deepEqual(await h.control({ op: "claude_changed" }), { ok: true });
+  assert.equal(old.alive, false, "gone before buzz-host has its answer");
+  assert.ok(await waitFor(() => h.fired().length === 1));
+  assert.equal(h.state().sessionId, sessionId);
+  assert.deepEqual((await h.starts()).map(withKey), [true, false]);
+  await h.control({ op: "claude_changed" });
+  assert.ok(h.alive(), "nothing changed since: left alone");
+});
+
+test("a replaced key without word from buzz-host: the runner sees it itself, and a turn that is running ends first", async (t) => {
+  const h = await claudeHome(t, { claudePollMs: 50 });
+  await writeClaudeKey(KEY, { env: h.env });
+  await h.pool.startTimers();
+  const turn = h.pool.runTurn(SCOPE, { prompt: "[slow]" });
+  await waitFor(() => h.alive() && h.state().active);
+  const old = h.state().session.process;
+  await writeClaudeKey(`${KEY}2`, { env: h.env });
+  assert.equal((await turn).stopReason, "end_turn");
+  assert.ok(await waitFor(() => !old.alive));
+});
+
+test("a timer that fires on a key removed a moment ago: that turn is stopped, and Buzz delivers the run on a new process", async (t) => {
+  const h = await claudeHome(t);
+  await writeClaudeKey(KEY, { env: h.env });
+  await h.pool.runTurn(SCOPE, { prompt: "[wakeup:400]" });
+  await removeClaudeKey({ env: h.env });
+  assert.ok(await waitFor(() => h.delivered.length === 1));
+  assert.equal(h.delivered[0].fire.prompt, "WAKE-FIRE");
+  assert.equal(h.fired().length, 0);
+  assert.equal(h.alive(), false);
+  assert.equal(h.runtimeTimers.count(), 0);
+});
+
+test("signed in again: buzz-host says so, and the process with the login from before is closed", async (t) => {
+  const h = await claudeHome(t);
+  await h.pool.runTurn(SCOPE, { prompt: "hi" });
+  await h.control({ op: "claude_changed" });
+  assert.ok(h.alive());
+  await h.control({ op: "claude_changed", signIn: true });
+  assert.equal(h.alive(), false);
+});
+
+test("Claude off: its timers stop at once and none is lost; on again, each goes on once", async (t) => {
+  const h = await claudeHome(t, { timerPolicy: { missedSpacingMs: 300 } });
+  await h.pool.runTurn(SCOPE, { prompt: "[cron-every:300] [cron-once:400] [wakeup:500]" });
+  h.pin(Date.now() + 400);
+  await h.turn(false);
+  await h.control({ op: "claude_changed" });
+  assert.equal(h.alive(), false);
+  const before = h.fired().length;
+  await pause(1_200); // several runs of the recurring one, and both others
+  assert.equal(h.fired().length, before);
+  assert.equal(h.runtimeTimers.count(), 3, "all still there");
+  assert.match((await h.pool.runTurn(SCOPE, { prompt: "hi" })).error, /turned off/);
+  assert.equal(h.runtimeTimers.count(), 3, "also after a message");
+
+  await h.turn(true);
+  const on = Date.now();
+  await h.control({ op: "claude_changed" });
+  assert.ok(await waitFor(() => h.delivered.length === 2));
+  assert.ok(Date.now() - on >= 250, "one after the other");
+  assert.deepEqual(h.delivered.map(({ fire }) => [fire.tool, fire.prompt]).sort(), [["CronCreate", "CRON-ONCE"], ["ScheduleWakeup", "WAKE-FIRE"]]);
+  assert.match(lostWakeupPrompt(h.delivered[0].fire), /Claude was turned off on this computer when it was due/);
+  const [left, ...more] = h.runtimeTimers.list();
+  assert.deepEqual([left.recurring, more], [true, []]);
+  assert.ok(left.nextFireAt > Date.now(), "at its next run, not once for each it missed");
+  assert.ok(h.pool.alarms.get(left.sessionId)?.reopen || h.alive(), "and its session will be there for it");
+  await pause(500);
+  assert.equal(h.delivered.length, 2);
+});
+
+test("Claude off when a timer fires, without word from buzz-host yet: no turn runs and the timer is kept", async (t) => {
+  const h = await claudeHome(t);
+  await h.pool.runTurn(SCOPE, { prompt: "[wakeup:300]" });
+  await h.turn(false);
+  await pause(900);
+  assert.deepEqual([h.fired().length, h.delivered.length, h.alive(), h.runtimeTimers.count()], [0, 0, false, 1]);
+  await h.turn(true);
+  await h.control({ op: "claude_changed" });
+  assert.ok(await waitFor(() => h.delivered.length === 1));
+});
+
+test("an agent restarted while Claude is off keeps its Claude chats' timers, also one due then", async (t) => {
+  const first = await claudeHome(t);
+  await first.pool.runTurn(SCOPE, { prompt: "[cron-every:60000] [cron-once:60000] [wakeup:300]" });
+  await first.turn(false);
+  first.pool.stopping = true;
+  await first.pool.close();
+  // The one-shot was due 20 minutes ago: normally too late to keep.
+  for (const slot of Object.values(first.runtimeTimers.scopes[SCOPE.key])) for (const entry of Object.values(slot.timers)) if (entry.kind === "cron") entry.nextFireAt = Date.now() - 20 * 60_000;
+  first.runtimeTimers.changed();
+  await first.runtimeTimers.flush();
+  const from = new Date(Date.now() - 3_600_000).toISOString();
+  await writeClaudeSwitch({ enabled: false, changedAt: from }, { env: first.env });
+
+  const second = await claudeHome(t, { dir: first.dir, timerPolicy: { missedSpacingMs: 50 }, claudePollMs: 50 });
+  await second.pool.startTimers();
+  await pause(600);
+  assert.deepEqual([second.runtimeTimers.count(), second.delivered.length, second.opens.length], [3, 0, 0]);
+  await writeClaudeSwitch({ enabled: true, offPeriods: [[from, new Date().toISOString()]] }, { env: first.env });
+  assert.ok(await waitFor(() => second.delivered.length === 2), "seen by itself");
+  assert.equal(second.runtimeTimers.count(), 1);
+});
+
+// The real `claude` starts a timer that came due during a turn shortly after that turn.
+const AFTER_TURN = { FAKE_CLAUDE_FIRE_AFTER_IDLE_MS: "300" };
+const chat = (n) => ({ kind: "channel", channelId: `chan-${n}`, key: `chan-${n}` });
+
+test("a one-shot due in a turn that outlasts off and on runs once: the process that holds it fires it", async (t) => {
+  const h = await claudeHome(t, { env: { ...AFTER_TURN, FAKE_CLAUDE_TOOL_MS: "300" }, timerPolicy: { missedSpacingMs: 50 } });
+  await h.pool.runTurn(SCOPE, { prompt: "[cron-once:600]" });
+  const turn = h.pool.runTurn(SCOPE, { prompt: "[slow]" });
+  h.pin(Date.now() + 500);
+  await pause(200);
+  await h.turn(false);
+  await h.control({ op: "claude_changed" });
+  await pause(600);
+  await h.turn(true);
+  await h.control({ op: "claude_changed" });
+  await turn;
+  assert.ok(await waitFor(() => h.fired().length === 1));
+  await pause(400);
+  assert.deepEqual([h.fired().length, h.delivered.length, h.runtimeTimers.count()], [1, 0, 0]);
+});
+
+test("a one-shot that ran long after it was due, behind a turn, is done: off and on doesn't run it again", async (t) => {
+  const h = await claudeHome(t, { env: AFTER_TURN });
+  await h.pool.runTurn(SCOPE, { prompt: "[cron-once:100]" });
+  h.pin(Date.now() - 5 * 60_000);
+  await h.pool.runTurn(SCOPE, { prompt: "[slow]" });
+  assert.ok(await waitFor(() => h.fired().length === 1));
+  assert.equal(h.runtimeTimers.count(), 0);
+  await h.turn(false);
+  await h.control({ op: "claude_changed" });
+  await h.turn(true);
+  await h.control({ op: "claude_changed" });
+  await pause(300);
+  assert.equal(h.delivered.length, 0);
+});
+
+test("a timer that fires just as a message was sent is done too", async (t) => {
+  const h = await claudeHome(t); // this stand-in fires it inside the turn
+  await h.pool.runTurn(SCOPE, { prompt: "[cron-once:100]" });
+  h.pin(Date.now() + 100);
+  await h.pool.runTurn(SCOPE, { prompt: "[slow]" });
+  assert.ok(await waitFor(() => h.runtimeTimers.count() === 0));
+});
+
+test("a late fire of a timer the owner cancelled isn't taken for another late one", () => {
+  const timers = new RuntimeTimers({ log: quiet });
+  const now = Date.now();
+  timers.slot("c", "s", { key: "c" }).timers = Object.fromEntries([["late", 5], ["cancelled", 1]].map(([id, min]) => [id, { id, kind: "cron", tool: "CronCreate", recurring: false, nextFireAt: now - min * 60_000 }]));
+  timers.cancel("c", "s", "cancelled");
+  const fire = { source: "schedule_wakeup", at: now };
+  assert.equal(timers.fired("c", "s", fire), null);
+  assert.equal(timers.suppressed("c", "s", fire).id, "cancelled");
+  assert.equal(timers.fired("c", "s", fire).id, "late");
+});
+
+test("a key change or new sign-in that ends background work tells the chat, also when a message comes first", async (t) => {
+  const h = await claudeHome(t);
+  await h.pool.runTurn(SCOPE, { prompt: "[background]" });
+  assert.ok(h.driver.isActive(h.state().session));
+  await h.control({ op: "claude_changed", signIn: true });
+  assert.equal(h.alive(), false);
+  assert.equal(h.delivered.length, 1);
+  assert.deepEqual([h.delivered[0].scope.key, h.delivered[0].fire.workStopped], [SCOPE.key, true]);
+  assert.match(lostWakeupPrompt(h.delivered[0].fire), /background work .* was stopped/);
+
+  await h.pool.runTurn(SCOPE, { prompt: "[background]" });
+  await writeClaudeKey(KEY, { env: h.env });
+  assert.equal((await h.pool.runTurn(SCOPE, { prompt: "hi" })).text, "echo: hi");
+  assert.equal(h.delivered.length, 2);
+  await h.control({ op: "claude_changed" });
+  assert.equal(h.delivered.length, 2, "told once");
+});
+
+test("background work that comes back on a removed key: its turn is stopped, and the chat is told", async (t) => {
+  const h = await claudeHome(t);
+  await h.pool.runTurn(SCOPE, { prompt: "hi" });
+  const { session } = h.state();
+  await writeClaudeKey(KEY, { env: h.env });
+  session.options.onAutonomousTurn({ id: "a", source: "background", sessionId: h.state().sessionId, startedAt: Date.now(), attach: async () => ({}) });
+  assert.ok(await waitFor(() => h.delivered.length === 1));
+  assert.equal(h.delivered[0].fire.workStopped, true);
+});
+
+for (const [what, change] of [["a key change", async (h) => writeClaudeKey(KEY, { env: h.env })], ["on", async (h) => (await h.turn(false), await h.control({ op: "claude_changed" }), h.turn(true))]]) {
+  test(`a one-shot that comes due while Claude starts again after ${what} runs once`, async (t) => {
+    const h = await claudeHome(t, { timerPolicy: { missedGraceMs: 200 } });
+    await h.pool.runTurn(SCOPE, { prompt: "[cron-once:700]" });
+    h.pin(Date.now() + 700);
+    const { open } = h.driver;
+    h.driver.open = async (options) => { await pause(1_000); return open(options); };
+    await change(h);
+    await h.control({ op: "claude_changed" });
+    assert.ok(await waitFor(() => h.delivered.length === 1));
+    await pause(300);
+    assert.deepEqual([h.fired().length, h.delivered.length, h.runtimeTimers.count()], [0, 1, 0]);
+  });
+}
+
+test("a chat that can't be reopened keeps its timers: Buzz delivers the one-shot, the recurring one goes on at its next run", async (t) => {
+  const h = await claudeHome(t, { timerPolicy: { missedGraceMs: 100, missedSpacingMs: 50 } });
+  await h.pool.runTurn(SCOPE, { prompt: "[cron-every:60000] [cron-once:60000]" });
+  h.driver.open = async () => { throw new Error("Claude did not answer initialize"); };
+  await writeClaudeKey(KEY, { env: h.env });
+  h.pin(Date.now() + 300);
+  await h.control({ op: "claude_changed" });
+  assert.ok(await waitFor(() => h.delivered.length === 1));
+  assert.equal(h.delivered[0].fire.prompt, "CRON-ONCE");
+  const [left, ...more] = h.runtimeTimers.list();
+  assert.deepEqual([left.recurring, more], [true, []]);
+  assert.ok(left.nextFireAt > Date.now());
+  assert.ok(h.pool.alarms.get(left.sessionId)?.reopen);
+});
+
+test("on opens the chats with a missed timer one after the other", async (t) => {
+  const h = await claudeHome(t, { timerPolicy: { missedSpacingMs: 60_000 } });
+  for (let n = 0; n < 4; n++) await h.pool.runTurn(chat(n), { prompt: "[cron-once:60000]" });
+  await h.turn(false);
+  await h.control({ op: "claude_changed" });
+  h.pin(Date.now());
+  await pause(50);
+  h.opens.length = 0;
+  await h.turn(true);
+  await h.control({ op: "claude_changed" });
+  assert.ok(await waitFor(() => h.delivered.length === 1));
+  await pause(300);
+  assert.deepEqual([h.opens.length, h.delivered.length, h.runtimeTimers.count()], [0, 1, 3], "the others wait, without a process");
+});
+
+test("a runner that can't ask yet whether Claude was off drops no late timer", async (t) => {
+  const first = await claudeHome(t);
+  await first.pool.runTurn(SCOPE, { prompt: "[cron-once:60000]" });
+  first.pool.stopping = true;
+  await first.pool.close();
+  first.pin(Date.now() - 20 * 60_000);
+  first.runtimeTimers.changed();
+  await first.runtimeTimers.flush();
+  let answers = false;
+  const second = await claudeHome(t, { dir: first.dir, readState: async () => {
+    if (!answers) throw new Error("fetch failed");
+    return { off: false, offPeriods: [[Date.now() - 3_600_000, Date.now() - 1_000]] };
+  } });
+  await second.pool.startTimers();
+  await pause(100);
+  assert.deepEqual([second.runtimeTimers.count(), second.delivered.length], [1, 0]);
+  answers = true;
+  await second.control({ op: "claude_changed" });
+  assert.ok(await waitFor(() => second.delivered.length === 1));
+});
+
+test("a one-shot and a frequent job held up by the same turn: each fire is matched to one of them, so the one-shot is done", () => {
+  let now = new Date(2026, 5, 1, 12, 0).getTime();
+  const timers = new RuntimeTimers({ log: quiet, clock: () => now });
+  const job = (id, cron, recurring) => ({ id, kind: "cron", tool: "CronCreate", cron, recurring, nextFireAt: now });
+  timers.slot("c", "s", { key: "c" }).timers = { job: job("job", "* * * * *", true), once: job("once", "0 12 1 6 *", false) };
+  now += 5 * 60_000 + 20_000;
+  const ids = [1, 2].map(() => timers.fired("c", "s", { source: "schedule_wakeup", at: now })?.id);
+  assert.deepEqual(ids.sort(), ["job", "once"]);
+  assert.deepEqual(timers.list().map((entry) => entry.id), ["job"]);
+});
+
+test("a recurring job Claude runs a few minutes late doesn't take the fire of a one-shot due meanwhile", () => {
+  const noon = new Date(2026, 5, 1, 12, 0).getTime();
+  let now = noon;
+  const timers = new RuntimeTimers({ log: quiet, clock: () => now });
+  const job = (id, cron, recurring, min) => ({ id, kind: "cron", tool: "CronCreate", cron, recurring, nextFireAt: noon + min * 60_000 });
+  timers.slot("c", "s", { key: "c" }).timers = { hourly: job("hourly", "0 * * * *", true, 0), once: job("once", "4 12 1 6 *", false, 4) };
+  now = noon + 4 * 60_000;
+  assert.equal(timers.fired("c", "s", { source: "schedule_wakeup", at: now })?.id, "once");
+  now = noon + 6 * 60_000;
+  assert.equal(timers.fired("c", "s", { source: "schedule_wakeup", at: now })?.id, "hourly");
 });

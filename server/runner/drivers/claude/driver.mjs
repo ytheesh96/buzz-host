@@ -11,7 +11,8 @@ import path from "node:path";
 import { ClaudeSession, DEFAULT_HARD_TIMEOUT_MS, DEFAULT_IDLE_TIMEOUT_MS } from "./session.mjs";
 import { cliFeatures, launchArgs, launchEnv, mcpConfigFor, writeMcpConfigFile } from "./spawn.mjs";
 import { catalogModels, normalizeEffort, normalizeModel } from "./protocol.mjs";
-import { claudeTokenEnv } from "../../claude-token.mjs";
+import { claudeCredentials } from "../../claude-key.mjs";
+import { CLAUDE_OFF_MESSAGE, claudeIsOff } from "../../claude-switch.mjs";
 
 export const CLAUDE_DRIVER_ID = "claude";
 
@@ -48,7 +49,8 @@ export async function claudeSessionExists(sessionId, env = process.env) {
  * @param {object|(() => object)} [options.extraEnv] e.g. git identity GIT_CONFIG_* pairs
  * @param {string|(() => string|Promise<string>)} [options.systemPrompt] appended system prompt (base + instructions)
  * @param {string} [options.version] skip the `--version` probe (tests)
- * @param {(env: object) => object|Promise<object>} [options.tokenEnv] the stored `claude setup-token` token as env (read at each spawn, so a new token needs no restart)
+ * @param {(env: object) => Promise<{id?: string, env: object, args: string[]}>} [options.credentials] the stored API key or `claude setup-token` token (read at each spawn; `id` changes with it, and a process started with another one is replaced)
+ * @param {(options: {env: object}) => Promise<boolean>} [options.isOff] whether the owner turned Claude off on this computer (asked before each turn)
  */
 export function createClaudeDriver({
   env = process.env,
@@ -64,7 +66,8 @@ export function createClaudeDriver({
   initTimeoutMs,
   callTimeoutMs,
   sessionExists = (sessionId) => claudeSessionExists(sessionId, env),
-  tokenEnv = claudeTokenEnv,
+  credentials = claudeCredentials,
+  isOff = claudeIsOff,
   mcpConfigDir = "",
   log = console,
 } = {}) {
@@ -113,6 +116,7 @@ export function createClaudeDriver({
     const mcp = options.mcp ?? options.mcpServers ?? null;
     const strictMcp = Boolean(options.mcpStrict);
     const mcpConfigFile = strictMcp ? await sessionConfigFile(handle, sessionId, mcp) : "";
+    const signIn = await credentials(env);
     const args = [...commandArgs, ...launchArgs({
       model: handle.launchModel,
       effort: handle.launchEffort,
@@ -123,12 +127,13 @@ export function createClaudeDriver({
       mcpConfigFile,
       strictMcp,
       features: await featuresOf(),
+      extraArgs: signIn.args,
     })];
     const child = new ClaudeSession({
       command,
       args,
       cwd: options.cwd || undefined,
-      env: launchEnv(env, { ...(await tokenEnv(env)), ...(await resolveValue(extraEnv, options)) }),
+      env: launchEnv(env, { ...signIn.env, ...(await resolveValue(extraEnv, options)) }),
       spawnImpl,
       sessionId,
       resuming: resume,
@@ -144,6 +149,7 @@ export function createClaudeDriver({
         if (typeof hook === "function") hook({ ...auto, sessionId: handle.sessionId || auto.sessionId });
         else void auto.attach({});
       },
+      onTimerInTurn: (fire) => notify(handle, "onTimerInTurn", { ...fire, sessionId: handle.sessionId || sessionId }),
       ...(typeof options.timerGuard === "function" ? { timerGuard: (tool, input) => options.timerGuard(tool, input, { sessionId: handle.sessionId || sessionId }) } : {}),
       ...(killGraceMs !== undefined ? { killGraceMs } : {}),
       ...(initTimeoutMs !== undefined ? { initTimeoutMs } : {}),
@@ -152,6 +158,7 @@ export function createClaudeDriver({
     });
     await child.start();
     handle.process = child;
+    handle.credentialId = signIn.id;
     handle.sessionId = sessionId;
     // The runtime-timer ledger follows which sessions have a live process (Claude restores crons on --resume).
     notify(handle, "onProcessStart", { sessionId, resumed: Boolean(resume) });
@@ -162,9 +169,30 @@ export function createClaudeDriver({
     return child;
   }
 
+  /**
+   * Whether the handle's process holds a key, token or login that was removed or replaced since it
+   * started. A running `claude` keeps the one it has (2.1.354: also a key whose helper prints another one now).
+   */
+  async function outdated(handle) {
+    return Boolean(handle?.process?.alive) && (await credentials(env)).id !== handle.credentialId;
+  }
+
   /** Start (or restart) a handle's process: resume its session, else a fresh one. A resume miss falls back to fresh. */
   async function ensureProcess(handle) {
-    if (handle.process?.alive) return handle.process;
+    // Off reaches other agents' Claude chats and workers too, from their next turn.
+    if (await isOff({ env })) {
+      await handle.process?.close().catch(() => {});
+      throw new Error(CLAUDE_OFF_MESSAGE);
+    }
+    if (handle.process?.alive) {
+      if (!(await outdated(handle))) return handle.process;
+      // A turn Claude started by itself ends first; background work goes with the process, as it would use the old key too.
+      if (handle.process.work?.autonomous) await handle.process.work.autonomous.settled;
+      else if (handle.process.busy) return handle.process;
+      if (handle.process.active) notify(handle, "onWorkStopped");
+      await handle.process.close().catch(() => {});
+      handle.process = null;
+    }
     const previous = handle.process;
     handle.process = null;
     const resume = Boolean(handle.sessionId) && (handle.started || handle.resumeRequested);
@@ -334,6 +362,13 @@ export function createClaudeDriver({
         { id: "model", category: "model", currentValue: active.id, options: models.map((model) => ({ value: model.id, name: model.label, resolvedModel: model.resolvedModel })) },
         { id: "effort", category: "thought_level", currentValue: child?.effort || child?.ownEffort || "", options: active.efforts.map((level) => ({ value: level, name: level })) },
       ];
+    },
+
+    outdated,
+
+    /** The owner signed Claude in again: what this session's process holds is the login from before. */
+    signInChanged(handle) {
+      if (handle?.process) handle.credentialId = null;
     },
 
     /** True while foreground or non-ambient background work still needs the child. */

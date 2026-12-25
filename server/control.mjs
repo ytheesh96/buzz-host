@@ -144,6 +144,11 @@ export async function proxyControl(
     return err ? err.reply : { cancelled: false };
   }
 
+  if (op === "claude_changed") {
+    const live = await queryAll(sockets, request, timeoutMs);
+    return live.find((r) => r.reply?.error)?.reply ?? live[0]?.reply ?? notRunning;
+  }
+
   if (op === "new") {
     const states = await queryAll(
       sockets,

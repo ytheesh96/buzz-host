@@ -26,6 +26,7 @@ import path from "node:path";
 import os from "node:os";
 import { replaceFile } from "./atomic-write.mjs";
 import { createAttention } from "./attention.mjs";
+import { startedAgain } from "./host-stopped.mjs";
 import { createUpdateService } from "./host-update.mjs";
 import { createMcpServer } from "./mcp-server.mjs";
 import { createDocs } from "./docs.mjs";
@@ -68,6 +69,7 @@ import {
   writeFile as writeHostFile,
 } from "./fs.mjs";
 import { proxyControl as routeControl } from "./control.mjs";
+import { claudeState } from "./runner/claude-switch.mjs";
 import * as desktop from "./desktop/desktop.mjs";
 import { acquire as leaseAcquire, release as leaseRelease, publicView } from "./desktop/lease.mjs";
 import { acceptUpgrade, bridge as rfbBridge } from "./desktop/rfb-bridge.mjs";
@@ -105,6 +107,7 @@ import {
 } from "./auth.mjs";
 import { createServiceManager, ensurePrivateDir, runDir, runtimeBase } from "./service-manager.mjs";
 import { createIdleRestarter } from "./agent-restart.mjs";
+import { CLAUDE_RPC_VERSION, createClaudeRpc, createClaudeSwitch } from "./claude-rpc.mjs";
 import { createIrohSupervisor } from "./iroh-supervisor.mjs";
 import { isCustomRuntime, isSupportedRuntime, nativeDriverMode, runtimeList, runtimeListTitle, RUNTIME_TITLES, runtimeProblem } from "./runner/drivers/registry.mjs";
 import { publicView as customRuntimeView, readDefinitions, resolveCustom } from "./runner/drivers/custom-runtimes.mjs";
@@ -149,7 +152,20 @@ function assertDesktopSupported() {
   if (!DESKTOP_SUPPORTED)
     throw new Error(`Agent desktops are not supported on ${process.platform === "darwin" ? "macOS" : process.platform} hosts`);
 }
-const services = createServiceManager();
+const plainServices = createServiceManager();
+/** Claude on or off for this computer (claude-rpc.mjs). */
+const claudeSwitch = createClaudeSwitch({ env: () => process.env, services: plainServices, listMetas: () => listAllMetas(), onSwitched: () => tellRunners({}) });
+const heldByClaudeSwitch = async (pubkey) => claudeSwitch.holds(await meta(pubkey).catch(() => null));
+// While Claude is off, no save, tool switch or start-up step starts a Claude agent.
+const services = {
+  ...plainServices,
+  async enableAndStart(pubkey) {
+    if (!(await heldByClaudeSwitch(pubkey))) await plainServices.enableAndStart(pubkey);
+  },
+  async restart(pubkey) {
+    if (!(await heldByClaudeSwitch(pubkey))) await plainServices.restart(pubkey);
+  },
+};
 // Saving an agent's settings or instructions restarts it when its turns end,
 // not in the middle of one (BUZZHOST_IDLE_POLL_MS is for tests).
 let idleRestarter = null;
@@ -322,6 +338,9 @@ function parseConfig(raw, file = CONFIG) {
     // Machine discovery (discovery.mjs): an encrypted status event per owner
     // on their relay. `discovery: false` turns it off.
     discovery: raw.discovery !== false,
+    // Whether the app may hand Claude's sign-in a pasted code (claude.signin.code). Off unless set: it isn't
+    // settled that Anthropic's terms allow it.
+    claudePasteCode: raw.claudePasteCode === true,
     discoveryIntervalMs:
       Number.isFinite(raw.discoveryIntervalMs) && raw.discoveryIntervalMs >= 5_000 ? raw.discoveryIntervalMs : 45_000,
     // Zero-agent discovery (discovery.mjs): the machine's owner, their
@@ -640,6 +659,44 @@ function claudeCommand(env = process.env) {
   return "";
 }
 
+/**
+ * Any agent can have Claude chats. Tell every runner that Claude was turned on or
+ * off or has another key or sign-in; it lets go of its idle Claude processes before
+ * it answers. One that doesn't answer finds out by itself, except about a sign-in.
+ */
+async function tellRunners({ signIn = false }) {
+  const agents = (await listAllMetas()).filter((m) => m.activated);
+  await Promise.all(
+    agents.map((m) =>
+      proxyControl(m.pubkey, { op: "claude_changed", ...(signIn && !isSandboxed(m) ? { signIn } : {}) }, 5_000, {})
+        // A runner from before the switch, not restarted since the update, would never find out.
+        .then((reply) => (reply?.error === "unknown op" && m.runtime !== "claude" ? restartWhenIdle(m.pubkey, m.name) : null))
+        .catch((error) => console.error(`agent ${m.pubkey.slice(0, 8)}: not told about Claude: ${error.message}`)),
+    ),
+  );
+}
+
+/** The owner's `claude.*` RPCs. */
+const claudeRpc = createClaudeRpc({
+  command: claudeCommand,
+  env: () => ({ ...process.env, PATH: agentPath() }),
+  dataDir: path.join(HOME, ".local/share/buzz-host"),
+  claudeSwitch,
+  pasteCode: () => config.claudePasteCode,
+  onChange: () => hostEvents.emit("claude"),
+  // A running `claude` keeps the credential it started with. Sandboxed agents' come from the proxy, per request.
+  onSignInChanged: async ({ signIn }) => {
+    await tellRunners({ signIn });
+    const agents = (await listAllMetas()).filter((m) => m.activated && m.runtime === "claude" && !isSandboxed(m));
+    await Promise.all(agents.map(async (m) => (await active(m.pubkey)) === "active" && restartWhenIdle(m.pubkey, m.name)));
+  },
+});
+
+/** Whether a runtime can be used here now: installed, and for Claude not turned off. */
+async function runtimeUsable(id) {
+  return (await runtimeInstalled(id)) && !(id === "claude" && (await claudeSwitch.isOff()));
+}
+
 /** Whether a runtime can run here: the native runner's binary. */
 async function runtimeInstalled(id) {
   if (id === "claude") return Boolean(claudeCommand());
@@ -766,6 +823,7 @@ async function chatCatalog(
   for (const [id, title] of Object.entries(titles)) {
     if (allowedSet && !allowedSet.has(id)) continue;
     if (!(await runtimeInstalled(id))) continue;
+    if (id === "claude" && ownRuntime !== "claude" && display.runtime !== "claude" && (await claudeSwitch.isOff())) continue;
     if (id === "hermes") {
       if (!allowHermesProfiles) {
         runtimes.push({ id: "hermes", label: "Hermes" });
@@ -838,6 +896,15 @@ const UNSERIALIZED = new Set([
   "events.unsubscribe",
   "tokens.list",
   "host.update.status",
+  // Short or in the background; the switch and the sign-in take one at a time themselves.
+  "claude.status",
+  "claude.progress",
+  "claude.install.start",
+  "claude.install.cancel",
+  "claude.signin.start",
+  "claude.signin.cancel",
+  "claude.signin.code",
+  "claude.set",
   "catalog",
   // A small locked write to chat-settings.json: a pick must not wait behind a compaction.
   "chat.settings.set",
@@ -1083,9 +1150,11 @@ const timersRpc = createRuntimeTimersRpc({
   // The runner's agent dir, where runtime-timers.json lives (as scheduler-denials.json).
   ledgerDir: (pubkey, m) => denialsDir(pubkey, m),
   proxy: (pubkey, request, notRunning) => proxyControl(pubkey, request, 10_000, notRunning),
+  offPeriods: async () => (await claudeState()).offPeriods,
 });
 
 const methods = {
+  ...claudeRpc.methods,
   ...mcpRpc,
   ...timersRpc,
   async auth(config, { token }, session) {
@@ -1191,7 +1260,9 @@ const methods = {
           return {
             id,
             title,
-            available: await runtimeInstalled(id),
+            available: await runtimeUsable(id),
+            // Installed, but the owner turned it off here.
+            ...(id === "claude" && (await claudeSwitch.isOff()) ? { off: true } : {}),
             native: { available: native.available, ...(native.reason ? { reason: native.reason } : {}) },
             ...(custom ? { custom: true, ...(icon ? { icon } : {}) } : {}),
           };
@@ -1236,6 +1307,8 @@ const methods = {
         gatewayDevices: true,
         gatewayPairing: true,
         gatewayPersonPairing: true,
+        // claude: the version of the owner's claude.* methods (absent on hosts older than them).
+        ...(isGuest ? {} : { claude: CLAUDE_RPC_VERSION }),
       },
       // Which access token this connection uses (never the secret).
       ...(session?.tokenId ? { tokenId: session.tokenId } : {}),
@@ -1282,6 +1355,7 @@ const methods = {
         }
       : { ...settings, concurrency: settings?.concurrency ?? NEW_AGENT_CONCURRENCY };
     const s = enforceGuestSettings(session, settingsFrom(rawSettings));
+    await claudeRpc.assertOn(s.runtime);
     await checkProfile(s.profile);
     await checkProfile(s.quotaRecovery.backupProfile);
     const { privateKey } = generateKeyPairSync("ec", { namedCurve: "secp256k1" });
@@ -1349,6 +1423,7 @@ const methods = {
       ...mergedSettings,
     };
     assertSandboxRestrictions(next);
+    await claudeRpc.assertOn(next.runtime);
     await checkProfile(next.profile);
     await checkProfile(next.quotaRecovery?.backupProfile);
     if (typeof settings?.instructions === "string") {
@@ -1362,6 +1437,7 @@ const methods = {
     await publishProfile(pubkey, next.name, next.picture);
     next.activated = true;
     await saveMeta(pubkey, next);
+    if (next.runtime === "claude") await claudeSwitch.used();
     await services.enableAndStart(pubkey);
     await services.restart(pubkey);
     discovery?.notifyChanged();
@@ -1485,6 +1561,7 @@ const methods = {
     if (isCustomRuntime(next.runtime) && next.runtime !== m.runtime && !(await customRuntimesFor(next))) {
       throw new Error(`${runtimeListTitle(next.runtime) || next.runtime} is a custom runtime: only the host owner's own agents on the host runner can use it`);
     }
+    if (next.runtime !== m.runtime) await claudeRpc.assertOn(next.runtime);
     // The retired per-agent switch (owner decision 2026-12-12) is not kept.
     delete next.allowRuntimeSchedulers;
     assertSandboxRestrictions(next);
@@ -1501,6 +1578,9 @@ const methods = {
     let restart;
     if (m.activated) {
       await writeRuntimeEnv(pubkey, next);
+      if (next.runtime === "claude") await claudeSwitch.used();
+      // Off Claude while Claude is turned off: its unit was disabled with the others.
+      else if (await claudeSwitch.holds(m)) await services.enableAndStart(pubkey);
       restart = await restartWhenIdle(pubkey, next.name);
       // A runner or respondTo change can move the agent's /workspace (e.g. a
       // guest's owner-only agent shared with others gets its own folder): a
@@ -1563,6 +1643,7 @@ const methods = {
   async restart(config, { pubkey }, session) {
     const m = await ownedMeta(pubkey, session);
     if (!m.activated) throw new Error("Agent is not activated yet");
+    await claudeRpc.assertOn(m.runtime);
     await services.restart(pubkey);
     return { status: await active(pubkey) };
   },
@@ -1721,6 +1802,7 @@ const methods = {
         if (isGuest || sandboxed) throw new Error("Host Hermes profiles are not available for guest agents");
         await checkProfile(parsed.profile);
       }
+      await claudeRpc.assertOn(parsed.runtime);
       if (!(await runtimeInstalled(parsed.runtime))) throw new Error(`${runtimeListTitle(parsed.runtime) || parsed.runtime} isn't installed on this server`);
     }
     const { runtime: own, profile } = runtimeOf(m);
@@ -2395,7 +2477,7 @@ const linkManager = createLinkManager({
   onLinkRevoked: (link, reason) => void orchestrator?.handleLinkRevoked(link, reason),
 });
 async function installedRuntimes() {
-  const ids = await Promise.all(Object.keys(RUNTIME_TITLES).map(async (id) => ((await runtimeInstalled(id)) ? id : null)));
+  const ids = await Promise.all(Object.keys(RUNTIME_TITLES).map(async (id) => ((await runtimeUsable(id)) ? id : null)));
   return ids.filter(Boolean);
 }
 // Automatic same-owner pairing, receiving side. config.json is read on every
@@ -2611,7 +2693,7 @@ discovery = config.discovery
       config: () => config,
       runtimes: async () => {
         const ids = await Promise.all(
-          Object.keys(RUNTIME_TITLES).map(async (id) => ((await runtimeInstalled(id)) ? id : null)),
+          Object.keys(RUNTIME_TITLES).map(async (id) => ((await runtimeUsable(id)) ? id : null)),
         );
         return ids.filter(Boolean);
       },
@@ -2729,6 +2811,19 @@ async function reconcileOwnerMounts(m) {
   }
 }
 await reconcileCustomRuntimes(allAgentMetas);
+// `buzz-host down` had turned off starting at login.
+async function startAtLoginAgain() {
+  let done = false;
+  try {
+    const activated = (await listAllMetas()).filter((m) => m?.activated).map((m) => m.pubkey);
+    done = await startedAgain({ home: HOME, services: plainServices, activated });
+  } catch (error) {
+    console.error(`starting at login: ${error.message}`);
+  }
+  if (!done) setTimeout(startAtLoginAgain, 5 * 60_000).unref();
+}
+await startAtLoginAgain();
+await claudeRpc.start();
 // Agents whose wrapper still starts the Node buzz-mcp.mjs switch to the C
 // bridge once it is installed. Running sessions keep the process they have;
 // the next session each runtime starts picks the bridge up.
@@ -3036,6 +3131,7 @@ async function shutdown(signal) {
   closing = true;
   console.log(`buzz-host shutting down (${signal})`);
   hostEvents.close();
+  await claudeRpc.close().catch(() => {});
   if (idleSweepTimer) clearInterval(idleSweepTimer);
   clearInterval(revokeSweepTimer);
   clearTimeout(pairRenewStart);

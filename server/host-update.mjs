@@ -267,6 +267,9 @@ export function checkIsStale(check, { now = Date.now, maxAgeMs = CHECK_MAX_AGE_M
   return !Number.isFinite(at) || now() - at >= maxAgeMs;
 }
 
+/** How long an answer still counts as "just now" when a person asks again. */
+const FOUND_JUST_NOW_MS = 10_000;
+
 /**
  * buzz-host's side (hello.update, host.update.status, host.update.start).
  * `summary(config)` never waits on the network: a stale check (older than a
@@ -288,18 +291,22 @@ export function createUpdateService({
 } = {}) {
   let refreshing = null;
   let lastAttempt = 0;
+  let lastFound = 0;
   const channelOf = (config) => (config?.updateChannel === "prerelease" ? "prerelease" : "stable");
 
   async function refresh(config, { force = false } = {}) {
     if (refreshing) return refreshing;
     // A failing check (offline, rate-limited) is retried at most hourly unless forced.
     if (!force && now() - lastAttempt < 60 * 60 * 1000) return null;
-    if (force && now() - lastAttempt < 60 * 1000) return refreshing;
+    // Asked for by a person: look now. Only an answer from seconds ago is still good.
+    if (force && now() - lastFound < FOUND_JUST_NOW_MS) return readCheck(paths, { fs });
     lastAttempt = now();
     refreshing = (async () => {
       const installed = await installedState(paths, { fs });
       const target = installed.target || hostTarget(platform);
-      return refreshCheck(paths, { fs, env, fetchImpl, now, channel: channelOf(config), current: installed.version, target });
+      const record = await refreshCheck(paths, { fs, env, fetchImpl, now, channel: channelOf(config), current: installed.version, target });
+      lastFound = now();
+      return record;
     })()
       .catch((error) => {
         log(`update check failed: ${error.message}`);
@@ -312,8 +319,10 @@ export function createUpdateService({
   }
 
   async function summary(config = {}, { refresh: wantRefresh = false } = {}) {
-    if (wantRefresh) await refresh(config, { force: true });
+    const found = wantRefresh && (await refresh(config, { force: true }));
     const s = await updateSummary(paths, { fs, config, alive });
+    // A failed look leaves the older answer in place, so say which one this is.
+    if (wantRefresh) s.looked = Boolean(found);
     const check = await readCheck(paths, { fs });
     if (!wantRefresh && s.managed && !s.inProgress && (checkIsStale(check, { now }) || check?.channel !== s.channel)) void refresh(config);
     return s;

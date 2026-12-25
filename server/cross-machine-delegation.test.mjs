@@ -691,6 +691,7 @@ test("a task ended as unknown to the peer that then reports on it gets its resul
   const { h, finish, statusOnA } = await startOnReopenedLink(t, { oldA: true, oldB: true });
   assert.equal((await statusOnA()).status, "interrupted");
   assert.equal(h.wakesB.length, 1, "B runs it all the same");
+  assert.ok(await waitFor(() => h.wakesA.length === 1), "its first end is saved and told before the report comes");
   await finish();
   for (let i = 0; i < 80 && (await statusOnA()).status !== "completed"; i++) await new Promise((r) => setTimeout(r, 25));
   const done = await statusOnA();
@@ -702,6 +703,33 @@ test("a task ended as unknown to the peer that then reports on it gets its resul
   assert.notEqual(h.wakesA[1].wakeId, h.wakesA[0].wakeId, "or its agent would drop it as one it had");
   assert.equal(h.getExecutorB().liveCount(h.minted.record.id), 0, "and its slot on B is released");
 });
+
+// Both events are handled in one go, so the second always comes while the first end is being saved.
+for (const waiting of [false, true]) {
+  test(`a report that comes while a task's end as unknown is still being saved: only the result is told (${waiting ? "orch_wait" : "wakeOnDone"})`, async (t) => {
+    const h = await setupTwoHosts(t, { access: "host" });
+    const task = await h.callA("orch_delegate", { host: "m1", agent: "M1Host", runtime: "claude", prompt: "Runs after all", wakeOnDone: true });
+    const waited = waiting ? h.callA("orch_wait", { taskId: task.taskId, timeoutMs: 3_000 }) : null;
+    if (waiting) await new Promise((r) => setTimeout(r, 50));
+    const ref = `${h.machineA}:${task.taskId}`;
+    h.orchA.handleDelegateEvent(h.link.id, { ref, seq: 1, type: "ended", reason: "interrupted", error: "Remote host has no record of task" });
+    h.orchA.handleDelegateEvent(h.link.id, { ref, seq: 1, type: "turn_start" });
+    const statusOnA = async () => (await h.callA("orch_status", { taskId: task.taskId })).task;
+    assert.ok(await waitFor(async () => (await statusOnA()).transcript.some((e) => /^Resynced with m1/.test(e.text))), "A follows it again");
+    await h.relay.postMessage({ pubkey: h.workerHost.pubkey, channelId: task.workerChannelId, content: "The report" });
+    h.getExecutorB().onProxyTurnEvent(h.workerHost.pubkey, "_acp_turn_done", { channel: task.workerChannelId, stopReason: "end_turn" });
+    if (waiting) {
+      const { task: done } = await waited;
+      assert.equal(done.status, "completed");
+      assert.equal(done.result.text, "The report");
+    } else {
+      assert.ok(await waitFor(() => h.wakesA.length > 0));
+      // An agent runs a wake id once, so the first wake with this one has to carry the result.
+      assert.match(h.wakesA[0].prompt, /ended: completed\.[^]*The report/);
+      assert.equal(h.wakesA.length, 1);
+    }
+  });
+}
 
 test("the link drops before a start or a follow-up is answered: the task fails, says so, and nothing stays on the peer", async (t) => {
   const h = await setupTwoHosts(t, { access: "host" });

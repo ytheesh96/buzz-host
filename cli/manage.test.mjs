@@ -15,6 +15,7 @@ import { bytesToHex, hexToBytes, schnorr, sha256 } from "../server/noble.mjs";
 import { runClaudeToken } from "./claude-token.mjs";
 import { runDoctor } from "./doctor.mjs";
 import { createHost, parseArgs, UsageError } from "./host.mjs";
+import { readClaudeSwitch, writeClaudeSwitch } from "../server/runner/claude-switch.mjs";
 import { runDown, runRestart, runStatus } from "./lifecycle.mjs";
 import { runLogs } from "./logs.mjs";
 import { COMMANDS, usage } from "./main.mjs";
@@ -242,8 +243,73 @@ test("down stops buzz-host and running agents, leaves stopped ones alone", async
   assert.deepEqual(j.agents.map((a) => [a.name, a.before, a.after]), [["Alice", "active", "inactive"], ["Bob", "inactive", "inactive"]]);
   const stops = state.calls.filter((c) => c[0] === "systemctl" && c[2] === "stop").map((c) => c[3]);
   assert.deepEqual(stops, ["buzz-host.service", unitName(keys[0].pubkey)]);
-  // Units stay enabled: down never disables or removes anything.
-  assert.equal(callsTo(state, "systemctl", "disable").length, 0);
+  // None of them starts at the next login either (server/host-stopped.test.mjs).
+  assert.deepEqual(state.calls.filter((c) => c[0] === "systemctl" && c[2] === "disable").map((c) => c[3]).sort(), ["buzz-host.service", ...keys.map((k) => unitName(k.pubkey))].sort());
+});
+
+test("down <agent>: buzz-host won't start it for having failed to start when Claude was turned on", async (t) => {
+  const { host, home, io, keys } = await setup(t);
+  const env = { HOME: home };
+  const offPeriods = [["2026-01-01T00:00:00.000Z", "2026-01-01T01:00:00.000Z"]];
+  await writeClaudeSwitch({ enabled: true, offPeriods, retry: [keys[0].pubkey, keys[1].pubkey] }, { env });
+  assert.equal(await runDown(["alice"], host, io), 0);
+  const saved = await readClaudeSwitch({ env });
+  assert.deepEqual([saved.enabled, saved.retry, saved.offPeriods], [true, [keys[1].pubkey], offPeriods]);
+});
+
+test("down notes which Claude agents stopped with buzz-host: one stopped by hand before isn't started again", async (t) => {
+  const { host, home, io, state, keys, unitName } = await setup(t, { agents: ["Harbor:claude", "Scout:claude", "Bob:hermes"], units: { "buzz-host.service": "active" } });
+  const [harbor, scout, bob] = keys.map((k) => k.pubkey);
+  for (const p of [harbor, scout, bob]) state.units[unitName(p)] = "active";
+  const left = async () => {
+    io.lines.length = 0;
+    await runStatus(["--json"], host, io);
+    return io.json().agents.map((a) => [a.name, a.leftStopped]).sort();
+  };
+  await runDown(["harbor"], host, io);
+  assert.deepEqual(await left(), [["Bob", undefined], ["Harbor", undefined], ["Scout", undefined]], "nothing noted yet");
+  await runDown([], host, io);
+  await runDown([], host, io); // again changes nothing
+  assert.deepEqual(await left(), [["Bob", undefined], ["Harbor", true], ["Scout", false]]);
+  const saved = await readClaudeSwitch({ env: { HOME: home } });
+  assert.deepEqual([saved.enabled, saved.retry], [true, [scout]], "buzz-host starts these when it starts");
+  await runDown(["scout"], host, io);
+  assert.deepEqual(await left(), [["Bob", undefined], ["Harbor", true], ["Scout", true]]);
+});
+
+test("down cut short: the agents it had stopped still count as stopped with buzz-host", async (t) => {
+  const { host, home, io, state, keys, unitName } = await setup(t, { agents: ["Harbor:claude", "Scout:claude", "Bob:hermes"], units: { "buzz-host.service": "active" } });
+  const [harbor, scout, bob] = keys.map((k) => k.pubkey);
+  for (const p of [harbor, scout, bob]) state.units[unitName(p)] = "active";
+  const stop = host.services.stop;
+  let stopped = 0;
+  host.services.stop = async (pubkey) => {
+    if (stopped++) throw new Error("timed out");
+    await stop(pubkey);
+  };
+  await assert.rejects(runDown([], host, io), /timed out/);
+  host.services.stop = stop;
+  assert.deepEqual((await readClaudeSwitch({ env: { HOME: home } })).retry.sort(), [harbor, scout].sort(), "after the one cut short");
+  await runDown([], host, io);
+  assert.deepEqual((await readClaudeSwitch({ env: { HOME: home } })).retry.sort(), [harbor, scout].sort(), "after a second one");
+});
+
+test("down: a Claude agent that had refused to start isn't one that stopped with buzz-host", async (t) => {
+  const { host, home, io, state, keys, unitName } = await setup(t, { agents: ["Harbor:claude", "Scout:claude"], units: { "buzz-host.service": "active" } });
+  state.units[unitName(keys[0].pubkey)] = "failed";
+  state.units[unitName(keys[1].pubkey)] = "active";
+  await runDown([], host, io);
+  assert.deepEqual((await readClaudeSwitch({ env: { HOME: home } })).retry, [keys[1].pubkey]);
+});
+
+test("down while Claude is off keeps who was stopped by hand", async (t) => {
+  const { host, home, io, keys } = await setup(t, { agents: ["Harbor:claude", "Scout:claude"], units: { "buzz-host.service": "active" } });
+  await writeClaudeSwitch({ enabled: false, leftStopped: [keys[0].pubkey] }, { env: { HOME: home } });
+  await runDown([], host, io);
+  assert.equal((await readClaudeSwitch({ env: { HOME: home } })).enabled, false);
+  io.lines.length = 0;
+  await runStatus(["--json"], host, io);
+  assert.deepEqual(io.json().agents.map((a) => [a.name, a.leftStopped]).sort(), [["Harbor", true], ["Scout", false]]);
 });
 
 test("down --keep-agents and down <agent>", async (t) => {
@@ -263,7 +329,7 @@ test("down --keep-agents and down <agent>", async (t) => {
   await assert.rejects(runDown(["alice", "--keep-agents"], host, io), /doesn't apply/);
 });
 
-test("down (launchd): bootout keeps the plist installed", async (t) => {
+test("down (launchd): bootout keeps buzz-host's plist installed", async (t) => {
   const { host, io, state, keys, unitName, home } = await setup(t, { platform: "darwin", units: { "com.buzz-host.server": "active" } });
   state.units[unitName(keys[0].pubkey)] = "active";
   const plist = path.join(home, "Library/LaunchAgents/com.buzz-host.server.plist");

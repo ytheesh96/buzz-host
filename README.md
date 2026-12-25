@@ -479,6 +479,79 @@ buzz-host claude-token clear    # back to the interactive login
 - If the stored token itself is revoked or expires, turns fail the same way; run
   `claude setup-token` and `buzz-host claude-token set` again.
 
+## Claude on this computer (`claude.*`)
+
+One Claude per computer, set up from the owner's app: install it, sign it in, turn it on or off.
+Owner only: guests, delegate tokens and people an agent is shared with are refused, and agents get no
+tool for it. An agent that runs directly on the computer is a program of this user, though: like any
+other, it can reach the local port as the owner, and read these files. A sandboxed one can't. `hello.capabilities.claude` is the version of these methods for the owner (now 1);
+a host without it is too old: show "Update this machine".
+
+| Method | Input | Answer |
+|---|---|---|
+| `claude.status` | `{refresh?: true}` | `{version, on, agents: [{pubkey, name, runner, running, startFailed?, leftStopped?}], claude: {installed, version?, broken?}, signIn, install, attempt, pasteCode}` |
+| `claude.progress` | | `{install, attempt}`, cheap: for polling while one of them runs |
+| `claude.install.start` / `.cancel` | | `install`, below. Already installed: `{state: "done", version, already: true}` |
+| `claude.signin.start` / `.cancel` | | `attempt`, below. A second start while one waits is an error |
+| `claude.signin.code` | `{code}` | `attempt`. Off by default, see "Pasting a code" |
+| `claude.key.set` | `{key}` | `{key: {set: true, storedAt}}` |
+| `claude.key.remove` | | `{removed, key: {set: false}}` |
+| `claude.set` | `{enabled}` | off: `{on: false, stopped: [{pubkey, name}], failed: […]}`; on: `{on: true, started: […], failed: […]}`. Asking again tries those in `failed` again |
+
+- `signIn`: `{signedIn, method, source?, provider?, subscription, plan?, key: {set, storedAt?}}`: two
+  separate facts. `method` is what Claude uses now: `subscription`, `api-key` (`source`: `buzz`,
+  `environment` or `claude-settings`), `setup-token` or `other` (`provider`: `bedrock`, `vertex`,
+  `foundry`, …). `subscription` says whether a subscription login is there, even when something else
+  wins; `null` when that can't be told. `signedIn` is `null` when Claude can't be asked. It means a sign-in is stored,
+  as `claude auth status` reports it, not that Anthropic still accepts it.
+- `install`: `{state}` with `idle`, `downloading` (`version, received, total, percent`), `installing`,
+  `done` (`version`), `failed` (`error`) or `cancelled`.
+- `attempt`: `{state}` with `idle`, `starting`, `waiting` (`url, expiresAt`), `done`, `failed` (`error`),
+  `timed-out` or `cancelled`.
+- With `events.subscribe`, the `claude` topic says when to read them again.
+
+**Installing** does what Anthropic's `install.sh` does: the newest version from `downloads.claude.ai`, its
+SHA-256 checked against Anthropic's manifest, then the program's own `install` (`~/.local/bin/claude`).
+
+**Signing in** starts Claude's own `claude auth login`. Open `url` in a browser **on this computer**:
+Claude takes the answer on a local port. An attempt ends after 10 minutes, and a failed one leaves an
+earlier login as it was. `done` is about the login alone: with a key helper in Claude's settings, or
+Bedrock and the like, Claude goes on using that, and `signIn.method` says so. buzz-host never reads, copies, stores or logs the login. It is the same login
+as Claude in this user's terminal.
+
+**Pasting a code** is for a browser on another computer: `claude.signin.code` hands the code that page
+shows to the waiting Claude, and nothing else. It is off, because it isn't settled that Anthropic's terms
+allow an app to pass a code on. `"claudePasteCode": true` in `config.json` (then `buzz-host restart`) turns
+it on. `claude.status` then says `pasteCode: true`, `waiting` also has `codeUrl` (the page that shows a
+code), a code being checked is `checking`, and one that was cut off comes back to `waiting` with `codeError`.
+
+**The API key** is in `~/.config/buzz-host/anthropic-api-key` (0600). Claude gets a command that prints
+the file (`apiKeyHelper`), so the key is in no command line and no environment. Agents on the host run
+as this user and could still read the file, like any other file of yours.
+
+**What wins** is Claude's own order, for sandboxed agents too: `ANTHROPIC_API_KEY` in the environment, the
+key saved here, `CLAUDE_CODE_OAUTH_TOKEN` or the stored setup-token, the subscription login. So with both
+a key and a subscription, the key is used and billed. Remove the key to go back to the subscription.
+A running turn finishes on what it started with. From then on every Claude chat, also those of agents on
+other runtimes, runs on what is there now: a removed or replaced key isn't used again. Background work a chat
+still had running ends with the old process; the agent gets a turn in that chat that says so.
+
+**Off** stops this computer's Claude agents, sandboxed and guests' ones included, and nothing starts them
+until it is on again, also after a reboot. Their chats, memory and settings stay. Agents on other
+runtimes keep running; a chat of theirs that was moved to Claude says that Claude is off, once the turn
+it is in has ended. Claude's own timers stop too, and none is deleted. When Claude is on again, a
+recurring one goes on at its next run, without the ones it missed, and one that was due once meanwhile
+is delivered late, a chat at a time. An agent that was already stopped by hand isn't started by turning
+Claude on, nor by buzz-host starting: while Claude is off it is `leftStopped`. One that didn't start, or
+that stopped with buzz-host (`buzz-host down`), is started by the next "on", or when buzz-host starts, unless
+it ran since or was stopped with `buzz-host down <agent>`. An agent whose runner is from before this switch is
+restarted once its turn ends, so that off reaches its Claude chats too. The choice is in
+`~/.config/buzz-host/claude.json`. Without one, a computer with Claude agents counts as on and nothing is
+held back, and buzz-host also starts when it can't save one. Releases older than this don't know the
+switch: turn Claude on before a rollback. After one with Claude off, its agents stay stopped, and
+`buzz-host restart <agent>` starts one only until the next reboot; `systemctl --user enable --now
+buzz-agent@<pubkey>` starts it for good.
+
 ## Operating
 
 - Run and inspect it with the [`buzz-host` command](#the-buzz-host-command) (`status`, `logs`, `doctor`, `restart`…)
@@ -584,7 +657,10 @@ an old saved `allowRuntimeSchedulers` is ignored.
   the session (`--resume`), and Claude's own restore fires the job; buzz-host never fires a cron
   itself, so nothing fires twice. A `ScheduleWakeup` lives only in the process that set it: when
   that process is gone (released, crashed, agent restarted), the runner delivers its prompt as a
-  wake turn when it is due. On start, the runner re-arms everything in the ledger. `/new`, a runtime
+  wake turn when it is due. The same goes for a one-shot cron that came due while there was no process, or
+  while one started: Claude doesn't restore it. As long as a process is up, its timers are left to it.
+  When a session can't be reopened, its one-shot is delivered that way too and a recurring job skips
+  that run. On start, the runner re-arms everything in the ledger. `/new`, a runtime
   move or a resume miss drops that session's timers.
 - **Seeing and cancelling them** (for the app's "Waiting on" list). Same access as the agent itself:
   the owner/admin sees every agent, a guest only its own.
@@ -1000,6 +1076,10 @@ the `com.buzz-host.update` LaunchAgent (macOS: daily at 04:xx). Both run
 - does nothing on a git-deployed host (`.git-deploy`, `buzz-host-deploy.timer`, or no
   `runtime/current` matching the installed files);
 - with `autoUpdate: false` (`up --no-auto-update`), only refreshes the cached check;
+- leaves a buzz-host that was stopped on purpose (`buzz-host down`, Cancel in Buzz) as it is, not
+  updated; it updates again once it is started. By hand, `buzz-host update` and `--rollback`
+  install without starting it (so without the health and doctor checks), and say so. One that
+  crashed, or was restarting, comes back as always;
 - skips a version that already failed its health or doctor check here, or that you rolled
   back from (`buzz-host update` retries it);
 - retries the release check and downloads on network errors (DNS, connection refused or
@@ -1103,6 +1183,7 @@ back, 2 for a bad command line.
 | `agents` | no | `updated`: one row per activated agent, with `result` `restarted`, `not-running`, `unsupported`, `timeout` or `failed` (plus `error`) |
 | `reason` / `error` | no | Why it was skipped / why it failed. `rolled-back` also has `error`, and `rollbackError` if the rollback failed too |
 | `managed` | no | `false` on `--check` when this host can't update itself (`reason` says why) |
+| `stopped` | no | `true` when buzz-host was stopped on purpose (`buzz-host down`): it isn't started |
 | `gateway` | no | `updated`, when the optional iroh gateway unit (`buzz-host-iroh-gateway`, [docs/iroh-gateway.md](docs/iroh-gateway.md)) is running but not on the new `buzz-host-iroh`: `{"state":"stale","pid":…}` (restart it when convenient: `systemctl --user restart buzz-host-iroh-gateway`), `{"state":"restarted"}` / `{"state":"restart-failed","error":…}` with `--restart-gateway` or `BUZZ_HOST_RESTART_GATEWAY=1`, or `{"state":"unknown","error":…}`. Never restarted by default: it carries people's live chat |
 
 ### Update status for the app (RPC)
@@ -1118,7 +1199,8 @@ Admin connections only (guests and delegate tokens get "not permitted"):
   - When the cached check is a day old, buzz-host checks GitHub in the background, and the next
     `hello` has the result.
 - **`host.update.status {refresh?: true}`** returns the same object. With `refresh: true` it
-  checks GitHub first (at most once a minute).
+  checks GitHub first and adds `looked`: `false` means the check failed and the answer is the one
+  from `checkedAt`. A failed check can be repeated at once; a successful one is reused for 10 seconds.
 - **`host.update.start {}`** asks for an update: it saves `update/request.json` and starts the
   updater job (`systemctl --user start --no-block buzz-host-update.service` /
   `launchctl kickstart gui/<uid>/com.buzz-host.update`). That job runs outside buzz-host because
@@ -1158,7 +1240,7 @@ exits 2).
 |---|---|
 | `up` | Install/upgrade and start (above). Its `--json` contract is unchanged |
 | `status [--json]` | buzz-host's and every agent's unit state (`active`, `inactive`, `failed`…), listener `/health`, URL, iroh node id, discovery, version. Exit 0 when buzz-host is running, 3 when it isn't |
-| `down [agent] [--keep-agents]` | Stop buzz-host and all agents, or just one agent. Units stay installed: they start at the next login, `up` restarts buzz-host, `restart --agents` starts the agents |
+| `down [agent] [--keep-agents]` | Stop buzz-host and all agents. They stay stopped, also after an update or a new login, until buzz-host is started again (the note is `~/.local/share/buzz-host/stopped.json`): `up` starts it and the Claude agents that stopped with it (not one stopped before, by name), `restart --agents` starts it and every agent. With `--keep-agents` the agents aren't touched. Naming an agent stops just that one, until the next login. While down, `status --json` says `leftStopped` for each Claude agent |
 | `restart [agent] [--agents]` | Restart buzz-host and wait for `/health`; agents keep running unless `--agents`, or name one. Also starts a stopped unit |
 | `restart [agent] --when-idle [--max-wait <min>]` | Restart only agents (all running ones, or the named one), each once it has no turn in progress; buzz-host itself is left alone. Exit 1 if one timed out or failed |
 | `update [--check] [--channel prerelease] [--version vX.Y.Z] [--no-agents] [--no-doctor]` | Install the latest release, restart buzz-host (rolling back if it's unhealthy or doctor finds a new failure), then each agent once idle (see [Updates](#updates)) |
@@ -1204,7 +1286,7 @@ gets release updates. To move one to the release install, see
 - **Manual deploy:** `./deploy.sh [host]` (default `omarchy`, over SSH) or `./deploy.sh --local` directly on the server (atomic temp-file + `mv` installs, preserving unmanaged binaries like `bin/buzz`).
 - **Pull-based auto-deploy on merge (`buzz-host-deploy.timer`):**
   - Enable once on the server: `./server/enable-auto-deploy.sh --seed` (or without `--seed` to deploy immediately).
-  - Every 2 minutes `server/auto-deploy.sh` fetches `origin/main` into a dedicated clean checkout (`~/.local/share/buzz-host-deploy/repo`, separate from `~/Work/buzz-host`; cloned from the public `https://github.com/ytheesh96/buzz-host.git` unless `BUZZ_HOST_REPO_URL` says otherwise), skips restarting if no files under `server/`, `hermes-plugin/`, `agy-plugin/` or `deploy.sh` changed, runs the local server test suites, snapshots managed files, installs atomically via `deploy.sh --local`, restarts `buzz-host.service`, and verifies `is-active` + `http://127.0.0.1:<port>/health` — rolling back automatically on failure.
+  - Every 2 minutes `server/auto-deploy.sh` fetches `origin/main` into a dedicated clean checkout (`~/.local/share/buzz-host-deploy/repo`, separate from `~/Work/buzz-host`; cloned from the public `https://github.com/ytheesh96/buzz-host.git` unless `BUZZ_HOST_REPO_URL` says otherwise), skips restarting if no files under `server/`, `hermes-plugin/`, `agy-plugin/` or `deploy.sh` changed, runs the local server test suites, snapshots managed files, installs atomically via `deploy.sh --local`, restarts `buzz-host.service`, and verifies `is-active` + `http://127.0.0.1:<port>/health` — rolling back automatically on failure. While buzz-host is stopped on purpose (`buzz-host down`) it deploys nothing.
   - **Agents restart too when their code changed.** If the deployed diff touches a file the agent units load (`server/agent-files.mjs` decides: `server/runner/`, `agy-plugin/`, `agent-run`, `buzz-agent@.service`, the MCP bridge, the sandbox's container side (`docker-run`, `container-*`, `docker.mjs`), and every top-level module those import, e.g. `noble.mjs`; tests excluded), auto-deploy starts `buzz-host restart --when-idle` in a transient unit, `buzz-host-agent-restart.service`. Each running agent restarts as soon as it has no turn in progress, so no turn is cut off. A deploy that only changes host-side files (`buzz-host.mjs`, `orchestrator.mjs`, `catalog.mjs`, …) leaves the agents running, as before. A restart still waiting on a busy agent is paused while the next deploy installs, then started again (also after a rollback, which now restores `runner/` too). Watch it with `journalctl --user -u buzz-host-agent-restart`.
   - Overrides go in `~/.config/buzz-host/auto-deploy.env` (read by `buzz-host-deploy.service`): `BUZZ_HOST_AGENT_RESTART=off` (never restart agents), `BUZZ_HOST_AGENT_RESTART_MAX_WAIT=<minutes>` (default 360: give up on an agent still mid-turn), `BUZZ_HOST_REPO_URL`, `BUZZ_HOST_BRANCH`.
   - Trigger on demand: `systemctl --user start buzz-host-deploy.service`; inspect logs with `journalctl --user -u buzz-host-deploy.service`.

@@ -12,6 +12,13 @@ export BUZZ_PRIVATE_KEY BUZZ_AUTH_TAG
 unset BUZZ_SANDBOX_OWNER_MOUNTS
 # shellcheck source=/dev/null
 source "$d/runtime.env"
+# The owner turned Claude off on this computer (runner/claude-switch.mjs): a Claude agent stays down, whatever
+# starts it. 78 keeps systemd from retrying; launchd retries anything but 0.
+if [[ "${BUZZ_HOST_RUNTIME:-}" == "claude" ]] && grep -qs '"enabled": false' "$HOME/.config/buzz-host/claude.json"; then
+  echo "agent-run: Claude is turned off on this computer" >&2
+  [[ "$(uname -s)" == Darwin ]] && exit 0
+  exit 78
+fi
 # Sandboxed runners (e.g. Docker) execute in an isolated container instead of on the host.
 if [[ "${BUZZ_HOST_RUNNER:-host}" == "docker" ]]; then
   exec "$HOME/.local/lib/buzz-host/sandbox/docker-run" "$pubkey"

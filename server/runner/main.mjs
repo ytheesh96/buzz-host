@@ -32,6 +32,7 @@ import { memoryCheckFrom } from "./session/memory.mjs";
 import { createActivityPublisher, observerControlFilter } from "./activity/frames.mjs";
 import { createUsagePublisher } from "./activity/usage.mjs";
 import { serveControl } from "./session/control.mjs";
+import { claudeState } from "./claude-switch.mjs";
 import { WakeScanner, isTaskResult, lastTimerText } from "./session/wake.mjs";
 import { commandForOther, commandOf, runCommand } from "./session/commands.mjs";
 import { applyTurnPicks, picksOf } from "./session/picks.mjs";
@@ -483,6 +484,7 @@ export async function createRunner(options = {}) {
     relay,
     notifyHost,
     runtimeTimers,
+    claudeState: options.claudeState ?? (() => claudeState({ env })),
     // A turn Claude starts by itself (a timer fired) runs like an Attention wake of the chat that set it.
     onAutonomousTurn: (scope, auto) => {
       const batch = { events: [], timerFire: auto.timer ?? null, scope, ...(scope?.channelId ? { channelInfo: channelDirectory.channelInfo(scope.channelId) ?? {} } : {}) };
@@ -588,7 +590,7 @@ export async function createRunner(options = {}) {
         firstTurn,
         ...(standingContext?.length ? { standingContext } : {}),
         startedByAttention: turnOptions.wake === true,
-        ...(batch.timerFire ? { startedBy: `a ${batch.timerFire.tool || "Claude"} timer you set` } : {}),
+        ...(batch.timerFire ? { startedBy: batch.timerFire.workStopped ? "buzz-host, because background work of yours was stopped" : `a ${batch.timerFire.tool || "Claude"} timer you set` } : {}),
         wakePrompt: batch.wakePrompt ?? batch.wake?.prompt,
         runtimeSwitch: turnOptions.runtimeSwitch === true && !rolledBack && (firstTurn || Boolean(turnOptions.historyNote)),
         historyNote: rolledBack ? "" : historyNote,

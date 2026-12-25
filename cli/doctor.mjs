@@ -2,10 +2,13 @@
 // Every check is read-only. Each reports ok, warn (works, but look), fail
 // (something won't work) or info (optional / for your information).
 
+import { stoppedOnPurpose } from "../server/host-stopped.mjs";
 import { constants } from "node:fs";
 import path from "node:path";
 import { parseListenerConfig } from "../server/auth.mjs";
 import { runtimeProblem } from "../server/runner/drivers/registry.mjs";
+import { readClaudeKey } from "../server/runner/claude-key.mjs";
+import { claudeIsOff } from "../server/runner/claude-switch.mjs";
 import { readClaudeToken } from "../server/runner/claude-token.mjs";
 import { readDefinitions, resolveCustom } from "../server/runner/drivers/custom-runtimes.mjs";
 import {
@@ -166,6 +169,8 @@ export async function runChecks(host) {
       const ok = await host.healthy(ports.tailnet);
       add("port-tailnet", ok ? "ok" : "fail", ok ? `tailnet listener answers on 127.0.0.1:${ports.tailnet}` : `nothing answers on 127.0.0.1:${ports.tailnet}/health`, "check `buzz-host logs`");
     }
+  } else if (await stoppedOnPurpose({ home: host.home, services: sm, fs })) {
+    add("server", "fail", `${sm.server.unit} was stopped on purpose (\`buzz-host down\`): it doesn't start at login and gets no updates, security fixes included`, "run `buzz-host up` to start it");
   } else {
     add("server", "fail", `${sm.server.unit} is ${state}`, "run `buzz-host restart` (or `buzz-host up`), then `buzz-host logs`");
   }
@@ -205,6 +210,11 @@ export async function runChecks(host) {
     }
     anyRuntime = true;
     let viaEnv = spec.envKeys.find((k) => env[k]);
+    if (spec.id === "claude" && (await claudeIsOff({ env: { ...env, HOME: host.home }, fs }))) {
+      add("runtime-claude", "info", "claude: installed, turned off on this computer (its agents are stopped)", "turn it on in Buzz");
+      continue;
+    }
+    if (!viaEnv && spec.storedToken && (await readClaudeKey({ env: { ...env, HOME: host.home }, fs }))) viaEnv = "API key saved from Buzz";
     if (!viaEnv && spec.storedToken && (await readClaudeToken({ env: { ...env, HOME: host.home }, fs }))) viaEnv = "buzz-host claude-token";
     let signedIn = viaEnv ? true : null;
     if (signedIn === null && spec.signedIn) {

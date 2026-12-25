@@ -31,6 +31,8 @@
 // skips git-deployed hosts silently, honours `autoUpdate: false` (then it only
 // refreshes the cached check) unless the app asked for an update
 // (update/request.json), and doesn't retry a version that already failed.
+// A host that was stopped on purpose (`buzz-host down`) stays stopped: a
+// scheduled run leaves it as it is, one by hand installs without starting it.
 // It also retries the release check and downloads on network errors for about
 // two minutes (NETWORK_RETRY_DELAYS_MS): a missed timer fires the moment a
 // laptop wakes, often before Wi-Fi is back.
@@ -53,6 +55,7 @@ import {
   writeJson,
 } from "../server/host-update.mjs";
 import { describeGatewayBinary, gatewayAfterInstall, restartGatewayFromEnv } from "../server/gateway-binary.mjs";
+import { startedAgain, stoppedOnPurpose } from "../server/host-stopped.mjs";
 import { createHost, UsageError } from "./host.mjs";
 import { ensureUpdater } from "./up.mjs";
 
@@ -313,12 +316,17 @@ export async function update(opts = {}, deps = {}) {
   if (!release) return { code: 0, result: { ...result, action: opts.check ? "check" : "up-to-date", reason: "no published release" } };
   if (opts.check) return { code: 0, result: { ...result, action: "check", ...(installed.managed ? {} : { managed: false, reason: installed.reason }) } };
   if (!release.asset) return { code: opts.scheduled ? 0 : 1, result: { ...result, action: opts.scheduled ? "skipped" : "failed", error: `release ${release.tag} has no bundle for ${target}` } };
-  if (!available) return { code: 0, result: { ...result, action: "up-to-date", version: installed.version } };
+  // Asked again before each step that starts something: it may be stopped while this runs.
+  const stopped = async () => opts.service !== false && (await isStopped({ deps, home, env, platform, fs, run, fetchImpl }));
+  if (!available) return { code: 0, result: { ...result, action: "up-to-date", version: installed.version, ...(!opts.scheduled && (await stopped()) ? { stopped: true } : {}) } };
   if (autoOff) return { code: 0, result: { ...result, action: "skipped", reason: "autoUpdate is off (config.json); `buzz-host update` installs it" } };
   const lastStatus = await readStatus(paths, { fs });
   if (opts.scheduled && !requested && lastStatus?.failedVersion === latest)
     return { code: 0, result: { ...result, action: "skipped", reason: `${latest} failed to start here before; run \`buzz-host update\` to retry` } };
   if (!release.sums) return { code: 1, result: { ...result, action: "failed", error: `release ${release.tag} has no SHA256SUMS` } };
+
+  if (opts.scheduled && (await stopped()))
+    return { code: 0, result: { ...result, action: "skipped", stopped: true, reason: "buzz-host is stopped; it updates again once it is started" } };
 
   const unlock = await acquireLock(paths, fs);
   let status = { state: "downloading", from: installed.version, to: latest, startedAt: new Date(now()).toISOString(), ...(requested ? { requestedBy: requested.by ?? "app" } : {}) };
@@ -343,15 +351,20 @@ export async function update(opts = {}, deps = {}) {
 
     // ---- up (restart + health), then doctor; rollback on either failure ----
     await setStatus({ state: "restarting" });
-    const upArgs = upArgsFor(opts);
+    const upArgs = async () => upArgsFor((await stopped()) ? { ...opts, service: false } : opts);
     let why = null;
+    const args = await upArgs();
     try {
-      await runUp({ run, env, log, dir: dest, args: upArgs });
+      await runUp({ run, env, log, dir: dest, args });
     } catch (error) {
-      why = upError(error);
-      log(`buzz-host ${version} did not come up (${why}); rolling back to ${previous}`);
+      // Stopped while it was coming up: that isn't the new version's fault.
+      if (args.includes("--no-service") || !(await stopped())) {
+        why = upError(error);
+        log(`buzz-host ${version} did not come up (${why}); rolling back to ${previous}`);
+      }
     }
-    if (!why && doctorOn) {
+    // Stopped, it can't be checked.
+    if (!why && doctorOn && !(await stopped())) {
       const fresh = await doctorGate(dest, baseline, { run, env, log, sleep: deps.sleep ?? defaultSleep, retryMs: deps.doctorRetryMs });
       if (fresh.length) {
         why = `doctor: ${fresh.map((c) => `${c.id}: ${c.message}`).join("; ")}`;
@@ -360,7 +373,7 @@ export async function update(opts = {}, deps = {}) {
     }
     if (why) {
       await setStatus({ state: "rolling-back", error: why });
-      const rollbackError = await restoreVersion({ fs, run, env, log, paths, previous, upArgs });
+      const rollbackError = await restoreVersion({ fs, run, env, log, paths, previous, upArgs: await upArgs() });
       if (path.resolve(paths.runtime, previous) !== dest) await fs.rm(dest, { recursive: true, force: true });
       await setStatus({
         state: rollbackError ? "failed" : "rolled-back",
@@ -381,7 +394,9 @@ export async function update(opts = {}, deps = {}) {
       if ((await fs.lstat(full)).isDirectory()) await fs.rm(full, { recursive: true, force: true });
     }
     await ensureBinLink(fs, paths);
-    log(`buzz-host ${version} is running`);
+    let isDown = await stopped();
+    log(`buzz-host ${version} is ${isDown ? "installed; it was stopped, so it isn't started" : "running"}`);
+    if (isDown && (await endStopFor(dest, { deps, home, env, platform, fs, run, fetchImpl, log }))) isDown = false;
 
     // ---- the separate iroh gateway unit: say so when it runs the old binary ----
     let gateway = null;
@@ -407,7 +422,7 @@ export async function update(opts = {}, deps = {}) {
       agents = await restartAgents({ opts, deps, home, env, platform, fs, run, fetchImpl, log, setStatus });
     }
     await setStatus({ state: "done", error: undefined, failedVersion: undefined, pendingAgents: undefined, previous, finishedAt: new Date(now()).toISOString() });
-    return { code: 0, result: { ...result, action: "updated", version, previous, agents, ...(gateway ? { gateway } : {}) } };
+    return { code: 0, result: { ...result, action: "updated", version, previous, agents, ...(isDown ? { stopped: true } : {}), ...(gateway ? { gateway } : {}) } };
   } catch (error) {
     await setStatus({ state: "failed", error: describeError(error), finishedAt: new Date(now()).toISOString() }).catch(() => {});
     throw error;
@@ -505,6 +520,26 @@ export async function ensureBinLink(fs, paths, { replace = false } = {}) {
   await fs.symlink(want, binLink);
 }
 
+/** Was this buzz-host stopped on purpose (`buzz-host down`)? */
+export async function isStopped({ deps, home, env, platform, fs, run, fetchImpl }) {
+  const host = deps.host ?? createHost({ home, env, platform, fs, run, fetchImpl });
+  return stoppedOnPurpose({ home, services: host.services, fs });
+}
+
+/**
+ * A release from before `down` left a note can't take it away, nor turn starting at
+ * login on again (launchd then refuses to start it at all). Installed over a stopped
+ * host, it goes by its own rule: down until the next login. Says whether it did that.
+ */
+async function endStopFor(dir, { deps, home, env, platform, fs, run, fetchImpl, log }) {
+  if (await exists(fs, path.join(dir, "server/host-stopped.mjs"))) return false;
+  const host = deps.host ?? createHost({ home, env, platform, fs, run, fetchImpl });
+  const activated = (await host.agents()).filter((a) => a.activated).map((a) => a.pubkey);
+  await startedAgain({ home, services: host.services, activated, fs, log: { error: log } });
+  log("this older buzz-host can't stay stopped: it starts again at the next login. `buzz-host up` starts it now");
+  return true;
+}
+
 /** Restart each activated agent once it is idle (server/agent-restart.mjs). */
 export async function restartAgents({ opts, deps, home, env, platform, fs, run, fetchImpl, log, setStatus }) {
   const host = deps.host ?? createHost({ home, env, platform, fs, run, fetchImpl });
@@ -596,23 +631,26 @@ export async function rollback(opts = {}, deps = {}) {
   if (!previous) return { code: 1, result: { ...base, error: `no previous version is kept in ${paths.runtime}${gitHint}` } };
   const unlock = await acquireLock(paths, fs);
   const from = installed.version;
-  const upArgs = upArgsFor(opts);
+  const stopped = async () => opts.service !== false && (await isStopped({ deps, home, env, platform, fs, run, fetchImpl }));
+  const upArgs = async () => upArgsFor((await stopped()) ? { ...opts, service: false } : opts);
   const setStatus = (patch) => readStatus(paths, { fs }).then((s) => writeJson(fs, paths.status, { ...(s ?? {}), ...patch }));
   try {
     await writeJson(fs, paths.status, { state: "rolling-back", from, to: previous, startedAt: new Date(now()).toISOString(), requestedBy: "rollback" });
     log(`rolling back buzz-host ${from} -> ${previous}`);
-    const error = await restoreVersion({ fs, run, env, log, paths, previous, upArgs });
+    const error = await restoreVersion({ fs, run, env, log, paths, previous, upArgs: await upArgs() });
     if (error) {
       // The old version didn't come up: go forward again.
       log(`putting ${from} back`);
-      const againError = await restoreVersion({ fs, run, env, log, paths, previous: from, upArgs });
+      const againError = await restoreVersion({ fs, run, env, log, paths, previous: from, upArgs: await upArgs() });
       await setStatus({ state: "failed", error: `rollback to ${previous} failed: ${error}`, ...(againError ? { rollbackError: againError } : {}), finishedAt: new Date(now()).toISOString() });
       return { code: 1, result: { ...base, version: againError ? previous : from, error: `${previous} did not come up (${error}); ${againError ? `and ${from} failed too: ${againError}` : `kept ${from}`}` } };
     }
+    let isDown = await stopped();
+    if (isDown && (await endStopFor(path.resolve(paths.runtime, previous), { deps, home, env, platform, fs, run, fetchImpl, log }))) isDown = false;
     let agents = [];
     if (opts.agents !== false && opts.service !== false) agents = await restartAgents({ opts, deps, home, env, platform, fs, run, fetchImpl, log, setStatus });
     await setStatus({ state: "rolled-back", error: undefined, failedVersion: from, previous: from, pendingAgents: undefined, finishedAt: new Date(now()).toISOString() });
-    return { code: 0, result: { action: "rolled-back", requested: true, installed: previous, version: previous, previous: from, agents } };
+    return { code: 0, result: { action: "rolled-back", requested: true, installed: previous, version: previous, previous: from, agents, ...(isDown ? { stopped: true } : {}) } };
   } finally {
     await unlock();
   }
@@ -699,6 +737,7 @@ export function formatUpdate(result) {
     default:
       lines.push(`update failed: ${result.error}`);
   }
+  if (result.stopped && result.action !== "skipped") lines.push("buzz-host is stopped and stays stopped. Start it with `buzz-host up`.");
   return `${lines.join("\n")}\n`;
 }
 

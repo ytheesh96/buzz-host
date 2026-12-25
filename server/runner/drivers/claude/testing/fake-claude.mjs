@@ -11,6 +11,7 @@
 //   [cron-every:<ms>] a recurring one; [cron-delete:<id>]; [wakeup:<ms>] ScheduleWakeup
 //   firing in <ms> (never restored); [wakeup-stop]. A fire is an autonomous turn:
 //   `command_lifecycle started` with `wakeup_source` (loop_wakeup | schedule_wakeup).
+//   FAKE_CLAUDE_FIRE_AFTER_IDLE_MS: a timer due during a turn fires that long after `idle`, as 2.1.354 does (700).
 //   With `hooks` in `initialize`, each CronCreate/ScheduleWakeup first asks the host (hook_callback).
 // Env: FAKE_CLAUDE_LOG (JSON-lines log of argv + stdin), FAKE_CLAUDE_SESSIONS
 // (dir of known session ids), FAKE_CLAUDE_TOOL_MS, FAKE_CLAUDE_IGNORE_TERM=1,
@@ -299,6 +300,7 @@ async function pump() {
       continue;
     }
     if (item.fire) {
+      if (env.FAKE_CLAUDE_FIRE_AFTER_IDLE_MS) { setState("idle"); await sleep(Number(env.FAKE_CLAUDE_FIRE_AFTER_IDLE_MS)); setState("running"); }
       const uuid = randomUUID();
       out({ type: "command_lifecycle", command_uuid: uuid, state: "started", wakeup_source: item.fire.source, ...(item.fire.scheduledFor ? { scheduled_for: item.fire.scheduledFor } : {}), ...base() });
       await sleep(Number(env.FAKE_CLAUDE_FIRE_MS || 0));

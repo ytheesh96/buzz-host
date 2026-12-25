@@ -21,6 +21,7 @@ import {
   agentRecordFields,
 } from "./index.mjs";
 import { createHostCredentialLoaders, createSandboxProxy, parseDotEnvValue } from "./proxy.mjs";
+import { claudeState, writeClaudeSwitch } from "../runner/claude-switch.mjs";
 import { createSandboxMcpBridge, isAllowedSandboxTool } from "./mcp-bridge.mjs";
 import { ENTRY as DESKTOP_ENTRY, buildDesktopArgs, containerName as desktopContainerName } from "./desktop-sidecar.mjs";
 import {
@@ -311,6 +312,24 @@ test("host credential proxy authenticates per-agent tokens and swaps real creden
     headers: { authorization: `Bearer ${token}` },
   });
   assert.equal(missing.status, 404);
+});
+
+test("a sandboxed runner learns from its proxy whether Claude is off, and when it was", async (t) => {
+  const tmp = await makeTempDir("buzz-sandbox-off-");
+  t.after(() => fs.rm(tmp, { recursive: true, force: true }));
+  const proxy = createSandboxProxy({ dataDir: path.join(tmp, "data"), runDir: path.join(tmp, "run"), homeDir: tmp, env: {}, log: { warn() {} } });
+  t.after(() => proxy.close());
+  const { token, sockPath } = await proxy.ensureAgent(PUBKEY_A);
+  const fetchImpl = async (url, { headers }) => {
+    const { status, body } = await unixHttpRequest(sockPath, { path: new URL(url).pathname, headers });
+    return { ok: status === 200, status, json: async () => JSON.parse(body) };
+  };
+  const ask = (CLAUDE_CODE_OAUTH_TOKEN = token) => claudeState({ env: { HOME: "/nonexistent", BUZZ_HOST_CLAUDE_STATE_URL: "http://127.0.0.1:1/claude/state", CLAUDE_CODE_OAUTH_TOKEN }, fetchImpl });
+  assert.deepEqual(await ask(), { off: false, offPeriods: [] });
+  const changedAt = "2026-01-02T03:04:05.000Z";
+  await writeClaudeSwitch({ enabled: false, changedAt, leftStopped: [PUBKEY_B] }, { env: { HOME: tmp } });
+  assert.deepEqual(await ask(), { off: true, offPeriods: [[Date.parse(changedAt), null]] }, "and nothing else of that file");
+  await assert.rejects(ask("someone-else"), /HTTP 401/);
 });
 
 test("host credential proxy enforces per-agent rate limit", async (t) => {
@@ -635,6 +654,7 @@ test("Docker sandbox config and args harden container and never leak host secret
   assert.match(envContent, /BUZZ_ACP_IDLE_POOL_SLEEP=300/);
   assert.match(envContent, /ANTHROPIC_BASE_URL=http:\/\/127\.0\.0\.1:18461\/anthropic/);
   assert.match(envContent, new RegExp(`CLAUDE_CODE_OAUTH_TOKEN=${proxyToken}`));
+  assert.match(envContent, /BUZZ_HOST_CLAUDE_STATE_URL=http:\/\/127\.0\.0\.1:18461\/claude\/state/);
   assert.match(envContent, /BUZZ_HOST_SANDBOX=1/);
   assert.doesNotMatch(envContent, /BUZZ_HOST_GUEST_TIMER_CAPS/, "the owner's own agent");
   // An agent the admin made for a guest (no createdByTokenId): the caller says it is a guest's.

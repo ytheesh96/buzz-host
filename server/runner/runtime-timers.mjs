@@ -22,6 +22,10 @@
 // resumed one, which restores its crons) may still fire it, and the session pool
 // stops that turn instead of running it (`suppressed()`).
 //
+// While the owner has Claude turned off nothing fires, and nothing is dropped
+// for being late: on again, a recurring job goes on at its next run, and what
+// was due once is marked `missed`, for the session pool to deliver.
+//
 // Persisted to <agentDir>/runtime-timers.json, keyed by scope and session id.
 import fs from "node:fs/promises";
 import path from "node:path";
@@ -244,7 +248,9 @@ function scopeSnapshot(scope) {
 }
 
 export class RuntimeTimers {
-  constructor({ agentDir = "", clock = Date.now, log = console, onChange = () => {}, readOnly = false } = {}) {
+  constructor({ agentDir = "", clock = Date.now, log = console, onChange = () => {}, readOnly = false, offPeriods = [] } = {}) {
+    /** When Claude was turned off: [[from, to]] in ms, `to` null while it is (claude-switch.mjs). Null: not known yet, so nothing is dropped for being late. */
+    this.offPeriods = offPeriods;
     this.file = agentDir ? path.join(agentDir, TIMERS_FILE) : "";
     /** buzz-host reading a stopped agent's ledger: never write it. */
     this.readOnly = readOnly === true;
@@ -412,10 +418,16 @@ export class RuntimeTimers {
       if (match) delete slot.timers.wakeup;
     } else if (source === "schedule_wakeup") {
       const due = Number.isFinite(scheduledFor) ? scheduledFor : at;
-      const candidates = Object.values(slot.timers)
-        .filter((entry) => entry.kind === "cron" && Number.isFinite(entry.nextFireAt) && Math.abs(entry.nextFireAt - due) <= FIRE_MATCH_MS)
-        .sort((a, b) => Math.abs(a.nextFireAt - due) - Math.abs(b.nextFireAt - due));
-      match = candidates[0] ?? null;
+      const crons = Object.values(slot.timers).filter((entry) => entry.kind === "cron" && Number.isFinite(entry.nextFireAt));
+      const nearest = (entries) => entries.filter((entry) => Math.abs(entry.nextFireAt - due) <= FIRE_MATCH_MS).sort((a, b) => Math.abs(a.nextFireAt - due) - Math.abs(b.nextFireAt - due))[0];
+      // Claude doesn't say which job fired. One that just came due goes first: Claude runs recurring jobs a little late,
+      // so an older one may still be waiting for its own fire. Then the longest overdue: what came due during a turn
+      // fires when that turn ends. One not due yet is last, or a frequent job's next run would be taken for that fire.
+      match = nearest(crons.filter((entry) => entry.nextFireAt <= due)) ?? null;
+      if (!match && !this.cancelledFire(scopeKey, sessionId, { source, scheduledFor, at })) {
+        match = crons.filter((entry) => !entry.missed && entry.nextFireAt < due).sort((a, b) => a.nextFireAt - b.nextFireAt)[0] ?? null;
+      }
+      match ??= nearest(crons) ?? null;
       if (match) {
         if (match.recurring) {
           // Only this job moves on: several due together are one fire each, and
@@ -444,21 +456,27 @@ export class RuntimeTimers {
   /**
    * Drop what can no longer fire: expired recurring jobs, one-shots and wakeups
    * long past their time. A recurring job whose run passed moves to its next.
-   * A lost wakeup stays until the pool delivers it.
+   * A lost wakeup stays until the pool delivers it, and so does what was due
+   * once while Claude was off. What a session in `live` has is left alone: its
+   * process is up and fires it, however late.
    */
-  prune(now = this.clock()) {
+  prune(now = this.clock(), live = new Set()) {
+    if (this.offPeriods === null) return false;
     let dirty = false;
     for (const [scopeKey, sessions] of Object.entries(this.scopes)) {
       for (const [sessionId, slot] of Object.entries(sessions)) {
+        if (live.has(sessionId)) continue;
         for (const [id, entry] of Object.entries(slot.timers ?? {})) {
           if (entry.kind === "cron" && entry.recurring) {
             if ((entry.expiresAt && now >= entry.expiresAt) || entry.nextFireAt === null) { delete slot.timers[id]; dirty = true; continue; }
-            if (Number.isFinite(entry.nextFireAt) && now - entry.nextFireAt > STALE_AFTER_MS) {
+            if (Number.isFinite(entry.nextFireAt) && (now - entry.nextFireAt > STALE_AFTER_MS || (entry.nextFireAt <= now && this.dueWhileOff(entry.nextFireAt)))) {
               entry.nextFireAt = this.nextRun(entry, now);
               if (entry.nextFireAt === null) delete slot.timers[id];
               dirty = true;
             }
-          } else if (entry.kind === "cron" && (!Number.isFinite(entry.nextFireAt) || now - entry.nextFireAt > STALE_AFTER_MS)) {
+          } else if (entry.nextFireAt <= now && this.dueWhileOff(entry.nextFireAt)) {
+            if (entry.kind === "cron" && !entry.missed) { entry.missed = true; dirty = true; }
+          } else if (entry.kind === "cron" && !entry.missed && (!Number.isFinite(entry.nextFireAt) || now - entry.nextFireAt > STALE_AFTER_MS)) {
             delete slot.timers[id];
             dirty = true;
           } else if (entry.kind === "wakeup" && !entry.lost && now - entry.nextFireAt > STALE_AFTER_MS) {
@@ -473,6 +491,40 @@ export class RuntimeTimers {
     if (this.dropTombstones((tomb) => !this.tombstoneLive(tomb, now))) dirty = true;
     if (dirty) this.changed();
     return dirty;
+  }
+
+  /** Did this run come due while Claude was off? One due a little earlier that is still here hadn't fired either. */
+  dueWhileOff(at) {
+    return Number.isFinite(at) && (this.offPeriods ?? []).some(([from, to]) => at >= from - STALE_AFTER_MS && (to === null || at <= to));
+  }
+
+  /** A process of this session just started. Claude restores only jobs still to come: a one-shot that came due before is Buzz's to deliver, unless Claude fires it within `graceMs`. */
+  markMissed(scopeKey, sessionId, graceMs, now = this.clock()) {
+    let marked = false;
+    for (const entry of this.forSession(scopeKey, sessionId)) {
+      if (entry.kind !== "cron" || entry.recurring || entry.missed || !Number.isFinite(entry.nextFireAt) || entry.nextFireAt > now) continue;
+      entry.missed = true;
+      entry.notBefore = now + graceMs;
+      marked = true;
+    }
+    if (marked) this.changed();
+    return marked;
+  }
+
+  /** The session couldn't be reopened for its runs up to `until`: a one-shot is Buzz's to deliver then, a recurring job goes on at its next run. */
+  reopenFailed(scopeKey, sessionId, until, graceMs) {
+    for (const entry of this.forSession(scopeKey, sessionId)) {
+      if (entry.kind !== "cron" || entry.missed || !Number.isFinite(entry.nextFireAt) || entry.nextFireAt > until) continue;
+      if (entry.recurring) entry.nextFireAt = this.nextRun(entry, until);
+      // A message may still open the session in time, and Claude fire it.
+      else Object.assign(entry, { missed: true, notBefore: Math.max(entry.nextFireAt, this.clock()) + graceMs });
+    }
+    this.changed();
+  }
+
+  /** What Buzz has to deliver itself, soonest first: a wakeup whose process is gone, a one-shot job Claude won't fire any more. */
+  undelivered(scopeKey, sessionId) {
+    return this.forSession(scopeKey, sessionId).filter((entry) => (entry.kind === "wakeup" && entry.lost) || entry.missed).sort((a, b) => a.nextFireAt - b.nextFireAt);
   }
 
   // ---------- the owner's cancels ----------
@@ -529,7 +581,18 @@ export class RuntimeTimers {
    * `fired()` returned null): was it one the owner cancelled? Returns the
    * tombstone (a one-shot's is used up), or null.
    */
-  suppressed(scopeKey, sessionId, { source = "", scheduledFor = null, at = this.clock() } = {}) {
+  suppressed(scopeKey, sessionId, fire = {}) {
+    const match = this.cancelledFire(scopeKey, sessionId, fire);
+    if (!match) return null;
+    if (!(match.kind === "cron" && match.recurring)) {
+      this.dropTombstones((tomb) => tomb === match);
+      this.changed();
+    }
+    return { ...match };
+  }
+
+  /** The tombstone that explains this fire, or null. */
+  cancelledFire(scopeKey, sessionId, { source = "", scheduledFor = null, at = this.clock() } = {}) {
     const due = Number.isFinite(scheduledFor) ? scheduledFor : at;
     const mine = this.cancelled.filter((tomb) => tomb.scopeKey === scopeKey && tomb.sessionId === sessionId && this.tombstoneLive(tomb, at));
     let match = null;
@@ -545,12 +608,7 @@ export class RuntimeTimers {
         if (distance < best) { best = distance; match = tomb; }
       }
     }
-    if (!match) return null;
-    if (!(match.kind === "cron" && match.recurring)) {
-      this.dropTombstones((tomb) => tomb === match);
-      this.changed();
-    }
-    return { ...match };
+    return match;
   }
 
   /** Remove one entry (a delivered wakeup, a stale job). */
@@ -597,6 +655,7 @@ export class RuntimeTimers {
     let soonest = null;
     for (const entry of this.forSession(scopeKey, sessionId)) {
       if (kind && entry.kind !== kind) continue;
+      if (entry.missed) continue; // Buzz's to deliver, not Claude's to fire
       if (Number.isFinite(entry.nextFireAt) && (soonest === null || entry.nextFireAt < soonest)) soonest = entry.nextFireAt;
     }
     return soonest;

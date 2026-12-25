@@ -9,6 +9,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { createClaudeDriver } from "./driver.mjs";
+import { removeClaudeKey, writeClaudeKey } from "../../claude-key.mjs";
 
 const FAKE = path.join(path.dirname(fileURLToPath(import.meta.url)), "testing", "fake-claude.mjs");
 const quiet = { warn() {}, debug() {}, log() {}, error() {} };
@@ -176,4 +177,40 @@ test("guard: with a timerGuard, initialize registers a PreToolUse hook and a den
   await new Promise((r) => setTimeout(r, 300));
   assert.equal(h.autos.length, 1, "only the allowed wakeup fired");
   assert.equal(h.autos[0].source, "loop_wakeup");
+});
+
+test("a removed or replaced API key: the next message runs on a new process without it, in the same session, whatever still runs in the background", async (t) => {
+  const home = await fs.mkdtemp(path.join(os.tmpdir(), "claude-key-"));
+  t.after(() => fs.rm(home, { recursive: true, force: true }));
+  const env = { HOME: home };
+  const key = ["sk", "ant", "api03", "k".repeat(40)].join("-");
+  await writeClaudeKey(key, { env });
+  const h = await harness(t, { env });
+  const handle = await h.open();
+  const { sessionId } = await h.driver.prompt(handle, ["one"], {});
+  await h.driver.prompt(handle, ["two"], {});
+  await writeClaudeKey(`${key}2`, { env });
+  await h.driver.prompt(handle, ["[background]"], {});
+  await removeClaudeKey({ env });
+  assert.equal((await h.driver.prompt(handle, ["three"], {})).sessionId, sessionId);
+  const starts = (await h.readLog()).filter((entry) => entry.argv);
+  assert.deepEqual(starts.map((entry) => entry.argv.includes("--settings")), [true, true, false]);
+  assert.equal(starts[2].argv[starts[2].argv.indexOf("--resume") + 1], sessionId);
+});
+
+test("a message that comes while a timer's turn runs on a removed key waits for its end, then runs without the key", async (t) => {
+  const home = await fs.mkdtemp(path.join(os.tmpdir(), "claude-key-"));
+  t.after(() => fs.rm(home, { recursive: true, force: true }));
+  const env = { HOME: home, FAKE_CLAUDE_FIRE_MS: "400" };
+  await writeClaudeKey(["sk", "ant", "api03", "k".repeat(40)].join("-"), { env });
+  const h = await harness(t, { env });
+  const handle = await h.open();
+  await h.driver.prompt(handle, ["[wakeup:100]"], {});
+  assert.ok(await waitFor(() => h.autos.length === 1));
+  await removeClaudeKey({ env });
+  assert.equal((await h.driver.prompt(handle, ["hello"], {})).text, "echo: hello");
+  const log = await h.readLog();
+  const starts = log.filter((entry) => entry.argv);
+  assert.deepEqual(starts.map((entry) => entry.argv.includes("--settings")), [true, false]);
+  assert.equal(log.find((entry) => entry.in?.message?.content === "hello").pid, starts[1].pid);
 });
