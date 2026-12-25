@@ -60,6 +60,12 @@ export async function restartAgentsWhenIdle({
         continue;
       }
       try {
+        // Stopped by hand while this waited for its turn: it stays stopped.
+        const state = await services.status(a.pubkey).catch(() => "unknown");
+        if (state === "inactive") {
+          rows.set(a.pubkey, { ...row, result: "not-running", before: state });
+          continue;
+        }
         await services.restart(a.pubkey);
         rows.set(a.pubkey, { ...row, result: "restarted", after: await services.status(a.pubkey).catch(() => "unknown") });
         log(`restarted ${a.name}`);

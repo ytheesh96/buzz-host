@@ -105,6 +105,7 @@ function makeFixture(t) {
     "runtime-timers-host.mjs",
     "host-events.mjs",
     "host-update.mjs",
+    "host-stopped.mjs",
     "agent-restart.mjs",
     "worker-watch.mjs",
     "wake-delivery.mjs",
@@ -482,6 +483,22 @@ test("auto-deploy: a restart still waiting from an earlier deploy is paused duri
   assert.equal(r3.code, 1);
   assert.equal(fx.countLines(pauseLog), 2);
   assert.equal(fx.countLines(fx.agentRestartLog), 2);
+});
+
+test("a buzz-host that was stopped on purpose isn't deployed to until it runs again", (t) => {
+  const fx = makeFixture(t);
+  fx.runDeploy();
+  const before = fx.countLines(fx.restartLog);
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "buzz-stopped-home-"));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(home, ".local/share/buzz-host"), { recursive: true });
+  fs.writeFileSync(path.join(home, ".local/share/buzz-host/stopped.json"), "{}");
+  commitAndPush(fx, { "server/auth.mjs": "// auth v2\n" }, "v2");
+  assert.equal(fx.runDeploy({ HOME: home, BUZZ_HOST_ACTIVE_CMD: "false" }).code, 0);
+  assert.equal(fx.countLines(fx.restartLog), before);
+  assert.equal(fs.readFileSync(path.join(fx.libDir, "auth.mjs"), "utf8"), "// auth.mjs v1\n");
+  assert.equal(fx.runDeploy({ HOME: home }).code, 0);
+  assert.equal(fx.countLines(fx.restartLog), before + 1);
 });
 
 test("health URL follows buzz-host's listeners: tailnet port with allowLogins, else the guest port", (t) => {

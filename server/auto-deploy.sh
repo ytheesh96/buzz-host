@@ -81,6 +81,14 @@ resolve_health_url() {
   printf 'http://127.0.0.1:%s/health' "$port"
 }
 
+service_active() {
+  if [ -n "${BUZZ_HOST_ACTIVE_CMD:-}" ]; then
+    bash -c "$BUZZ_HOST_ACTIVE_CMD"
+  else
+    systemctl --user is-active --quiet buzz-host.service
+  fi
+}
+
 run_git() {
   if [ -n "${BUZZ_HOST_GIT_SSH_COMMAND:-}" ]; then
     GIT_SSH_COMMAND="$BUZZ_HOST_GIT_SSH_COMMAND" git "$@"
@@ -139,6 +147,11 @@ if [ "$target_sha" = "$deployed_sha" ]; then
 fi
 
 if [ "$target_sha" = "$last_failed_sha" ] && [ "${BUZZ_HOST_FORCE_RETRY:-0}" != "1" ]; then
+  exit 0
+fi
+
+# Stopped on purpose (`buzz-host down`): it stays stopped and catches up once it runs again.
+if [ -e "$HOME/.local/share/buzz-host/stopped.json" ] && ! service_active; then
   exit 0
 fi
 
@@ -272,14 +285,8 @@ check_health() {
   local deadline=$((SECONDS + HEALTH_TIMEOUT))
   while [ "$SECONDS" -lt "$deadline" ]; do
     local active_ok=0 health_ok=0
-    if [ -n "${BUZZ_HOST_ACTIVE_CMD:-}" ]; then
-      if bash -c "$BUZZ_HOST_ACTIVE_CMD"; then
-        active_ok=1
-      fi
-    else
-      if systemctl --user is-active --quiet buzz-host.service; then
-        active_ok=1
-      fi
+    if service_active; then
+      active_ok=1
     fi
     if [ "$active_ok" -eq 1 ]; then
       if [ -n "${BUZZ_HOST_HEALTH_CMD:-}" ]; then

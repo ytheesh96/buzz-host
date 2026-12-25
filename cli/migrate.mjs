@@ -43,6 +43,7 @@ import {
   ensureBinLink,
   exists,
   fetchBundle,
+  isStopped,
   readText,
   restartAgents,
   runDoctorJson,
@@ -160,6 +161,8 @@ export async function migrateFromGit(opts = {}, deps = {}) {
       "this runs inside buzz-host or one of its agents, and the migration restarts buzz-host. Run it from a terminal, or detached: " +
         `systemd-run --user --unit=buzz-host-migrate ${SELF} update --migrate-from-git (then journalctl --user -u buzz-host-migrate -f)`,
     );
+  if (!opts.check && (await isStopped({ deps, home, env, platform, fs, run, fetchImpl })))
+    return fail("buzz-host is stopped here, and the migration has to start it: start it first (`buzz-host restart`)");
   const target = hostTarget(platform, arch);
   if (!target) return fail(`no buzz-host bundle for ${platform}-${arch}`);
   const channel = opts.channel ?? (config.updateChannel === "prerelease" ? "prerelease" : "stable");

@@ -467,9 +467,11 @@ test("darwin: stop unloads but keeps the plist; the server unit is com.buzz-host
   assert.deepEqual(
     calls.filter((c) => c[1] !== "print" && c.join(" ").includes("com.buzz-host.server")),
     [
+      ["launchctl", "enable", "gui/501/com.buzz-host.server"],
       ["launchctl", "bootstrap", "gui/501", serverPlist],
       ["launchctl", "kickstart", "-k", "gui/501/com.buzz-host.server"],
       ["launchctl", "bootout", "gui/501/com.buzz-host.server"],
+      ["launchctl", "enable", "gui/501/com.buzz-host.server"],
       ["launchctl", "bootstrap", "gui/501", serverPlist],
     ],
   );

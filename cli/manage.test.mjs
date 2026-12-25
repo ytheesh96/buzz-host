@@ -243,8 +243,8 @@ test("down stops buzz-host and running agents, leaves stopped ones alone", async
   assert.deepEqual(j.agents.map((a) => [a.name, a.before, a.after]), [["Alice", "active", "inactive"], ["Bob", "inactive", "inactive"]]);
   const stops = state.calls.filter((c) => c[0] === "systemctl" && c[2] === "stop").map((c) => c[3]);
   assert.deepEqual(stops, ["buzz-host.service", unitName(keys[0].pubkey)]);
-  // Units stay enabled: down never disables or removes anything.
-  assert.equal(callsTo(state, "systemctl", "disable").length, 0);
+  // None of them starts at the next login either (server/host-stopped.test.mjs).
+  assert.deepEqual(state.calls.filter((c) => c[0] === "systemctl" && c[2] === "disable").map((c) => c[3]).sort(), ["buzz-host.service", ...keys.map((k) => unitName(k.pubkey))].sort());
 });
 
 test("down <agent>: buzz-host won't start it for having failed to start when Claude was turned on", async (t) => {
@@ -329,7 +329,7 @@ test("down --keep-agents and down <agent>", async (t) => {
   await assert.rejects(runDown(["alice", "--keep-agents"], host, io), /doesn't apply/);
 });
 
-test("down (launchd): bootout keeps the plist installed", async (t) => {
+test("down (launchd): bootout keeps buzz-host's plist installed", async (t) => {
   const { host, io, state, keys, unitName, home } = await setup(t, { platform: "darwin", units: { "com.buzz-host.server": "active" } });
   state.units[unitName(keys[0].pubkey)] = "active";
   const plist = path.join(home, "Library/LaunchAgents/com.buzz-host.server.plist");

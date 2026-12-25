@@ -144,6 +144,22 @@ test("restartAgentsWhenIdle: idle agents restart now, a busy one right after its
   assert.deepEqual(probed, [PK, PK2, PK, PK]);
 });
 
+test("restartAgentsWhenIdle: an agent stopped while this waited for its turn stays stopped", async () => {
+  const states = { [PK]: "active" };
+  const services = fakeServices(states);
+  const answers = ["busy", "stopped"];
+  const rows = await restartAgentsWhenIdle({
+    agents: [{ pubkey: PK, name: "one" }],
+    services,
+    probe: async () => ({ state: answers.shift(), turns: 1 }),
+    sleep: async () => {
+      states[PK] = "inactive"; // `buzz-host down`
+    },
+  });
+  assert.deepEqual(services.restarts, []);
+  assert.deepEqual(rows.map((r) => [r.name, r.result]), [["one", "not-running"]]);
+});
+
 test("restartAgentsWhenIdle: old runners are not restarted, a turn that never ends times out, failures are reported", async () => {
   const states = { [PK]: "active", [PK2]: "explode", ["d".repeat(64)]: "active" };
   // "explode": status reads explode (not running), so give it a running status for the first read.

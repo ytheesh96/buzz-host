@@ -127,7 +127,7 @@ async function fakeBin(dir) {
   for (const name of ["systemctl", "loginctl", "launchctl"]) {
     await fs.writeFile(
       path.join(bin, name),
-      `#!/bin/sh\nprintf '%s %s\\n' "${name}" "$*" >> "$FAKE_LOG"\ncase "$*" in *show*buzz-host-iroh-gateway*) [ -n "$FAKE_GW_PID" ] && printf 'ActiveState=active\\nMainPID=%s\\n' "$FAKE_GW_PID" || printf 'ActiveState=inactive\\nMainPID=0\\n' ;; *is-active*buzz-host-deploy*) echo inactive; exit 3 ;; *is-active*) echo active ;; *is-enabled*) echo enabled ;; *show-user*) echo Linger=yes ;; esac\nexit 0\n`,
+      `#!/bin/sh\nprintf '%s %s\\n' "${name}" "$*" >> "$FAKE_LOG"\ncase "$*" in *show*buzz-host-iroh-gateway*) [ -n "$FAKE_GW_PID" ] && printf 'ActiveState=active\\nMainPID=%s\\n' "$FAKE_GW_PID" || printf 'ActiveState=inactive\\nMainPID=0\\n' ;; *is-active*buzz-host-deploy*) echo inactive; exit 3 ;; *is-active*buzz-host.service*) [ -e "$HOME/server-down" ] && { echo inactive; exit 3; }; echo active ;; *restart*buzz-host.service*) rm -f "$HOME/server-down" ;; *is-active*) echo active ;; *is-enabled*) echo enabled ;; *show-user*) echo Linger=yes ;; esac\nexit 0\n`,
       { mode: 0o755 },
     );
   }
@@ -645,6 +645,71 @@ test("e2e: a release that is up but fails doctor is rolled back; failures the ho
   assert.equal(r.code, 0, r.stderr);
   assert.equal(r.json.action, "updated");
   assert.equal(await fs.readlink(h.paths.current), "1.1.0");
+});
+
+/** `buzz-host down`, as the fake systemctl sees it. */
+async function stopOnPurpose(h) {
+  await h.cli(["down", "--json"]);
+  await fs.writeFile(path.join(h.home, "server-down"), "");
+}
+const serverStarts = async (h) => (await h.log()).filter((l) => /^systemctl --user (re)?start buzz-host\.service$|^systemctl --user enable buzz-host\.service$/.test(l)).length;
+
+test("e2e: a host stopped on purpose stays stopped: the daily job leaves it, by hand it installs and says so", linuxOnly, async (t) => {
+  const h = await setup(t, { service: true });
+  await h.releases.publish(await makeTarball(h.dir, "1.1.0"));
+  await stopOnPurpose(h);
+  h.state.healthy = async () => false;
+  const starts = await serverStarts(h);
+
+  let r = await h.cli(["update", "--scheduled", "--json"]);
+  assert.equal(r.code, 0);
+  assert.deepEqual([r.json.action, r.json.stopped, r.json.latest], ["skipped", true, "1.1.0"]);
+  assert.equal(await fs.readlink(h.paths.current), "1.0.0");
+
+  r = await h.cli(["update"]);
+  assert.equal(r.code, 0, r.stderr);
+  assert.match(r.json, /updated buzz-host 1\.0\.0 -> 1\.1\.0\n[\s\S]*is stopped and stays stopped\. Start it with `buzz-host up`/);
+  assert.equal(await fs.readlink(h.paths.current), "1.1.0");
+  r = await h.cli(["update"]);
+  assert.match(r.json, /up to date\.\n.*stays stopped/);
+  r = await h.cli(["update", "--rollback", "--json"]);
+  assert.deepEqual([r.code, r.json.action, r.json.version, r.json.stopped], [0, "rolled-back", "1.0.0", true]);
+  assert.equal(await serverStarts(h), starts, "nothing started it");
+
+  // Started again (buzz-host takes the note away itself): the daily updates are back.
+  h.state.healthy = async () => true;
+  assert.equal((await h.cli(["up", "--json"])).code, 0);
+  assert.ok((await serverStarts(h)) > starts);
+  await fs.rm(path.join(h.home, ".local/share/buzz-host/stopped.json"));
+  await h.releases.publish(await makeTarball(h.dir, "1.2.0"));
+  r = await h.cli(["update", "--scheduled", "--json"]);
+  assert.deepEqual([r.json.action, r.json.version, r.json.stopped], ["updated", "1.2.0", undefined], r.stderr);
+});
+
+test("e2e: a host that is only down (a crash) still comes back with the daily update", linuxOnly, async (t) => {
+  const h = await setup(t, { service: true });
+  await h.releases.publish(await makeTarball(h.dir, "1.1.0"));
+  await fs.writeFile(path.join(h.home, "server-down"), "");
+  const starts = await serverStarts(h);
+  const r = await h.cli(["update", "--scheduled", "--json"]);
+  assert.deepEqual([r.json.action, r.json.stopped], ["updated", undefined], r.stderr);
+  assert.ok((await serverStarts(h)) > starts);
+});
+
+test("e2e: stopped while the new version comes up: it stays stopped, and the version isn't marked as failed", linuxOnly, async (t) => {
+  const h = await setup(t, { service: true });
+  await h.releases.publish(await makeTarball(h.dir, "1.1.0"));
+  let stopping = null;
+  h.state.healthy = async () => {
+    if ((await fs.readlink(h.paths.current)) !== "1.1.0") return true;
+    stopping ??= stopOnPurpose(h);
+    return false;
+  };
+  const r = await h.cli(["update", "--scheduled", "--json"]);
+  await stopping;
+  assert.deepEqual([r.code, r.json.action, r.json.version, r.json.stopped], [0, "updated", "1.1.0", true], r.stderr);
+  assert.equal(JSON.parse(await fs.readFile(h.paths.status, "utf8")).failedVersion, undefined);
+  await fs.access(path.join(h.home, "server-down"));
 });
 
 test("e2e: --rollback goes back to the kept version, and the daily job then skips the one it left", { skip: !TARGET }, async (t) => {

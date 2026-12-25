@@ -10,6 +10,7 @@ import { describeDiscovery, discoveryReport } from "./pair.mjs";
 import { waitForHealth } from "./up.mjs";
 import { forgetFailedStart, readClaudeSwitch, stoppedWithServer, wasLeftStopped } from "../server/runner/claude-switch.mjs";
 import { restartAgentsWhenIdle } from "../server/agent-restart.mjs";
+import { keepStopped } from "../server/host-stopped.mjs";
 
 export const STATUS_USAGE = `Usage: buzz-host status [--json]
 
@@ -25,10 +26,11 @@ Options:
 
 export const DOWN_USAGE = `Usage: buzz-host down [agent] [--keep-agents] [--json]
 
-Stop buzz-host and all of its agents. With an agent (name, or a pubkey prefix),
-stop only that agent. Units stay installed: they start again at the next login,
-\`buzz-host up\` restarts buzz-host and the Claude agents that stopped with it, and
-\`buzz-host restart --agents\` starts every agent.
+Stop buzz-host and all of its agents. They stay stopped, also after an update or
+a new login, until buzz-host is started again: \`buzz-host up\` starts it and the
+Claude agents that stopped with it, \`buzz-host restart --agents\` starts it and
+every agent. With an agent (name, or a pubkey prefix), stop only that agent; it
+starts again at the next login.
 
 Options:
   --keep-agents   Stop only buzz-host; agents keep running
@@ -161,6 +163,12 @@ export async function runDown(argv, host, io) {
     agents = [await host.findAgent(positional[0])];
     server = false;
   } else if (!opts["keep-agents"]) agents = await host.agents();
+  let stays = server;
+  if (server)
+    await keepStopped({ home: host.home, services: host.services, agents: agents.map((a) => a.pubkey), fs: host.fs }).catch((error) => {
+      stays = false; // stop them anyway
+      io.err(`buzz-host may start again at the next login: ${error.stderr || error.message}`);
+    });
   // Server first: nothing is left to react to the agents going away.
   const result = await change(host, { server, agents: [], action: "stop" });
   // The Claude agents that run now start with buzz-host again. One named here is stopped by hand: it doesn't.
@@ -179,7 +187,10 @@ export async function runDown(argv, host, io) {
   }
   result.agents = (await change(host, { server: false, agents, action: "stop" })).agents;
   if (opts.json) printJson(io, result);
-  else printChange(io, result, "stopped");
+  else {
+    printChange(io, result, "stopped");
+    if (stays) io.out("It stays stopped, also after an update or a new login. Start it with `buzz-host up`.");
+  }
   return 0;
 }
 
