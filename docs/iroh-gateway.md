@@ -341,15 +341,25 @@ buzz-host restarts on every deploy. The gateway carries people's live chat
 connections, so it must not restart with it. `server/buzz-host-iroh-gateway.service`
 isn't part of the unit lists that `install.sh`, `deploy.sh` and auto-deploy
 copy or restart. A deploy replaces the `buzz-host-iroh` file on disk, and the
-running gateway keeps its old copy until you restart it, at a time you choose.
+running gateway keeps its old copy until the unit restarts.
 
-To see whether it is behind: `buzz-host status` prints "gateway running an old
-binary — restart when convenient" once the file was replaced, and
-`buzz-host update` prints the same after installing a release. Restart it with
-`systemctl --user restart buzz-host-iroh-gateway`. To have `buzz-host update`
-do that for you, pass `--restart-gateway` or set `BUZZ_HOST_RESTART_GATEWAY=1`
-(it restarts only a gateway that runs an old binary). Nothing restarts it by
-default.
+`buzz-host update` does that itself: once the new version is up and passed its
+checks, it restarts the gateway if it is running and its `buzz-host-iroh`
+really changed. Open connections drop for a moment and the app reconnects. A
+release with the same binary doesn't touch the gateway, nor does an update that
+was rolled back; `buzz-host update --rollback` restarts it if the older version
+has another binary. The unit file and `gateway.env` are never changed, and a
+gateway that is stopped stays stopped. If the restart fails, the update stays
+installed, and its output and `buzz-host doctor` say so.
+Before it stops the old one, it checks that the new `buzz-host-iroh` starts and
+knows every option the gateway runs with; if not, the old one keeps running and
+the output and `doctor` say why.
+
+To choose the moment yourself, set `BUZZ_HOST_RESTART_GATEWAY=0` for the update
+(the daily one too). After that, and after a `deploy.sh` or auto-deploy (which
+never restart the gateway), `buzz-host status` prints "gateway running an old
+binary — restart when convenient". Restart it with
+`systemctl --user restart buzz-host-iroh-gateway`.
 
 ## Turning it on
 

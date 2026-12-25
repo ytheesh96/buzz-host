@@ -1056,17 +1056,19 @@ What the pieces do:
    `doctor: server: …`). Checks that already failed before the update don't count, so a host
    with an old problem still gets updates. `--no-doctor` skips the doctor check. This happens
    before any agent restarts, so agents never run the broken version.
-6. Restarts each running agent unit (`buzz-agent@<pubkey>.service`, or its LaunchAgent) once
+6. Restarts the optional iroh gateway unit ([docs/iroh-gateway.md](docs/iroh-gateway.md)), only
+   if it runs and its binary changed. A failure there is reported and never undoes the update.
+7. Restarts each running agent unit (`buzz-agent@<pubkey>.service`, or its LaunchAgent) once
    the agent has no turn in progress, so agents run the new runner code without a turn being
    cut off. An idle agent restarts at once. A busy one restarts right after its last running or
    queued turn ends. Stopped agents stay stopped. "Busy" comes from the `busy` op on each
    worker's control socket. A runner too old to answer it is left
    running and listed as `unsupported`. One still busy after `--agent-wait` minutes (default
    360) is left running as `timeout`.
-7. Keeps the new version and the previous one in `runtime/`, and deletes older ones.
+8. Keeps the new version and the previous one in `runtime/`, and deletes older ones.
 
 `--check` only reports the installed and latest versions. It changes nothing except the cached
-check (`~/.local/share/buzz-host/update/check.json`). `--no-agents` skips step 6.
+check (`~/.local/share/buzz-host/update/check.json`). `--no-agents` skips step 7.
 
 **Rolling back by hand.** `buzz-host update --rollback` points `runtime/current` at the kept
 previous version, reinstalls it (`up --force`, which restarts buzz-host) and restarts each agent
@@ -1195,7 +1197,7 @@ back, 2 for a bad command line.
 | `reason` / `error` | no | Why it was skipped / why it failed. `rolled-back` also has `error`, and `rollbackError` if the rollback failed too |
 | `managed` | no | `false` on `--check` when this host can't update itself (`reason` says why) |
 | `stopped` | no | `true` when buzz-host was stopped on purpose (`buzz-host down`): it isn't started |
-| `gateway` | no | `updated`, when the optional iroh gateway unit (`buzz-host-iroh-gateway`, [docs/iroh-gateway.md](docs/iroh-gateway.md)) is running but not on the new `buzz-host-iroh`: `{"state":"stale","pid":…}` (restart it when convenient: `systemctl --user restart buzz-host-iroh-gateway`), `{"state":"restarted"}` / `{"state":"restart-failed","error":…}` with `--restart-gateway` or `BUZZ_HOST_RESTART_GATEWAY=1`, or `{"state":"unknown","error":…}`. Never restarted by default: it carries people's live chat |
+| `gateway` | no | `updated` or `rolled-back`, when the optional iroh gateway unit (`buzz-host-iroh-gateway`, [docs/iroh-gateway.md](docs/iroh-gateway.md)) is running and its `buzz-host-iroh` changed: `{"state":"restarted"}`, `{"state":"restart-failed","error":…,"running":…}` (the update stays; `running` says whether the old one still runs), `{"state":"stale","pid":…}` with `BUZZ_HOST_RESTART_GATEWAY=0`, the same with `blocked` (why) when the new one doesn't start or doesn't know an option the gateway runs with, or `{"state":"unknown","error":…}` |
 
 ### Update status for the app (RPC)
 
@@ -1267,7 +1269,7 @@ exits 2).
 | `claude-token set \| clear \| status` | Store or remove the long-lived `claude setup-token` sign-in for Claude agents (read from stdin; see [Claude sign-in that doesn't expire](#claude-sign-in-that-doesnt-expire-claude-setup-token)) |
 | `runtimes add \| list \| show \| rm \| enable \| disable \| secret \| test` | Custom runtimes: any CLI that speaks ACP over stdio (see [Custom runtimes](#custom-runtimes-bring-your-own-harness)) |
 | `desktop install-driver [--force]` | Install cua-driver for this CPU (linux x64 or arm64) for agent desktops; the download must match the pinned sha256 (see [Agent desktops](#agent-desktops)) |
-| `doctor` | Read-only checks: user service manager and linger, installed files, config, buzz-host and its ports, iroh, runtimes installed and signed in (Claude, Hermes, Antigravity; custom runtimes installed and usable), agents still on Codex, Docker, agent desktop packages and cua-driver (Linux), tokens, and the installed version with daily updates on/off, the last release check and the last update (these never fail). Prints a fix for each problem; exit 1 if a check fails |
+| `doctor` | Read-only checks: user service manager and linger, installed files, config, buzz-host and its ports, iroh and its gateway, runtimes installed and signed in (Claude, Hermes, Antigravity; custom runtimes installed and usable), agents still on Codex, Docker, agent desktop packages and cua-driver (Linux), tokens, and the installed version with daily updates on/off, the last release check and the last update (these never fail). Prints a fix for each problem; exit 1 if a check fails |
 
 An `agent` is a name (case-insensitive) or a pubkey prefix of 4+ hex digits. `status --json` looks like
 the block below. `gateway` is `null` unless the optional iroh gateway unit runs; then it is
