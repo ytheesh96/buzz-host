@@ -62,7 +62,9 @@ const { output } = await build({
   treeshake: true,
   write: false,
   plugins: [sources],
-  output: { format: "esm", codeSplitting: false, minify: false },
+  transform: { define: { "process.env.NODE_ENV": '"production"' } },
+  // Packages' JSDoc examples look like imports to agent-files.mjs.
+  output: { format: "esm", codeSplitting: false, minify: false, comments: { jsdoc: false } },
 });
 
 /** The npm packages in the bundle with their licences: "name version (MIT)". */

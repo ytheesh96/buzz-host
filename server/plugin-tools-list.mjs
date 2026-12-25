@@ -4,7 +4,7 @@
 /** What the bundle was built from; plugin-tools.test.mjs says when it no longer matches. */
 export const BUILT_FROM = {
   "buzzApp": "241dfce456 2026-12-24",
-  "core": "fd28891430adceef61d03c596e7e05e31d11410a0c16795e45c68ee8ae2d42bf",
+  "core": "4c10907dc2f0303f6abf21c4b6452957d872b9012175cc2a11e04f0db7d53dac",
   "parts": {
     "lock.mjs": "7f8baf7f96922595e6913d00befac1fc47c4a941901d976d175a2f978dfe51fb",
     "plugins.mjs": "ea1183600a32cd2cec01554c2bf2663f4859b83bb739f19c4e73d22202152e5d",
