@@ -1176,7 +1176,8 @@ Admin connections only (guests and delegate tokens get "not permitted"):
   - When the cached check is a day old, buzz-host checks GitHub in the background, and the next
     `hello` has the result.
 - **`host.update.status {refresh?: true}`** returns the same object. With `refresh: true` it
-  checks GitHub first (at most once a minute).
+  checks GitHub first and adds `looked`: `false` means the check failed and the answer is the one
+  from `checkedAt`. A failed check can be repeated at once; a successful one is reused for 10 seconds.
 - **`host.update.start {}`** asks for an update: it saves `update/request.json` and starts the
   updater job (`systemctl --user start --no-block buzz-host-update.service` /
   `launchctl kickstart gui/<uid>/com.buzz-host.update`). That job runs outside buzz-host because

@@ -207,3 +207,43 @@ test("update service: summary refreshes a stale check in the background; start r
   await assert.rejects(svc.start({}), /can't update itself: deployed from a git checkout/);
   assert.equal((await svc.summary({})).managed, false);
 });
+
+test("a forced check says whether it looked, and looks again at once after a failure", async (t) => {
+  const paths = await install(await tmp(t), "0.1.0");
+  let clock = Date.parse("2026-12-24T12:00:00Z");
+  let online = true;
+  let newest = "v0.1.0";
+  let asked = 0;
+  const svc = createUpdateService({
+    paths,
+    platform: "linux",
+    env: {},
+    log: () => {},
+    now: () => clock,
+    fetchImpl: async () => {
+      asked++;
+      if (!online) throw new Error("fetch failed");
+      return { ok: true, status: 200, json: async () => [rel(newest)] };
+    },
+  });
+  const look = async () => {
+    const { latest, looked } = await svc.summary({}, { refresh: true });
+    return { latest, looked };
+  };
+  assert.deepEqual(await look(), { latest: "0.1.0", looked: true });
+  // The answer of a moment ago is reused.
+  clock += 5_000;
+  assert.deepEqual(await look(), { latest: "0.1.0", looked: true });
+  assert.equal(asked, 1);
+  // A minute later there is a newer one, but it can't look.
+  clock += 60_000;
+  newest = "v0.2.0";
+  online = false;
+  assert.deepEqual(await look(), { latest: "0.1.0", looked: false });
+  // Back online: the next try doesn't wait for anything.
+  clock += 2_000;
+  online = true;
+  assert.deepEqual(await look(), { latest: "0.2.0", looked: true });
+  // Only a forced check says it.
+  assert.equal("looked" in (await svc.summary({})), false);
+});
