@@ -610,8 +610,9 @@ export async function createRunner(options = {}) {
     if (subscription.type === "observer-control") {
       const outcome = await activity.handleControl?.(event, {
         cancel: (key) => stopClicked(key, async () => {
+          const result = pool.cancel(key);
           await recovery.onOwnerCancel(key).catch(() => {});
-          return pool.cancel(key);
+          return result;
         }),
       });
       if (outcome && !outcome.handled && outcome.reason !== "not-control") (options.log ?? console).warn?.(`observer control ignored: ${outcome.reason}`);
@@ -807,6 +808,8 @@ export async function createRunner(options = {}) {
     // the reply. Before anything is awaited, so the look back can't decide about it in between.
     const unread = catchUp.waitsFor();
     const late = stops && !missed ? takeBack(settingsKey, Number(event.created_at)).then((back) => ({ ...back, unread })) : null;
+    // At once too: a turn that opens its session would send its prompt while the writes below are awaited.
+    const stopped = late && stopOf(event) === "stop" ? stopTurns(settingsKey, { inChannel: stopsAll }) : null;
     // A pick counts once per offer and person: a second tap (or a replay) can't swap the draft.
     if (event.choice) {
       const pickKey = `${event.choice.messageId}:${sender}`;
@@ -837,9 +840,8 @@ export async function createRunner(options = {}) {
         new: async (key) => ({ late: await late, ...await pool.newSession(key) }),
         cancel: async (key) => {
           const back = await late;
-          const result = await pool.cancel(key, { inChannel: stopsAll });
-          if (result.cancelled) await finishStopped(key, { inChannel: stopsAll });
-          return { ...result, late: back };
+          // Nothing to stop then: a wake that was being prepared may have reached the pool by now.
+          return { ...(await stopped ?? await stopTurns(key, { inChannel: stopsAll, prepared: false }) ?? { cancelled: false }), late: back };
         },
         state: async (key) => pool.getState(key),
       };
@@ -857,7 +859,7 @@ export async function createRunner(options = {}) {
     const batchHandler = async (batch, active) => {
       const fullBatch = { ...batch, scope, channelInfo, events: batch.events, steered: [] };
       runningBatches.set(scope.key, fullBatch);
-      if (active.late?.length) active.stoppedBefore = () => { active.reachedPool = !active.takenBack; return active.takenBack === true; };
+      active.stoppedBefore = () => { active.reachedPool = !active.takenBack; return active.takenBack === true; };
       const taken = () => [...batch.events, ...fullBatch.steered].map((item) => item?.id).filter(Boolean);
       await inbox.begin(taken());
       let result;
@@ -1104,6 +1106,13 @@ export async function createRunner(options = {}) {
     await inbox.finish(over.flatMap(([, batch]) => [...batch.events, ...batch.steered]).map((event) => event.id));
   }
 
+  /** /stop: ends what runs in `key`, opens its session or is being prepared. Null: nothing did. */
+  function stopTurns(key, { inChannel, prepared = true }) {
+    const running = pool.cancel(key, { inChannel }).cancelled;
+    const preparing = prepared && handlers.stopPreparing(key, { inChannel });
+    return running || preparing ? finishStopped(key, { inChannel }).then(() => ({ cancelled: true })) : null;
+  }
+
   /**
    * Buzz's Stop: `stop()` as before, then around a start also what is still to be answered there.
    * The person can't have seen that, so it is told. Messages sent after it come in as new ones;
@@ -1115,8 +1124,10 @@ export async function createRunner(options = {}) {
     const info = channelDirectory.channelInfo(channelId) ?? {};
     const thread = root && channelDirectory.isKnown?.(channelId) && (await scopeFor({ tags: [["e", root, "", "root"]] }, { sessionPolicy: config.sessionPolicy, channelInfo: info, channelId })).kind === "thread";
     const over = thread ? key : channelId;
-    const { count: back, tasks } = catchUp.active || handlers.hasLate(over) || wakeScanner?.hasLeft(over) ? await takeBack(over, Math.floor((options.clock ?? Date.now)() / 1000) + 60, { told: false }) : { count: 0, tasks: 0 };
+    const takingBack = catchUp.active || handlers.hasLate(over) || wakeScanner?.hasLeft(over) ? takeBack(over, Math.floor((options.clock ?? Date.now)() / 1000) + 60, { told: false }) : { count: 0, tasks: 0 };
+    // Before the writes of takeBack are awaited: meanwhile a turn that opens its session would start.
     const result = await stop();
+    const { count: back, tasks } = await takingBack;
     if (result?.cancelled) await finishStopped(key, { inChannel });
     if (back) {
       await chatReply({ channelId, replyTo: root }, `I also won't start on ${back === 1 ? "one message" : `${back} messages`} sent here before that. Send again what you still need.`).catch((error) => log.warn?.(`stop: ${error.message}`));
