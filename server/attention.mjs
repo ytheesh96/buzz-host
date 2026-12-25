@@ -281,6 +281,9 @@ export function createAttention({ dataDir, runDir, log = console, extra }) {
     await fs.rm(sock, { force: true });
     socketServer = createServer((conn) => {
       let buf = "";
+      // buzz-mcp.mjs hangs up on a call its runtime cancelled (a Stop).
+      const gone = new AbortController();
+      conn.on("close", () => gone.abort());
       conn.setEncoding("utf8");
       conn.on("data", async (chunk) => {
         buf += chunk;
@@ -295,7 +298,7 @@ export function createAttention({ dataDir, runDir, log = console, extra }) {
             const handler = extras.find((e) => e?.handles?.(name));
             reply = {
               result: handler
-                ? await handler.call(pubkey, name, args ?? {})
+                ? await handler.call(pubkey, name, args ?? {}, { signal: gone.signal })
                 : await callTool(pubkey, name, args),
             };
           } catch (error) {

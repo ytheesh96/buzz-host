@@ -12,17 +12,16 @@
 // runtimes don't pass their env on to MCP servers; the bridge re-checks the
 // setting on every call.
 
-import fs from "node:fs/promises";
 import { createConnection } from "node:net";
-import path from "node:path";
 import readline from "node:readline";
 import { ATTENTION_TOOLS } from "../attention-core.mjs";
-import { DOC_TOOLS, DOCS_SUMMARY } from "../docs.mjs";
-import { MEMORY_TOOLS } from "../memory.mjs";
+import { MEMORY_TOOLS, readSessionFile } from "../memory.mjs";
+import { PLUGIN_TOOLS } from "../plugin-tools-list.mjs";
+import { listedTools } from "../plugin-tools-on.mjs";
 
 const SOCKET = process.env.BUZZ_HOST_MCP_SOCK || "/run/buzz-sandbox/mcp.sock";
 const withAttention = process.env.BUZZ_SANDBOX_ATTENTION === "1";
-const TOOLS = [...MEMORY_TOOLS, ...DOC_TOOLS, ...(withAttention ? ATTENTION_TOOLS : [])];
+const TOOLS = [...MEMORY_TOOLS, ...PLUGIN_TOOLS, ...(withAttention ? ATTENTION_TOOLS : [])];
 const withComputer = process.env.BUZZ_SANDBOX_COMPUTER === "1";
 const withOrchestrate = process.env.BUZZHOST_NO_ORCHESTRATE !== "1";
 const CALL_TIMEOUT_MS = 60_000;
@@ -46,14 +45,8 @@ let computer = null; // { tools, instructions } once listed
 async function prepareArgs(name, args) {
   if ((name === "mem_set" || name === "doc_set") && typeof args.path === "string" && args.path) {
     if (name === "doc_set" && args.text !== undefined) throw new Error("Give exactly one of text or path.");
-    const root = await fs.realpath("/workspace");
-    const full = await fs.realpath(path.resolve(root, args.path));
-    const inside = path.relative(root, full);
-    if (inside.startsWith("..") || path.isAbsolute(inside)) {
-      throw new Error(`${args.path} is outside /workspace`);
-    }
-    const { path: _, ...rest } = args;
-    return { ...rest, text: await fs.readFile(full, "utf8") };
+    const { path: wanted, ...rest } = args;
+    return { ...rest, text: await readSessionFile("/workspace", wanted) };
   }
   if (name.startsWith("orch_")) {
     // The chat key lets buzz-host check the chat is owner-initiated and scope
@@ -64,8 +57,8 @@ async function prepareArgs(name, args) {
   return args;
 }
 
-function call(name, args) {
-  return bridgeRequest({ name, args }, callTimeoutFor(name, args)).then((reply) => reply.result);
+function call(name, args, signal) {
+  return bridgeRequest({ name, args }, callTimeoutFor(name, args), signal).then((reply) => reply.result);
 }
 
 async function orchestratorTools() {
@@ -80,7 +73,7 @@ async function computerTools() {
   return computer;
 }
 
-function bridgeRequest(payload, timeoutMs = CALL_TIMEOUT_MS) {
+function bridgeRequest(payload, timeoutMs = CALL_TIMEOUT_MS, signal) {
   return new Promise((resolve, reject) => {
     const sock = createConnection(SOCKET);
     let buf = "";
@@ -95,6 +88,11 @@ function bridgeRequest(payload, timeoutMs = CALL_TIMEOUT_MS) {
       sock.destroy();
       finish(reject, new Error("buzz-host sandbox MCP bridge did not answer"));
     }, timeoutMs);
+    // Hanging up tells buzz-host to stop the call.
+    signal?.addEventListener("abort", () => {
+      sock.destroy();
+      finish(reject, new Error("The call was stopped."));
+    }, { once: true });
     sock.setEncoding("utf8");
     sock.on("connect", () => sock.write(`${JSON.stringify(payload)}\n`));
     sock.on("data", (chunk) => {
@@ -126,7 +124,7 @@ function bridgeRequest(payload, timeoutMs = CALL_TIMEOUT_MS) {
 
 const send = (message) => process.stdout.write(`${JSON.stringify({ jsonrpc: "2.0", ...message })}\n`);
 
-async function handle(request) {
+async function handle(request, signal) {
   const { id, method, params } = request;
   switch (method) {
     case "initialize": {
@@ -137,7 +135,6 @@ async function handle(request) {
         serverInfo: { name: "buzz", version: "1.0.0" },
         instructions: [
           "Your memory: core, injected into your context, and cold mem/ entries you read on demand.",
-          DOCS_SUMMARY,
           ...(withAttention
             ? [
                 "Your Attention: Interests you are responsible for, event watches that wake you when a matching message arrives, and timers that wake you on a schedule.",
@@ -151,8 +148,8 @@ async function handle(request) {
     case "ping":
       return {};
     case "tools/list": {
-      const own = TOOLS.map(({ name, description, inputSchema }) => ({ name, description, inputSchema }));
-      const ownNames = new Set(own.map((t) => t.name));
+      const own = await listedTools(TOOLS, (name) => call(name, {}, signal));
+      const ownNames = new Set(TOOLS.map((t) => t.name));
       const orch = (await orchestratorTools().catch(() => [])).filter((t) => !ownNames.has(t.name));
       for (const t of orch) ownNames.add(t.name);
       const desk = await computerTools().catch(() => null);
@@ -172,7 +169,7 @@ async function handle(request) {
           return reply.computer;
         }
         const prepared = await prepareArgs(name, params?.arguments ?? {});
-        const text = await call(name, prepared);
+        const text = await call(name, prepared, signal);
         return { content: [{ type: "text", text }] };
       } catch (error) {
         return { content: [{ type: "text", text: String(error.message ?? error) }], isError: true };
@@ -184,6 +181,7 @@ async function handle(request) {
   }
 }
 
+const running = new Map(); // request id -> AbortController
 const lines = readline.createInterface({ input: process.stdin });
 lines.on("line", async (line) => {
   if (!line.trim()) return;
@@ -193,12 +191,17 @@ lines.on("line", async (line) => {
   } catch {
     return send({ id: null, error: { code: -32700, message: "Parse error" } });
   }
+  if (request.method === "notifications/cancelled") return running.get(request.params?.requestId)?.abort();
+  const stop = new AbortController();
+  if (request.id !== undefined) running.set(request.id, stop);
   try {
-    const result = await handle(request);
+    const result = await handle(request, stop.signal);
     if (request.id !== undefined && result !== undefined) send({ id: request.id, result });
   } catch (error) {
     if (request.id !== undefined)
       send({ id: request.id, error: { code: error.code ?? -32603, message: String(error.message ?? error) } });
+  } finally {
+    if (running.get(request.id) === stop) running.delete(request.id);
   }
 });
 lines.on("close", () => process.exit(0));
