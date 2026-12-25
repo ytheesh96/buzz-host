@@ -85,10 +85,11 @@ function workspaceFolders(entry) {
   return [];
 }
 
-/** What a /stop or /new around a start took back: `count` messages, and what may not have been read yet. */
-function lateText({ count = 0, unread = false } = {}) {
-  if (unread) return " I just started; nothing you sent here before this will be started either.";
-  return count ? ` I also dropped ${count === 1 ? "one earlier message" : `${count} earlier messages`} I hadn't started on.` : "";
+/** What a /stop or /new around a start took back: `count` messages, `tasks` interrupted turns, and what may not have been read yet. */
+function lateText({ count = 0, tasks = 0, unread = false } = {}) {
+  if (unread) return " I just started; nothing you sent here before this will be started either, and I won't go on with anything I was working on.";
+  const more = tasks ? " I also won't go on with what I was working on before I restarted." : "";
+  return (count ? ` I also dropped ${count === 1 ? "one earlier message" : `${count} earlier messages`} I hadn't started on.` : "") + more;
 }
 
 /** Apply a structured owner command. `reply` and `control` are injected for testing. */

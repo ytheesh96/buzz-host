@@ -181,12 +181,20 @@ start the runner asks the relay for what came since then, and answers it
   so the first start after an update answers nothing old. If the relay can't
   be asked, the runner tries again after 5 s, 20 s, 60 s, then every 5 minutes,
   or later if the relay says so, and asks only for what is still missing.
+  After 10 minutes it gives up: nothing from before is run, the owner is told
+  once, in the chat used last, and what waited for the answer goes on.
 - **Which:** messages from people that would have started a turn. Not those of
   other agents, not those a post of the agent answers (a reply to the message, or
   a later post in its thread), and no commands.
 - **Taken back:** `/stop`, `/new` and Buzz's Stop, sent while the agent was off
   or while it starts, also cover what was asked there before them, read already
-  or not. That is kept in `inbox.json`, so a restart changes nothing.
+  or not. That is kept in `inbox.json`, so a restart changes nothing. One from a
+  clock that is ahead covers nothing sent after it arrived. While a chat's type
+  isn't known, the owner's `/stop` counts at once, for all of the chat.
+- **Interrupted turns:** a task result, timer or watch that a restart or crash
+  cut short, or that waited behind it, and a saved resume, start only after their
+  chat was read. `/stop` and `/new` from meanwhile drop them, and the chat is told.
+  Newer messages go first, and the interrupted turn is shown what the owner wrote.
 - **Order:** new messages wait up to 30 s for the relay's answer. Old and new of
   one conversation are one turn, in order; the old ones carry a "Late" line, and
   what their sender or the owner wrote in the chat since is shown too. If it
@@ -202,6 +210,11 @@ start the runner asks the relay for what came since then, and answers it
 - **Cut short by a crash:** one new try, which is told to check what it had
   already done. If the agent crashes on that too, the chat is told and the
   message is not tried again.
+- **Task results and crashes:** one whose turn crashed runs once more, alone;
+  after a second crash it is given up and its chat is told. Those that only
+  waited behind it don't count as tried. A runner that is stopping starts none:
+  they stay in `<agentDir>/wake` for the next one (`.waits` never began, `.cut`
+  began, `.again` crashed once).
 - **Cut short by a restart:** goes on the same way, and doesn't count as a crash.
 - **Another version or computer ran the agent meanwhile** (a post or reaction of the
   agent, or a file an older version writes, from while this runner was off):

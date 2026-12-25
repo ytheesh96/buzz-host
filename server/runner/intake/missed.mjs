@@ -30,6 +30,11 @@ const LATER_CHARS = 300;
 export const OFF_NOTE = "Messages marked \"Late\" below came while you were off, so they may be some hours old (see their times). Read everything below before you act. Newer messages count more: if a later one takes back or changes an earlier one, follow the later one and don't start on the earlier. Before a late request with lasting effects (deploy, merge, delete, send), check that it wasn't done already. If one is no longer needed, say so briefly.";
 export const RESTART_NOTE = "You were stopped partway through your previous turn in this conversation. Check first what you already did for this (messages you posted here, files you changed), finish what is missing and don't repeat completed steps. If it was already answered, end without replying again.";
 
+/** What a turn that waited over a restart is told about `lines`: what the owner wrote in its chat since (CatchUp.saidSince). */
+export function interruptedNote(lines = []) {
+  return lines.length ? `The owner wrote this here since the work below came in (each a JSON string). It counts more: if it takes the work back or changes it, follow it.\n${lines.join("\n")}` : "";
+}
+
 /** What a turn is told about late messages among `events`; "" when there are none. */
 export function missedNote(events = []) {
   const notes = [];

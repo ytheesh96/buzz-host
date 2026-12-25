@@ -329,6 +329,48 @@ test("a wake cut short because the runner stops is left for the next one, and th
   assert.deepEqual(ran, ["done-1"]);
 });
 
+test("a stopping runner starts nothing that waits behind the running turn: it stays for the next one, as not begun", async (t) => {
+  const { dir, make } = await setup(t, { scanner: { log: { error() {}, warn() {} } } });
+  let stopping = false;
+  let end;
+  const ran = [];
+  const first = make({ isStopping: () => stopping, runWake: async (request) => { ran.push(request.id); await new Promise((resolve) => { end = resolve; }); return { outcome: "error", restarted: true }; } });
+  for (const id of ["orch-done-a", "orch-done-b", "orch-done-c", "orch-task-1"]) await first.submit({ id, channel: CHAT, prompt: `${id} ended` });
+  await until(() => end, "the first runs");
+  stopping = true;
+  end();
+  await first.stop();
+  assert.deepEqual(ran, ["orch-done-a"]);
+  assert.equal((await claimedIn(dir)).length, 4);
+  const seen = [];
+  const second = make({ runWake: async (request, { began }) => { seen.push([request.prompt.match(/orch-done-./g), began === true]); return { outcome: "ok" }; } });
+  await second.scanOnce();
+  await until(() => seen.length === 2, "the next one does");
+  await second.stop();
+  assert.deepEqual(seen, [[["orch-done-a"], true], [["orch-done-b", "orch-done-c"], false]]);
+  assert.deepEqual(await claimedIn(dir), []);
+});
+
+test("joined results whose turn crashes: tried one by one after it, and only the one that crashes again is given up and told", async (t) => {
+  const lost = [];
+  const { dir, make } = await setup(t, { scanner: { log: { error() {}, warn() {} }, onLost: (items) => { lost.push(...items); } } });
+  for (let i = 0; i < 5; i++) await fs.writeFile(path.join(dir, `.held-orch-done-${i}.json`), JSON.stringify({ request: { id: `orch-done-${i}`, channel: CHAT, prompt: i === 2 ? "POISON" : `result ${i}` }, until: 0, firstAt: Date.now() + i }));
+  const turns = [];
+  for (let run = 0; run < 3; run++) {
+    // Not stopped: a turn that never ends is the crash.
+    const scanner = new WakeScanner({ wakeDir: dir, log: { error() {}, warn() {} }, onLost: (items) => { lost.push(...items); }, runWake: async ({ prompt }) => { turns.push(prompt); return prompt.includes("POISON") ? new Promise(() => {}) : { outcome: "ok" }; } });
+    await scanner.scanOnce();
+    await pause(80);
+    for (const name of await claimedIn(dir)) await fs.rename(path.join(dir, name), path.join(dir, name.replace(`.json.${process.pid}.`, ".json.4194999.")));
+  }
+  assert.match(turns.shift(), /5 delegated tasks/);
+  assert.deepEqual(turns, ["result 0", "result 1", "POISON", "result 3", "result 4"]);
+  assert.deepEqual(lost.map(({ id, twice }) => [id, twice]), [["orch-done-2", true]]);
+  for (const i of [0, 1, 3, 4]) assert.equal((await resultOf(dir, `orch-done-${i}`)).outcome, "ok");
+  assert.equal((await resultOf(dir, "orch-done-2")).outcome, "lost");
+  await make().stop();
+});
+
 test("many tasks that ended while a chat waited come back in a few turns, each with its own result", async (t) => {
   let now = 1_000_000;
   const { dir, make } = await setup(t, { scanner: { log: { error() {}, warn() {} }, clock: () => now } });

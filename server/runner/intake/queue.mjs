@@ -75,8 +75,15 @@ export class EventQueue {
     state.timer = setTimeout(() => {
       state.timer = null;
       void this.flush(key).catch(this.onError);
+      // Its messages may be taken back by now, with a wake still waiting behind them.
+      this.pumpWaitingScopes();
     }, this.batchWindowMs);
     state.timer.unref?.();
+  }
+
+  /** Does a wake go next? One that lets messages go first (`behind`) waits for those there are. */
+  isWakeNext(state) {
+    return Boolean(state.wakePending.length) && !(state.wakePending[0].behind && state.pending.length);
   }
 
   pumpWaitingScopes(excludeKey = "") {
@@ -84,7 +91,7 @@ export class EventQueue {
     for (const [scopeKey, state] of this.scopes) {
       if (this.running >= this.maxConcurrent) break;
       if (scopeKey === excludeKey || state.active) continue;
-      if (state.wakePending.length) {
+      if (this.isWakeNext(state)) {
         const next = state.wakePending.shift();
         void this.dispatchWake(scopeKey, next).catch(this.onError);
       } else if (state.pending.length && !state.timer) {
@@ -155,7 +162,7 @@ export class EventQueue {
       this.running--;
       state.active = null;
       state.lastUsed = Date.now();
-      if (state.wakePending.length) {
+      if (this.isWakeNext(state)) {
         const nextWake = state.wakePending.shift();
         void this.dispatchWake(key, nextWake).catch(this.onError);
       } else if (state.pending.length) {
@@ -194,11 +201,12 @@ export class EventQueue {
     return this.flush(key, wrapped);
   }
 
-  beginWake(key, prompt, handler) {
+  /** `behind`: messages that wait there already go first. */
+  beginWake(key, prompt, handler, { behind = false } = {}) {
     const state = this.state(key);
-    if (state.active || state.wakePending.length || this.running >= this.maxConcurrent) {
+    if (state.active || (behind && state.pending.length) || state.wakePending.length || this.running >= this.maxConcurrent) {
       return new Promise((resolve, reject) => {
-        state.wakePending.push({ prompt, handler, resolve, reject });
+        state.wakePending.push({ prompt, handler, resolve, reject, behind });
         if (state.active) this.notifyWaiting(key);
       });
     }
@@ -233,7 +241,7 @@ export class EventQueue {
       this.running--;
       state.active = null;
       state.lastUsed = Date.now();
-      if (state.wakePending.length) {
+      if (this.isWakeNext(state)) {
         const nextWake = state.wakePending.shift();
         void this.dispatchWake(key, nextWake).catch(this.onError);
       } else if (state.pending.length) {

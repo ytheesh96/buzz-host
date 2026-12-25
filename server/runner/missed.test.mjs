@@ -95,7 +95,7 @@ async function setup(t) {
   const live = [];
   t.after(async () => {
     await Promise.all(live.map((runner) => runner.stop().catch(() => {})));
-    await fs.rm(root, { recursive: true, force: true });
+    await fs.rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   });
   /** A runner on `dir`. Its prompts, and what it told people itself. */
   const start = async (dir, relay, { script = [], env = {}, catchUp = {}, driver = createMockDriver({ script }), options = {} } = {}) => {
@@ -488,6 +488,215 @@ test("a correction written elsewhere in the chat, without naming the agent, is s
   await until(() => prompts().length === 1, "answered");
   assert.match(prompts()[0], /<late-messages>[\s\S]*"never mind the deploy"[\s\S]*<\/late-messages>/);
   assert.doesNotMatch(prompts()[0], /mine is unrelated/);
+});
+
+// ---------- a turn that a restart cut short, and what was written meanwhile ----------
+
+const TASK = "Delegated task \"a\" ended: merge its PR";
+/** A task result's turn, cut short politely or killed; then `messages` are sent. Its folder. */
+async function cutShort({ dir, start, crash }, relay, { kill = false, channel = SOLO } = {}) {
+  await fs.writeFile(path.join(dir, "inbox.json"), JSON.stringify({ version: 1, since: now() - 600, heardAt: now() - 300, open: {}, done: {} }));
+  const first = await start(dir, relay, { script: [{ delayMs: kill ? 3_000 : 150, stopReason: "cancelled" }] });
+  await first.runner.wakes.submit({ id: "orch-done-a", channel, prompt: TASK });
+  await until(() => first.prompts().length === 1, "the task result is worked on");
+  if (!kill) { await first.runner.stop(); return dir; }
+  const after = await crash();
+  // As if by a process that is gone.
+  const wake = path.join(after, "wake");
+  for (const name of await fs.readdir(wake)) if (name.endsWith(".claimed")) await fs.rename(path.join(wake, name), path.join(wake, name.replace(`.json.${process.pid}.`, ".json.4194999.")));
+  return after;
+}
+const claims = async (dir) => (await fs.readdir(path.join(dir, "wake"))).filter((name) => name.startsWith("."));
+
+for (const kill of [false, true]) for (const command of ["/stop", "/new"]) {
+  test(`${command} sent while off holds back the task result a ${kill ? "crash" : "restart"} cut short, and says so`, async (t) => {
+    const all = await setup(t);
+    const relay = relayWith([], { on: (filter) => (filter["#h"] ? pause(100) : null) });
+    const dir = await cutShort(all, relay, { kill });
+    relay.stored.push(say(command));
+    const { prompts, told, runner } = await all.start(dir, relay);
+    await until(() => told.length === 1, "told");
+    await settle();
+    assert.deepEqual(prompts(), []);
+    assert.match(told[0].text, new RegExp(`You wrote ${command} while I was off, so I won't go on with what I was working on`));
+    assert.deepEqual(await claims(dir), []);
+    assert.equal(JSON.parse(await fs.readFile(path.join(dir, "wake", "results", "orch-done-a.json"), "utf8")).outcome, "cancelled");
+    await runner.stop();
+  });
+}
+
+test("/stop typed while the agent starts holds it back too, also if the agent is killed right after", async (t) => {
+  const all = await setup(t);
+  let open = () => {};
+  const gate = new Promise((resolve) => { open = resolve; });
+  const dir = await cutShort(all, relayWith());
+  const relay = relayWith([], { on: (filter) => (filter["#h"] && filter.limit === 500 ? gate : null) });
+  const { runner, prompts, told } = await all.start(dir, relay);
+  await runner.wakes.taken;
+  assert.ok(runner.wakes.hasLeft(SOLO));
+  const copy = await all.crash(dir);
+  await hear(runner, say("/stop"), SOLO);
+  assert.match(told[0].text, /won't go on with anything I was working on/);
+  await fs.copyFile(path.join(dir, "inbox.json"), path.join(copy, "inbox.json"));
+  open();
+  await settle();
+  assert.deepEqual(prompts(), []);
+  // Killed after the /stop was noted, before the result was dropped.
+  const wake = path.join(copy, "wake");
+  for (const name of await fs.readdir(wake)) if (name.endsWith(".claimed")) await fs.rename(path.join(wake, name), path.join(wake, name.replace(`.json.${process.pid}.`, ".json.4194999.")));
+  const next = await all.start(copy, relayWith());
+  await settle();
+  assert.deepEqual(next.prompts(), []);
+});
+
+for (const kill of [false, true]) {
+  test(`a correction sent while off goes before the task result a ${kill ? "crash" : "restart"} cut short, which is told of it`, async (t) => {
+    const all = await setup(t);
+    const relay = relayWith([], { on: (filter) => (filter["#h"] ? pause(100) : null) });
+    const dir = await cutShort(all, relay, { kill });
+    relay.stored.push(say("don't merge A"));
+    const { prompts, told } = await all.start(dir, relay, { script: [{ delayMs: 100 }] });
+    await until(() => prompts().length === 2, "both");
+    assert.deepEqual(contents(prompts()[0]), ["don't merge A"]);
+    assert.match(prompts()[1], /stopped partway[\s\S]*counts more[\s\S]*"don't merge A"[\s\S]*merge its PR/);
+    assert.deepEqual(told, []);
+  });
+}
+
+test("a task result given up after two crashes is told in its chat, and results behind it still run", async (t) => {
+  const all = await setup(t);
+  const { dir } = all;
+  await all.wasHere();
+  const wake = path.join(dir, "wake");
+  await fs.mkdir(wake);
+  const uuid = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+  await fs.writeFile(path.join(wake, `.1-orch-done-a.json.4194999.${uuid}.again.claimed`), JSON.stringify({ id: "orch-done-a", channel: SOLO, prompt: `${TASK}\n\nResult: fine` }));
+  await fs.writeFile(path.join(wake, `.2-orch-done-b.json.4194999.${uuid}.waits.claimed`), JSON.stringify({ id: "orch-done-b", channel: SOLO, prompt: "Task b ended" }));
+  const { prompts, told } = await all.start(dir, relayWith());
+  await until(() => prompts().length === 1 && told.length === 1, "one of each");
+  await settle();
+  assert.match(prompts()[0], /Task b ended/);
+  assert.doesNotMatch(prompts()[0], /stopped partway/);
+  assert.match(told[0].text, /merge its PR.*I stopped twice while working on it/);
+  assert.equal(told.length, 1);
+});
+
+test("in a team channel a correction is a thread of its own: the task result still knows it, and /stop there counts", async (t) => {
+  for (const text of ["don't merge A", "/stop"]) {
+    const all = await setup(t);
+    const relay = relayWith();
+    const dir = await cutShort(all, relay, { channel: TEAM });
+    relay.stored.push(say(text, { channel: TEAM }));
+    const { prompts } = await all.start(dir, relay);
+    await settle();
+    const task = prompts().filter((prompt) => prompt.includes(TASK));
+    if (text === "/stop") assert.deepEqual(prompts(), []);
+    else { assert.equal(task.length, 1); assert.match(task[0], /"don't merge A"/); }
+  }
+});
+
+test("a chat whose type can't be read: its interrupted turn waits, and a /stop from while off counts at once", async (t) => {
+  for (const text of ["don't merge A", "/stop"]) {
+    const all = await setup(t);
+    const dir = await cutShort(all, relayWith());
+    let refuse = true;
+    const relay = relayWith([say(text)], { on: (filter) => { if (refuse && filter.kinds?.includes(39000)) throw new Error("no answer"); } });
+    const { prompts, told } = await all.start(dir, relay, { catchUp: { delays: [60] } });
+    await settle();
+    assert.deepEqual(prompts(), []);
+    if (text === "/stop") { assert.equal(told.length, 1); continue; }
+    refuse = false;
+    await until(() => prompts().length === 2, "then both, in order");
+    assert.deepEqual(contents(prompts()[0]), ["don't merge A"]);
+  }
+});
+
+test("/stop where the chat's type isn't known stops the turn running there at once, the owner's only", async (t) => {
+  for (const tagged of [true, false]) {
+    const { dir, start, wasHere } = await setup(t);
+    await wasHere();
+    const relay = relayWith([say("something old", { channel: SOLO2, ago: 60 })], { on: (filter) => { if (filter.kinds?.includes(39000)) throw new Error("rate-limited"); } });
+    const driver = createMockDriver({ script: [{ delayMs: 2_000 }] });
+    const { runner, prompts, told } = await start(dir, relay, { driver, env: { BUZZ_ACP_RESPOND_TO: "anyone" }, catchUp: { delays: [100], holdMs: 100 } });
+    await runner.wakes.submit({ id: "orch-done-a", channel: SOLO, prompt: TASK });
+    await until(() => prompts().length === 1, "runs");
+    const interrupted = () => driver.calls.some((call) => call.method === "interrupt");
+    assert.equal((await hear(runner, say("/stop", { sk: STRANGER_SK }), SOLO)).type, "held");
+    assert.equal(interrupted(), false);
+    await hear(runner, say("/stop", { tagged }), SOLO);
+    assert.equal(interrupted(), true);
+    assert.match(told[0].text, /Stopped the current turn/);
+  }
+});
+
+test("/stop from a clock that is ahead takes back what was sent before it, and nothing after it", async (t) => {
+  const { dir, start } = await setup(t);
+  await fs.writeFile(path.join(dir, "inbox.json"), JSON.stringify({ version: 1, since: now() - 600, heardAt: now() - 300, open: {}, done: {} }));
+  const relay = relayWith([], { refuse: 1 });
+  const first = await start(dir, relay, { catchUp: { delays: [60_000] } });
+  await hear(first.runner, say("/stop", { ago: -300 }), SOLO);
+  await first.runner.stop();
+  // By the same clock before the /stop, and by a right one after it.
+  relay.stored.push(say("deploy it", { ago: -290 }), say("now build the other thing"));
+  const second = await start(dir, relay);
+  await until(() => second.prompts().length === 1, "the later one is answered");
+  await settle();
+  assert.deepEqual(second.prompts().flatMap(contents), ["now build the other thing"]);
+});
+
+// ---------- a relay that goes on refusing ----------
+
+test("the look back is refused for good: given up after a while, the owner told once, and what was saved goes on", async (t) => {
+  const all = await setup(t);
+  const dir = await cutShort(all, relayWith());
+  const relay = relayWith([say("deploy it", { ago: 100 })], { refuse: 1e9 });
+  await fs.writeFile(path.join(dir, "session-chats.json"), JSON.stringify({ a: { key: TEAM, at: Date.now() - 1_000 }, b: { key: SOLO2, at: Date.now() - 9_000 } }));
+  const { prompts, told, runner } = await all.start(dir, relay, { catchUp: { delays: [40], holdMs: 100, giveUpMs: 700 } });
+  await pause(400);
+  assert.deepEqual([prompts(), told], [[], []], "not yet");
+  await until(() => prompts().length === 1 && told.length === 1, "then");
+  await settle();
+  assert.match(prompts()[0], /merge its PR/);
+  assert.match(told[0].text, /couldn't read what was sent to me while I was off/);
+  assert.equal(told[0].channelId, SOLO2, "a chat with the owner alone");
+  assert.equal(told.length, 1);
+  await runner.stop();
+  // It was told, so it doesn't run later either.
+  const next = await all.start(dir, relayWith(relay.stored));
+  await settle();
+  assert.deepEqual([next.prompts(), next.told], [[], []]);
+});
+
+test("a new message in a chat whose type couldn't be read is answered once it can, before later ones, though the look back is still refused", async (t) => {
+  const { dir, start, wasHere } = await setup(t);
+  await wasHere();
+  let refuse = true;
+  const on = (filter) => { if (filter["#h"] || (refuse && filter.kinds?.includes(39000))) throw new Error("rate-limited: quota exceeded"); };
+  const { runner, prompts } = await start(dir, relayWith([], { on }), { catchUp: { delays: [60_000], holdMs: 60 } });
+  assert.equal((await hear(runner, say("first"), SOLO)).type, "held");
+  await settle();
+  assert.deepEqual(prompts(), []);
+  refuse = false;
+  runner.channels.metaFailures.clear();
+  await hear(runner, say("second"), SOLO);
+  await until(() => prompts().flatMap(contents).length === 2, "both");
+  assert.deepEqual(prompts().flatMap(contents), ["first", "second"]);
+});
+
+test("many senders whose profiles come slowly don't make the owner wait longer than the limit, and are answered after", async (t) => {
+  const { dir, start, wasHere } = await setup(t);
+  await wasHere();
+  const people = Array.from({ length: 12 }, (_, i) => String(50 + i).repeat(32));
+  const relay = relayWith(people.slice(0, 6).map((sk, i) => say(`old ${i}`, { channel: TEAM, sk, ago: 200 - i })), { on: (filter) => (filter.kinds?.includes(0) ? pause(200) : null) });
+  const { runner, prompts } = await start(dir, relay, { env: { BUZZ_ACP_RESPOND_TO: "anyone" }, catchUp: { holdMs: 500 }, options: { isOwnerSibling: undefined } });
+  const began = Date.now();
+  for (const [i, sk] of people.slice(6).entries()) await hear(runner, say(`new ${i}`, { channel: TEAM, sk }), TEAM);
+  await hear(runner, say("urgent"), SOLO);
+  await until(() => prompts().some((prompt) => prompt.includes("urgent")), "the owner's");
+  assert.ok(Date.now() - began < 1_000, `${Date.now() - began} ms`);
+  await until(() => prompts().length === 13, "everyone", 8_000);
+  await settle();
+  assert.equal(new Set(prompts().flatMap(contents)).size, 13);
 });
 
 // ---------- what isn't known isn't decided ----------

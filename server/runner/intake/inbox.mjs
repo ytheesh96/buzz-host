@@ -68,7 +68,7 @@ export class Inbox {
         if (HEX64.test(id)) this.open.set(id, { at: seconds(entry?.at), tries: seconds(entry?.tries), began: entry?.began === true });
       }
       for (const [id, at] of Object.entries(raw.done ?? {})) if (HEX64.test(id)) this.done.set(id, seconds(at));
-      for (const [key, stop] of Object.entries(raw.stops ?? {})) this.stops.set(key, { at: seconds(stop?.at), told: stop?.told === true });
+      for (const [key, stop] of Object.entries(raw.stops ?? {})) this.stops.set(key, { at: seconds(stop?.at), told: stop?.told === true, ...(stop?.sent ? { sent: seconds(stop.sent) } : {}) });
       this.unsureBefore = seconds(raw.unsureBefore);
       this.fresh = false;
       const now = seconds(this.clock() / 1000);
@@ -95,18 +95,25 @@ export class Inbox {
     this.gaps = [];
   }
 
-  /** Nothing sent in conversation `key` (a channel: all of its) up to `at` (seconds) is answered late, also after a restart. */
-  stop(key, at, { told = true } = {}) {
+  /**
+   * Nothing sent in conversation `key` (a channel: all of its) up to `at` (seconds) is answered
+   * late, also after a restart. `sent`: when the stop itself says it was sent, by a clock that is ahead.
+   */
+  stop(key, at, { told = true, sent = 0 } = {}) {
     this.stops.delete(key);
-    this.stops.set(key, { at: seconds(at), told });
+    this.stops.set(key, { at: seconds(at), told, ...(sent ? { sent: seconds(sent) } : {}) });
     return this.save();
   }
 
-  /** The stop that covers a message sent in conversation `key` at `at`, or null. */
+  /**
+   * The stop that covers a message sent in conversation `key` at `at`, or null. One that says it
+   * was sent later than now comes from a clock that is ahead, like the stop's own (`sent`).
+   */
   stopOver(key, at) {
+    const now = seconds(this.clock() / 1000);
     let found = null;
     for (const [over, stop] of this.stops) {
-      if ((over === key || inChannelScope(key, over)) && at <= stop.at && !found?.told) found = stop;
+      if ((over === key || inChannelScope(key, over)) && (at <= stop.at || (at > now && at <= (stop.sent ?? 0))) && !found?.told) found = stop;
     }
     return found;
   }
