@@ -32,7 +32,21 @@ export function conversationKey(pool, channel, root) {
   return channel;
 }
 
-export function createControlHandler({ pool, recovery = null, drivers = {}, build = "native", pid = process.pid, freshDir = "", busy = null, wake = null } = {}) {
+/** `stopClicked(key, stop, { inChannel })` runs a Stop and takes back what a start hasn't answered there yet (main.mjs). */
+export function createControlHandler({ pool, recovery = null, stopClicked = (_key, stop) => stop(), drivers = {}, build = "native", pid = process.pid, freshDir = "", busy = null, wake = null } = {}) {
+  /** One Stop: the turn, a move to the backup runtime, and an armed auto-resume. */
+  async function stopTurn({ target, inChannel, turnId }) {
+    let result = (await pool?.cancel?.(target, { inChannel, turnId })) ?? { cancelled: false };
+    if (result.reason === "turn-changed") {
+      // Hit a usage limit and is moving to the backup runtime under the same id: stop that. Otherwise
+      // the named turn is over: stop nothing, an armed auto-resume included.
+      if (!await recovery?.stopTurn?.(target, turnId)) return result;
+      result = { cancelled: true };
+    }
+    const resumes = recovery ? (await recovery.onOwnerCancel(target).catch(() => ({ cancelled: 0 }))).cancelled : 0;
+    return resumes ? { ...result, cancelled: true, cancelledResumes: resumes } : result;
+  }
+
   return async function handle(request) {
     if (!request || typeof request !== "object" || Array.isArray(request)) return { error: "invalid request" };
     const op = request.op;
@@ -106,21 +120,14 @@ export function createControlHandler({ pool, recovery = null, drivers = {}, buil
       // find the named turn anywhere in this channel, and never outside it.
       const named = turnId === undefined ? "" : pool?.keyOfTurn?.(channel, turnId) || recovery?.keyOfTurn?.(channel, turnId) || "";
       const target = named || (inChannel ? channel : key);
-      let result = (await pool?.cancel?.(target, { inChannel: inChannel && !named, turnId })) ?? { cancelled: false };
-      if (result.reason === "turn-changed") {
-        // Hit a usage limit and is moving to the backup runtime under the same id: stop that. Otherwise
-        // the named turn is over: stop nothing, an armed auto-resume included.
-        if (!await recovery?.stopTurn?.(target, turnId)) return result;
-        result = { cancelled: true };
-      }
-      const resumes = recovery ? (await recovery.onOwnerCancel(target).catch(() => ({ cancelled: 0 }))).cancelled : 0;
-      return resumes ? { ...result, cancelled: true, cancelledResumes: resumes } : result;
+      return stopClicked(target, () => stopTurn({ target, inChannel: inChannel && !named, turnId }), { inChannel: inChannel && !named });
     }
     if (op === "new") {
       const state = await pool?.getState?.(key);
       if (["active", "compacting"].includes(state?.state)) return { error: "Wait for the turn to finish before starting a new session." };
       const result = await pool?.newSession?.(key);
       if (result?.error) return { error: result.error };
+      await stopClicked(key, async () => ({ cancelled: false }));
       await recovery?.onOwnerNewSession?.(key).catch?.(() => {});
       if (freshDir) {
         await fs.mkdir(freshDir, { recursive: true, mode: 0o700 });

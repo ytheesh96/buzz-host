@@ -25,12 +25,13 @@ export class EventQueue {
     return state;
   }
 
-  async enqueue(key, event, { handler, route = "", steer = true, wake = false, scope = null, fresh = false } = {}) {
+  /** `late`: from the catch-up of a start (catch-up.mjs). Never folded into a running turn, and nothing overtakes it. */
+  async enqueue(key, event, { handler, route = "", steer = true, wake = false, scope = null, fresh = false, late = false } = {}) {
     const state = this.state(key);
     if (handler) this.handlers.set(key, handler);
-    const item = { event, route, wake, fresh: fresh === true || scope?.fresh === true };
+    const item = { event, route, wake, fresh: fresh === true || scope?.fresh === true, ...(late ? { late } : {}) };
     if (state.active) {
-      if (!state.active.wake && !wake && steer && state.active.steerable && state.active.route === route) {
+      if (!late && !state.pending.some((waiting) => waiting.late) && !state.active.wake && !wake && steer && state.active.steerable && state.active.route === route) {
         const steerFn = typeof state.active.steer === "function"
           ? state.active.steer
           : typeof state.active.driver?.steer === "function"
@@ -74,8 +75,15 @@ export class EventQueue {
     state.timer = setTimeout(() => {
       state.timer = null;
       void this.flush(key).catch(this.onError);
+      // Its messages may be taken back by now, with a wake still waiting behind them.
+      this.pumpWaitingScopes();
     }, this.batchWindowMs);
     state.timer.unref?.();
+  }
+
+  /** Does a wake go next? One that lets messages go first (`behind`) waits for those there are. */
+  isWakeNext(state) {
+    return Boolean(state.wakePending.length) && !(state.wakePending[0].behind && state.pending.length);
   }
 
   pumpWaitingScopes(excludeKey = "") {
@@ -83,7 +91,7 @@ export class EventQueue {
     for (const [scopeKey, state] of this.scopes) {
       if (this.running >= this.maxConcurrent) break;
       if (scopeKey === excludeKey || state.active) continue;
-      if (state.wakePending.length) {
+      if (this.isWakeNext(state)) {
         const next = state.wakePending.shift();
         void this.dispatchWake(scopeKey, next).catch(this.onError);
       } else if (state.pending.length && !state.timer) {
@@ -138,6 +146,7 @@ export class EventQueue {
       shouldYield: () => this.isWaitedFor(key),
       turnId: `turn-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
       startedAt: Date.now(),
+      late: all.filter((item) => item.late).map((item) => item.event.id),
     };
     active.onHold = this.holdFor(active);
     state.active = active;
@@ -153,7 +162,7 @@ export class EventQueue {
       this.running--;
       state.active = null;
       state.lastUsed = Date.now();
-      if (state.wakePending.length) {
+      if (this.isWakeNext(state)) {
         const nextWake = state.wakePending.shift();
         void this.dispatchWake(key, nextWake).catch(this.onError);
       } else if (state.pending.length) {
@@ -168,6 +177,7 @@ export class EventQueue {
     const wakeEvent = { id: `wake-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`, content: prompt, kind: "wake" };
     const savedPending = state.pending.splice(0);
     state.setAside = savedPending.length;
+    state.aside = savedPending;
     // A wake never inherits (or consumes) a message's fresh-session request.
     const savedFresh = state.pendingFresh;
     state.pendingFresh = false;
@@ -182,6 +192,7 @@ export class EventQueue {
         throw error;
       } finally {
         state.setAside = 0;
+        state.aside = null;
         if (savedPending.length) state.pending.unshift(...savedPending);
         state.pendingFresh = state.pendingFresh || savedFresh;
       }
@@ -190,11 +201,12 @@ export class EventQueue {
     return this.flush(key, wrapped);
   }
 
-  beginWake(key, prompt, handler) {
+  /** `behind`: messages that wait there already go first. */
+  beginWake(key, prompt, handler, { behind = false } = {}) {
     const state = this.state(key);
-    if (state.active || state.wakePending.length || this.running >= this.maxConcurrent) {
+    if (state.active || (behind && state.pending.length) || state.wakePending.length || this.running >= this.maxConcurrent) {
       return new Promise((resolve, reject) => {
-        state.wakePending.push({ prompt, handler, resolve, reject });
+        state.wakePending.push({ prompt, handler, resolve, reject, behind });
         if (state.active) this.notifyWaiting(key);
       });
     }
@@ -229,7 +241,7 @@ export class EventQueue {
       this.running--;
       state.active = null;
       state.lastUsed = Date.now();
-      if (state.wakePending.length) {
+      if (this.isWakeNext(state)) {
         const nextWake = state.wakePending.shift();
         void this.dispatchWake(key, nextWake).catch(this.onError);
       } else if (state.pending.length) {
@@ -237,6 +249,35 @@ export class EventQueue {
       }
       this.pumpWaitingScopes(key);
     }
+  }
+
+  /** Is something from the catch-up of a start still to be started in `key`? */
+  hasLate(key) {
+    return [...this.scopes].some(([scopeKey, state]) => (scopeKey === key || inChannelScope(scopeKey, key))
+      && ([...state.pending, ...(state.aside ?? [])].some((item) => item.late) || (state.active?.late?.length > 0 && !state.active.reachedPool)));
+  }
+
+  /**
+   * /stop, /new or Stop in `key` (a channel: all its conversations): what a start is still to
+   * answer there no longer runs. The ids taken back. A turn that didn't reach the pool yet ends
+   * by itself (`active.takenBack`).
+   */
+  takeBack(key) {
+    const ids = [];
+    for (const [scopeKey, state] of this.scopes) {
+      if (scopeKey !== key && !inChannelScope(scopeKey, key)) continue;
+      for (const list of [state.pending, state.aside ?? []]) {
+        const over = list.filter((item) => item.late);
+        if (!over.length) continue;
+        ids.push(...over.map((item) => item.event.id));
+        list.splice(0, list.length, ...list.filter((item) => !item.late));
+      }
+      if (state.active?.late?.length && !state.active.reachedPool && !state.active.takenBack) {
+        state.active.takenBack = true;
+        ids.push(...state.active.late);
+      }
+    }
+    return ids;
   }
 
   rememberDelivered(state, eventId) {

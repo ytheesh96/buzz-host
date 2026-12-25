@@ -800,7 +800,12 @@ export class SessionPool {
         cancelled = true;
         this.cancelMemoryWait(state.memoryWait);
       }
-      if (!state.active) continue;
+      if (!state.active) {
+        // Its turn is still opening the session: it ends before its prompt.
+        const [opening] = turnId === undefined ? state.waiting : [];
+        if (opening) { cancelled = true; opening.stop.abort(); }
+        continue;
+      }
       cancelled = true;
       state.active.stop?.abort();
       // Named, so a driver whose session is on other work (a Claude timer's turn) leaves that alone.

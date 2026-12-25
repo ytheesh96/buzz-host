@@ -84,7 +84,7 @@ async function setup(t) {
   });
   t.after(async () => {
     await runner.stop().catch(() => {});
-    await fs.rm(dir, { recursive: true, force: true });
+    await fs.rm(dir, { recursive: true, force: true, maxRetries: 5 });
   });
   /** Claude got a message containing `text`. */
   const reached = async (text) => (await fs.readFile(logFile, "utf8").catch(() => "")).split("\n").filter(Boolean)
