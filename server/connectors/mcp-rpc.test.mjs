@@ -73,6 +73,28 @@ test("mcp.get: failures from the agent's run folder, redacted; mcp.inherited: na
   assert.ok(!JSON.stringify(inherited).includes("hidden-config-value"));
 });
 
+test("mcp.set: two saves made from the same list at once: the second is refused, nothing of it written; without a base it still saves", async (t) => {
+  const { rpc, meta } = await setup(t);
+  const list = (...servers) => ({ servers, enabledInherited: [] });
+  const named = (name, digit) => ({ ...docs, name, slot: digit.repeat(16) });
+  const value = { name: envName("c".repeat(16), "TOKEN"), value: SECRET };
+  const base = (await rpc["mcp.get"]({}, { pubkey: PK }, admin)).list;
+  const results = await Promise.allSettled([
+    rpc["mcp.set"]({}, { pubkey: PK, base, list: list(named("one", "b")) }, admin),
+    rpc["mcp.set"]({}, { pubkey: PK, base, list: list(named("two", "c")), values: [value] }, admin),
+  ]);
+  assert.deepEqual(results.map((r) => r.status).sort(), ["fulfilled", "rejected"]);
+  assert.match(results.find((r) => r.status === "rejected").reason.message, /changed somewhere else.*nothing was saved/);
+  const won = results.find((r) => r.status === "fulfilled").value;
+  assert.deepEqual(meta().mcpServers, won.list);
+  assert.deepEqual(won.valueNames, won.list.servers[0].name === "two" ? [value.name] : []);
+  // From the list as it is now, and from an app that doesn't say.
+  await rpc["mcp.set"]({}, { pubkey: PK, base: won.list, list: list(docs) }, admin);
+  await rpc["mcp.set"]({}, { pubkey: PK, list: list(named("old", "d")) }, admin);
+  assert.deepEqual(meta().mcpServers.servers.map((s) => s.name), ["old"]);
+  await assert.rejects(rpc["mcp.set"]({}, { pubkey: PK, base: "nonsense", list: list(docs) }, admin), /changed somewhere else/);
+});
+
 test("mcp.test: probes the server with its values on the host; the error comes back redacted", async (t) => {
   const { rpc, probes } = await setup(t);
   await rpc["mcp.set"]({}, { pubkey: PK, list: { servers: [docs], enabledInherited: [] }, values: [{ name: envName(SLOT, "TOKEN"), value: SECRET }] }, admin);

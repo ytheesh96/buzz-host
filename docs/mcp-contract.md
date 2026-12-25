@@ -47,7 +47,7 @@ routes by: a call for an agent on m1 goes to m1's host (or pass
 | Method | Params | Result |
 |---|---|---|
 | `mcp.get` | `{pubkey}` | `View` |
-| `mcp.set` | `{pubkey, list: McpList, values?: [{name, value}], carry?: [{from, to}], removeUnused?: boolean}` | `View` |
+| `mcp.set` | `{pubkey, list: McpList, base?: McpList, values?: [{name, value}], carry?: [{from, to}], removeUnused?: boolean}` | `View` |
 | `mcp.values.names` | `{pubkey}` | `{names: string[]}` |
 | `mcp.values.set` | `{pubkey, rows?: [{name, value}], remove?: string[]}` | `{names: string[]}` |
 | `mcp.inherited` | `{pubkey, runtime?}` | `{servers: [{name, source}], runtime, error?}` |
@@ -75,6 +75,9 @@ type View = {
   the list uses, but only if the record still holds exactly the list written.
   A failure before the list write deletes nothing. A value for a slot that's
   not in `list` is refused. It also clears the agent's recorded failures.
+- **`base`** is the list the change was made from, as `mcp.get` returned it. If
+  another one is saved by now, `mcp.set` refuses and writes nothing: read the
+  list again and redo the change. Without `base` it isn't checked (older apps).
 - **`carry`** is upstream's edit (AgentMcpServers `submit` in #4440): an
   edited server moves to a new slot, and the values saved under its old slot
   go with it. Upstream's form reads them back and re-stages them; values never
