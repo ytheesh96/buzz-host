@@ -589,7 +589,9 @@ test("concurrency cap queues overflow FIFO, preserves target agent on promotion,
     // Finish t1 -> t3 promotes and opens its Solo chat on Giraffe!
     h.relay.deliver(t1.workerChannelId, CONDUCTOR, "done-1");
     await h.call("_acp_turn_done", { channel: t1.workerChannelId, stopReason: "end_turn" }, CONDUCTOR);
-    await new Promise((r) => setTimeout(r, 30));
+    // The signal is answered before t1 is settled and saved; only then t3 starts, and its wake file comes last.
+    const deadline = Date.now() + 10_000;
+    while (!(await listWakes(h.dataDir, GIRAFFE)).length && Date.now() < deadline) await new Promise((r) => setTimeout(r, 5));
 
     const t3Status = await h.call("orch_status", { taskId: t3.taskId });
     assert.equal(t3Status.task.status, "starting");
