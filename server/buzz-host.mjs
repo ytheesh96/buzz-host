@@ -2187,8 +2187,8 @@ const methods = {
 
   async remove(config, { pubkey }, session) {
     checkPubkey(pubkey);
-    const existing = await meta(pubkey).catch(() => undefined);
-    if (!existing) return {};
+    // Not here: an error, or a delete sent to the wrong computer would look done.
+    const existing = await meta(pubkey);
     assertAgentAccess(session, existing);
     await services.disableAndStop(pubkey).catch(() => {});
     await runnerManager.cleanupAgent(pubkey).catch(() => {});

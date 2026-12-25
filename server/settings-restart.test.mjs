@@ -96,7 +96,7 @@ async function connect(port) {
   };
 }
 
-test("instructions.set and settings.set on a busy agent restart it after its turn", { timeout: 60_000 }, async (t) => {
+test("instructions.set and settings.set on a busy agent restart it after its turn; removing an agent that isn't here is an error", { timeout: 60_000 }, async (t) => {
   // Short: the runner's control socket lives under it (Unix socket paths are capped).
   // Runs last-added-first: close the socket, stop buzz-host, then delete its HOME.
   const defer = cleanup(t);
@@ -171,5 +171,9 @@ test("instructions.set and settings.set on a busy agent restart it after its tur
 
   // Idle: at once.
   assert.deepEqual(await admin.call("instructions.set", { pubkey, instructions: "Be kind." }), { restart: "now" });
+  await assert.rejects(admin.call("remove", { pubkey: pk(2) }), /Agent not found on this host/);
+  assert.deepEqual(await admin.call("remove", { pubkey }), {});
+  await assert.rejects(fs.stat(dir), { code: "ENOENT" });
+  await assert.rejects(admin.call("remove", { pubkey }), /Agent not found on this host/);
   assert.equal(await restarts(), 2);
 });
