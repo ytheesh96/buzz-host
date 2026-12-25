@@ -320,6 +320,36 @@ test("auto-deploy: failing tests abort without touching live files and deduplica
   assert.equal(fs.existsSync(path.join(fx.stateDir, "last-failed-sha")), false);
 });
 
+test("auto-deploy: a failure in any of the test folders keeps the live files", (t) => {
+  const fx = makeFixture(t);
+  assert.equal(fx.runDeploy().code, 0);
+  // The script's own test commands. They would take themselves for a part of this run.
+  const own = { BUZZ_HOST_TEST_CMD: "", NODE_TEST_CONTEXT: undefined };
+  const folders = ["server", "attention", "memory"];
+  const commit = (failing) => {
+    for (const folder of folders) {
+      fs.mkdirSync(path.join(fx.work, folder), { recursive: true });
+      fs.writeFileSync(path.join(fx.work, folder, "gate.test.mjs"), `import test from "node:test";\ntest("gate", () => { if (${folder === failing}) throw new Error("no"); });\n`);
+    }
+    fs.writeFileSync(path.join(fx.work, "server", "buzz-host.mjs"), `// failing: ${failing}\n`);
+    git(fx.work, ["add", "."]);
+    git(fx.work, ["commit", "-m", `failing: ${failing}`]);
+    git(fx.work, ["push", "origin", "main"]);
+  };
+  const live = () => fs.readFileSync(path.join(fx.libDir, "buzz-host.mjs"), "utf8");
+  for (const folder of folders) {
+    commit(folder);
+    const res = fx.runDeploy(own);
+    assert.equal(res.code, 1, folder);
+    assert.match(res.stderr, /pre-deploy tests failed/);
+    assert.equal(live(), "// buzz-host.mjs v1\n");
+  }
+  commit("none");
+  const res = fx.runDeploy(own);
+  assert.equal(res.code, 0, res.stderr);
+  assert.equal(live(), "// failing: none\n");
+});
+
 test("auto-deploy: failed health check automatically rolls back live files and systemd units", (t) => {
   const fx = makeFixture(t);
   assert.equal(fx.runDeploy().code, 0);
