@@ -883,7 +883,8 @@ export function createAttention({ dataDir, runDir, log = console, extra, pluginT
       } catch (error) {
         if (error.code !== "ENOENT") log.warn(`attention: result ${id}: ${error.message}`);
         const waiting = [...queued].some((name) => name.endsWith(`-${id}.json`));
-        if (waiting || seconds() - wake.at < LOST_AFTER_S) continue;
+        // `request`: its file is still to be written (plugin-watches.mjs send).
+        if (waiting || wake.request || seconds() - wake.at < LOST_AFTER_S) continue;
         result = { outcome: "lost", detail: "no result" };
       }
       await mutate(pubkey, async (current) => {

@@ -3170,8 +3170,10 @@ async function shutdown(signal) {
   server?.close();
   guestServer?.close();
   await mcpServer.stop().catch(() => {});
-  await attention.pluginWatches.stop();
+  // Both at once: a tool call that sets up a watch may be waiting for its program.
+  const watchesStopped = attention.pluginWatches.stop();
   pluginTools.stop();
+  await watchesStopped;
   await runnerManager.close().catch(() => {});
   await linkManager.close().catch(() => {});
   await delegateExecutor.close().catch(() => {});

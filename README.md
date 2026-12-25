@@ -799,9 +799,10 @@ to agents it runs itself, so buzz-host runs them too, from the plugins' own code
     The agent is told once after about an hour of tries, for all its watches together, and after about a
     day of them the watch ends. A computer that slept uses up no tries.
   - *Commands.* The app's watches can also run any command (`attention/command`). Not here.
-  - *Whose comments count.* The rules under GitHub's settings in the app are kept on that computer only,
-    so buzz-host uses the ones Buzz starts with: everyone's comments wake the agent, except its own that
-    start with 🤖. Such a turn doesn't count as started by the owner.
+  - *Whose comments count.* The rules under GitHub's settings in the app are kept on that computer only.
+    Here only comments and reviews by the account `gh` is signed in with wake the agent, except those that
+    start with 🤖: on a public repository anybody can write one, and the agent may have a shell. In the app
+    everyone's do until the owner sets rules. Such a turn doesn't count as started by the owner.
 - **Storage of docs.** Kind 45010 revisions in a private system channel per doc. The app makes that
   channel with the owner's key; buzz-host has only the agent's, so the agent makes it, makes the owner
   its owner and steps down to member before anything is written. The doc is then among the owner's own

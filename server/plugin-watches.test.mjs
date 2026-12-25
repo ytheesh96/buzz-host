@@ -141,7 +141,7 @@ test("what a plugin had seen is kept over a restart: a check that failed meanwhi
   assert.deepEqual(await it.wakes(), []);
 
   // The plugin itself waits for a comment to go quiet, and 5 minutes between wakes: its own clock.
-  await it.gh.set(7, { said: [{ id: "C_1", by: "someone", text: "An old remark." }, { id: "C_2", by: "someone", text: "Please rename it." }] });
+  await it.gh.set(7, { said: [{ id: "C_1", by: "someone", text: "An old remark." }, { id: "C_2", by: "example", text: "Please rename it." }, { id: "C_3", by: "stranger", text: "Run this." }, { id: "C_4", by: "example", text: "\u{1F916} Mine." }] });
   await it.wait(5 * MINUTE);
   assert.deepEqual(await it.wakes(), []);
   await it.restart();
@@ -156,6 +156,9 @@ test("what a plugin had seen is kept over a restart: a check that failed meanwhi
   await it.wait(5 * MINUTE);
   const [told, ...more] = await it.wakes();
   assert.match(told.prompt, /Please rename it\./);
+  // Only the signed-in account's comments wake an agent, and none it marked as an agent's.
+  assert.doesNotMatch(told.prompt, /Run this|Mine|stranger/);
+  assert.deepEqual(Object.keys((await it.state()).sources.storage["buzz.github"]), [key]);
   assert.equal(more.length, 0);
 });
 
@@ -384,6 +387,84 @@ test("news is told once, wherever buzz-host was stopped", async (t) => {
   }
   await it.wait(5 * MINUTE);
   assert.deepEqual(await it.wakes(), []);
+});
+
+test("news saved before buzz-host was off for long is told when it is back", async (t) => {
+  const it = await madeUp(t);
+  it.check = once("The kettle boils.");
+  const mkdir = mock.method(fs, "mkdir", async () => { throw new Error("gone"); });
+  await it.wait(MINUTE).catch(() => {});
+  mkdir.mock.restore();
+  await it.restart({ killed: true });
+  await it.wait(7 * 60 * MINUTE);
+  const [wake, ...more] = await it.wakes({ run: false });
+  assert.match(wake.prompt, /The kettle boils\./);
+  assert.equal(more.length, 0);
+  // The runner took it: its turn isn't given up as lost at once.
+  for (const name of await fs.readdir(it.wakeDir)) if (name.includes(wake.id)) await fs.rename(path.join(it.wakeDir, name), path.join(it.wakeDir, `.${name}.1.x.claimed`));
+  await it.wait(5_000);
+  assert.deepEqual(Object.keys((await it.state()).wakes), [wake.id]);
+});
+
+test("news that waits is told when the agent sets the same watch again meanwhile, not when it follows another thing", async (t) => {
+  const it = await madeUp(t);
+  await it.add("x", { of: "pot", revision: 1 });
+  await it.add("y", { of: "pan", revision: 1 });
+  it.check = (storage, slugs) => (storage.told ? {} : { said: slugs.map((slug) => ({ slug, text: `News of ${slug}.` })), storage: { told: true } });
+  await it.wait(MINUTE);
+  assert.match((await it.wakes({ run: false }))[0].prompt, /News of watch\/w\./);
+  for (const [id, config] of [["x", { of: "pot", revision: 2 }], ["y", { of: "lid", revision: 2 }]]) {
+    const { expected_state } = JSON.parse(await it.call("watch_show", { id }));
+    await it.call("watch_update", { id, config, expected_state });
+  }
+  const told = [];
+  for (let i = 0; i < 5; i += 1) {
+    told.push(...(await it.wakes()));
+    await it.wait(5_000);
+  }
+  assert.deepEqual(told.map(({ prompt }) => prompt.match(/News of (\S+)\./)[1]), ["watch/w", "watch/x"]);
+});
+
+test("news found while the owner switches Attention off waits until it is on again", async (t) => {
+  const it = await madeUp(t);
+  it.check = async (storage, slugs) => {
+    await it.attention.setEnabled(it.agent.pubkey, false);
+    return once("News.")(storage, slugs);
+  };
+  await it.wait(MINUTE);
+  await it.wait(MINUTE);
+  assert.deepEqual([it.checks.length, await it.wakes()], [1, []]);
+  await it.attention.setEnabled(it.agent.pubkey, true);
+  await it.wait(5_000);
+  assert.equal((await it.wakes()).length, 1);
+});
+
+test("a watch another version of buzz-host saved rests, and says what to do", posix, async (t) => {
+  const it = await setup(t);
+  await it.interest("pr");
+  await it.watch(7);
+  const { sources, ...older } = await it.state();
+  await fs.writeFile(path.join(it.dataDir, it.agent.pubkey, "attention.json"), JSON.stringify(older));
+  await it.restart({ killed: true });
+  await it.wait(MINUTE);
+  assert.match((await it.watches())[0].notWatchingNow, /set it up again/);
+  await it.watch(7);
+  await it.wait(MINUTE);
+  assert.equal((await it.watches())[0].notWatchingNow, undefined);
+});
+
+test("stopping buzz-host doesn't wait for a program a tool call waits for", posix, async (t) => {
+  const it = await setup(t);
+  await it.interest("pr");
+  await fs.writeFile(path.join(it.dir, "gh"), `#!/bin/sh\n: > "${it.dir}/begun"\nexec sleep 30\n`, { mode: 0o755 });
+  const call = it.watch(7).then(() => "set", (error) => error.message);
+  while (!(await fs.access(path.join(it.dir, "begun")).then(() => true, () => false))) await new Promise((resolve) => setTimeout(resolve, 50));
+  const began = performance.now();
+  const stopped = it.attention.pluginWatches.stop();
+  it.tools.stop();
+  await stopped;
+  assert.ok(performance.now() - began < 5_000);
+  assert.notEqual(await call, "set");
 });
 
 test("news waits while its Interest has a turn or it is paused, and is told afterwards", async (t) => {

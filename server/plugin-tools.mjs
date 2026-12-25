@@ -57,6 +57,24 @@ const TROUBLE = new Map([
   ["gh", [[/auth login|bad credentials|HTTP 401/i, "gh isn't signed in to GitHub on this computer. `gh auth login` signs it in."]]],
 ]);
 const MAX_PROGRAM_OUTPUT = 8 << 20;
+/** What a plugin finds in storage for its watches whatever it kept there, and is not kept.
+ * GitHub's: whose comments and reviews wake agents. The owner's own rules stay in their app,
+ * and on a public repository anybody can write one, so here it is the signed-in account's. */
+const SET_HERE = new Map([
+  ["buzz.github", {
+    "buzz.github.author-policy.v2": JSON.stringify({ version: 2, text: "deny author:@me prefix:\u{1F916}\nallow author:@me", fallback: "deny" }),
+  }],
+]);
+const storageFor = (plugin, stored) => ({ ...stored, ...SET_HERE.get(plugin) });
+const storageOf = (plugin, stored) => {
+  const own = SET_HERE.get(plugin) ?? {};
+  return Object.fromEntries(Object.entries(stored).filter(([key]) => !Object.hasOwn(own, key)));
+};
+/** What a tool's description leaves out about this computer. */
+const HERE = new Map([
+  ["github_watch_pr", "On this computer, only comments and reviews by the signed-in GitHub account wake you, whatever the owner's rules are. Other people's and bots' don't; read those with gh when you need them."],
+]);
+const describedHere = (tool) => (HERE.has(tool.name) ? { ...tool, description: `${tool.description} ${HERE.get(tool.name)}` } : tool);
 /** What no plugin posts: who the agent is (0), deletions (5), sign-ins, its memory. */
 const NEVER_POSTED = new Set([0, 5, 22242, 24242, 27235, 30174]);
 
@@ -383,7 +401,7 @@ function startProcess({ core, node, pingMs, stuckMs, log, onEnd }) {
     if (message.id === 0) return;
     const call = calls.get(message.id);
     if (message.error !== undefined) call?.fail(new Error(String(message.error)));
-    else call?.done(call.watching ? { result: message.result, storage: message.storage } : message.result);
+    else call?.done(call.watching ? { result: message.result, storage: storageOf(call.plugin.id, message.storage) } : message.result);
   }
 
   let buffered = [];
@@ -450,7 +468,7 @@ function startProcess({ core, node, pingMs, stuckMs, log, onEnd }) {
         const { plugin, tool, args, context, slugs, watching } = details;
         send({
           id, op: slugs ? "check" : "call", plugin: plugin.id, tool, args, agent, context, slugs,
-          ...(watching ? { watching: { enabled: watching.enabled, attention: watching.attention, storage: watching.storage } } : {}),
+          ...(watching ? { watching: { enabled: watching.enabled, attention: watching.attention, storage: storageFor(plugin.id, watching.storage) } } : {}),
         });
       });
     },
@@ -629,7 +647,7 @@ export function createPluginTools({
       const on = canLock ? may.filter(({ id }) => switches.isOn(owner, id)) : [];
       return {
         key: on.filter(({ tools }) => tools.length).map(({ id }) => id).join(),
-        tools: on.flatMap((plugin) => plugin.tools),
+        tools: on.flatMap((plugin) => plugin.tools).map(describedHere),
         notes: [...on.map((plugin) => plugin.note), awayNote(on)].filter(Boolean),
       };
     };

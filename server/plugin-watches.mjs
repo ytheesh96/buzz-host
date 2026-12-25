@@ -53,6 +53,9 @@ const sha256 = (text) => createHash("sha256").update(text).digest("hex");
 const watchesIn = (record) => Object.values(record.attention).filter(({ value }) => value.type === "source");
 /** What a watch follows. Pausing or renaming it leaves this as it is. */
 const followed = ({ provider, config }) => sha256(JSON.stringify([provider, config]));
+/** What its news is about: `initial` and `revision` are new each time its tool sets it again. */
+const about = ({ provider, config: { initial, revision, ...subject } }) => sha256(JSON.stringify([provider, subject]));
+const UNKNOWN_SESSION = "It was saved by another version of buzz-host. Its agent has to set it up again.";
 /** A watch in words: GitHub's has the address of its pull request. */
 const nameOf = ({ slug, value }) => value.name ?? Object.values(value.config).find((one) => typeof one === "string") ?? core.parseSlug(slug).id;
 const completed = (record, object) => core.objectAt(record, object.slug, seconds())?.status === "completed";
@@ -71,7 +74,7 @@ export function createPluginWatches({ tools, attention, runtimeNow, log = consol
   let stopped = false;
 
   /** What is kept of a watch, anew when it follows something else:
-   *   of, at    what it follows, and when that was saved
+   *   of, at    what it follows, and when that was saved;  about: what its news is about
    *   session   the runtime and folder of the session that set it
    *   changed   when the plugin last had something new to store
    *   said      what the plugin said that has not woken the agent yet
@@ -82,9 +85,12 @@ export function createPluginWatches({ tools, attention, runtimeNow, log = consol
     const of = followed(value);
     const had = watches[slug]; // proto-safe: always "watch/…"
     if (had?.of === of && had.at === modifiedAt) return had;
-    const { session, said, noted } = had ?? {};
+    const { session, said, noted, tries } = had ?? {};
+    // Its plugin counts that news as told, so it is kept when the agent sets the same watch
+    // again. That it failed (tries) is no news by then.
+    const news = had && (had.of === of || (had.about === about(value) && !tries)) ? { said } : {};
     // Saved anew, as when its owner switches it on again, it has all its tries.
-    const next = { of, at: modifiedAt, changed: seconds(), session, noted, ...(had?.of === of ? { said } : {}) };
+    const next = { of, about: about(value), at: modifiedAt, changed: seconds(), session, noted, ...news };
     return (watches[slug] = JSON.parse(JSON.stringify(next))); // without what is undefined. proto-safe: always "watch/…"
   }
   const kept = (state, slug) => state.sources.watches[slug] ?? {}; // proto-safe: always "watch/…"
@@ -131,6 +137,7 @@ export function createPluginWatches({ tools, attention, runtimeNow, log = consol
 
   /** Starts a turn for each watch that said something, as far as there is room. -> the record */
   function deliver(pubkey, state, record) {
+    if (!record.attentionEnabled) return record; // switched off during a check: it waits
     for (const [slug, entry] of Object.entries(state.sources.watches)) {
       const object = record.attention[slug];
       if (!entry.said || !object || !isOn(record, object) || (entry.reason && !entry.tries) || !room(pubkey, state, object.value.interest_id)) continue;
@@ -171,7 +178,12 @@ export function createPluginWatches({ tools, attention, runtimeNow, log = consol
       if (!there.some((name) => name.includes(request.id)))
         await replaceFile(path.join(dir, `${at * 1000}-${request.id}.json`), JSON.stringify(request), { tmp: path.join(dir, `.${request.id}.tmp`) });
     await mutate(pubkey, (state) => {
-      for (const { request } of open) delete state.wakes[request.id]?.request;
+      for (const { request } of open) {
+        const wake = state.wakes[request.id];
+        if (!wake) continue;
+        delete wake.request;
+        wake.at = seconds(); // the runner has it from now on (attention.mjs LOST_AFTER_S)
+      }
       return state.record;
     });
   }
@@ -219,7 +231,10 @@ export function createPluginWatches({ tools, attention, runtimeNow, log = consol
       const { session } = kept(state, object.slug);
       const { provider, channel, root } = object.value;
       const question = JSON.stringify([provider, channel, root, session]);
-      if (!answers.has(question)) answers.set(question, await whyNot(pubkey, object.value, session));
+      if (!answers.has(question)) {
+        const reason = await whyNot(pubkey, object.value, session);
+        answers.set(question, reason && !session && tools.pluginOf(provider) ? UNKNOWN_SESSION : reason);
+      }
       const reason = answers.get(question);
       if (reason) rests.push([object, reason]);
       else ready.push(object);
