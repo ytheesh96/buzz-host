@@ -1,0 +1,439 @@
+// node --test server/plugin-tools.test.mjs — the Docs plugin's own tools in their
+// process, against a fake relay HTTP API that signs its channel records as Buzz's does.
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { test } from "node:test";
+import { fileURLToPath } from "node:url";
+import { signEvent } from "./attention-relay.mjs";
+import { schnorr, bytesToHex, hexToBytes } from "./noble.mjs";
+import { communityOrigin, createPluginTools } from "./plugin-tools.mjs";
+import { BUILT_FROM, PLUGINS, PLUGIN_NOTES, PLUGIN_TOOLS } from "./plugin-tools-list.mjs";
+import { createTurnNotes } from "./runner/prompt/notes.mjs";
+import { isAllowedSandboxTool } from "./sandbox/mcp-bridge.mjs";
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+const CORE = path.join(here, "plugin-tools-core.mjs");
+const quiet = { log() {}, warn() {}, error() {} };
+const tag = (e, name) => e.tags.find(([k]) => k === name)?.[1];
+const until = async (what, ms = 5_000) => {
+  for (const end = Date.now() + ms; Date.now() < end; await new Promise((r) => setTimeout(r, 10))) if (what()) return;
+  assert.fail(`never happened: ${what}`);
+};
+
+function person() {
+  const secret = bytesToHex(randomBytes(32));
+  return { secret, pubkey: bytesToHex(schnorr.getPublicKey(hexToBytes(secret))) };
+}
+/** NIP-OA: the owner's signature that `agent` is theirs. */
+const attest = (owner, agent) => {
+  const digest = createHash("sha256").update(`nostr:agent-auth:${agent}:`).digest();
+  return ["auth", owner.pubkey, "", bytesToHex(schnorr.sign(new Uint8Array(digest), hexToBytes(owner.secret)))];
+};
+
+/** The relay's channels, roles and artifact chains, as far as Docs uses them. */
+function fakeRelay({ summaries = false } = {}) {
+  const self = person();
+  const channels = new Map(); // id -> { creator, tags, roles, at }
+  const revisions = [];
+  const sent = [];
+  const state = { self, channels, revisions, sent, reads: [], refuse: () => undefined, before: async () => {}, summaries };
+  const reply = (status, body) => new Response(JSON.stringify(body), { status });
+  const headOf = (h, d) => revisions.filter((e) => tag(e, "h") === h && tag(e, "d") === d).at(-1);
+  const record = (kind, id, tags, at) => signEvent(self.secret, { kind, content: "", tags: [["d", id], ...tags], created_at: at });
+  const meta = (id, c) => record(39000, id, [["name", c.name], ["private"], ...c.tags, ["P", c.creator]], c.at);
+  const roster = (id, c) => record(39002, id, [...c.roles].map(([p, role]) => ["p", p, "", role]), c.at);
+  const admins = (id, c) => record(39001, id, [...c.roles].filter(([, role]) => role === "owner").map(([p, role]) => ["p", p, role]), c.at);
+
+  function post(event) {
+    const h = tag(event, "h");
+    const c = channels.get(h);
+    if (event.kind === 9007) {
+      if (c) return [409, { error: "duplicate: channel already exists" }];
+      channels.set(h, {
+        name: tag(event, "name"), creator: event.pubkey, at: event.created_at, roles: new Map([[event.pubkey, "owner"]]),
+        tags: [["t", tag(event, "channel_type")], ...event.tags.filter(([k]) => k === "t")],
+      });
+    } else if (event.kind === 9000) {
+      if (c?.roles.get(event.pubkey) !== "owner") return [403, { error: "restricted" }];
+      c.roles.set(tag(event, "p"), tag(event, "role"));
+    } else {
+      if (!c?.roles.has(event.pubkey)) return [403, { error: "restricted" }];
+      if (headOf(h, tag(event, "d"))?.id !== tag(event, "prev")) return [409, { error: "conflict: artifact head changed" }];
+      revisions.push(event);
+    }
+    sent.push(event);
+    return [200, { accepted: true, message: "" }];
+  }
+  function find(f, reader) {
+    const mine = [...channels].filter(([, c]) => c.roles.has(reader));
+    const wanted = (id, c) =>
+      (!f["#d"] || f["#d"].includes(id)) && (!f["#P"] || f["#P"].includes(c.creator)) &&
+      (!f["#t"] || f["#t"].every((v) => c.tags.some(([, t]) => t === v)));
+    const lists = { 39000: meta, 39001: admins, 39002: roster };
+    if (Object.hasOwn(lists, f.kinds[0])) return mine.filter(([id, c]) => wanted(id, c)).map(([id, c]) => lists[f.kinds[0]](id, c));
+    const open = revisions.filter((e) => mine.some(([id]) => id === tag(e, "h")) && (!f["#h"] || f["#h"].includes(tag(e, "h"))));
+    if (f.ids) return open.filter((e) => f.ids.includes(e.id));
+    const chain = open.filter((e) => !f["#d"] || f["#d"].includes(tag(e, "d")));
+    if (f.artifact === "history") return chain.reverse().slice(f.offset, f.offset + f.limit);
+    return chain.filter((e) => headOf(tag(e, "h"), tag(e, "d")) === e);
+  }
+  /** The compact history, with its opaque cursor. */
+  function summarize({ query, cursor }, reader) {
+    let rows = find({ ...query, artifact: "history", offset: 0, limit: Infinity }, reader);
+    if (cursor) rows = rows.slice(rows.findIndex((e) => cursor.endsWith(e.id)) + 1);
+    return rows.slice(0, query.limit).map((e) => ({
+      artifactId: tag(e, "d"), channelId: tag(e, "h"), artifactType: "buzz.doc", revision: e.id, editor: e.pubkey, createdAt: e.created_at,
+      deleted: tag(e, "op") === "delete", title: tag(e, "title") ?? null, preview: null, previousRevision: tag(e, "prev") ?? null, cursor: `${e.created_at}:${e.id}`,
+    }));
+  }
+  state.fetch = async (url, init) => {
+    if (init.headers.accept) return reply(200, { self: self.pubkey, ...(summaries ? { artifacts: { summary: { version: 1 } } } : {}) });
+    const reader = JSON.parse(Buffer.from(init.headers.authorization.slice(6), "base64")).pubkey;
+    const body = JSON.parse(init.body);
+    await state.before(url, body);
+    if (url.endsWith("/events")) return reply(...(state.refuse(body) ?? post(body)));
+    state.reads.push(...body);
+    if (body[0].artifact === "summary") return reply(200, { summaries: summarize(body[0], reader) });
+    return reply(200, body.flatMap((f) => find(f, reader)));
+  };
+  return state;
+}
+
+async function setup(t, { relay = fakeRelay(), ...options } = {}) {
+  const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), "buzz-host-plugins-"));
+  t.after(() => fs.rm(dataDir, { recursive: true, force: true }));
+  const start = (more = {}) => {
+    const tools = createPluginTools({ dataDir, fetch: relay.fetch, log: quiet, ...options, ...more });
+    t.after(() => tools.stop());
+    return tools;
+  };
+  const join = async (owner) => {
+    const agent = person();
+    await fs.mkdir(path.join(dataDir, agent.pubkey));
+    const write = (name, text) => fs.writeFile(path.join(dataDir, agent.pubkey, name), text);
+    await write("meta.json", JSON.stringify({ owner: owner.pubkey, community: "wss://relay.test:8446" }));
+    await write("key", agent.secret);
+    await write("auth.json", JSON.stringify(attest(owner, agent.pubkey)));
+    return agent;
+  };
+  const tools = start();
+  const as = (agent, on = tools) => async (name, args = {}, call) => {
+    const text = await on.call(agent.pubkey, name, args, call);
+    return name === "doc_help" ? text : JSON.parse(text);
+  };
+  const owner = person();
+  const agent = await join(owner);
+  return { relay, tools, start, join, as, owner, agent, call: as(agent) };
+}
+
+test("the bundle matches its record, and the list matches the bundle", async () => {
+  const sha256 = async (file) => createHash("sha256").update(await fs.readFile(file)).digest("hex");
+  const renew = "run plugin-tools/build.mjs (see its top)";
+  assert.equal(await sha256(CORE), BUILT_FROM.core, `plugin-tools-core.mjs was changed by hand: ${renew}`);
+  for (const [name, hash] of Object.entries(BUILT_FROM.parts))
+    assert.equal(await sha256(path.join(here, "../plugin-tools", name)), hash, `${name} changed since the build: ${renew}`);
+  assert.match(await fs.readFile(CORE, "utf8"), new RegExp(`^// GENERATED .* from buzz-app ${BUILT_FROM.buzzApp}\\.`));
+  const { stdout } = spawnSync(process.execPath, ["--permission", `--allow-fs-read=${CORE}`, CORE], { input: `${JSON.stringify({ id: 1, op: "list" })}\n`, encoding: "utf8" });
+  assert.deepEqual(JSON.parse(stdout).result, PLUGINS, `plugin-tools-list.mjs was changed by hand: ${renew}`);
+  assert.deepEqual(PLUGINS.map((p) => p.id), ["buzz.docs"]);
+  assert.deepEqual(PLUGIN_TOOLS.map((tool) => tool.name), ["doc_help", "doc_get", "doc_set", "doc_history", "doc_delete"]);
+  assert.ok(PLUGIN_TOOLS.find((tool) => tool.name === "doc_history").inputSchema.properties.cursor);
+});
+
+test("sandboxed agents get every plugin tool, and every turn carries the plugin's note", async () => {
+  for (const { name } of PLUGIN_TOOLS) assert.ok(isAllowedSandboxTool(name), name);
+  assert.equal(PLUGIN_NOTES.length, 1);
+  assert.match(PLUGIN_NOTES[0], /^<plugin-instructions plugin="buzz\.docs">\n.*doc_help[^]*\n<\/plugin-instructions>$/);
+  const notes = createTurnNotes();
+  for (let turn = 0; turn < 2; turn += 1) assert.ok((await notes({ sessionId: "s" })).includes(PLUGIN_NOTES[0]));
+});
+
+test("creating a doc hands its storage to the owner before any content is written", async (t) => {
+  const { relay, call, owner, agent } = await setup(t);
+  const id = randomUUID();
+  const doc = await call("doc_set", { id, title: "Plan [v1]", text: "# Plan\n\nShip **it** at [home](https://example.org)." });
+  assert.deepEqual(relay.sent.map((e) => e.kind), [9007, 9000, 9000, 45010]);
+  const { roles, tags } = relay.channels.get(doc.channel);
+  assert.deepEqual([...roles], [[agent.pubkey, "member"], [owner.pubkey, "owner"]]);
+  assert.deepEqual(tags, [["t", "system"], ["t", "buzz.docs"], ["t", `buzz.docs.${id}`]]);
+  assert.deepEqual(relay.sent[3].tags, [
+    ["ar", "1"], ["d", id], ["h", doc.channel], ["type", "buzz.doc"], ["op", "create"],
+    ["title", "Plan [v1]"], ["doc", "1"], ["preview", "Plan Ship it at home.", ""],
+  ]);
+  assert.match(doc.link, /^buzz:\/\/plugin\?id=buzz\.docs&page=docs&/);
+  assert.equal(new URL(doc.link).searchParams.get("route.community"), "https://relay.test:8446");
+  assert.equal(doc.message, `[Plan \\[v1\\]](<${doc.link}>)`);
+  assert.deepEqual(await call("doc_get", { url: doc.link }), doc);
+  assert.match(await call("doc_help"), /^# Docs: agent guide/);
+  await assert.rejects(call("doc_get", { url: doc.link.replace("relay.test", "other.test") }), /belongs to https:\/\/other\.test:8446/);
+  assert.equal(communityOrigin("wss://Relay.test/"), "https://relay.test");
+});
+
+test("a repeated create gives the same doc, also after buzz-host restarted halfway", async (t) => {
+  const { relay, tools, start, as, agent, call } = await setup(t);
+  const draft = { id: randomUUID(), title: "T", text: "one" };
+  const doc = await call("doc_set", draft);
+  assert.deepEqual(await call("doc_set", draft), doc);
+  await assert.rejects(call("doc_set", { ...draft, title: "Other" }), /did not confirm your content/);
+
+  // buzz-host goes away after each kind of post in turn, whose answer it never sees.
+  for (const kind of [9007, 9000, 45010]) {
+    const next = { id: randomUUID(), title: "T", text: `after ${kind}` };
+    const first = start();
+    const post = relay.fetch;
+    relay.before = async (url, event) => {
+      if (event.kind !== kind || relay.sent.some((e) => e.id === event.id)) return;
+      relay.before = async () => {};
+      await post(url, { headers: { authorization: `Nostr ${Buffer.from(JSON.stringify({ pubkey: event.pubkey })).toString("base64")}` }, body: JSON.stringify(event) });
+      first.stop();
+    };
+    await assert.rejects(as(agent, first)("doc_set", next), /buzz-host is stopping/);
+    const again = await as(agent, start())("doc_set", next);
+    assert.equal(again.markdown, next.text);
+    assert.deepEqual([...relay.channels.values()].filter((c) => c.tags.some(([, v]) => v === `buzz.docs.${next.id}`)).length, 1, `after ${kind}`);
+    assert.equal(relay.revisions.filter((e) => tag(e, "d") === next.id).length, 1);
+  }
+
+  // The first try is still running when the second starts, and neither sees the other's channel.
+  const twice = { id: randomUUID(), title: "T", text: "twice" };
+  await Promise.allSettled([call("doc_set", twice), call("doc_set", twice)]);
+  assert.equal((await call("doc_set", twice)).markdown, "twice");
+  assert.equal((await call("doc_get")).docs.filter((d) => d.id === twice.id).length, 1);
+  assert.equal(tools.pids().size, 1);
+});
+
+test("a creation that stopped halfway is picked up, and nothing is written until access is right", async (t) => {
+  const { relay, call, owner } = await setup(t);
+  const draft = { id: randomUUID(), title: "T", text: "private" };
+  relay.refuse = (e) => (e.kind === 9000 ? [403, { error: "no" }] : undefined);
+  await assert.rejects(call("doc_set", draft), /403/);
+  assert.equal(relay.revisions.length, 0);
+  relay.refuse = () => undefined;
+  const doc = await call("doc_set", draft);
+  assert.equal(relay.channels.size, 1);
+  assert.equal(relay.channels.get(doc.channel).roles.get(owner.pubkey), "owner");
+});
+
+test("a bad draft makes no channel", async (t) => {
+  const { relay, call } = await setup(t);
+  await assert.rejects(call("doc_set", { id: randomUUID(), title: " ", text: "x" }), /title/);
+  await assert.rejects(call("doc_set", { id: randomUUID(), title: "T", text: "é".repeat(131_073) }), /256 KiB/);
+  await assert.rejects(call("doc_set", { id: "nope", title: "T", text: "x" }), /UUID/);
+  await assert.rejects(call("doc_set", { id: randomUUID(), title: "T" }), /exactly one of text or path/);
+  assert.equal(relay.sent.length, 0);
+});
+
+test("a doc made by the earlier hand-written tools opens, is edited, and is not made again", async (t) => {
+  const { relay, call, agent, owner } = await setup(t);
+  // What those tools left behind: a channel with a random id and a first revision.
+  const [id, channel] = [randomUUID(), randomUUID()];
+  relay.channels.set(channel, {
+    name: `Doc ${id.slice(0, 8)}`, creator: agent.pubkey, at: 1, roles: new Map([[agent.pubkey, "member"], [owner.pubkey, "owner"]]),
+    tags: [["t", "system"], ["t", "buzz.docs"], ["t", `buzz.docs.${id}`]],
+  });
+  relay.revisions.push(signEvent(agent.secret, {
+    kind: 45010, content: "old", created_at: 1,
+    tags: [["ar", "1"], ["d", id], ["h", channel], ["type", "buzz.doc"], ["op", "create"], ["title", "T"], ["doc", "1"], ["icon", "🗒"], ["preview", "old", ""]],
+  }));
+  const doc = await call("doc_get", { id, channel });
+  assert.equal(doc.markdown, "old");
+  assert.deepEqual((await call("doc_get", { q: "t" })).docs.map((d) => d.id), [id]);
+  assert.deepEqual(await call("doc_set", { id, title: "T", text: "old" }), doc);
+  const edited = await call("doc_set", { id, channel, revision: doc.revision, title: "T", text: "new" });
+  assert.equal(edited.markdown, "new");
+  assert.ok(relay.revisions.at(-1).tags.some(([k, v]) => k === "icon" && v === "🗒"), "tags it does not know are kept");
+  assert.equal(relay.channels.size, 1);
+});
+
+test("an edit needs the current revision, and a conflict returns the latest content", async (t) => {
+  const { relay, call } = await setup(t);
+  const v1 = await call("doc_set", { id: randomUUID(), title: "T", text: "one" });
+  const at = { id: v1.id, channel: v1.channel, title: "T" };
+  const v2 = await call("doc_set", { ...at, revision: v1.revision, text: "two" });
+  await assert.rejects(call("doc_set", { ...at, revision: v1.revision, text: "late" }), /"markdown":"two"/);
+  await assert.rejects(call("doc_set", { ...at, text: "x" }), /revision is required/);
+  // Someone saved between the read and the write.
+  relay.before = async (url, event) => {
+    if (event.kind !== 45010) return;
+    relay.before = async () => {};
+    await call("doc_set", { ...at, revision: v2.revision, text: "three" });
+  };
+  await assert.rejects(call("doc_set", { ...at, revision: v2.revision, text: "race" }), /Keep your proposed text.*"markdown":"three"/);
+});
+
+test("history with its cursor, trash and restore", async (t) => {
+  for (const summaries of [false, true]) {
+    const { relay, call } = await setup(t, { relay: fakeRelay({ summaries }) });
+    const v1 = await call("doc_set", { id: randomUUID(), title: "T", text: "one" });
+    const at = { id: v1.id, channel: v1.channel };
+    await assert.rejects(call("doc_delete", { ...at, revision: v1.revision, restore: true, title: "T", text: "one" }), /./);
+    const gone = await call("doc_delete", { ...at, revision: v1.revision });
+    assert.equal(gone.deleted, true);
+    assert.deepEqual((await call("doc_get")).docs, []);
+    await assert.rejects(call("doc_set", { ...at, revision: gone.revision, title: "T", text: "x" }), /restore:true/);
+    const history = await call("doc_history", { ...at, metadataOnly: true });
+    assert.deepEqual(history.revisions.map((r) => r.revision), [gone.revision, v1.revision]);
+    assert.equal(relay.reads.some((f) => f.artifact === "summary"), summaries);
+    assert.equal((await call("doc_history", { ...at, revision: v1.revision })).markdown, "one");
+    const cursor = `1:${gone.revision}`;
+    if (summaries) assert.deepEqual((await call("doc_history", { ...at, metadataOnly: true, cursor })).revisions.map((r) => r.revision), [v1.revision]);
+    else await assert.rejects(call("doc_history", { ...at, metadataOnly: true, cursor }), /cursor only for compact history/);
+    assert.equal((await call("doc_delete", { ...at, revision: gone.revision, restore: true, title: "T", text: "one" })).deleted, false);
+  }
+});
+
+test("two owners, one of them a guest, never share a process or a doc", async (t) => {
+  const { tools, join, as, call, owner } = await setup(t);
+  const guest = person();
+  const guests = await join(guest);
+  const doc = await call("doc_set", { id: randomUUID(), title: "Mine", text: "x" });
+  const theirs = await as(guests)("doc_set", { id: randomUUID(), title: "Theirs", text: "y" });
+  const pids = tools.pids();
+  assert.deepEqual(new Set(pids.keys()), new Set([owner.pubkey, guest.pubkey]));
+  assert.notEqual(pids.get(owner.pubkey), pids.get(guest.pubkey));
+  await assert.rejects(as(guests)("doc_get", { url: doc.link }), /unavailable or you no longer have access/);
+  assert.deepEqual((await as(guests)("doc_get")).docs.map((d) => d.title), ["Theirs"]);
+  assert.deepEqual((await call("doc_get")).docs.map((d) => d.title), ["Mine"]);
+  // Even with the same doc id each owner's agent has a channel of its own.
+  const same = await as(guests)("doc_set", { id: doc.id, title: "Mine", text: "x" });
+  assert.notEqual(same.channel, doc.channel);
+  assert.notEqual(theirs.channel, doc.channel);
+  // Another agent of the same owner uses the same process, and sees only its own docs.
+  assert.deepEqual((await as(await join(owner))("doc_get")).docs, []);
+  assert.equal(tools.pids().get(owner.pubkey), pids.get(owner.pubkey));
+});
+
+test("a killed process fails its call in plain words, and the next call works", async (t) => {
+  const { relay, tools, call, owner } = await setup(t);
+  const draft = { id: randomUUID(), title: "T", text: "x" };
+  let release;
+  relay.before = () => new Promise((resolve) => (release = resolve));
+  const running = call("doc_set", draft);
+  await until(() => release);
+  const pid = tools.pids().get(owner.pubkey);
+  process.kill(pid, "SIGKILL");
+  await assert.rejects(running, /stopped and are started again on the next call/);
+  relay.before = async () => {};
+  release();
+  assert.equal((await call("doc_set", draft)).markdown, "x");
+  assert.notEqual(tools.pids().get(owner.pubkey), pid);
+});
+
+test("an idle process ends, and a stop ends the running call at once", async (t) => {
+  const { relay, tools, call } = await setup(t, { idleMs: 50 });
+  let asked = 0;
+  relay.before = () => new Promise(() => (asked += 1));
+  const stop = new AbortController();
+  const running = call("doc_set", { id: randomUUID(), title: "T", text: "x" }, { signal: stop.signal });
+  await until(() => asked);
+  const at = performance.now();
+  stop.abort();
+  await assert.rejects(running, /The call was stopped/);
+  assert.ok(performance.now() - at < 100);
+  assert.equal(relay.sent.length, 0);
+  await until(() => tools.pids().size === 0);
+  relay.before = async () => {};
+  assert.deepEqual((await call("doc_get")).docs, []);
+});
+
+/** Runs `body` in place of the plugins' code, in the same kind of process. `ask` is its way to buzz-host. */
+async function stranger(t, body) {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "buzz-host-core-"));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const core = path.join(dir, "core.mjs");
+  await fs.writeFile(core, `${await fs.readFile(path.join(here, "../plugin-tools/lock.mjs"), "utf8")}
+import readline from "node:readline";
+const waiting = new Map(); let n = 0;
+const send = (m) => process.stdout.write(JSON.stringify(m) + "\\n");
+const get = (name) => process.getBuiltinModule(name);
+const attempt = async (f) => { try { return "GOT " + JSON.stringify(await f()); } catch (e) { return String(e.code ?? e.message ?? e); } };
+readline.createInterface({ input: process.stdin }).on("line", async (line) => {
+  const m = JSON.parse(line);
+  if (m.rid) { const w = waiting.get(m.rid); return m.error ? w.reject(new Error(m.error)) : w.resolve(m.result); }
+  if (m.op === "ping") return send({ id: m.id, result: null });
+  if (m.op !== "call") return;
+  const ask = (op, data, call = m.id) => new Promise((resolve, reject) => { waiting.set(++n, { resolve, reject }); send({ rid: n, call, op, ...data }); });
+  const { args, agent } = m;
+  ${body}
+});`);
+  return core;
+}
+
+test("the process has no files, network, programs or environment", async (t) => {
+  const core = await stranger(t, `send({ id: m.id, result: JSON.stringify({
+    env: Object.keys(process.env).filter((k) => k !== "LANG").join(),
+    read: await attempt(() => get("fs").readdirSync("/")),
+    write: await attempt(() => get("fs").writeFileSync(args.file, "x")),
+    program: await attempt(() => get("child_process").execFileSync("true")),
+    thread: await attempt(() => new (get("worker_threads").Worker)("1", { eval: true }) && 1),
+    tcp: await attempt(() => new Promise((r, j) => get("net").connect(9, "127.0.0.1").on("connect", () => r(1)).on("error", j))),
+    lookup: await attempt(() => get("dns/promises").lookup("localhost")),
+    signal: typeof process.kill,
+  }) });`);
+  const { call } = await setup(t, { core });
+  assert.deepEqual(await call("doc_get", { file: path.join(path.dirname(core), "x") }), {
+    env: "", read: "ERR_ACCESS_DENIED", write: "ERR_ACCESS_DENIED", program: "ERR_ACCESS_DENIED", thread: "ERR_ACCESS_DENIED",
+    tcp: "ERR_ACCESS_DENIED", lookup: "ERR_ACCESS_DENIED", signal: "undefined",
+  });
+});
+
+test("the process gets only what Docs may read and post, and only for the running call", async (t) => {
+  const core = await stranger(t, `
+    const revision = (d, h) => ({ template: { kind: 45010, content: "x", tags: [["ar", "1"], ["d", d], ["h", h], ["type", "buzz.doc"], ["op", "create"], ["title", "T"], ["doc", "1"]] } });
+    const input = (over) => ({ input: { name: "Doc", visibility: "private", system: true, labels: ["buzz.docs", "buzz.docs." + args.id], ...over } });
+    const got = {
+      messages: await attempt(() => ask("query", { filters: [{ kinds: [9], limit: 5 }] })),
+      mixed: await attempt(() => ask("query", { filters: [{ kinds: [45010] }, { kinds: [45010, 9] }] })),
+      everything: await attempt(() => ask("query", { filters: [{ limit: 5 }] })),
+      message: await attempt(() => ask("publish", { template: { kind: 9, content: "hi", tags: [["h", args.other]] } })),
+      member: await attempt(() => ask("publish", { template: { kind: 9000, content: "", tags: [["h", args.other], ["p", agent.pubkey], ["role", "owner"]] } })),
+      elsewhere: await attempt(() => ask("publish", revision(args.id, args.other))),
+      otherChannel: await attempt(() => ask("channel.join", { channel: args.other, pubkey: agent.pubkey })),
+      otherMember: await attempt(() => ask("channel.join", { channel: args.other, pubkey: agent.owner })),
+      open: await attempt(() => ask("channel.create", input({ visibility: "public" }))),
+      otherLabels: await attempt(() => ask("channel.create", input({ labels: ["buzz.solo"] }))),
+      unknown: await attempt(() => ask("constructor", {})),
+      noCall: await attempt(() => ask("query", { filters: [{ kinds: [45010] }] }, 999)),
+    };
+    const channel = await ask("channel.create", input({}));
+    got.early = await attempt(() => ask("publish", revision(args.id, channel)));
+    await ask("channel.join", { channel, pubkey: agent.pubkey });
+    got.otherDoc = await attempt(() => ask("publish", revision(args.other, channel)));
+    got.own = (await attempt(() => ask("publish", revision(args.id, channel)))).slice(0, 3);
+    got.second = await attempt(() => ask("publish", revision(args.id, channel)));
+    send({ id: m.id, result: JSON.stringify(got) });`);
+  const { relay, call, agent, owner } = await setup(t, { core });
+  const other = randomUUID();
+  relay.channels.set(other, { name: "team", creator: owner.pubkey, at: 1, roles: new Map([[agent.pubkey, "owner"]]), tags: [["t", "stream"]] });
+  const [read, post, member, channel] = ["may not read that.", "may not post that.", "may not add that member.", "may not make that channel."].map((s) => `This plugin ${s}`);
+  assert.deepEqual(await call("doc_set", { id: randomUUID(), other, title: "T", text: "x" }), {
+    messages: read, mixed: read, everything: read, message: post, member: post, elsewhere: post,
+    otherChannel: "That is not this doc's channel.", otherMember: member, open: channel, otherLabels: channel,
+    unknown: "Unknown request constructor", noCall: "This call has ended.", early: post, otherDoc: post, own: "GOT", second: post,
+  });
+  assert.ok(relay.sent.every((e) => tag(e, "h") !== other));
+  assert.ok(relay.reads.every((f) => f.kinds.every((kind) => kind !== 9)));
+});
+
+test("a process that hangs, or says nonsense, is replaced", async (t) => {
+  const core = await stranger(t, `
+    if (args.q === "loop") for (;;);
+    if (args.q === "nonsense") return process.stdout.write("oops\\n");
+    if (args.q === "silent") return;
+    send({ id: m.id, result: "{}" });`);
+  const { call, tools } = await setup(t, { core, pingMs: 50, callMs: 1_000 });
+  const alongside = call("doc_get", { q: "silent" });
+  await assert.rejects(Promise.all([alongside, call("doc_get", { q: "loop" })]), /stopped answering and were started again/);
+  assert.equal(tools.pids().size, 0);
+  assert.deepEqual(await call("doc_get"), {});
+  await assert.rejects(call("doc_get", { q: "nonsense" }), /failed and were started again/);
+  assert.deepEqual(await call("doc_get"), {});
+  // It still answers, only this call never ends: the call is given up, the process stays.
+  const pid = [...tools.pids().values()][0];
+  await assert.rejects(call("doc_get", { q: "silent" }), /took too long/);
+  assert.equal([...tools.pids().values()][0], pid);
+});

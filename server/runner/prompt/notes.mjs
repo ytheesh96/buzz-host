@@ -1,6 +1,7 @@
 import fs from "node:fs/promises";
 import path from "node:path";
 import { escapeSemanticText, semanticSection } from "./framing.mjs";
+import { PLUGIN_NOTES } from "../../plugin-tools-list.mjs";
 import { schedulerPolicyLine } from "../../runtime-schedulers.mjs";
 
 export const OWNER_REVIEW_DRAFTS_NOTE = `<owner-review-drafts>\nYour owner's Buzz desktop shows your agent drafts as review popups. Draft creation and edits are owner-reviewed and do not take effect until the owner saves them.\n</owner-review-drafts>`;
@@ -69,8 +70,8 @@ export function buildHandoffHistory(messages = [], { channelId = "", root = "", 
   return lines.join("\n");
 }
 
-/** Build once-per-session memory notes plus per-turn workspace and Attention notes. */
-export function createTurnNotes({ agentDir = "", memoryCore = async () => "", workspace = async () => ({}), attentionEnabled = true, ownerReviewDrafts = OWNER_REVIEW_DRAFTS_NOTE } = {}) {
+/** Build once-per-session memory notes plus per-turn workspace, plugin and Attention notes. */
+export function createTurnNotes({ agentDir = "", memoryCore = async () => "", workspace = async () => ({}), attentionEnabled = true, ownerReviewDrafts = OWNER_REVIEW_DRAFTS_NOTE, pluginNotes = PLUGIN_NOTES } = {}) {
   const initialized = new Set();
   return async function turnNotes({ scope, sessionId, key, runtime = "" } = {}) {
     const id = sessionId || scope?.key || key || "default";
@@ -84,6 +85,8 @@ export function createTurnNotes({ agentDir = "", memoryCore = async () => "", wo
     const workspaceData = await workspace({ scope, sessionId, key }).catch(() => ({}));
     const note = workspaceNote(workspaceData);
     if (note) notes.push(note);
+    // As in the app: every turn, so a session never keeps the note of a plugin that is gone.
+    notes.push(...pluginNotes);
     let attentionText = "";
     if (agentDir) attentionText = await fs.readFile(path.join(agentDir, "attention-note.txt"), "utf8").catch(() => "");
     notes.push(attentionNote(attentionText, attentionEnabled, { runtime }));

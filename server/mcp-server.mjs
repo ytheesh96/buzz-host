@@ -15,7 +15,7 @@
 //      tools/call, notifications.
 //
 // Tools are routed to `callTool(pubkey, name, args)`, which buzz-host wires to
-// Attention's handler chain (memory.mjs, docs.mjs, orchestrator.mjs, attention.mjs).
+// Attention's handler chain (memory.mjs, plugin-tools.mjs, orchestrator.mjs, attention.mjs).
 // mem_set's `path` is read here, confined to the session's own folder, exactly
 // as buzz-mcp.mjs reads it in the session's process.
 
@@ -23,9 +23,9 @@ import fs from "node:fs/promises";
 import { createServer } from "node:net";
 import path from "node:path";
 import { ATTENTION_TOOLS } from "./attention-core.mjs";
-import { DOC_TOOLS, DOCS_SUMMARY } from "./docs.mjs";
-import { MEMORY_TOOLS } from "./memory.mjs";
+import { MEMORY_TOOLS, readSessionFile } from "./memory.mjs";
 import { ORCHESTRATOR_TOOLS } from "./orchestrator.mjs";
+import { PLUGIN_TOOLS } from "./plugin-tools-list.mjs";
 import { isWorkspaceTool, WORKSPACE_TOOLS } from "./sidebar-workspaces.mjs";
 
 const HEX64 = /^[0-9a-f]{64}$/;
@@ -61,7 +61,8 @@ function withTimeout(promise, ms, message) {
 /**
  * @param {object} options
  * @param {string} options.runDir       buzz-host's runtime dir (holds mcp.sock)
- * @param {(pubkey: string, name: string, args: object) => Promise<unknown>} options.callTool
+ * @param {(pubkey: string, name: string, args: object, call: {signal: AbortSignal}) => Promise<unknown>} options.callTool
+ *   `signal` aborts when the agent's runtime cancels the call (a Stop) or its session goes away
  * @param {() => Promise<any>} [options.computerModule]  lazy desktop/computer.mjs
  * @param {Console} [options.log]
  */
@@ -88,7 +89,7 @@ export function createMcpServer({ runDir, callTool, computerModule = null, log =
   const toolsFor = (session) => [
     ...MEMORY_TOOLS,
     ...WORKSPACE_TOOLS,
-    ...DOC_TOOLS,
+    ...PLUGIN_TOOLS,
     ...(session.attention ? ATTENTION_TOOLS : []),
     ...(session.orchestrate ? ORCHESTRATOR_TOOLS : []),
   ];
@@ -100,12 +101,8 @@ export function createMcpServer({ runDir, callTool, computerModule = null, log =
   async function prepareArgs(session, name, args) {
     if ((name === "mem_set" || name === "doc_set") && typeof args.path === "string" && args.path) {
       if (name === "doc_set" && args.text !== undefined) throw new Error("Give exactly one of text or path.");
-      const root = await fs.realpath(session.cwd);
-      const full = await fs.realpath(path.resolve(root, args.path));
-      const inside = path.relative(root, full);
-      if (inside.startsWith("..") || path.isAbsolute(inside)) throw new Error(`${args.path} is outside ${root}`);
-      const { path: _, ...rest } = args;
-      return { ...rest, text: await fs.readFile(full, "utf8") };
+      const { path: wanted, ...rest } = args;
+      return { ...rest, text: await readSessionFile(session.cwd, wanted) };
     }
     if (isWorkspaceTool(name)) return { ...args, chat: session.chat || "" };
     if (name.startsWith("orch_")) {
@@ -154,7 +151,6 @@ export function createMcpServer({ runDir, callTool, computerModule = null, log =
       serverInfo: { name: "buzz", version: "1.0.0" },
       instructions: [
         MEMORY_GUIDE,
-        DOCS_SUMMARY,
         ...(session.attention ? [ATTENTION_GUIDE] : []),
         ...(session.computerInstructions ? [session.computerInstructions] : []),
         ...(session.orchestrate ? [ORCHESTRATE_GUIDE] : []),
@@ -162,7 +158,7 @@ export function createMcpServer({ runDir, callTool, computerModule = null, log =
     };
   }
 
-  async function handleRequest(session, request) {
+  async function handleRequest(session, request, signal) {
     const { id, method, params } = request;
     switch (method) {
       case "initialize":
@@ -194,7 +190,7 @@ export function createMcpServer({ runDir, callTool, computerModule = null, log =
           if (!toolsFor(session).some((t) => t.name === name)) throw new Error(`No tool ${name}`);
           const prepared = await prepareArgs(session, name, args);
           const text = await withTimeout(
-            Promise.resolve(callTool(session.pubkey, name, prepared)),
+            Promise.resolve(callTool(session.pubkey, name, prepared, { signal })),
             timeoutFor(name, prepared),
             "buzz-host did not answer",
           );
@@ -253,8 +249,11 @@ export function createMcpServer({ runDir, callTool, computerModule = null, log =
     } catch {
       return send(conn, { id: null, error: { code: -32700, message: "Parse error" } });
     }
+    if (request.method === "notifications/cancelled") return state.running.get(request.params?.requestId)?.abort();
+    const stop = new AbortController();
+    if (request.id !== undefined) state.running.set(request.id, stop);
     try {
-      const result = await handleRequest(state.session, request);
+      const result = await handleRequest(state.session, request, stop.signal);
       if (request.id !== undefined && result !== undefined) send(conn, { id: request.id, result });
     } catch (error) {
       if (request.id !== undefined)
@@ -262,15 +261,18 @@ export function createMcpServer({ runDir, callTool, computerModule = null, log =
           id: request.id,
           error: { code: error?.code ?? -32603, message: String(error?.message ?? error) },
         });
+    } finally {
+      if (state.running.get(request.id) === stop) state.running.delete(request.id);
     }
   }
 
   function handleConnection(conn) {
-    const state = { session: null, buf: "", closed: false };
+    const state = { session: null, buf: "", closed: false, running: new Map() };
     conn.setEncoding("utf8");
     conn.on("error", () => {});
     conn.on("close", () => {
       state.closed = true;
+      for (const stop of state.running.values()) stop.abort();
       closeComputer(state.session);
     });
     conn.on("data", (chunk) => {
