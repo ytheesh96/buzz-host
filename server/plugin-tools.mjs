@@ -15,11 +15,12 @@
 // manage its sharing, and the agent can edit it.
 
 import { spawn } from "node:child_process";
+import fs from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { agentRelay } from "./memory.mjs";
 import { PLUGINS } from "./plugin-tools-list.mjs";
-import { PLUGINS_ON } from "./plugin-tools-on.mjs";
+import { PLUGINS_ON, WAIT_MS } from "./plugin-tools-on.mjs";
 
 const CORE = path.join(path.dirname(fileURLToPath(import.meta.url)), "plugin-tools-core.mjs");
 const HEX64 = /^[0-9a-f]{64}$/;
@@ -280,6 +281,10 @@ function startProcess({ core, node, pingMs, log, onEnd }) {
   return {
     pid: child.pid,
     busy: () => calls.size > 0,
+    /** Ends the running calls of one plugin. */
+    cut(plugin, reason) {
+      for (const call of [...calls.values()]) if (call.plugin === plugin) call.cut(reason);
+    },
     end: () => end("buzz-host is stopping; try again in a moment."),
     /** Runs one tool. Rejects at once when `signal` aborts; the process is told to stop too. */
     run(details, { agent, signal, callMs }) {
@@ -295,12 +300,12 @@ function startProcess({ core, node, pingMs, log, onEnd }) {
         };
         const relay = whileRunning(details.relay, () => calls.has(id));
         const call = { ...details, relay, posted: false, done: finish(resolve), fail: finish(reject) };
-        const cut = (reason) => {
+        call.cut = (reason) => {
           call.fail(new Error(reason));
           send({ op: "stop", id });
         };
-        const stopped = () => cut("The call was stopped.");
-        const timer = setTimeout(() => cut("This took too long and was stopped. Try again; when making a doc, use the same id."), callMs);
+        const stopped = () => call.cut("The call was stopped.");
+        const timer = setTimeout(() => call.cut("This took too long and was stopped. Try again; when making a doc, use the same id."), callMs);
         signal?.addEventListener("abort", stopped, { once: true });
         calls.set(id, call);
         send({ id, op: "call", tool: details.tool, args: details.args, agent });
@@ -309,9 +314,14 @@ function startProcess({ core, node, pingMs, log, onEnd }) {
   };
 }
 
-/** The service buzz-host runs: each call as the agent, from its files. */
+const switchedOff = (id) =>
+  `${PLUGINS.find((plugin) => plugin.id === id).name} is switched off in your owner's Buzz. They can switch it on under Plugins.`;
+
+/** The service buzz-host runs: each call as the agent, from its files.
+ * `switches` (plugin-switches.mjs) says which plugins each owner has on; without it, all. */
 export function createPluginTools({
   dataDir,
+  switches = { isOn: () => true, onChange() {} },
   fetch = globalThis.fetch,
   core = CORE,
   node = process.execPath,
@@ -377,10 +387,35 @@ export function createPluginTools({
     return mine;
   }
 
+  let stopping = false;
+  const waiting = new Set(); // { owner, wake }: questions answered when that owner's switches change
+  switches.onChange((owner) => {
+    for (const { id } of PLUGINS) if (!switches.isOn(owner, id)) processes.get(owner)?.process.cut(id, switchedOff(id));
+    for (const one of [...waiting]) if (one.owner === owner) one.wake();
+  });
+
   /** The tools and standing notes an agent has now. None on a Node that can't lock the process. */
-  function pluginsOn() {
-    const on = canLock ? PLUGINS : [];
-    return { tools: on.flatMap((plugin) => plugin.tools), notes: on.map((plugin) => plugin.note).filter(Boolean) };
+  async function pluginsOn(pubkey, { known }, { signal }) {
+    const { owner } = JSON.parse(await fs.readFile(path.join(dataDir, pubkey, "meta.json"), "utf8").catch(() => "{}"));
+    const read = () => {
+      const on = canLock ? PLUGINS.filter(({ id }) => switches.isOn(owner, id)) : [];
+      return {
+        key: on.map(({ id }) => id).join(),
+        tools: on.flatMap((plugin) => plugin.tools),
+        notes: on.map((plugin) => plugin.note).filter(Boolean),
+      };
+    };
+    if (known === read().key && !signal?.aborted && !stopping)
+      await new Promise((resolve) => {
+        const one = { owner, wake: () => { clearTimeout(timer); waiting.delete(one); resolve(); } };
+        const timer = setTimeout(one.wake, WAIT_MS);
+        timer.unref();
+        signal?.addEventListener("abort", one.wake, { once: true });
+        waiting.add(one);
+      });
+    // An open question would keep the socket it came over, and so buzz-host, from closing.
+    if (stopping) throw new Error("buzz-host is stopping.");
+    return read();
   }
 
   async function run(pubkey, name, args, { signal }) {
@@ -389,11 +424,16 @@ export function createPluginTools({
     if (!canLock) throw new Error("Plugin tools need Node 25.3 or newer on this host; ask your owner to update it.");
     if (JSON.stringify(args).length > MAX_ARGS) throw new Error("That is too much for one call; shorten it or split it up.");
     const relay = await agentRelay({ dataDir, pubkey, fetch });
+    const assertOn = () => {
+      if (!switches.isOn(relay.owner, plugin)) throw new Error(switchedOff(plugin));
+    };
+    assertOn();
     const agent = { pubkey, owner: relay.owner, community: communityOrigin(relay.url), ...(await communityInfo(relay.url)) };
+    assertOn(); // reading the community's details took a while
     const entry = processFor(relay.owner);
     try {
       return await entry.process.run(
-        { tool: name, args, relay, rules: RULES.get(plugin), channel: args.channel },
+        { plugin, tool: name, args, relay, rules: RULES.get(plugin), channel: args.channel },
         { agent, signal, callMs },
       );
     } finally {
@@ -404,7 +444,7 @@ export function createPluginTools({
   return {
     handles: (name) => name === PLUGINS_ON || PLUGIN_OF.has(name),
     async call(pubkey, name, args = {}, options = {}) {
-      if (name === PLUGINS_ON) return pluginsOn();
+      if (name === PLUGINS_ON) return pluginsOn(pubkey, args, options);
       const turn = RULES.get(PLUGIN_OF.get(name))?.turnOf(name, args);
       const work = () => run(pubkey, name, args, options);
       return turn === undefined ? work() : inTurn(`${pubkey}:${turn}`, work);
@@ -412,6 +452,8 @@ export function createPluginTools({
     /** For tests and logs: the running processes by owner. */
     pids: () => new Map([...processes].map(([owner, entry]) => [owner, entry.process.pid])),
     stop() {
+      stopping = true;
+      for (const one of [...waiting]) one.wake();
       for (const entry of [...processes.values()]) entry.process.end();
     },
   };

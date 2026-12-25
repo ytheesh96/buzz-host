@@ -24,6 +24,7 @@ function docsWorkspace(session) {
 export const PLUGINS = [
   {
     id: manifest.id,
+    name: manifest.name,
     note: docsNote,
     /** `session()` is the running call's. */
     tools: (session) => docTools(() => docsWorkspace(session())),

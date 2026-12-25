@@ -26,10 +26,11 @@ import { ATTENTION_TOOLS } from "./attention-core.mjs";
 import { MEMORY_TOOLS, readSessionFile } from "./memory.mjs";
 import { ORCHESTRATOR_TOOLS } from "./orchestrator.mjs";
 import { PLUGIN_TOOLS } from "./plugin-tools-list.mjs";
-import { listedTools } from "./plugin-tools-on.mjs";
+import { sessionPlugins } from "./plugin-tools-on.mjs";
 import { isWorkspaceTool, WORKSPACE_TOOLS } from "./sidebar-workspaces.mjs";
 
 const HEX64 = /^[0-9a-f]{64}$/;
+const LIST_CHANGED = { method: "notifications/tools/list_changed" };
 const CALL_TIMEOUT_MS = 60_000;
 const ORCH_WAIT_DEFAULT_MS = 120_000;
 const ORCH_WAIT_MAX_MS = 600_000;
@@ -148,7 +149,7 @@ export function createMcpServer({ runDir, callTool, computerModule = null, log =
     await ensureComputer(session);
     return {
       protocolVersion: params?.protocolVersion ?? "2025-06-18",
-      capabilities: { tools: {} },
+      capabilities: { tools: { listChanged: true } },
       serverInfo: { name: "buzz", version: "1.0.0" },
       instructions: [
         MEMORY_GUIDE,
@@ -169,7 +170,7 @@ export function createMcpServer({ runDir, callTool, computerModule = null, log =
       case "tools/list":
         return {
           tools: [
-            ...(await listedTools(toolsFor(session), (name) => callTool(session.pubkey, name, {}, { signal }))),
+            ...(await session.plugins.list(toolsFor(session))),
             // A desktop that cannot start must not take memory and Attention down with it.
             ...(await computerTools(session).catch((error) => {
               log.warn?.(`buzz-mcp: computer tools unavailable: ${error.message}`);
@@ -242,6 +243,11 @@ export function createMcpServer({ runDir, callTool, computerModule = null, log =
         return;
       }
       state.session = init;
+      init.plugins = sessionPlugins({
+        ask: async (name, args, call) => callTool(init.pubkey, name, args, call),
+        changed: () => send(conn, LIST_CHANGED),
+        signal: state.gone.signal,
+      });
       return;
     }
     let request;
@@ -250,6 +256,9 @@ export function createMcpServer({ runDir, callTool, computerModule = null, log =
     } catch {
       return send(conn, { id: null, error: { code: -32700, message: "Parse error" } });
     }
+    // The bridge came back after buzz-host restarted: its session may hold an older list.
+    if (!state.greeted && request.method !== "initialize") send(conn, LIST_CHANGED);
+    state.greeted = true;
     if (request.method === "notifications/cancelled") return state.running.get(request.params?.requestId)?.abort();
     const stop = new AbortController();
     if (request.id !== undefined) state.running.set(request.id, stop);
@@ -269,11 +278,12 @@ export function createMcpServer({ runDir, callTool, computerModule = null, log =
   }
 
   function handleConnection(conn) {
-    const state = { session: null, buf: "", closed: false, running: new Map() };
+    const state = { session: null, buf: "", closed: false, greeted: false, gone: new AbortController(), running: new Map() };
     conn.setEncoding("utf8");
     conn.on("error", () => {});
     conn.on("close", () => {
       state.closed = true;
+      state.gone.abort();
       for (const stop of state.running.values()) stop.abort();
       closeComputer(state.session);
     });

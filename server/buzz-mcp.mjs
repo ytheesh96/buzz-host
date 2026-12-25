@@ -18,7 +18,7 @@ import { ATTENTION_TOOLS } from "./attention-core.mjs";
 import { MEMORY_TOOLS, readSessionFile } from "./memory.mjs";
 import { ORCHESTRATOR_TOOLS } from "./orchestrator.mjs";
 import { PLUGIN_TOOLS } from "./plugin-tools-list.mjs";
-import { listedTools } from "./plugin-tools-on.mjs";
+import { sessionPlugins } from "./plugin-tools-on.mjs";
 import { isWorkspaceTool, WORKSPACE_TOOLS } from "./sidebar-workspaces.mjs";
 
 const pubkey = process.argv[2] ?? process.env.BUZZHOST_AGENT ?? "";
@@ -139,7 +139,7 @@ async function handle(request, signal) {
     case "initialize":
       return {
         protocolVersion: params?.protocolVersion ?? "2025-06-18",
-        capabilities: { tools: {} },
+        capabilities: { tools: { listChanged: true } },
         serverInfo: { name: "buzz", version: "1.0.0" },
         instructions: [
           "Your memory: core, injected into your context, and cold mem/ entries you read on demand. Your owner sees it in your Memory tab in Buzz.",
@@ -161,7 +161,7 @@ async function handle(request, signal) {
     case "tools/list":
       return {
         tools: [
-          ...(await listedTools(TOOLS, (name) => call(name, {}, CALL_TIMEOUT_MS, signal))),
+          ...(await plugins.list(TOOLS)),
           // A desktop that cannot start must not take memory and Attention down with it.
           ...(await computerTools().catch((error) => {
             process.stderr.write(`buzz-mcp: computer tools unavailable: ${error.message}\n`);
@@ -190,6 +190,11 @@ async function handle(request, signal) {
   }
 }
 
+const plugins = sessionPlugins({
+  ask: (name, args, { signal, timeoutMs = CALL_TIMEOUT_MS }) => call(name, args, timeoutMs, signal),
+  changed: () => send({ method: "notifications/tools/list_changed" }),
+  signal: new AbortController().signal, // for as long as this process runs
+});
 const running = new Map(); // request id -> AbortController
 const lines = readline.createInterface({ input: process.stdin });
 lines.on("line", async (line) => {
