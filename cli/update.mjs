@@ -55,7 +55,7 @@ import {
   writeJson,
 } from "../server/host-update.mjs";
 import { describeGatewayBinary, gatewayAfterInstall, restartGatewayFromEnv } from "../server/gateway-binary.mjs";
-import { stoppedOnPurpose } from "../server/host-stopped.mjs";
+import { startedAgain, stoppedOnPurpose } from "../server/host-stopped.mjs";
 import { createHost, UsageError } from "./host.mjs";
 import { ensureUpdater } from "./up.mjs";
 
@@ -394,8 +394,9 @@ export async function update(opts = {}, deps = {}) {
       if ((await fs.lstat(full)).isDirectory()) await fs.rm(full, { recursive: true, force: true });
     }
     await ensureBinLink(fs, paths);
-    const isDown = await stopped();
+    let isDown = await stopped();
     log(`buzz-host ${version} is ${isDown ? "installed; it was stopped, so it isn't started" : "running"}`);
+    if (isDown && (await endStopFor(dest, { deps, home, env, platform, fs, run, fetchImpl, log }))) isDown = false;
 
     // ---- the separate iroh gateway unit: say so when it runs the old binary ----
     let gateway = null;
@@ -525,6 +526,20 @@ export async function isStopped({ deps, home, env, platform, fs, run, fetchImpl 
   return stoppedOnPurpose({ home, services: host.services, fs });
 }
 
+/**
+ * A release from before `down` left a note can't take it away, nor turn starting at
+ * login on again (launchd then refuses to start it at all). Installed over a stopped
+ * host, it goes by its own rule: down until the next login. Says whether it did that.
+ */
+async function endStopFor(dir, { deps, home, env, platform, fs, run, fetchImpl, log }) {
+  if (await exists(fs, path.join(dir, "server/host-stopped.mjs"))) return false;
+  const host = deps.host ?? createHost({ home, env, platform, fs, run, fetchImpl });
+  const activated = (await host.agents()).filter((a) => a.activated).map((a) => a.pubkey);
+  await startedAgain({ home, services: host.services, activated, fs, log: { error: log } });
+  log("this older buzz-host can't stay stopped: it starts again at the next login. `buzz-host up` starts it now");
+  return true;
+}
+
 /** Restart each activated agent once it is idle (server/agent-restart.mjs). */
 export async function restartAgents({ opts, deps, home, env, platform, fs, run, fetchImpl, log, setStatus }) {
   const host = deps.host ?? createHost({ home, env, platform, fs, run, fetchImpl });
@@ -630,10 +645,12 @@ export async function rollback(opts = {}, deps = {}) {
       await setStatus({ state: "failed", error: `rollback to ${previous} failed: ${error}`, ...(againError ? { rollbackError: againError } : {}), finishedAt: new Date(now()).toISOString() });
       return { code: 1, result: { ...base, version: againError ? previous : from, error: `${previous} did not come up (${error}); ${againError ? `and ${from} failed too: ${againError}` : `kept ${from}`}` } };
     }
+    let isDown = await stopped();
+    if (isDown && (await endStopFor(path.resolve(paths.runtime, previous), { deps, home, env, platform, fs, run, fetchImpl, log }))) isDown = false;
     let agents = [];
     if (opts.agents !== false && opts.service !== false) agents = await restartAgents({ opts, deps, home, env, platform, fs, run, fetchImpl, log, setStatus });
     await setStatus({ state: "rolled-back", error: undefined, failedVersion: from, previous: from, pendingAgents: undefined, finishedAt: new Date(now()).toISOString() });
-    return { code: 0, result: { action: "rolled-back", requested: true, installed: previous, version: previous, previous: from, agents, ...((await stopped()) ? { stopped: true } : {}) } };
+    return { code: 0, result: { action: "rolled-back", requested: true, installed: previous, version: previous, previous: from, agents, ...(isDown ? { stopped: true } : {}) } };
   } finally {
     await unlock();
   }

@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -499,6 +499,13 @@ test("a buzz-host that was stopped on purpose isn't deployed to until it runs ag
   assert.equal(fs.readFileSync(path.join(fx.libDir, "auth.mjs"), "utf8"), "// auth.mjs v1\n");
   assert.equal(fx.runDeploy({ HOME: home }).code, 0);
   assert.equal(fx.countLines(fx.restartLog), before + 1);
+});
+
+test("a leftover note doesn't keep a buzz-host that crashes at start-up from the deploy that fixes it", (t) => {
+  const script = fs.readFileSync(new URL("./auto-deploy.sh", import.meta.url), "utf8");
+  const fn = /^service_stopped\(\) \{\n[\s\S]*?^\}$/m.exec(script)[0];
+  const stopped = (state) => spawnSync("bash", ["-c", `set -euo pipefail\nsystemctl() { echo ${state}; [ ${state} = active ]; }\n${fn}\nif service_stopped; then echo stopped; else echo runs; fi`], { encoding: "utf8", env: { PATH: process.env.PATH } }).stdout.trim();
+  assert.deepEqual(["active", "activating", "reloading", "inactive", "failed"].map(stopped), ["runs", "runs", "runs", "stopped", "stopped"]);
 });
 
 test("health URL follows buzz-host's listeners: tailnet port with allowLogins, else the guest port", (t) => {

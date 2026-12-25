@@ -10,7 +10,7 @@ import { describeDiscovery, discoveryReport } from "./pair.mjs";
 import { waitForHealth } from "./up.mjs";
 import { forgetFailedStart, readClaudeSwitch, stoppedWithServer, wasLeftStopped } from "../server/runner/claude-switch.mjs";
 import { restartAgentsWhenIdle } from "../server/agent-restart.mjs";
-import { keepStopped } from "../server/host-stopped.mjs";
+import { keepStopped, stoppedOnPurpose } from "../server/host-stopped.mjs";
 
 export const STATUS_USAGE = `Usage: buzz-host status [--json]
 
@@ -20,7 +20,7 @@ and this bundle's version. Exits 0 when buzz-host is running, 3 when it isn't.
 Options:
   --json   Print one JSON object: {version, bundleId, platform, server, url,
            iroh, gateway, discovery, agents[]} (server.state is systemd's is-active word: active,
-           activating, inactive, failed, unknown; gateway is null unless the optional
+           activating, inactive, failed, unknown; server.stopped is true after "buzz-host down"; gateway is null unless the optional
            iroh gateway unit runs, else {state: current | stale | unknown})
   -h, --help`;
 
@@ -80,7 +80,7 @@ export async function collectStatus(host) {
     version: bundle.version,
     bundleId: stamp || null,
     platform: host.platform,
-    server: { unit: host.services.server.unit, state, listeners },
+    server: { unit: host.services.server.unit, state, listeners, ...(!running && (await stoppedOnPurpose({ home: host.home, services: host.services, fs: host.fs })) ? { stopped: true } : {}) },
     iroh: iroh ? { nodeId: iroh.nodeId } : null,
     gateway: gw.state === "none" ? null : gw,
     discovery: discoveryReport(config, authorized, machineKey?.pubkey),
@@ -104,6 +104,7 @@ export async function runStatus(argv, host, io) {
   } else {
     io.out(`buzz-host ${s.version}${s.bundleId ? ` (${s.bundleId})` : ""} on ${s.platform}`);
     io.out(`server  ${s.server.state.padEnd(10)} ${s.server.unit}`);
+    if (s.server.stopped) io.out("        stopped on purpose: it doesn't start at login and gets no updates. Start it with `buzz-host up`");
     for (const l of s.server.listeners) io.out(`        ${l.role} listener :${l.port} ${running ? (l.healthy ? "answers /health" : "NOT answering /health") : ""}`.trimEnd());
     io.out(`url     ${url}`);
     if (s.iroh) io.out(`iroh    ${s.iroh.nodeId}`);

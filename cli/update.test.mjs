@@ -686,6 +686,24 @@ test("e2e: a host stopped on purpose stays stopped: the daily job leaves it, by 
   assert.deepEqual([r.json.action, r.json.version, r.json.stopped], ["updated", "1.2.0", undefined], r.stderr);
 });
 
+test("e2e: rolling a stopped host back to a release that doesn't know the note turns starting at login on again", linuxOnly, async (t) => {
+  const h = await setup(t, { service: true });
+  await h.releases.publish(await makeTarball(h.dir, "1.1.0"));
+  assert.equal((await h.cli(["update", "--json"])).json.action, "updated");
+  // 1.0.0 as from before the note: without server/host-stopped.mjs.
+  const old = path.join(h.paths.runtime, "1.0.0");
+  await fs.rename(path.join(old, "server/host-stopped.mjs"), path.join(old, "server/other.mjs"));
+  await run("sh", ["-c", `grep -rl 'host-stopped\\.mjs' '${old}' | xargs sed -i 's/host-stopped\\.mjs/other.mjs/g'`]);
+  await stopOnPurpose(h);
+  assert.match((await h.cli(["doctor"])).json, /stopped on purpose .* gets no updates/);
+  const starts = await serverStarts(h);
+  const r = await h.cli(["update", "--rollback", "--json"]);
+  assert.deepEqual([r.code, r.json.version, r.json.stopped], [0, "1.0.0", undefined], r.stderr);
+  assert.equal(await serverStarts(h), starts + 1, "enabled, not started");
+  assert.equal((await h.log()).filter((l) => /restart buzz-host\.service/.test(l)).length, 2, "up and the update, not the rollback");
+  await assert.rejects(fs.access(path.join(h.home, ".local/share/buzz-host/stopped.json")));
+});
+
 test("e2e: a host that is only down (a crash) still comes back with the daily update", linuxOnly, async (t) => {
   const h = await setup(t, { service: true });
   await h.releases.publish(await makeTarball(h.dir, "1.1.0"));

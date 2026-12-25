@@ -9,7 +9,7 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { createHost } from "../cli/host.mjs";
-import { runDown, runRestart } from "../cli/lifecycle.mjs";
+import { runDown, runRestart, runStatus } from "../cli/lifecycle.mjs";
 import { startedAgain, stoppedOnPurpose } from "./host-stopped.mjs";
 import { cleanup, stopChild } from "./testing/child-cleanup.mjs";
 import { freePort } from "./testing/rpc-client.mjs";
@@ -152,8 +152,38 @@ test("an unreadable note still means stopped on purpose", async (t) => {
   await runDown([], m.host, io);
   await fs.writeFile(path.join(m.home, ".local/share/buzz-host/stopped.json"), "{");
   assert.equal(await m.stopped(), true);
+  await m.host.services.server.start();
+  assert.equal(await m.stopped(), false, "running, whatever the note says");
   await m.boot();
-  assert.equal(await m.stopped(), false);
+  assert.equal(await m.login(), "1111", "nobody knows who started at login: all of them do");
+  await m.host.services.server.stop();
+  assert.equal(await m.stopped(), false, "the note is gone");
+});
+
+test("what can't be turned on again at login is tried again: the note stays until then", async (t) => {
+  const m = await machine(t, "linux");
+  await runDown([], m.host, io);
+  const { enable } = m.host.services;
+  m.host.services.enable = async () => {
+    throw new Error("timed out");
+  };
+  assert.equal(await m.boot(), false);
+  m.host.services.enable = enable;
+  assert.equal(await m.boot(), true);
+  assert.equal(await m.login(), "1110");
+});
+
+test("status says that it was stopped on purpose, and only then", async (t) => {
+  const m = await machine(t, "linux");
+  const status = async () => {
+    const lines = [];
+    await runStatus([], m.host, { out: (l) => lines.push(l), err() {} });
+    return lines.join("\n");
+  };
+  await m.host.services.server.stop();
+  assert.doesNotMatch(await status(), /on purpose/);
+  await runDown([], m.host, io);
+  assert.match(await status(), /stopped on purpose: .* gets no updates/);
 });
 
 test("buzz-host itself, however it is started: it and its agents start at login again", { timeout: 60_000 }, async (t) => {

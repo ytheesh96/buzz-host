@@ -150,8 +150,19 @@ if [ "$target_sha" = "$last_failed_sha" ] && [ "${BUZZ_HOST_FORCE_RETRY:-0}" != 
   exit 0
 fi
 
+# Stopped, not starting: one that crashes at start-up is "activating" and needs the deploy.
+service_stopped() {
+  if [ -n "${BUZZ_HOST_ACTIVE_CMD:-}" ]; then
+    ! service_active
+  else
+    case "$(systemctl --user is-active buzz-host.service 2>/dev/null || true)" in
+      active | activating | reloading) return 1 ;;
+    esac
+  fi
+}
+
 # Stopped on purpose (`buzz-host down`): it stays stopped and catches up once it runs again.
-if [ -e "$HOME/.local/share/buzz-host/stopped.json" ] && ! service_active; then
+if [ -e "$HOME/.local/share/buzz-host/stopped.json" ] && service_stopped; then
   exit 0
 fi
 
