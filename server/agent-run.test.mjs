@@ -55,7 +55,7 @@ test("buzz-agent@.service keeps its sandboxed memory and umask settings", () => 
   assert.deepEqual(values("UMask"), ["0077"]);
   assert.deepEqual(values("MemoryMax"), ["50%"]);
   // MemoryHigh must throttle below the point where the kernel OOM-kills.
-  assert.deepEqual(values("MemoryHigh"), ["25%"]);
+  assert.deepEqual(values("MemoryHigh"), ["33%"]);
   assert.deepEqual(values("ExecStart"), ["%h/.local/lib/buzz-host/agent-run %i"]);
   assert.deepEqual(values("Restart"), ["always"]);
   // Replies to an agent's unit file are line-oriented: a trailing `#` would

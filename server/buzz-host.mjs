@@ -2187,8 +2187,9 @@ const methods = {
 
   async remove(config, { pubkey }, session) {
     checkPubkey(pubkey);
-    // Not here: an error, or a delete sent to the wrong computer would look done.
-    const existing = await meta(pubkey);
+    // Not here is said, not refused: Buzz's Delete calls this again when a later step of it failed.
+    const existing = await meta(pubkey).catch(() => undefined);
+    if (!existing) return { notHere: true };
     assertAgentAccess(session, existing);
     await services.disableAndStop(pubkey).catch(() => {});
     await runnerManager.cleanupAgent(pubkey).catch(() => {});

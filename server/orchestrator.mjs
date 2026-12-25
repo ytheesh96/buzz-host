@@ -2356,7 +2356,10 @@ export function createOrchestrator({
             if (!finished && !cancelling && !timedOut) resetTurnTimer();
           } catch (err) {
             if (finished) return;
-            await settle({ status: "failed", error: `Failed to send remote follow-up: ${err.message ?? err}. ${notDelivered([nextPrompt, ...promptQueue])}` });
+            // Once it is in the chat, the peer may have it too: only its answer is missing.
+            const undelivered = [...posting, ...promptQueue];
+            const maybe = posting.length ? "" : ` ${link.name} may have got "${snippet(nextPrompt)}" all the same; look in the worker's chat before sending it again.`;
+            await settle({ status: "failed", error: `Failed to send remote follow-up: ${err.message ?? err}.${maybe}${undelivered.length ? ` ${notDelivered(undelivered)}` : ""}` });
           }
           return;
         }
@@ -2515,6 +2518,7 @@ export function createOrchestrator({
     remoteByRef.set(ref, driver);
     soloByChannel.set(channelId, driver);
 
+    let startSent = false;
     try {
       const brief = composeWorkerBrief({
         prompt: task.prompt,
@@ -2561,6 +2565,7 @@ export function createOrchestrator({
       });
 
       links.trackRef(link.id, ref, 0, { starting: true });
+      startSent = true;
       const started = await links.call(link.id, "delegate.start", {
         ref,
         auth,
@@ -2596,6 +2601,8 @@ export function createOrchestrator({
         await persistNow(pubkey, state);
         return { requeued: true };
       }
+      // The peer may have started it before the link dropped: failed here, it is stopped there too.
+      if (startSent) void releaseRemoteRef(link.id, ref);
       throw error;
     }
   }
@@ -2661,6 +2668,7 @@ export function createOrchestrator({
       if (!task) continue;
       if (closed || task.status !== "interrupted" || task.host?.linkId !== linkId || !PEER_LOST_TASK.test(task.error)) return;
       task.status = "starting";
+      task.revived = (Number(task.revived) || 0) + 1; // its end is told again: a wake id runs only once
       task.error = "";
       task.endedAt = 0;
       task.updatedAt = Date.now();
@@ -2710,7 +2718,7 @@ export function createOrchestrator({
     const error = task.error ? `\nError: ${task.error}` : "";
     const prompt = `Delegated task "${task.label}" (${task.taskId}${where}) ended: ${task.status}.${error}${result}\n\nUse orch_status ${task.taskId} for the full transcript, then carry on with the work it was for.`;
     try {
-      await wakeWorker({ workerPubkey: task.agentPubkey, wakeId: `orch-done-${task.taskId}`, channelId: task.channelId, root: task.threadRootId || "", prompt });
+      await wakeWorker({ workerPubkey: task.agentPubkey, wakeId: `orch-done-${task.taskId}${task.revived ? `-${task.revived}` : ""}`, channelId: task.channelId, root: task.threadRootId || "", prompt });
     } catch (error) {
       log.warn?.(`orchestrator: completion wake for ${task.taskId} failed: ${error?.message || error}`);
     }

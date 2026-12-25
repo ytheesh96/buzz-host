@@ -32,7 +32,7 @@ import { memoryCheckFrom } from "./session/memory.mjs";
 import { createActivityPublisher, observerControlFilter } from "./activity/frames.mjs";
 import { createUsagePublisher } from "./activity/usage.mjs";
 import { serveControl } from "./session/control.mjs";
-import { WakeScanner, isTaskResult } from "./session/wake.mjs";
+import { WakeScanner, isTaskResult, lastTimerText } from "./session/wake.mjs";
 import { commandForOther, commandOf, runCommand } from "./session/commands.mjs";
 import { applyTurnPicks, picksOf } from "./session/picks.mjs";
 import { latestSessionFor, readChatSettings, readSessionChats, setChatSetting, wantedFor } from "./session/chat-settings.mjs";
@@ -1041,12 +1041,14 @@ export async function createRunner(options = {}) {
 
   /**
    * Work that isn't tried again: its chat is told, once. Of wakes (`id`) only a delegated task's
-   * result: the agent's own timers and watches are for the log, nobody waits for one of them.
+   * result, or a timer's last run (a one-time one may be a reminder the owner asked for): the
+   * agent's repeating timers and watches are for the log, nobody waits for one of them.
    */
   async function tellLost(items) {
     const chats = new Map();
     for (const { request, id, twice, why = twice ? "I stopped twice while working on it" : "I was off for too long" } of items) {
-      if (id && !isTaskResult(id)) {
+      const reminder = id ? lastTimerText(request.prompt) : "";
+      if (id && !isTaskResult(id) && !reminder) {
         log.warn?.(`wake ${id}: ${why}; not going on with it`);
         continue;
       }
@@ -1054,7 +1056,7 @@ export async function createRunner(options = {}) {
       const quote = (text) => JSON.stringify(text.replaceAll("@", "").slice(0, 120));
       const line = String(request.prompt).trim().split("\n", 1)[0];
       const task = id && /^Delegated task "(.+)" \(/.exec(line)?.[1];
-      const about = !id ? quote(line) : task ? `the result of the delegated task ${quote(task)}` : "the result of a delegated task";
+      const about = !id ? quote(line) : reminder ? `the timer ${quote(reminder)}` : task ? `the result of the delegated task ${quote(task)}` : "the result of a delegated task";
       const key = request.root ? `${request.channel}_${request.root}` : request.channel;
       chats.set(key, [...(chats.get(key) ?? []), { why, about }]);
     }

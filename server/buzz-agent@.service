@@ -18,8 +18,8 @@ UMask=0077
 # MemoryMax is the hard cap the kernel enforces by OOM-killing the newest
 # process; MemoryHigh is the soft one that starts reclaim/throttling first so a
 # wedged agent slows down instead of being killed mid-turn. By the computer's
-# memory: 2G and 4G of 8, 4G and 8G of 16.
-MemoryHigh=25%
+# memory: 2.6G and 4G of 8, 5.3G and 8G of 16.
+MemoryHigh=33%
 MemoryMax=50%
 
 [Install]

@@ -51,6 +51,11 @@ const heldName = (id) => `.held-${id}.json`;
 /** A delegated task's own turns: the orchestrator notices that their worker is gone and says how (worker-watch.mjs). */
 const isDelegatedTurn = (id) => id.startsWith("orch-") && !id.startsWith("orch-done-");
 export const isTaskResult = (id) => id.startsWith("orch-done-");
+/** What a timer that won't run again was for (attention-core.mjs timerPrompt), else "". */
+export function lastTimerText(prompt) {
+  const block = /^<buzz-timer>\n([\s\S]*?)\n<\/buzz-timer>/.exec(String(prompt))?.[1] ?? "";
+  return /\nspent: true\. /.test(block) ? (/\nPrompt: (.*)/.exec(block)?.[1] ?? "").trim() || "(no text)" : "";
+}
 
 const scopeOf = (request) => (request.channel ? `${request.channel}${request.root ? `_${request.root}` : ""}` : "");
 const isIn = (scope, key) => scope === key || inChannelScope(scope, key);

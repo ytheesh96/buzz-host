@@ -661,7 +661,7 @@ async function startOnReopenedLink(t, { oldA = false, oldB = false } = {}) {
     while (h.linkManagerA.isConnected(h.link.id)) await new Promise((r) => setTimeout(r, 5));
     return unwatch;
   };
-  const task = await h.callA("orch_delegate", { host: "m1", agent: "M1Host", runtime: "claude", prompt: "Starts on a reopened link" });
+  const task = await h.callA("orch_delegate", { host: "m1", agent: "M1Host", runtime: "claude", prompt: "Starts on a reopened link", wakeOnDone: true });
   h.relay.watchChannel = watchChannel;
   const finish = async () => {
     const signal = (name, args = {}) => h.getExecutorB().onProxyTurnEvent(h.workerHost.pubkey, name, { channel: task.workerChannelId, ...args });
@@ -697,7 +697,39 @@ test("a task ended as unknown to the peer that then reports on it gets its resul
   assert.equal(done.status, "completed");
   assert.equal(done.result.text, "The report");
   assert.equal(done.error, "");
+  await waitFor(() => h.wakesA.length === 2);
+  assert.match(h.wakesA[1].prompt, /The report/);
+  assert.notEqual(h.wakesA[1].wakeId, h.wakesA[0].wakeId, "or its agent would drop it as one it had");
   assert.equal(h.getExecutorB().liveCount(h.minted.record.id), 0, "and its slot on B is released");
+});
+
+test("the link drops before a start or a follow-up is answered: the task fails, says so, and nothing stays on the peer", async (t) => {
+  const h = await setupTwoHosts(t, { access: "host" });
+  const { methods } = h.getExecutorB();
+  const dropAfter = (name) => {
+    const real = methods[name];
+    methods[name] = async (...args) => {
+      const answer = await real(...args);
+      methods[name] = real;
+      h.dropAllSocketsB();
+      return answer;
+    };
+  };
+  const live = () => h.getExecutorB().liveCount(h.minted.record.id);
+  const ask = (prompt) => h.callA("orch_delegate", { host: "m1", agent: "M1Host", runtime: "claude", prompt });
+  dropAfter("delegate.start");
+  await assert.rejects(ask("One"), /closed/);
+  assert.ok(await waitFor(() => live() === 0), "its slot is free again");
+  assert.equal(h.cancelsB.length, 1, "and its worker stopped");
+
+  const task = await ask("Two");
+  await h.callA("orch_steer", { taskId: task.taskId, prompt: "And this" });
+  await h.callA("orch_steer", { taskId: task.taskId, prompt: "And that" });
+  dropAfter("delegate.followup");
+  h.getExecutorB().onProxyTurnEvent(h.workerHost.pubkey, "_acp_turn_done", { channel: task.workerChannelId, stopReason: "end_turn", finalText: "Done" });
+  const { task: failed } = await h.callA("orch_wait", { taskId: task.taskId, timeoutMs: 3_000 });
+  assert.equal(failed.status, "failed");
+  assert.match(failed.error, /m1 may have got "And this".*Not delivered: "And that"$/);
 });
 
 test("a sync of a task the peer never got ends it once its start stays out", async (t) => {

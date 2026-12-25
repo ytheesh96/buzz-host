@@ -2,6 +2,7 @@
 // Messages sent while the agent was off, or whose turn a crash cut short, are answered at the next
 // start, once (intake/inbox.mjs, intake/missed.mjs). A crash: the agent's folder as it is on disk
 // mid-turn, given to a new runner.
+import { timerPrompt } from "../attention-core.mjs";
 import assert from "node:assert/strict";
 import fs from "node:fs/promises";
 import net from "node:net";
@@ -698,6 +699,19 @@ test("work from too long ago: the owner is told of a delegated task's result by 
   assert.deepEqual(prompts(), []);
   assert.ok(logged.some((line) => line.includes("att-1")));
   assert.deepEqual(await gone(dir), ["att-1.json", "orch-done-a.json"]);
+});
+
+test("work from too long ago: a timer that won't run again may be a reminder the owner asked for, so its chat is told", async (t) => {
+  const { dir, start, wasHere } = await setup(t);
+  await wasHere();
+  const prompt = timerPrompt({ id: "call-mum", interest: "reminders", prompt: "Remind them to call mum", spent: true, conversation: true });
+  await leftWake(dir, "att-1", prompt, 8);
+  await leftWake(dir, "att-2", timerPrompt({ id: "daily-look", interest: "looks", prompt: "look around", spent: false, conversation: true }), 8);
+  const { prompts, told } = await start(dir, relayWith());
+  await until(() => told.length, "told");
+  await settle();
+  assert.deepEqual(told, [{ channelId: SOLO, text: "I'm not going on with this:\n- the timer \"Remind them to call mum\": I was off for too long\nTell me if you still need it." }]);
+  assert.deepEqual(prompts(), []);
 });
 
 test("the look back is refused for good: the agent's own timer that waited is only logged", async (t) => {
