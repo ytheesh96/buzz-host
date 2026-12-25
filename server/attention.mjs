@@ -273,7 +273,7 @@ export function createAttention({ dataDir, runDir, log = console, extra }) {
     return core.callAttentionTool(handle(pubkey, state), name, args ?? {});
   }
 
-  /** JSON lines on attention.sock: {pubkey, name, args, chat?} → {result} | {error}.
+  /** JSON lines on attention.sock: {pubkey, name, args, chat?, runtime?, cwd?} → {result} | {error}.
    * `extra` (memory.mjs, orchestrator.mjs) answers the names it handles, Attention the rest. */
   async function listen() {
     await fs.mkdir(runDir, { recursive: true, mode: 0o700 });
@@ -294,11 +294,11 @@ export function createAttention({ dataDir, runDir, log = console, extra }) {
           buf = buf.slice(i + 1);
           let reply;
           try {
-            const { pubkey, name, args, chat } = JSON.parse(line);
+            const { pubkey, name, args, chat, runtime, cwd } = JSON.parse(line);
             const handler = extras.find((e) => e?.handles?.(name));
             reply = {
               result: handler
-                ? await handler.call(pubkey, name, args ?? {}, { signal: gone.signal, chat })
+                ? await handler.call(pubkey, name, args ?? {}, { signal: gone.signal, chat, runtime, cwd })
                 : await callTool(pubkey, name, args),
             };
           } catch (error) {

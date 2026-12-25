@@ -9,19 +9,18 @@ import * as React from "react";
 import { PluginRuntime } from "buzz/plugins/runtime.ts";
 import PLUGINS from "buzz-plugins"; // [{manifest, load}], filled in by bundle.mjs
 
-/** The running call: {signal, session, needs}. `needs`: what it wanted of the app that isn't here. */
+/** The running call: { connection }. */
 export const calls = new AsyncLocalStorage();
 
 const START_MS = 20_000;
 const nothing = () => {};
 const passes = (key) => typeof key === "symbol" || key === "then";
 
-/** A part of the app that isn't here. Looking at it is free, calling it fails and is noted. */
+/** A part of the app that isn't here. Looking at it is free, calling it fails. */
 const missing = (path) =>
   new Proxy(nothing, {
     get: (_, key) => (passes(key) ? undefined : missing(`${path}.${key}`)),
     apply() {
-      calls.getStore()?.needs.add(path);
       throw new Error(`This needs your owner's open Buzz app (${path}).`);
     },
   });

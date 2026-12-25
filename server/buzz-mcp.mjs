@@ -103,7 +103,7 @@ function call(name, args, timeoutMs, signal) {
       finish(reject, new Error("The call was stopped."));
     }, { once: true });
     sock.setEncoding("utf8");
-    sock.on("connect", () => sock.write(`${JSON.stringify({ pubkey, name, args, chat: process.env.BUZZHOST_CHAT || "" })}\n`));
+    sock.on("connect", () => sock.write(`${JSON.stringify({ pubkey, name, args, chat: process.env.BUZZHOST_CHAT || "", runtime: process.env.BUZZHOST_RUNTIME || "", cwd: process.cwd() })}\n`));
     sock.on("data", (chunk) => {
       buf += chunk;
       const i = buf.indexOf("\n");

@@ -4,47 +4,25 @@
 /** What the bundle was built from; plugin-tools.test.mjs says when it no longer matches. */
 export const BUILT_FROM = {
   "buzzApp": "893905b6312103adc873fb5f118aa3bf37cf2d0e 2026-12-25",
-  "core": "c2ae56051237949c5b556a0da35580ffb9fa7f4bdae0023839e587738fd15aa7",
+  "core": "3d93459df3caec19edcd713bdbca057879458c00a7e270decaac81f21cb49e4c",
   "parts": {
-    "app.mjs": "2ba1a571b2870156287aad7970ff640493fcce78463aa16aa0ff0ca82fb54178",
+    "app.mjs": "a0e592930deb8186b1818288aeea669b3539f49cf4a09bb41477a7eb1067e9c8",
     "globals.mjs": "f524c2d132663aadeb640d51303b0a00f05d97bb64b18953396348fc790d13a3",
     "lock.mjs": "bca4c273a7aa8043fee75d4921a5e280934411714dc8c6f5be6853cbec6f4f59",
-    "offer.mjs": "9de776892868c08867ec5e0276f236545498a35eda5b2cfe2e30fb8a4846d8db",
-    "plugins.mjs": "75fbca47ebd77ddd84cf27aa908f0133c466f17a78296111eabd04d3019be752",
-    "process.mjs": "ff80fbb73bed793eb8f6fc5610970ca44d4e0212cafdf4a55c9ce932eddbaade"
+    "offer.mjs": "de4f57aa9e2c7be50c5706f2108ad20a3e9fe3770bdf41b1719ff4bc50feb273",
+    "plugins.mjs": "6dc347c86c6346c3ebefe4b7bb01e662c185bf7f7e5cdfe54609534d2df13eb9",
+    "process.mjs": "a78443575868f52b3cdcbcdae97471c11b7f9e32f3dc08e10f2ca4fb11c2930a"
   }
 };
 
-/** needsApp: its tools that only say they need the owner's open app; the bundle has no code for them.
+/** away: what agents are told needs the owner's open app while this plugin is on (plugins.mjs).
  * programs: what its manifest lets it start on this computer. */
 export const PLUGINS = [
   {
     "id": "buzz.agents",
     "name": "Agents",
-    "tools": [
-      {
-        "name": "decisions_ask",
-        "description": "Ask fast yes/no (noul), choice or score questions about some content, in TypeSafe's System One format (https://docs.typesafe.ai/api/system-one.md). Doesn't work on this computer yet: it needs your owner's open Buzz app.",
-        "inputSchema": {
-          "type": "object",
-          "properties": {}
-        }
-      }
-    ],
-    "needsApp": [
-      "decisions_ask"
-    ],
-    "programs": [
-      {
-        "id": "attention-command",
-        "program": "bash",
-        "args": [
-          "-c",
-          "exec \"$@\"",
-          "attention"
-        ]
-      }
-    ]
+    "tools": [],
+    "away": "quick decisions"
   },
   {
     "id": "buzz.docs",
@@ -278,56 +256,10 @@ export const PLUGINS = [
     ]
   },
   {
-    "id": "buzz.plugin-development",
-    "name": "Plugin development",
-    "tools": [
-      {
-        "name": "plugin_authoring_guide",
-        "description": "Read this before writing or changing a Buzz plugin (a page, panel, sidebar section, settings card or agent tool in this app). Returns the plugin contract, a template to copy and how to install and reload it.",
-        "inputSchema": {
-          "type": "object",
-          "properties": {},
-          "additionalProperties": false
-        }
-      },
-      {
-        "name": "plugin_status",
-        "description": "List Buzz plugins with whether each is enabled and running (starting, active, failed or stopped). Doesn't work on this computer yet: it needs your owner's open Buzz app.",
-        "inputSchema": {
-          "type": "object",
-          "properties": {}
-        }
-      },
-      {
-        "name": "plugin_reload",
-        "description": "Replace an installed folder plugin with the build now in its folder, wait for it to start and report the result. Doesn't work on this computer yet: it needs your owner's open Buzz app.",
-        "inputSchema": {
-          "type": "object",
-          "properties": {}
-        }
-      }
-    ],
-    "needsApp": [
-      "plugin_status",
-      "plugin_reload"
-    ]
-  },
-  {
     "id": "buzz.reminders",
     "name": "Saved",
-    "tools": [
-      {
-        "name": "saved_item_add",
-        "description": "Save a message or note to your owner's Saved. Doesn't work on this computer yet: it needs your owner's open Buzz app.",
-        "inputSchema": {
-          "type": "object",
-          "properties": {}
-        }
-      }
-    ],
-    "needsApp": [
-      "saved_item_add"
-    ]
+    "tools": [],
+    "away": "saving items"
   }
 ];
 

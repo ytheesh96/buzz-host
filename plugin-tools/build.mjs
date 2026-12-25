@@ -40,10 +40,10 @@ const listOf = (code) => {
   return listed(file);
 };
 // Every plugin is started to see what it gives; only the code of those with a
-// tool that works here goes in.
+// tool or note for agents here goes in.
 const all = bundledPlugins(app);
 const plugins = offer(listOf((await bundle(app, all)).code));
-const working = plugins.filter((plugin) => plugin.tools.some(({ name }) => !plugin.needsApp?.includes(name)));
+const working = plugins.filter(({ tools, note }) => tools.length || note);
 const output = await bundle(app, all.filter(({ manifest }) => working.some(({ id }) => id === manifest.id)));
 
 /** The npm packages in the bundle with their licences: "name version (MIT)". */
@@ -86,7 +86,7 @@ export const BUILT_FROM = ${JSON.stringify(
   2,
 )};
 
-/** needsApp: its tools that only say they need the owner's open app; the bundle has no code for them.
+/** away: what agents are told needs the owner's open app while this plugin is on (plugins.mjs).
  * programs: what its manifest lets it start on this computer. */
 export const PLUGINS = ${JSON.stringify(plugins, null, 2)};
 

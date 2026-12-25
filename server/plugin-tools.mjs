@@ -9,8 +9,8 @@
 // plugin's rules let it have (ANY_PLUGIN, or its own in RULES).
 //
 // Programs run as this computer's user, with their sign-ins: `gh` reads GitHub as
-// they do. So a plugin that starts programs is only for the agents that run as that
-// user anyway (fits).
+// they do. So a plugin that starts programs is only for the agents that may run
+// commands as that user themselves (fits, shell-access.mjs).
 //
 // A doc's channel is where this differs from the app. There the owner's key makes
 // it and adds the agent. Here is only the agent's key, so the agent makes it,
@@ -27,6 +27,7 @@ import { agentRelay } from "./memory.mjs";
 import { PLUGINS } from "./plugin-tools-list.mjs";
 import { PLUGINS_ON, WAIT_MS } from "./plugin-tools-on.mjs";
 import { isSandboxed } from "./sandbox/index.mjs";
+import { mayRunCommands } from "./shell-access.mjs";
 
 const CORE = path.join(path.dirname(fileURLToPath(import.meta.url)), "plugin-tools-core.mjs");
 const HEX64 = /^[0-9a-f]{64}$/;
@@ -36,6 +37,8 @@ const IDLE_MS = 5 * 60_000;
 const CALL_MS = 55_000;
 /** How often a process with a running call is asked whether it is still there (see startProcess). */
 const PING_MS = 5_000;
+/** Processor time without an answer that makes it stuck. Its start takes about 500. */
+const STUCK_MS = 2_500;
 const MEMORY_MB = 256;
 /** One line from the process: a doc is at most 256 KiB, a page of ten 2.5 MiB. */
 const MAX_LINE = 16 << 20;
@@ -86,10 +89,12 @@ const [MAJOR, MINOR] = process.versions.node.split(".").map(Number);
 const CAN_LOCK = MAJOR > 25 || (MAJOR === 25 && MINOR >= 3);
 const rulesOf = (id) => RULES.get(id) ?? ANY_PLUGIN;
 
+/** The plugins a friend's agents get. By name, so a new or changed plugin isn't theirs until it is put here. */
+const FOR_GUESTS = new Set(["buzz.docs"]);
 /** Whether an agent may have a plugin at all. A friend's agents on this computer get
- * only plugins that work here in full and touch nothing of it. Its owner's boxed
- * agents get those that start no programs: a box is there to keep them out. */
-const fits = ({ programs, needsApp }, { guest, sandboxed }) => !(programs && (guest || sandboxed)) && !(needsApp && guest);
+ * FOR_GUESTS. One that starts programs is only for its owner's agents that may start
+ * programs without it: not from a box, nor with their shell taken away. */
+const fits = ({ id, programs }, { guest, shell }) => (guest ? FOR_GUESTS.has(id) && !programs : !programs || shell);
 /** The plugins whose switches a friend's app is asked for (hello): no others. */
 export const GUEST_PLUGINS = PLUGINS.filter((plugin) => fits(plugin, { guest: true })).map(({ id }) => id);
 
@@ -216,10 +221,10 @@ const requests = {
 };
 
 /** Runs one of the programs a plugin's manifest names, to its end. */
-function runProgram({ program, args }, { args: more = [], input = "" }) {
-  if (!Array.isArray(more) || ![...more, input].every((text) => typeof text === "string")) throw new Error("Bad program call.");
+function runProgram({ program, args }, input = "") {
+  if (typeof input !== "string") throw new Error("Bad program call.");
   return new Promise((resolve, reject) => {
-    const child = spawn(program, [...args, ...more], {
+    const child = spawn(program, args, {
       cwd: "/",
       env: { ...process.env, GH_PROMPT_DISABLED: "1", GH_NO_UPDATE_NOTIFIER: "1", NO_COLOR: "1" },
       stdio: ["pipe", "pipe", "pipe"],
@@ -253,7 +258,7 @@ function processorMs(pid) {
 }
 
 /** One owner's plugin process. `onEnd` is called once, when it is gone. */
-function startProcess({ core, node, pingMs, log, onEnd }) {
+function startProcess({ core, node, pingMs, stuckMs, log, onEnd }) {
   const child = spawn(
     node,
     // node:sqlite opens and makes files whatever --permission says. The small room
@@ -283,17 +288,17 @@ function startProcess({ core, node, pingMs, log, onEnd }) {
     log.warn?.(`plugin tools: could not start: ${error.message}`);
     end("The plugin's tools could not be started on this host.");
   });
-  /** A process that is silent and busy is stuck, and would hold up the owner's other
-   * calls. One that is silent and had no processor time is only waiting for its turn on
-   * a busy computer: stopping it would fail a call that was about to work. A call has
-   * its own limit either way (callMs). */
+  /** A process that was silent for two rounds and busy is stuck, and would hold up the
+   * owner's other calls. One that is silent and had hardly any processor time is only
+   * waiting for its turn on a busy computer: stopping it would fail a call that was about
+   * to work. A call has its own limit either way (callMs). */
   function look() {
     if (ended) return;
     if (!calls.size) return void (asked = null);
     if (!asked) asked = { times: 0, processor: processorMs(child.pid) };
     else {
       const had = processorMs(child.pid) - asked.processor;
-      if (Number.isNaN(had) ? asked.times >= 6 : had >= 1.5 * pingMs) return hung();
+      if (asked.times >= (Number.isNaN(had) ? 6 : 2) && !(had < stuckMs)) return hung();
     }
     asked.times += 1;
     send({ id: 0, op: "ping" });
@@ -324,7 +329,9 @@ function startProcess({ core, node, pingMs, log, onEnd }) {
   async function startProgram({ plugin, program, args, input }) {
     const wanted = [...calls.values()].find((call) => call.plugin.id === plugin)?.plugin.programs?.find(({ id }) => id === program);
     if (!wanted || !PROGRAMS.has(wanted.program)) throw new Error("This plugin may not start that program here.");
-    return runProgram(wanted, { args, input });
+    // No tool here adds any, and one of gh's could name another host, or a file to send.
+    if (args?.length) throw new Error("This plugin may not add to that program's arguments here.");
+    return runProgram(wanted, input);
   }
   function receive(line) {
     asked = null; // it is there
@@ -339,7 +346,7 @@ function startProcess({ core, node, pingMs, log, onEnd }) {
     if (message.rid !== undefined) return void answer(message);
     if (message.id === 0) return;
     const call = calls.get(message.id);
-    if (message.error !== undefined) call?.fail(Object.assign(new Error(String(message.error)), { needs: message.needs }));
+    if (message.error !== undefined) call?.fail(new Error(String(message.error)));
     else call?.done(message.result);
   }
 
@@ -411,6 +418,11 @@ function startProcess({ core, node, pingMs, log, onEnd }) {
 }
 
 const switchedOff = ({ name }) => `${name} is switched off in your owner's Buzz. They can switch it on under Plugins.`;
+/** What an agent would look for and can't have here, of the plugins that are on. */
+const awayNote = (on) => {
+  const away = on.map((plugin) => plugin.away).filter(Boolean);
+  return away.length && `<plugin-instructions>\nThese need your owner's open Buzz app and aren't available here: ${away.join(", ")}.\n</plugin-instructions>`;
+};
 /** The chat a call came from, "<channel>" or "<channel>_<thread>", as the app's tools know it. */
 function contextOf(chat) {
   const [channel, root] = String(chat ?? "").split("_");
@@ -432,8 +444,11 @@ export function createPluginTools({
   idleMs = IDLE_MS,
   callMs = CALL_MS,
   pingMs = PING_MS,
+  stuckMs = STUCK_MS,
   log = console,
 }) {
+  /** Those with tools here. The others are only named in a note (awayNote). */
+  const withTools = plugins.filter(({ tools }) => tools.length);
   const pluginOf = new Map(plugins.flatMap((plugin) => plugin.tools.map((tool) => [tool.name, plugin])));
   const processes = new Map(); // owner -> { process, idle }
   const turns = new Map(); // agent and doc -> the last call that makes it
@@ -464,6 +479,7 @@ export function createPluginTools({
         core,
         node,
         pingMs,
+        stuckMs,
         log,
         onEnd: () => {
           clearTimeout(own.idle);
@@ -497,14 +513,18 @@ export function createPluginTools({
     const process = processes.get(owner)?.process;
     const off = plugins.filter(({ id }) => !switches.isOn(owner, id));
     for (const plugin of off) process?.off(plugin.id, switchedOff(plugin));
-    if (off.length === plugins.length) process?.end();
+    if (withTools.every((plugin) => off.includes(plugin))) process?.end();
     for (const one of [...waiting]) if (one.owner === owner) one.wake();
   });
 
-  /** An agent's owner, and the plugins it may have here. */
-  async function agentOf(pubkey) {
-    const meta = JSON.parse(await fs.readFile(path.join(dataDir, pubkey, "meta.json"), "utf8").catch(() => "{}"));
-    const place = { guest: await isGuest(meta), sandboxed: isSandboxed(meta) };
+  /** An agent's owner, and the plugins it may have here in this session. Fails when its
+   * file can't be read: without it a friend's boxed agent would look like one of the
+   * owner's own. */
+  async function agentOf(pubkey, { runtime, cwd }) {
+    const meta = JSON.parse(await fs.readFile(path.join(dataDir, pubkey, "meta.json"), "utf8").catch(() => "null"));
+    if (!meta?.owner) throw new Error("This agent's settings could not be read; try again.");
+    const guest = await isGuest(meta);
+    const place = { guest, shell: !guest && !isSandboxed(meta) && (await mayRunCommands({ runtime, cwd })) };
     const may = [];
     for (const plugin of plugins) {
       const programs = (plugin.programs ?? []).map(({ program }) => program).filter((program) => PROGRAMS.has(program));
@@ -514,14 +534,14 @@ export function createPluginTools({
   }
 
   /** The tools and standing notes an agent has now. None on a Node that can't lock the process. */
-  async function pluginsOn(pubkey, { known }, { signal }) {
-    const { owner, may } = await agentOf(pubkey);
+  async function pluginsOn(pubkey, { known }, { signal, ...session }) {
+    const { owner, may } = await agentOf(pubkey, session);
     const read = () => {
       const on = canLock ? may.filter(({ id }) => switches.isOn(owner, id)) : [];
       return {
-        key: on.map(({ id }) => id).join(),
+        key: on.filter(({ tools }) => tools.length).map(({ id }) => id).join(),
         tools: on.flatMap((plugin) => plugin.tools),
-        notes: on.map((plugin) => plugin.note).filter(Boolean),
+        notes: [...on.map((plugin) => plugin.note), awayNote(on)].filter(Boolean),
       };
     };
     if (known === read().key && !signal?.aborted && !stopping)
@@ -537,18 +557,17 @@ export function createPluginTools({
     return read();
   }
 
-  async function run(pubkey, name, args, { signal, chat }) {
+  async function run(pubkey, name, args, { signal, chat, ...session }) {
     const plugin = pluginOf.get(name);
     if (!plugin) throw new Error(`No tool ${name}`);
     if (!canLock) throw new Error("Plugin tools need Node 25.3 or newer on this host; ask your owner to update it.");
     if (JSON.stringify(args).length > MAX_ARGS) throw new Error("That is too much for one call; shorten it or split it up.");
     const relay = await agentRelay({ dataDir, pubkey, fetch });
-    if (!(await agentOf(pubkey)).may.includes(plugin)) throw new Error(`${plugin.name} isn't available to you on this computer.`);
+    if (!(await agentOf(pubkey, session)).may.includes(plugin)) throw new Error(`${plugin.name} isn't available to you on this computer.`);
     const assertOn = () => {
       if (!switches.isOn(relay.owner, plugin.id)) throw new Error(switchedOff(plugin));
     };
     assertOn();
-    if (plugin.needsApp?.includes(name)) throw new Error(`${name} needs your owner's open Buzz app and can't reach it from this computer. Nothing was done.`);
     const agent = { pubkey, owner: relay.owner, community: communityOrigin(relay.url), ...(await communityInfo(relay.url)) };
     assertOn(); // reading the community's details took a while
     const entry = processFor(relay.owner);

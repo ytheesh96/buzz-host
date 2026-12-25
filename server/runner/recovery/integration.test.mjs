@@ -80,6 +80,7 @@ async function makeRunner(t, { dir, runtime, quota, drivers, time = fakeTime(), 
     BUZZ_HOST_AGENT: AGENT_PK,
     BUZZ_RELAY_URL: "wss://relay.local",
     BUZZ_HOST_AGENT_DIR: dir,
+    BUZZ_ACP_MCP_COMMAND: "/opt/mcp/buzz",
     BUZZ_ACP_FRESH_SESSION_DIR: path.join(dir, "fresh"),
     BUZZ_ACP_NO_PRESENCE: "true",
     BUZZ_ACP_RELAY_OBSERVER: "false",
@@ -133,6 +134,9 @@ test("Antigravity's quota banner (end_turn) is caught before replyFallback and t
   assert.equal(done[1].runtime, "claude");
   assert.equal(done[1].stopReason, "end_turn");
   assert.deepEqual(fallback, ["answered on claude"], "the banner never reaches the reply fallback");
+  // Each session tells buzz-host what it runs on (server/shell-access.mjs), the backup's too.
+  const saysRuntime = (driver) => driver.calls.find((c) => c.method === "open").options.mcp.env.find((e) => e.name === "BUZZHOST_RUNTIME").value;
+  assert.deepEqual([agy, claude].map(saysRuntime), ["antigravity", "claude"]);
   assert.ok(replies.some((text) => /Antigravity hit its usage limit \(resets .*\); continuing on Claude Code/.test(text)), replies.join(" | "));
   const claudePrompt = claude.calls.find((c) => c.method === "prompt").blocks[0];
   assert.match(claudePrompt, /<conversation-history>\nAntigravity hit its usage limit, so this chat is temporarily running on Claude Code/);

@@ -63,7 +63,7 @@ function withTimeout(promise, ms, message) {
 /**
  * @param {object} options
  * @param {string} options.runDir       buzz-host's runtime dir (holds mcp.sock)
- * @param {(pubkey: string, name: string, args: object, call: {signal: AbortSignal, chat: string}) => Promise<unknown>} options.callTool
+ * @param {(pubkey: string, name: string, args: object, call: {signal: AbortSignal, chat: string, runtime: string, cwd: string}) => Promise<unknown>} options.callTool
  *   `signal` aborts when the agent's runtime cancels the call (a Stop) or its session goes away
  * @param {() => Promise<any>} [options.computerModule]  lazy desktop/computer.mjs
  * @param {Console} [options.log]
@@ -192,7 +192,7 @@ export function createMcpServer({ runDir, callTool, computerModule = null, log =
           if (!toolsFor(session).some((t) => t.name === name)) throw new Error(`No tool ${name}`);
           const prepared = await prepareArgs(session, name, args);
           const text = await withTimeout(
-            Promise.resolve(callTool(session.pubkey, name, prepared, { signal, chat: session.chat })),
+            Promise.resolve(callTool(session.pubkey, name, prepared, { signal, ...whereOf(session) })),
             timeoutFor(name, prepared),
             "buzz-host did not answer",
           );
@@ -206,6 +206,9 @@ export function createMcpServer({ runDir, callTool, computerModule = null, log =
         throw Object.assign(new Error(`Method not found: ${method}`), { code: -32601 });
     }
   }
+
+  /** Where a call comes from: its chat, what the session runs on (shell-access.mjs) and its folder. */
+  const whereOf = ({ chat, runtime, cwd }) => ({ chat, runtime, cwd });
 
   function parseInit(line) {
     let init;
@@ -222,6 +225,7 @@ export function createMcpServer({ runDir, callTool, computerModule = null, log =
       withComputer: init.computer === true,
       orchestrate: init.orchestrate === true,
       chat: typeof init.chat === "string" ? init.chat : "",
+      runtime: typeof init.runtime === "string" ? init.runtime : "",
       cwd: typeof init.cwd === "string" && init.cwd ? init.cwd : process.cwd(),
       computer: null,
       computerNames: new Set(),
@@ -244,7 +248,7 @@ export function createMcpServer({ runDir, callTool, computerModule = null, log =
       }
       state.session = init;
       init.plugins = sessionPlugins({
-        ask: async (name, args, call) => callTool(init.pubkey, name, args, call),
+        ask: async (name, args, call) => callTool(init.pubkey, name, args, { ...call, ...whereOf(init) }),
         changed: () => send(conn, LIST_CHANGED),
         signal: state.gone.signal,
       });

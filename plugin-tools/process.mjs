@@ -7,7 +7,7 @@
 //   buzz-host:  {id, op: "call", plugin, tool, args, agent, context}  {op: "stop", id}
 //               {op: "off", plugin}  {id, op: "ping"}  {id, op: "list"}
 //               {rid, result} | {rid, error, refused}
-//   here:       {id, result} | {id, error, needs?}   {rid, call, op, ...}
+//   here:       {id, result} | {id, error}   {rid, call, op, ...}
 //
 // A plugin starts with the first call of one of its tools. One that can't start
 // fails that call, and the others go on.
@@ -137,19 +137,16 @@ const running = new Map(); // call id -> AbortController
 async function run({ id, plugin, tool: name, args, agent, context = {} }) {
   const stop = new AbortController();
   running.set(id, stop);
-  const needs = new Set();
   try {
     await app.start(plugin).catch((error) => { throw new Error(`This plugin could not be started on this host: ${error.message}`); });
     const tool = app.toolNamed(name);
     if (tool?.plugin !== plugin) throw new Error(`No tool ${name}`);
     const { session, client } = await connect({ id, signal: stop.signal }, agent, context);
     const { community: origin, owner: viewer } = agent;
-    const call = { needs, connection: { status: "ready", session, viewer, origin, scope: session.scope } };
+    const call = { connection: { status: "ready", session, viewer, origin, scope: session.scope } };
     const stopped = new Promise((_, reject) =>
       stop.signal.addEventListener("abort", () => reject(stop.signal.reason), { once: true }));
     return await app.calls.run(call, () => Promise.race([tool.value.call(client, context, args), stopped]));
-  } catch (error) {
-    throw Object.assign(new Error(String(error?.message ?? error)), needs.size ? { needs: [...needs] } : {});
   } finally {
     running.delete(id);
     stop.abort(new Error("This call has ended.")); // ends whatever the tool left running
@@ -190,7 +187,7 @@ async function handle(message) {
     else if (message.op !== "ping") throw new Error(`Unknown request ${message.op}`);
     send({ id: message.id, result });
   } catch (error) {
-    send({ id: message.id, error: String(error?.message ?? error), ...(error?.needs ? { needs: error.needs } : {}) });
+    send({ id: message.id, error: String(error?.message ?? error) });
   }
 }
 

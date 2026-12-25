@@ -44,6 +44,7 @@ import { createWorkspaceProvider } from "./session/workspace.mjs";
 import { readWorkspace } from "../workspace.mjs";
 import { prepareSessionMcp } from "../connectors/resolve.mjs";
 import { PLUGINS_ON } from "../plugin-tools-on.mjs";
+import { RUNTIME_ENV, runtimeLabel } from "../shell-access.mjs";
 import { CONTINUE_PROMPT, RecoveryCoordinator, targetSpec } from "./recovery/coordinator.mjs";
 import { classifyTurnLimit } from "./recovery/limits.mjs";
 import { buildRecoveryNote } from "./recovery/handoff.mjs";
@@ -537,6 +538,7 @@ export async function createRunner(options = {}) {
       const { cwd, additionalDirectories } = sessionFolders(workspace, agentWorkspace);
       const runtimeTarget = target || defaultTarget;
       const parsedTarget = parseTarget(runtimeTarget);
+      mcpEnv.push({ name: RUNTIME_ENV, value: runtimeLabel(parsedTarget?.runtime ?? "", env) });
       const buzzMcp = config.mcpCommand ? { name: "buzz", command: config.mcpCommand, env: scrubMcpEnv(mcpEnv) } : null;
       // The session's runtime picks whose own config the list's switched-on (inherited) servers come from.
       const mcpAgent = { agentDir: config.agentDir, pubkey: identity.agentPubkey, runtime: parsedTarget?.runtime ?? "", profile: parsedTarget?.profile ?? "", cwd };
