@@ -21,6 +21,7 @@ SERVER_FILES=(
   buzz-mcp.mjs
   mcp-server.mjs
   memory.mjs
+  docs.mjs
   nip44.mjs
   discovery.mjs
   attention-relay.mjs

@@ -17,11 +17,12 @@ import { createConnection } from "node:net";
 import path from "node:path";
 import readline from "node:readline";
 import { ATTENTION_TOOLS } from "../attention-core.mjs";
+import { DOC_TOOLS, DOCS_SUMMARY } from "../docs.mjs";
 import { MEMORY_TOOLS } from "../memory.mjs";
 
 const SOCKET = process.env.BUZZ_HOST_MCP_SOCK || "/run/buzz-sandbox/mcp.sock";
 const withAttention = process.env.BUZZ_SANDBOX_ATTENTION === "1";
-const TOOLS = [...MEMORY_TOOLS, ...(withAttention ? ATTENTION_TOOLS : [])];
+const TOOLS = [...MEMORY_TOOLS, ...DOC_TOOLS, ...(withAttention ? ATTENTION_TOOLS : [])];
 const withComputer = process.env.BUZZ_SANDBOX_COMPUTER === "1";
 const withOrchestrate = process.env.BUZZHOST_NO_ORCHESTRATE !== "1";
 const CALL_TIMEOUT_MS = 60_000;
@@ -43,7 +44,8 @@ const COMPUTER_TIMEOUT_MS = 200_000;
 let computer = null; // { tools, instructions } once listed
 
 async function prepareArgs(name, args) {
-  if (name === "mem_set" && typeof args.path === "string" && args.path) {
+  if ((name === "mem_set" || name === "doc_set") && typeof args.path === "string" && args.path) {
+    if (name === "doc_set" && args.text !== undefined) throw new Error("Give exactly one of text or path.");
     const root = await fs.realpath("/workspace");
     const full = await fs.realpath(path.resolve(root, args.path));
     const inside = path.relative(root, full);
@@ -135,6 +137,7 @@ async function handle(request) {
         serverInfo: { name: "buzz", version: "1.0.0" },
         instructions: [
           "Your memory: core, injected into your context, and cold mem/ entries you read on demand.",
+          DOCS_SUMMARY,
           ...(withAttention
             ? [
                 "Your Attention: Interests you are responsible for, event watches that wake you when a matching message arrives, and timers that wake you on a schedule.",
