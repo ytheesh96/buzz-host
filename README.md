@@ -736,7 +736,7 @@ plugin's own code and with the app closed.
   every turn as `<plugin-instructions>`, as in the app.
 - **The plugin process.** `server/plugin-tools.mjs` runs that code in a process of its own, one per
   owner, started on the first call and ended after five idle minutes. It has no keys, files, network
-  or programs (Node's permission model, so Node 25 or newer). buzz-host does each read and post for
+  or programs (Node's permission model, so Node 25.3 or newer). buzz-host does each read and post for
   it, as the calling agent, only while that call runs: it reads channels' details and doc revisions,
   never messages, and posts one revision of the doc the agent named.
 - **Storage.** Kind 45010 revisions in a private system channel per doc. The app makes that channel

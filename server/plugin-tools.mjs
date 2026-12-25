@@ -56,8 +56,12 @@ const RULES = new Map([
     },
   ],
 ]);
-/** Node 25 is the first whose --permission also closes the network. */
-const CAN_LOCK = process.allowedNodeEnvironmentFlags.has("--allow-net");
+/** More than any tool takes: one huge text would hold up the owner's other calls. */
+const MAX_ARGS = 4 << 20;
+const [MAJOR, MINOR] = process.versions.node.split(".").map(Number);
+/** Node 25's --permission is the first that closes the network, and 25.3's the
+ * first that closes unix sockets too: buzz-host's own, D-Bus, Docker. */
+const CAN_LOCK = MAJOR > 25 || (MAJOR === 25 && MINOR >= 3);
 const PLUGIN_OF = new Map(PLUGINS.flatMap(({ id, tools }) => tools.map((tool) => [tool.name, id])));
 
 /** A tag that appears once with one value; anything else is not trusted. */
@@ -86,6 +90,20 @@ const roles = async (relay, channel) => {
 };
 const grant = (relay, channel, pubkey, role) =>
   relay.publish({ kind: 9000, content: "", tags: [["h", channel], ["p", pubkey], ["role", role]] });
+
+/** The relay for one call: a request of several steps goes no further once the call has ended. */
+const whileRunning = (relay, running) =>
+  Object.fromEntries(
+    Object.entries(relay).map(([key, value]) => [
+      key,
+      typeof value !== "function"
+        ? value
+        : (...args) => {
+            if (!running()) throw new Error("This call has ended.");
+            return value(...args);
+          },
+    ]),
+  );
 
 const requests = {
   async query({ relay, rules }, { filters }) {
@@ -168,7 +186,8 @@ const requests = {
 function startProcess({ core, node, pingMs, log, onEnd }) {
   const child = spawn(
     node,
-    ["--permission", `--allow-fs-read=${core}`, `--max-old-space-size=${MEMORY_MB}`, core],
+    // node:sqlite opens and makes files whatever --permission says.
+    ["--permission", `--allow-fs-read=${core}`, "--no-experimental-sqlite", `--max-old-space-size=${MEMORY_MB}`, core],
     { cwd: "/", env: { LANG: "C.UTF-8" }, stdio: ["pipe", "pipe", "pipe"] },
   );
   const calls = new Map(); // id -> running call
@@ -177,7 +196,7 @@ function startProcess({ core, node, pingMs, log, onEnd }) {
   let ended = null; // why it is gone, in words for the agent
 
   const send = (message) => {
-    if (!ended) child.stdin.write(`${JSON.stringify(message)}\n`);
+    if (!ended) child.stdin?.write(`${JSON.stringify(message)}\n`);
   };
   function end(reason) {
     if (ended) return;
@@ -187,6 +206,12 @@ function startProcess({ core, node, pingMs, log, onEnd }) {
     for (const call of [...calls.values()]) call.fail(new Error(reason));
     onEnd();
   }
+  // First, as a start without free file descriptors has no pipes to listen to,
+  // and an "error" nobody hears would end buzz-host.
+  child.on("error", (error) => {
+    log.warn?.(`plugin tools: could not start: ${error.message}`);
+    end("The plugin's tools could not be started on this host.");
+  });
   const pinging = setInterval(() => {
     if (!calls.size) return void (unanswered = 0);
     if (unanswered >= 2) {
@@ -229,8 +254,8 @@ function startProcess({ core, node, pingMs, log, onEnd }) {
 
   let buffered = [];
   let size = 0;
-  child.stdout.setEncoding("utf8");
-  child.stdout.on("data", (chunk) => {
+  child.stdout?.setEncoding("utf8");
+  child.stdout?.on("data", (chunk) => {
     const lines = chunk.split("\n");
     const rest = lines.pop();
     for (const line of lines) {
@@ -243,13 +268,9 @@ function startProcess({ core, node, pingMs, log, onEnd }) {
     size += rest.length;
     if (size > MAX_LINE) end("The plugin's tools sent too much and were stopped. Try a smaller read.");
   });
-  child.stderr.setEncoding("utf8");
-  child.stderr.on("data", (text) => log.warn?.(`plugin tools: ${text.trim().slice(0, 2000)}`));
-  child.stdin.on("error", () => {});
-  child.on("error", (error) => {
-    log.warn?.(`plugin tools: could not start: ${error.message}`);
-    end("The plugin's tools could not be started on this host.");
-  });
+  child.stderr?.setEncoding("utf8");
+  child.stderr?.on("data", (text) => log.warn?.(`plugin tools: ${text.trim().slice(0, 2000)}`));
+  child.stdin?.on("error", () => {});
   child.on("exit", (code, signal) => {
     if (!ended) log.warn?.(`plugin tools: the process ended (${signal ?? code})`);
     end("The plugin's tools stopped and are started again on the next call. Try this call again.");
@@ -271,7 +292,8 @@ function startProcess({ core, node, pingMs, log, onEnd }) {
           signal?.removeEventListener("abort", stopped);
           settle(value);
         };
-        const call = { ...details, posted: false, done: finish(resolve), fail: finish(reject) };
+        const relay = whileRunning(details.relay, () => calls.has(id));
+        const call = { ...details, relay, posted: false, done: finish(resolve), fail: finish(reject) };
         const cut = (reason) => {
           call.fail(new Error(reason));
           send({ op: "stop", id });
@@ -322,7 +344,6 @@ export function createPluginTools({
     if (!entry) {
       entry = { idle: null, process: null };
       const own = entry;
-      processes.set(owner, own);
       own.process = startProcess({
         core,
         node,
@@ -333,6 +354,7 @@ export function createPluginTools({
           if (processes.get(owner) === own) processes.delete(owner);
         },
       });
+      processes.set(owner, own); // only once started: a failed start is tried again
     }
     clearTimeout(entry.idle);
     return entry;
@@ -356,7 +378,8 @@ export function createPluginTools({
   async function run(pubkey, name, args, { signal }) {
     const plugin = PLUGIN_OF.get(name);
     if (!plugin) throw new Error(`No tool ${name}`);
-    if (!CAN_LOCK) throw new Error("Plugin tools need Node 25 or newer on this host; ask your owner to update it.");
+    if (!CAN_LOCK) throw new Error("Plugin tools need Node 25.3 or newer on this host; ask your owner to update it.");
+    if (JSON.stringify(args).length > MAX_ARGS) throw new Error("That is too much for one call; shorten it or split it up.");
     const relay = await agentRelay({ dataDir, pubkey, fetch });
     const agent = { pubkey, owner: relay.owner, community: communityOrigin(relay.url), ...(await communityInfo(relay.url)) };
     const entry = processFor(relay.owner);

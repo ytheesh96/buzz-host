@@ -263,6 +263,7 @@ export function createMcpServer({ runDir, callTool, computerModule = null, log =
         });
     } finally {
       if (state.running.get(request.id) === stop) state.running.delete(request.id);
+      stop.abort(); // answered, maybe with "did not answer": the call must not go on after that
     }
   }
 

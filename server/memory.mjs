@@ -319,12 +319,19 @@ async function agentCredentials(dataDir, pubkey) {
   return { relay: meta.community, secret, owner: meta.owner, authTag };
 }
 
+/** Far above what a memory or a doc holds. */
+const SESSION_FILE_MAX = 2 << 20;
+
 /** The text of a tool's `path`: a UTF-8 file inside the session's own folder. */
 export async function readSessionFile(folder, wanted) {
   const root = await fs.realpath(folder);
   const full = await fs.realpath(path.resolve(root, wanted));
   const inside = path.relative(root, full);
   if (inside.startsWith("..") || path.isAbsolute(inside)) throw new Error(`${wanted} is outside ${root}`);
+  const info = await fs.stat(full);
+  // Reading a pipe would wait for ever, in buzz-host itself.
+  if (!info.isFile()) throw new Error(`${wanted} is not a file`);
+  if (info.size > SESSION_FILE_MAX) throw new Error(`${wanted} is too large`);
   const bytes = await fs.readFile(full);
   if (!isUtf8(bytes)) throw new Error(`${wanted} is not a UTF-8 text file`);
   return bytes.toString("utf8").replace(/^\uFEFF/, "");

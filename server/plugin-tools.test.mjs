@@ -5,7 +5,7 @@ import { spawn, spawnSync } from "node:child_process";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import fs from "node:fs/promises";
 import os from "node:os";
-import { createConnection } from "node:net";
+import { createConnection, createServer } from "node:net";
 import path from "node:path";
 import readline from "node:readline";
 import { test } from "node:test";
@@ -13,6 +13,7 @@ import { fileURLToPath } from "node:url";
 import { createAttention } from "./attention.mjs";
 import { signEvent } from "./attention-relay.mjs";
 import { createMcpServer } from "./mcp-server.mjs";
+import { readSessionFile } from "./memory.mjs";
 import { schnorr, bytesToHex, hexToBytes } from "./noble.mjs";
 import { communityOrigin, createPluginTools } from "./plugin-tools.mjs";
 import { BUILT_FROM, PLUGINS, PLUGIN_NOTES, PLUGIN_TOOLS } from "./plugin-tools-list.mjs";
@@ -131,7 +132,7 @@ async function setup(t, { relay = fakeRelay(), ...options } = {}) {
   };
   const owner = person();
   const agent = await join(owner);
-  return { relay, tools, start, join, as, owner, agent, call: as(agent) };
+  return { relay, tools, start, join, as, owner, agent, dataDir, call: as(agent) };
 }
 
 test("the bundle matches its record, and the list matches the bundle", async () => {
@@ -344,6 +345,80 @@ test("an idle process ends, and a stop ends the running call at once", async (t)
   assert.deepEqual((await call("doc_get")).docs, []);
 });
 
+test("nothing is posted once a call was stopped, and a retry finishes the doc", async (t) => {
+  const { relay, call } = await setup(t);
+  let steps = 0;
+  relay.before = async () => void (steps += 1);
+  await call("doc_set", { id: randomUUID(), title: "T", text: "x" });
+  for (let step = 1; step <= steps; step += 1) {
+    const draft = { id: randomUUID(), title: "T", text: "x" };
+    const stop = new AbortController();
+    let [asked, release, posting] = [0, null, 0];
+    relay.before = (url) => (++asked === step ? new Promise((resolve) => ((release = resolve), (posting = url.endsWith("/events") ? 1 : 0))) : undefined);
+    const running = call("doc_set", draft, { signal: stop.signal });
+    await until(() => release);
+    const posts = relay.sent.length;
+    stop.abort();
+    await assert.rejects(running, /The call was stopped/);
+    release();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.equal(relay.sent.length, posts + posting, `after request ${step}: only a post already on its way`);
+    relay.before = async () => {};
+    assert.equal((await call("doc_set", draft)).markdown, "x");
+    assert.equal(relay.revisions.filter((e) => tag(e, "d") === draft.id).length, 1);
+  }
+});
+
+test("a process that can't start fails the call, not buzz-host, and the next call tries again", { skip: process.platform === "win32" }, async (t) => {
+  const missing = await setup(t, { node: "/nonexistent/node" });
+  for (let i = 0; i < 2; i += 1) await assert.rejects(missing.call("doc_get"), /could not be started on this host/);
+  // Without free file descriptors spawn gives a child without pipes.
+  const script = `
+    import fs from "node:fs";
+    import { createPluginTools } from ${JSON.stringify(new URL("./plugin-tools.mjs", import.meta.url).href)};
+    const [dataDir, pubkey, self] = process.argv.slice(1);
+    const fetch = async (url, init) => new Response(JSON.stringify(init.headers.accept ? { self } : []));
+    const tools = createPluginTools({ dataDir, fetch, log: { warn() {} } });
+    const open = [];
+    try { for (;;) open.push(fs.openSync("/dev/null")); } catch {}
+    for (const fd of open.splice(-5)) fs.closeSync(fd);
+    const first = await tools.call(pubkey, "doc_help").catch((e) => e.message);
+    for (const fd of open) fs.closeSync(fd);
+    console.log(JSON.stringify([first, (await tools.call(pubkey, "doc_help")).slice(0, 6)]));
+    tools.stop();`;
+  const { agent, relay, dataDir } = await setup(t);
+  const { stdout, stderr } = spawnSync("sh", ["-c", 'ulimit -n 120; exec "$0" --input-type=module -e "$@"', process.execPath, script, dataDir, agent.pubkey, relay.self.pubkey], { encoding: "utf8" });
+  assert.deepEqual(JSON.parse(stdout || JSON.stringify(stderr)), ["The plugin's tools could not be started on this host.", "# Docs"]);
+});
+
+test("a call the agent was told is over does not go on", async (t) => {
+  const { call } = await setup(t);
+  await assert.rejects(call("doc_set", { id: randomUUID(), title: "T", text: "x".repeat(5 << 20) }), /too much for one call/);
+  const runDir = await fs.mkdtemp(path.join(os.tmpdir(), "bh-run-"));
+  t.after(() => fs.rm(runDir, { recursive: true, force: true }));
+  let signal;
+  const mcp = createMcpServer({ runDir, log: quiet, callTool: async (_pubkey, _name, _args, given) => ((signal = given.signal), "ok") });
+  t.after(() => mcp.stop());
+  const socket = createConnection(await mcp.start());
+  t.after(() => socket.destroy());
+  socket.write(`${JSON.stringify({ _buzzMcpInit: true, pubkey: person().pubkey, cwd: runDir })}\n`);
+  socket.write(`${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "doc_get", arguments: {} } })}\n`);
+  await until(() => signal?.aborted);
+});
+
+test("a tool's path must be a plain file of a sane size", { skip: process.platform === "win32" }, async (t) => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "bh-files-"));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  spawnSync("mkfifo", [path.join(dir, "pipe")]);
+  await fs.writeFile(path.join(dir, "big"), "x".repeat(3 << 20));
+  await fs.symlink("/etc/passwd", path.join(dir, "out"));
+  await fs.writeFile(path.join(dir, "ok"), "\uFEFFhi");
+  await assert.rejects(readSessionFile(dir, "pipe"), /is not a file/);
+  await assert.rejects(readSessionFile(dir, "big"), /too large/);
+  await assert.rejects(readSessionFile(dir, "out"), /is outside/);
+  assert.equal(await readSessionFile(dir, "ok"), "hi");
+});
+
 test("a doc and a stop both get through every way an agent session reaches buzz-host", async (t) => {
   const { relay, tools, agent } = await setup(t);
   const runDir = await fs.mkdtemp(path.join(os.tmpdir(), "bh-run-"));
@@ -431,11 +506,17 @@ test("the process has no files, network, programs or environment", async (t) => 
     tcp: await attempt(() => new Promise((r, j) => get("net").connect(9, "127.0.0.1").on("connect", () => r(1)).on("error", j))),
     lookup: await attempt(() => get("dns/promises").lookup("localhost")),
     signal: typeof process.kill,
+    socket: await attempt(() => new Promise((r, j) => get("net").connect(args.socket).on("connect", () => r(1)).on("error", j))),
+    database: await attempt(() => typeof get("node:sqlite")),
   }) });`);
   const { call } = await setup(t, { core });
-  assert.deepEqual(await call("doc_get", { file: path.join(path.dirname(core), "x") }), {
+  const socket = path.join(path.dirname(core), "s");
+  const listening = createServer().listen(socket);
+  t.after(() => listening.close());
+  assert.deepEqual(await call("doc_get", { file: path.join(path.dirname(core), "x"), socket }), {
     env: "", read: "ERR_ACCESS_DENIED", write: "ERR_ACCESS_DENIED", program: "ERR_ACCESS_DENIED", thread: "ERR_ACCESS_DENIED",
     tcp: "ERR_ACCESS_DENIED", lookup: "ERR_ACCESS_DENIED", signal: "undefined",
+    socket: "ERR_ACCESS_DENIED", database: 'GOT "undefined"',
   });
 });
 
