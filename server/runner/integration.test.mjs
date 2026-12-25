@@ -32,7 +32,10 @@ const CHANNEL = "22222222-2222-4222-8222-222222222222";
 const NOTICE_KINDS = [44100, 44101];
 // `failMembershipQueries`: how many kind:39002 queries the relay refuses (CLOSED) first, as a relay
 // that is still starting up or rate-limiting does right after a reboot.
-function createFakeRelay({ memberships = [CHANNEL], hScoped = false, failMembershipQueries = 0 } = {}) {
+// `quota`: at most `max` subscriptions per `everyMs`, the rest refused, as a relay does with a start's burst.
+function createFakeRelay({ memberships = [CHANNEL], hScoped = false, failMembershipQueries = 0, quota = null } = {}) {
+  const window = { from: 0, count: 0 };
+  const answered = []; // [subscription id, accepted?]
   const published = [];
   const queries = [];
   const authEvents = [];
@@ -69,6 +72,14 @@ function createFakeRelay({ memberships = [CHANNEL], hScoped = false, failMembers
         this.emit("message", { data: JSON.stringify(["OK", a.id, true, ""]) });
       } else if (type === "REQ") {
         if (a.startsWith("q-")) queries.push(b); else { subs.set(a, b); extraFilters.set(a, frame.slice(3)); reqs.push({ id: a, filter: b, extra: frame.slice(3) }); }
+        if (quota && !a.startsWith("q-")) {
+          if (Date.now() - window.from >= quota.everyMs) Object.assign(window, { from: Date.now(), count: 0 });
+          const accepted = window.count++ < quota.max;
+          answered.push([a, accepted]);
+          const left = window.from + quota.everyMs - Date.now();
+          queueMicrotask(() => this.emit("message", { data: JSON.stringify(accepted ? ["EOSE", a] : ["CLOSED", a, `rate-limited: quota exceeded; retry in ${left}ms`]) }));
+          if (!accepted) return subs.delete(a);
+        }
         if (!a.startsWith("q-")) {
           for (const event of stored.filter((e) => matches(b, e))) this.emit("message", { data: JSON.stringify(["EVENT", a, event]) });
         }
@@ -141,7 +152,7 @@ function createFakeRelay({ memberships = [CHANNEL], hScoped = false, failMembers
     return true;
   }
 
-  return { WebSocketImpl: FakeWebSocket, published, authEvents, subs, queries, reqs, stored, deliver, closeChannelSubs };
+  return { WebSocketImpl: FakeWebSocket, published, authEvents, subs, queries, reqs, answered, stored, deliver, closeChannelSubs };
 }
 
 function sendControl(sockPath, req) {
@@ -161,6 +172,33 @@ function sendControl(sockPath, req) {
     sock.on("error", reject);
   });
 }
+
+test("a start with many chats at a relay that lets in a few at a time: Stop first, then the chats by latest use, few refused", async (t) => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "runner-many-"));
+  const chat = (n) => `${String(n).padStart(8, "0")}-1111-4111-8111-111111111111`;
+  const chats = Array.from({ length: 80 }, (_, n) => chat(n));
+  await fs.writeFile(path.join(dir, "session-chats.json"), JSON.stringify({ a: { key: chat(70), at: 1_000 }, b: { key: chat(75), at: 500, lastTurnAt: 2_000 } }));
+  const relay = createFakeRelay({ memberships: chats, quota: { max: 20, everyMs: 600 } });
+  const runner = await createRunner({
+    env: { HOME: dir, BUZZ_HOST_HARNESS: "native", BUZZ_HOST_AGENT: AGENT_PK, BUZZ_ACP_AGENT_OWNER: OWNER_PK, BUZZ_PRIVATE_KEY: AGENT_SK, BUZZ_RELAY_URL: "wss://relay.local", BUZZ_HOST_AGENT_DIR: dir, BUZZ_ACP_NO_PRESENCE: "true", BUZZ_ACP_RELAY_OBSERVER: "true" },
+    WebSocketImpl: relay.WebSocketImpl,
+    driverFactory: async () => createMockDriver({ script: [] }),
+    notifyHost: async () => {},
+    control: false,
+    wakes: false,
+    log: { warn() {}, error() {}, log() {} },
+  });
+  t.after(async () => { await runner.stop(); await fs.rm(dir, { recursive: true, force: true, maxRetries: 5 }); });
+  await runner.start();
+  const accepted = () => relay.answered.filter(([, ok]) => ok).map(([id]) => id);
+  const accept = (id) => accepted().findIndex((other) => other.startsWith(`ch-${id.slice(0, 8)}-`));
+  for (let i = 0; i < 1_000 && accepted().length < 85; i++) await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(new Set(accepted()).size, 85, "every chat, and the five others");
+  assert.match(accepted()[0], /^obs-/);
+  assert.deepEqual([accept(chat(75)), accept(chat(70))], [5, 6]);
+  const refused = relay.answered.length - 85;
+  assert.ok(refused <= 40, `${refused} refused`);
+});
 
 test("end-to-end: fake relay + mock driver runs mention, drops stranger, publishes activity/usage, executes wake & control ops", async (t) => {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), "runner-e2e-"));

@@ -50,7 +50,12 @@ const MAX_JOINED_BYTES = 64 * 1024;
 const heldName = (id) => `.held-${id}.json`;
 /** A delegated task's own turns: the orchestrator notices that their worker is gone and says how (worker-watch.mjs). */
 const isDelegatedTurn = (id) => id.startsWith("orch-") && !id.startsWith("orch-done-");
-const isTaskResult = (id) => id.startsWith("orch-done-");
+export const isTaskResult = (id) => id.startsWith("orch-done-");
+/** What a timer that won't run again was for (attention-core.mjs timerPrompt), else "". */
+export function lastTimerText(prompt) {
+  const block = /^<buzz-timer>\n([\s\S]*?)\n<\/buzz-timer>/.exec(String(prompt))?.[1] ?? "";
+  return /\nspent: true\. /.test(block) ? (/\nPrompt: (.*)/.exec(block)?.[1] ?? "").trim() || "(no text)" : "";
+}
 
 const scopeOf = (request) => (request.channel ? `${request.channel}${request.root ? `_${request.root}` : ""}` : "");
 const isIn = (scope, key) => scope === key || inChannelScope(scope, key);
@@ -159,7 +164,7 @@ export class WakeScanner {
    * turn starts: `{ request, began, … }` to run, or null when it is not to start (any more).
    * `whenRead(channelId)` resolves once the messages sent there while no runner was listening are
    * known; what an earlier runner left behind waits for that. `isStopped(scope, ms)`: did a /stop
-   * cover what waits there since `ms`? `onLost([{ request, id, twice }])`: given up.
+   * cover what waits there since `ms`? `onLost([{ request, id, twice, at }])`: given up.
    */
   constructor({ wakeDir, runWake, ownBegin = false, whenRead = null, isStopped = () => false, onLost = null, isStopping = null, intervalMs = SCAN_INTERVAL_MS, unwatchedMs = UNWATCHED_INTERVAL_MS, watch = watchDir, clock = Date.now, log = console } = {}) {
     this.wakeDir = wakeDir;
@@ -315,6 +320,15 @@ export class WakeScanner {
     return over.length;
   }
 
+  /** Everything of a chat that waits since before `before` (ms), also for a usage limit, isn't started. What it was. */
+  async dropFrom(before) {
+    const over = [...this.left].filter((item) => item.request.channel && item.at <= before);
+    const held = [...this.held].filter(([, { request, firstAt }]) => request.channel && firstAt <= before);
+    await Promise.all(over.map((item) => this.dropItem(item)));
+    for (const [id] of held) await this.endHeld(id, "cancelled", "what was sent meanwhile couldn't be read");
+    return [...over.map(({ request, id, began }) => ({ request, id, began })), ...held.map(([id, { request, began }]) => ({ request, id, began }))];
+  }
+
   async dropItem(item) {
     item.gone = true;
     this.left.delete(item);
@@ -366,7 +380,7 @@ export class WakeScanner {
         if (!ended && !this.held.has(id) && !isDelegatedTurn(id)) {
           this.log.warn?.(`wake ${id}: ${lost}; not run again`);
           await this.writeResult({ id, turn_id: null, outcome: "lost", detail: lost, finished_at: Math.floor(Date.now() / 1000) });
-          gaveUp.push({ request: parsed.request, id, twice: died > 1 });
+          gaveUp.push({ request: parsed.request, id, twice: died > 1, at: stat.mtimeMs });
         }
         await fs.rm(claim, { force: true });
         heldClaims.delete(claim);

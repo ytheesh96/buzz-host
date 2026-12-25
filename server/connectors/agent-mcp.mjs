@@ -148,8 +148,11 @@ export const withMcpSaveLock = (agentDir, fn) => withFileLock(path.join(agentDir
  * the saved list that the new list drops, `to` a slot the new list adds; a
  * value in `values` for the same name wins. The owner taking over a guest's
  * list carries nothing (see below).
+ *
+ * `base` is the list the change was made from: when another one is saved by now,
+ * nothing is written. Without it (older apps) the save goes over what is there.
  */
-export async function saveAgentMcp({ agentDir, readMeta, writeMeta }, input, { values = [], carry = [], removeUnused = false, by = WRITTEN_BY_OWNER } = {}) {
+export async function saveAgentMcp({ agentDir, readMeta, writeMeta }, input, { values = [], carry = [], removeUnused = false, base, by = WRITTEN_BY_OWNER } = {}) {
   const list = checkList(input);
   const { rows } = checkValueRows(values);
   const moves = checkCarry(carry, list);
@@ -159,6 +162,7 @@ export async function saveAgentMcp({ agentDir, readMeta, writeMeta }, input, { v
   }
   return withMcpSaveLock(agentDir, async () => {
     const meta = await readMeta();
+    if (base !== undefined && base !== null && !isSavedList(base, meta)) throw new McpInputError("This agent's MCP servers were changed somewhere else meanwhile, so nothing was saved. Load the list again and redo your change.");
     const owner = by !== WRITTEN_BY_GUEST;
     const takeover = owner && meta?.mcpServersBy === WRITTEN_BY_GUEST;
     // Carried values: read under the lock, from the list saved now.
@@ -190,6 +194,19 @@ export async function saveAgentMcp({ agentDir, readMeta, writeMeta }, input, { v
     }
     return { list, removed };
   });
+}
+
+/** Is `base` the list in the record? One that can't be read shows as an empty one (mcp.get). */
+function isSavedList(base, meta) {
+  let saved = EMPTY_LIST;
+  try {
+    saved = listFromMeta(meta) ?? EMPTY_LIST;
+  } catch {}
+  try {
+    return JSON.stringify(checkList(base)) === JSON.stringify(checkList(saved));
+  } catch {
+    return false;
+  }
 }
 
 /** Check `carry` against the new list: distinct slot pairs, each `to` a slot of the list, no `from` in it. */

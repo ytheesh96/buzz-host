@@ -42,17 +42,18 @@ const CHANNEL_ACCESS_DENIED_REASONS = Object.freeze([
   "restricted: channel access revoked",
 ]);
 /**
- * A `rate-limited:` CLOSED ends the subscription (NIP-01), e.g. the start-up burst
- * of one REQ per channel: "rate-limited: quota exceeded; retry in 4s". Re-send the
- * REQ after the relay's hint (or the default) times 1-2 (jitter, so a burst of
- * closes doesn't come back as the same burst), doubling per repeat, capped.
+ * Subscriptions are asked for (REQ) in the order they were made, this many unanswered at a time.
+ * A `rate-limited:` CLOSED ("rate-limited: quota exceeded; retry in 4s") ends one (NIP-01): it is
+ * asked for again, and none are sent until the relay's hint (or the default) is over, a little
+ * longer by jitter, doubling while the relay accepts nothing in between, capped. All at once, an
+ * agent with 400 chats had most refused, and each came back on its own, in any order.
  */
+const MAX_ASKED = 8;
+/** A REQ with no answer for this long doesn't keep the next ones waiting. */
+const ASK_WAIT_MS = 5_000;
 const RATE_LIMIT_DEFAULT_RETRY_MS = 5_000;
 const RATE_LIMIT_MIN_RETRY_MS = 500; // "retry in 0s" must not become a tight REQ/CLOSED loop
 const RATE_LIMIT_MAX_RETRY_MS = 60_000;
-/** A rate limit this long after the last one starts the backoff over. */
-const RATE_LIMIT_RESET_MS = 5 * 60_000;
-
 /** Delay in ms from a relay's "retry in 4s" / "retry in 500ms" hint; null when there is none. */
 export function rateLimitRetryHintMs(reason) {
   const match = /retry in (\d+(?:\.\d+)?)\s*(ms|milliseconds?|s|secs?|seconds?|m|mins?|minutes?)?\b/i.exec(String(reason ?? ""));
@@ -86,7 +87,10 @@ export class RelayClient {
     this.onClosed = onClosed;
     this.log = log;
     this.random = random;
-    this.rateLimitRetries = new Map(); // subscription id -> { timer, attempts }
+    this.wanted = new Set(); // subscriptions to ask for
+    this.asked = new Map(); // subscription id -> timer: its REQ isn't answered yet
+    this.pause = null; // timer: the relay wants no REQ until then
+    this.refusals = 0; // pauses since the relay last accepted one
     this.replayFloor = replayFloor;
     this.noPresence = noPresence;
     this.noTyping = noTyping;
@@ -207,6 +211,11 @@ export class RelayClient {
           this.handleClosed(id, typeof payload === "string" ? payload : "");
           return;
         }
+        if (type === "EOSE" && this.asked.has(id)) {
+          this.refusals = 0;
+          this.answered(id);
+          return;
+        }
         if (type === "EVENT") {
           const sub = this.subscriptions.get(id);
           if (sub) this.noteSeen(sub, payload);
@@ -229,9 +238,10 @@ export class RelayClient {
   handleClosed(id, reason) {
     const sub = this.subscriptions.get(id);
     if (sub && /^rate-limited:/.test(reason)) {
-      this.retryRateLimited(id, sub, reason);
+      this.retryRateLimited(id, reason);
       return;
     }
+    this.answered(id);
     if (!sub?.channelId || !id.startsWith("ch-") || !CHANNEL_ACCESS_DENIED_REASONS.includes(reason)) {
       this.log.warn?.(`relay closed subscription ${id}: ${reason || "no reason"}`);
       return;
@@ -283,7 +293,7 @@ export class RelayClient {
   addSubscription(id, entry) {
     const sub = { ...entry, origSince: entry.filter.since, maxSeen: 0 };
     this.subscriptions.set(id, sub);
-    if (this.ready) this.send(this.reqFrame(id, sub.filter, sub));
+    this.ask(id);
     return id;
   }
 
@@ -345,10 +355,10 @@ export class RelayClient {
 
   replaySubscriptions() {
     if (!this.ready) return;
-    // Every REQ goes out again now; a pending rate-limit retry would only repeat it.
-    for (const { timer } of this.rateLimitRetries.values()) clearTimeout(timer);
-    this.rateLimitRetries.clear();
-    for (const [id, sub] of this.subscriptions) this.send(this.reqFrame(id, this.resumeFilter(sub), sub));
+    // A new connection: every REQ goes out again.
+    this.forgetAsked();
+    for (const id of this.subscriptions.keys()) this.wanted.add(id);
+    this.askNext();
   }
 
   /**
@@ -357,39 +367,62 @@ export class RelayClient {
    * dropped without a CLOSED this client saw. Returns false if `id` is unknown.
    */
   refreshSubscription(id) {
-    const sub = this.subscriptions.get(id);
-    if (!sub) return false;
-    if (this.ready) this.send(this.reqFrame(id, this.resumeFilter(sub), sub));
+    if (!this.subscriptions.has(id)) return false;
+    this.ask(id);
     return true;
   }
 
-  /** Re-send a rate-limited subscription's REQ later (see RATE_LIMIT_DEFAULT_RETRY_MS). */
-  retryRateLimited(id, sub, reason) {
-    const previous = this.rateLimitRetries.get(id);
-    clearTimeout(previous?.timer);
-    const now = Date.now();
-    const recent = previous && now - previous.at < RATE_LIMIT_RESET_MS;
-    const attempts = (recent ? previous.attempts : 0) + 1;
-    const hint = rateLimitRetryHintMs(reason);
-    const base = hint ?? RATE_LIMIT_DEFAULT_RETRY_MS;
-    const backoff = Math.min(Math.round(base * 2 ** Math.min(attempts - 1, 4) * (1 + this.random())), RATE_LIMIT_MAX_RETRY_MS);
-    // Never earlier than the relay asked, nor sooner than the floor.
-    const delay = Math.max(backoff, hint ?? 0, RATE_LIMIT_MIN_RETRY_MS);
-    this.log.warn?.(`relay closed subscription ${id}: ${reason}; re-subscribing in ${delay}ms`);
-    const timer = setTimeout(() => {
-      const entry = this.rateLimitRetries.get(id);
-      if (entry?.timer === timer) entry.timer = null;
-      if (!this.closed && this.subscriptions.get(id) === sub) this.refreshSubscription(id);
-    }, delay);
-    timer.unref?.();
-    this.rateLimitRetries.set(id, { timer, attempts, at: now });
+  /** Ask for `id`, or ask again, when it is its turn. */
+  ask(id) {
+    this.wanted.add(id);
+    this.askNext();
+  }
+
+  askNext() {
+    for (const [id, sub] of this.subscriptions) {
+      if (!this.ready || this.pause || this.asked.size >= MAX_ASKED) return;
+      if (!this.wanted.delete(id)) continue;
+      clearTimeout(this.asked.get(id));
+      const timer = setTimeout(() => this.answered(id), ASK_WAIT_MS);
+      timer.unref?.();
+      this.asked.set(id, timer);
+      this.send(this.reqFrame(id, this.resumeFilter(sub), sub));
+    }
+  }
+
+  /** The relay answered the REQ of `id`, or won't. */
+  answered(id) {
+    clearTimeout(this.asked.get(id));
+    if (this.asked.delete(id)) this.askNext();
+  }
+
+  forgetAsked() {
+    for (const timer of [this.pause, ...this.asked.values()]) clearTimeout(timer);
+    this.pause = null;
+    this.asked.clear();
+    this.wanted.clear();
+  }
+
+  /** `id` was refused: again after a pause (see MAX_ASKED). Refusals during one belong to what was sent before it. */
+  retryRateLimited(id, reason) {
+    this.wanted.add(id);
+    if (!this.pause) {
+      const hint = rateLimitRetryHintMs(reason);
+      const backoff = (hint ?? RATE_LIMIT_DEFAULT_RETRY_MS) * 2 ** Math.min(this.refusals++, 4) * (1 + this.random() / 4);
+      // Never earlier than the relay asked, nor sooner than the floor.
+      const delay = Math.max(Math.min(Math.round(backoff), RATE_LIMIT_MAX_RETRY_MS), hint ?? 0, RATE_LIMIT_MIN_RETRY_MS);
+      this.pause = setTimeout(() => { this.pause = null; this.askNext(); }, delay);
+      this.pause.unref?.();
+      this.log.warn?.(`relay closed subscription ${id}: ${reason}; ${this.wanted.size + this.asked.size - 1} to ask for, going on in ${delay}ms`);
+    }
+    this.answered(id);
   }
 
   closeSubscription(id) {
-    clearTimeout(this.rateLimitRetries.get(id)?.timer);
-    this.rateLimitRetries.delete(id);
     this.subscriptions.delete(id);
+    this.wanted.delete(id);
     if (this.ready) this.send(["CLOSE", id]);
+    this.answered(id);
   }
 
   async publishPresence(timeoutMs = PRESENCE_TIMEOUT_MS) {
@@ -472,8 +505,7 @@ export class RelayClient {
   async close() {
     this.closed = true;
     clearTimeout(this.retryTimer);
-    for (const { timer } of this.rateLimitRetries.values()) clearTimeout(timer);
-    this.rateLimitRetries.clear();
+    this.forgetAsked();
     clearInterval(this.presenceTimer);
     this.presenceTimer = null;
     this.ready = false;
