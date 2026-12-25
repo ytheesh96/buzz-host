@@ -176,12 +176,13 @@ test("stop: nothing starts after it, and the file waits for the next start", asy
 });
 
 // A runner that is killed mid-wake: a real process, so its pid is gone and nothing was tidied up.
-async function killedRunner(dir) {
+async function killedRunner(dir, submit = null) {
   const code = `
     import { WakeScanner } from ${JSON.stringify(new URL("./wake.mjs", import.meta.url).href)};
     const scanner = new WakeScanner({ wakeDir: ${JSON.stringify(dir)}, runWake: () => new Promise(() => {}), log: { error() {}, warn() {} } });
     setInterval(() => {}, 1000);
     await scanner.scanOnce();
+    ${submit ? `await scanner.submit(${JSON.stringify(submit)});` : ""}
     console.log("running");`;
   const child = spawn(process.execPath, ["--input-type=module", "-e", code], { stdio: ["ignore", "pipe", "inherit"] });
   await new Promise((resolve) => child.stdout.once("data", resolve));
@@ -253,4 +254,158 @@ test("left-behind wakes that aren't run again: old ones, ended ones, delegated t
   release({ outcome: "ok" });
   await holder.stop();
   assert.deepEqual(ran, ["orch-done-task-2"]);
+});
+
+const CHAT = "11111111-1111-4111-8111-111111111111";
+
+test("a wake handed over the control socket survives a crash too", async (t) => {
+  const { dir, ran, make } = await setup(t, { scanner: { log: { error() {}, warn() {} } } });
+  await killedRunner(dir, { id: "orch-done-task-7", channel: CHAT, prompt: "the task ended" });
+  const next = make();
+  await next.scanOnce();
+  await until(() => ran.length === 1, "run after the start");
+  await next.stop();
+  assert.deepEqual(ran, ["orch-done-task-7"]);
+  assert.deepEqual(await claimedIn(dir), []);
+});
+
+test("a wake refused at the usage limit waits, also over a restart, and runs once after it; repeats don't pile up", async (t) => {
+  let now = 1_000_000;
+  let limited = true;
+  const seen = [];
+  const { dir, make, drop } = await setup(t, { scanner: { log: { error() {}, warn() {} }, clock: () => now } });
+  const runWake = async (request, { began }) => {
+    seen.push([request.id, began === true]);
+    return limited ? { outcome: "held", until: 2_000_000, began: request.id === "done-1" } : { outcome: "ok" };
+  };
+  const first = make({ runWake });
+  for (const [id, prompt] of [["done-1", "task 1 ended"], ["done-2", "task 2 ended"], ["tick-1", "look around"], ["tick-2", "look around"]]) {
+    await first.submit({ id, channel: CHAT, prompt });
+  }
+  await until(() => seen.length === 4, "each asked once");
+  await first.stop();
+  assert.equal((await resultOf(dir, "tick-1")).outcome, "cancelled", "the newer one stands for it");
+  await assert.rejects(resultOf(dir, "done-1"), "not reported as done");
+  assert.deepEqual(await claimedIn(dir), []);
+
+  seen.length = 0;
+  const second = make({ runWake });
+  await second.scanOnce();
+  await pause(50);
+  assert.deepEqual(seen, [], "not before the reset");
+  now = 2_000_001;
+  limited = false;
+  await second.scanOnce();
+  await until(() => seen.length === 3, "after the reset");
+  await second.scanOnce();
+  await second.stop();
+  assert.deepEqual(seen, [["done-1", true], ["done-2", false], ["tick-2", false]]);
+  assert.equal((await resultOf(dir, "done-1")).outcome, "ok");
+  assert.deepEqual((await fs.readdir(dir)).filter((name) => name.startsWith(".")), []);
+
+  // /stop in the chat drops what waits there; elsewhere it stays.
+  limited = true;
+  const third = make({ runWake: async () => ({ outcome: "held", until: 9_000_000 }) });
+  await third.submit({ id: "done-3", channel: CHAT, prompt: "task 3 ended" });
+  await until(() => third.held.size === 1, "it waits");
+  assert.equal(await third.dropHeld("22222222-2222-4222-8222-222222222222"), 0);
+  assert.equal(await third.dropHeld(CHAT), 1);
+  await third.stop();
+  assert.equal((await resultOf(dir, "done-3")).outcome, "cancelled");
+});
+
+test("a wake cut short because the runner stops is left for the next one, and that is no crash", async (t) => {
+  const { dir, make, ran } = await setup(t, { scanner: { log: { error() {}, warn() {} } } });
+  for (let i = 0; i < 3; i++) {
+    const scanner = make({ runWake: async () => ({ outcome: "error", restarted: true }) });
+    if (!i) await scanner.submit({ id: "done-1", channel: CHAT, prompt: "ended" });
+    else await scanner.scanOnce();
+    await scanner.stop();
+    assert.equal((await claimedIn(dir)).length, 1);
+  }
+  const last = make();
+  await last.scanOnce();
+  await last.stop();
+  assert.deepEqual(ran, ["done-1"]);
+});
+
+test("a stopping runner starts nothing that waits behind the running turn: it stays for the next one, as not begun", async (t) => {
+  const { dir, make } = await setup(t, { scanner: { log: { error() {}, warn() {} } } });
+  let stopping = false;
+  let end;
+  const ran = [];
+  const first = make({ isStopping: () => stopping, runWake: async (request) => { ran.push(request.id); await new Promise((resolve) => { end = resolve; }); return { outcome: "error", restarted: true }; } });
+  for (const id of ["orch-done-a", "orch-done-b", "orch-done-c", "orch-task-1"]) await first.submit({ id, channel: CHAT, prompt: `${id} ended` });
+  await until(() => end, "the first runs");
+  stopping = true;
+  end();
+  await first.stop();
+  assert.deepEqual(ran, ["orch-done-a"]);
+  assert.equal((await claimedIn(dir)).length, 4);
+  const seen = [];
+  const second = make({ runWake: async (request, { began }) => { seen.push([request.prompt.match(/orch-done-./g), began === true]); return { outcome: "ok" }; } });
+  await second.scanOnce();
+  await until(() => seen.length === 2, "the next one does");
+  await second.stop();
+  assert.deepEqual(seen, [[["orch-done-a"], true], [["orch-done-b", "orch-done-c"], false]]);
+  assert.deepEqual(await claimedIn(dir), []);
+});
+
+test("joined results whose turn crashes: tried one by one after it, and only the one that crashes again is given up and told", async (t) => {
+  const lost = [];
+  const { dir, make } = await setup(t, { scanner: { log: { error() {}, warn() {} }, onLost: (items) => { lost.push(...items); } } });
+  for (let i = 0; i < 5; i++) await fs.writeFile(path.join(dir, `.held-orch-done-${i}.json`), JSON.stringify({ request: { id: `orch-done-${i}`, channel: CHAT, prompt: i === 2 ? "POISON" : `result ${i}` }, until: 0, firstAt: Date.now() + i }));
+  const turns = [];
+  for (let run = 0; run < 3; run++) {
+    // Not stopped: a turn that never ends is the crash.
+    const scanner = new WakeScanner({ wakeDir: dir, log: { error() {}, warn() {} }, onLost: (items) => { lost.push(...items); }, runWake: async ({ prompt }) => { turns.push(prompt); return prompt.includes("POISON") ? new Promise(() => {}) : { outcome: "ok" }; } });
+    await scanner.scanOnce();
+    await pause(80);
+    for (const name of await claimedIn(dir)) await fs.rename(path.join(dir, name), path.join(dir, name.replace(`.json.${process.pid}.`, ".json.4194999.")));
+  }
+  assert.match(turns.shift(), /5 delegated tasks/);
+  assert.deepEqual(turns, ["result 0", "result 1", "POISON", "result 3", "result 4"]);
+  assert.deepEqual(lost.map(({ id, twice }) => [id, twice]), [["orch-done-2", true]]);
+  for (const i of [0, 1, 3, 4]) assert.equal((await resultOf(dir, `orch-done-${i}`)).outcome, "ok");
+  assert.equal((await resultOf(dir, "orch-done-2")).outcome, "lost");
+  await make().stop();
+});
+
+test("many tasks that ended while a chat waited come back in a few turns, each with its own result", async (t) => {
+  let now = 1_000_000;
+  const { dir, make } = await setup(t, { scanner: { log: { error() {}, warn() {} }, clock: () => now } });
+  const OTHER = "22222222-2222-4222-8222-222222222222";
+  const ran = [];
+  let limited = true;
+  let restarted = false;
+  const runWake = async (request) => {
+    if (limited) return { outcome: "held", until: 2_000_000 };
+    if (restarted) return { outcome: "error", restarted: true };
+    ran.push(request);
+    return { outcome: "ok", turnId: `turn-${ran.length}` };
+  };
+  const first = make({ runWake });
+  for (let i = 0; i < 60; i++) await first.submit({ id: `orch-done-${i}`, channel: CHAT, prompt: `task ${i} ended` });
+  await first.submit({ id: "orch-done-other", channel: OTHER, prompt: "elsewhere" });
+  await first.submit({ id: "watch-1", channel: CHAT, prompt: "a watch" });
+  await until(() => first.held.size === 62, "all wait");
+  // Cut short by a restart of the agent: none is lost.
+  now = 2_000_001;
+  limited = false;
+  restarted = true;
+  await first.scanOnce();
+  await first.stop();
+  assert.equal((await claimedIn(dir)).length, 62);
+  restarted = false;
+  const second = make({ runWake });
+  await second.scanOnce();
+  await until(() => ran.length === 5, "60 results in 3 turns, and two others");
+  await second.stop();
+  assert.equal(ran.length, 5);
+  const joined = ran.filter((request) => request.channel === CHAT && request.id !== "watch-1");
+  const seen = joined.flatMap((request) => [...request.prompt.matchAll(/^task (\d+) ended$/gm)].map((match) => Number(match[1])));
+  assert.deepEqual([...seen].sort((a, b) => a - b), Array.from({ length: 60 }, (_, i) => i), "each once");
+  assert.ok(ran.some((request) => request.prompt === "a watch") && ran.some((request) => request.prompt === "elsewhere"));
+  for (let i = 0; i < 60; i++) assert.equal((await resultOf(dir, `orch-done-${i}`)).outcome, "ok");
+  assert.deepEqual((await fs.readdir(dir)).filter((name) => name.startsWith(".")), []);
 });

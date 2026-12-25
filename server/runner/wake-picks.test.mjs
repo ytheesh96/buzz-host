@@ -81,7 +81,7 @@ async function setup(t, { settings = {}, drivers, runtime = "claude", env = {} }
   });
   t.after(async () => {
     await runner.stop().catch(() => {});
-    await fs.rm(dir, { recursive: true, force: true });
+    await fs.rm(dir, { recursive: true, force: true, maxRetries: 5 });
   });
   let count = 0;
   const wake = async (fields = {}) => {

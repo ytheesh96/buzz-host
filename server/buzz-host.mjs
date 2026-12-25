@@ -28,8 +28,9 @@ import { replaceFile } from "./atomic-write.mjs";
 import { createAttention } from "./attention.mjs";
 import { createUpdateService } from "./host-update.mjs";
 import { createMcpServer } from "./mcp-server.mjs";
+import { createDocs } from "./docs.mjs";
 import { createMemory } from "./memory.mjs";
-import { createOrchestrator, ORCHESTRATOR_TOOLS } from "./orchestrator.mjs";
+import { createOrchestrator, ORCHESTRATOR_TOOLS, TURN_SIGNALS } from "./orchestrator.mjs";
 import { createSidebarWorkspaces } from "./sidebar-workspaces.mjs";
 import { createRelayWatcher } from "./attention-relay.mjs";
 import { createDelegateExecutor } from "./delegate-executor.mjs";
@@ -2446,6 +2447,7 @@ const revokeSweepTimer = setInterval(() => {
 }, REVOKE_SWEEP_MS);
 revokeSweepTimer.unref();
 const memory = createMemory({ dataDir: DATA });
+const docs = createDocs({ dataDir: DATA });
 const delegateExecutor = createDelegateExecutor({
   dataDir: DATA,
   stateDir: path.join(HOME, ".local/share/buzz-host/delegate"),
@@ -2591,12 +2593,12 @@ void orchestrator.resumeTasks().then(
   (n) => n && console.log(`orchestrator: picking up the live tasks of ${n} agent(s)`),
   (error) => console.warn(`orchestrator: picking up live tasks failed: ${error.message}`),
 );
-// Route _acp_turn_start / _acp_turn_done to delegateExecutor first for channels
+// Route _acp_turn_start / _acp_turn_step / _acp_turn_done to delegateExecutor first for channels
 // owned by a cross-machine delegate task, falling through to local orchestrator.
 const turnAndOrchExtra = {
   handles: (name) => orchestrator.handles(name),
   async call(pubkey, name, args) {
-    if (name === "_acp_turn_start" || name === "_acp_turn_done") {
+    if (TURN_SIGNALS.has(name)) {
       const delegated = delegateExecutor.onProxyTurnEvent(pubkey, name, args);
       if (delegated !== null) return delegated;
     }
@@ -2617,7 +2619,7 @@ const hermesHostExtra = {
 const attention = createAttention({
   dataDir: DATA,
   runDir: RUN_DIR,
-  extra: [memory, sidebarWorkspaces, turnAndOrchExtra, hermesHostExtra, runtimeTimersHost],
+  extra: [memory, docs, sidebarWorkspaces, turnAndOrchExtra, hermesHostExtra, runtimeTimersHost],
 });
 const runnerManager = createRunnerManager({
   dataDir: DATA,
@@ -2629,7 +2631,7 @@ const runnerManager = createRunnerManager({
   // orchestrator and turn notices answer here, Attention the rest (no host
   // Hermes profile tools).
   callTool: (pubkey, name, args) => {
-    const handler = [memory, turnAndOrchExtra, runtimeTimersHost].find((h) => h?.handles?.(name));
+    const handler = [memory, docs, turnAndOrchExtra, runtimeTimersHost].find((h) => h?.handles?.(name));
     return handler ? handler.call(pubkey, name, args ?? {}) : attention.callTool(pubkey, name, args);
   },
   isAttentionEnabled: async (pubkey) => (await attention.load(pubkey)).record.attentionEnabled,
@@ -2664,7 +2666,7 @@ await attention.start();
 const mcpServer = createMcpServer({
   runDir: RUN_DIR,
   callTool: async (pubkey, name, args) => {
-    const handler = [memory, sidebarWorkspaces, orchestrator, hermesHostExtra].find((h) => h?.handles?.(name));
+    const handler = [memory, docs, sidebarWorkspaces, orchestrator, hermesHostExtra].find((h) => h?.handles?.(name));
     return handler ? handler.call(pubkey, name, args ?? {}) : attention.callTool(pubkey, name, args);
   },
   computerModule: () => import("./desktop/computer.mjs"),

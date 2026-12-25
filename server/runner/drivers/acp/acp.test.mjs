@@ -58,7 +58,7 @@ async function until(predicate, { timeoutMs = 5_000, stepMs = 10 } = {}) {
 
 async function tmpdir(t, prefix = "acp-") {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), prefix));
-  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  t.after(() => fs.rm(dir, { recursive: true, force: true, maxRetries: 5 }));
   return dir;
 }
 

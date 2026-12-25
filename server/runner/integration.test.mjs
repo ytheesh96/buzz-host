@@ -167,7 +167,7 @@ test("end-to-end: fake relay + mock driver runs mention, drops stranger, publish
   const controlDir = path.join(dir, `${AGENT_PK.slice(0, 16)}.d`);
   const wakeDir = path.join(dir, "wake");
   const freshDir = path.join(dir, "fresh");
-  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  t.after(() => fs.rm(dir, { recursive: true, force: true, maxRetries: 5 }));
 
   const fakeRelay = createFakeRelay({ memberships: [CHANNEL] });
   const driver = createMockDriver({
@@ -311,7 +311,7 @@ test("end-to-end: fake relay + mock driver runs mention, drops stranger, publish
 test("end-to-end: an agent with an MCP server list opens sessions with buzz + its servers (proxy entries, strict, no values)", async (t) => {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), "runner-e2e-mcp-"));
   await fs.chmod(dir, 0o700);
-  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  t.after(() => fs.rm(dir, { recursive: true, force: true, maxRetries: 5 }));
   const secret = "ghp_e2emcpvalue0123456789abcdef";
   const slot = "0123456789abcdef";
   await fs.writeFile(path.join(dir, "meta.json"), JSON.stringify({ mcpServers: {
@@ -369,7 +369,7 @@ test("end-to-end: an agent with an MCP server list opens sessions with buzz + it
 
 test("late join: a kind:44100 notice re-reads kind:39002, subscribes the new channel from created_at - 60 and the mention there runs a turn", async (t) => {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), "runner-latejoin-"));
-  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  t.after(() => fs.rm(dir, { recursive: true, force: true, maxRetries: 5 }));
   const LATE = "33333333-3333-4333-8333-333333333333";
   const NOT_MEMBER = "44444444-4444-4444-8444-444444444444";
   const RELAY_SK = "44".repeat(32);
@@ -460,7 +460,7 @@ test("late join: a kind:44100 notice re-reads kind:39002, subscribes the new cha
 
 test("archive/unarchive: a relay CLOSED (channel access revoked) drops the channel; the unarchive kind:44100 re-subscribes it and its mention runs a turn", async (t) => {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), "runner-unarchive-"));
-  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  t.after(() => fs.rm(dir, { recursive: true, force: true, maxRetries: 5 }));
   const RELAY_SK = "44".repeat(32);
   const fakeRelay = createFakeRelay({ memberships: [CHANNEL], hScoped: true });
   const driver = createMockDriver({ script: [{ text: "Back after the unarchive." }] });
@@ -587,7 +587,7 @@ fs.writeFileSync(${JSON.stringify(capture)}, JSON.stringify({
 test("host plumbing: writeSandboxEnv says native (what an older release rolled back to reads) whatever harness the record names", async (t) => {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), "runner-sbx-"));
   const runDir = path.join(dir, "run");
-  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  t.after(() => fs.rm(dir, { recursive: true, force: true, maxRetries: 5 }));
   await fs.mkdir(runDir, { recursive: true });
   await fs.writeFile(path.join(dir, "key"), `${AGENT_SK}\n`);
   await fs.writeFile(path.join(dir, "auth.json"), '["auth"]\n');
@@ -646,7 +646,7 @@ test("host plumbing: deploy.sh --local copies runner/ and connectors/ (excluding
 
 test("owner-agents end-to-end: a sibling's mention runs one owner-agent turn; unattested keys, hop-2 chains and the reply loop are dropped", async (t) => {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), "runner-owner-agents-"));
-  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  t.after(() => fs.rm(dir, { recursive: true, force: true, maxRetries: 5 }));
   const SIB_A_SK = "44".repeat(32);
   const SIB_A = bytesToHex(schnorr.getPublicKey(hexToBytes(SIB_A_SK)));
   const SIB_B_SK = "55".repeat(32);
@@ -732,7 +732,7 @@ test("owner-agents end-to-end: a sibling's mention runs one owner-agent turn; un
 
 test("owner-agents end-to-end: guard bookkeeping keeps arrival order even when a sibling lookup is slow", async (t) => {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), "runner-owner-agents-order-"));
-  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  t.after(() => fs.rm(dir, { recursive: true, force: true, maxRetries: 5 }));
   const SIB_A_SK = "44".repeat(32);
   const SIB_A = bytesToHex(schnorr.getPublicKey(hexToBytes(SIB_A_SK)));
   const SIB_B_SK = "55".repeat(32);
@@ -777,7 +777,7 @@ test("owner-agents end-to-end: guard bookkeeping keeps arrival order even when a
 
 test("end-to-end: a blocked runtime-scheduler call in an owner's turn is logged, counted, and noticed once in that chat (#2)", async (t) => {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), "runner-sched-"));
-  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  t.after(() => fs.rm(dir, { recursive: true, force: true, maxRetries: 5 }));
   const fakeRelay = createFakeRelay({ memberships: [CHANNEL] });
   const attempt = (id) => (opts) => opts.onEvent?.({ type: "tool_start", id, name: "RemoteTrigger", title: "RemoteTrigger", kind: "other", input: { action: "create", prompt: "check CI" } });
   const driver = createMockDriver({ script: [{ text: "Used Attention instead.", onStart: attempt("c1") }, { text: "Again.", onStart: attempt("c2") }] });
@@ -846,7 +846,7 @@ function startupRunnerEnv(dir) {
 
 test("startup: a refused channel-membership query is retried, and the channels it finds start from now", async (t) => {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), "runner-startup-retry-"));
-  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  t.after(() => fs.rm(dir, { recursive: true, force: true, maxRetries: 5 }));
   const fakeRelay = createFakeRelay({ memberships: [CHANNEL], failMembershipQueries: 2 });
   const warnings = [];
   const runner = await createRunner({
@@ -873,7 +873,7 @@ test("startup: a refused channel-membership query is retried, and the channels i
 
 test("startup: when the membership query never succeeds, stored kind:39002 lists don't replay old history as new turns", async (t) => {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), "runner-startup-replay-"));
-  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  t.after(() => fs.rm(dir, { recursive: true, force: true, maxRetries: 5 }));
   const fakeRelay = createFakeRelay({ memberships: [], failMembershipQueries: 99 });
   const now = Math.floor(Date.now() / 1000);
   const monthAgo = now - 30 * 86_400;
@@ -907,7 +907,7 @@ test("startup: when the membership query never succeeds, stored kind:39002 lists
 test("end-to-end: Claude's own CronCreate is mirrored to buzz-host, and its fire runs as a wake turn of the chat that set it (timer visibility)", async (t) => {
   const { createClaudeDriver } = await import("./drivers/claude/driver.mjs");
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), "runner-timers-"));
-  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  t.after(() => fs.rm(dir, { recursive: true, force: true, maxRetries: 5 }));
   const sessions = path.join(dir, "sessions");
   await fs.mkdir(sessions);
   // The agent's workspace (the session's cwd).
@@ -1038,7 +1038,7 @@ test("end-to-end: turning Claude off reaches another runtime's agent: its Claude
 
 test("end-to-end: a tap on the agent's option (a kind:7 choice reaction) wakes it in the offer's conversation; other reactions don't", async (t) => {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), "runner-choice-"));
-  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  t.after(() => fs.rm(dir, { recursive: true, force: true, maxRetries: 5 }));
   // hScoped: like the real relay, a channel's events reach only REQs filtered by that channel.
   const fakeRelay = createFakeRelay({ memberships: [CHANNEL], hScoped: true });
   const driver = createMockDriver({ script: [{ text: "Shipping." }, { text: "unexpected" }] });

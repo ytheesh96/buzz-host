@@ -135,14 +135,10 @@ const required = (args, name) => {
   return value;
 };
 
-/** One agent's memory client: its relay reads and writes, as Buzz's node.ts. */
-export function memoryClient({ relay, secret, owner, authTag, fetch = globalThis.fetch, now = () => Math.floor(Date.now() / 1000) }) {
-  if (!/^[0-9a-f]{64}$/.test(owner ?? "")) throw new Error("Memory needs the agent's owner");
+/** POSTs to a relay's HTTP API (/query, /events) as the holder of `secret`: NIP-98, with the NIP-OA tag. */
+function relayRequest({ relay, secret, authTag, fetch = globalThis.fetch }) {
   const base = relay.replace(/^ws/, "http").replace(/\/+$/, "");
-  const key = getConversationKey(hexToBytes(secret), owner);
-  const pubkey = signEvent(secret, { kind: 1, tags: [], content: "" }).pubkey;
-
-  async function request(route, body) {
+  return async function request(route, body) {
     const url = `${base}${route}`;
     const nip98 = signEvent(secret, {
       kind: 27235,
@@ -167,7 +163,16 @@ export function memoryClient({ relay, secret, owner, authTag, fetch = globalThis
     const reply = await response.text();
     if (!response.ok) throw new Error(`${response.status} ${reply.slice(0, 300)}`.trim());
     return JSON.parse(reply);
-  }
+  };
+}
+
+/** One agent's memory client: its relay reads and writes, as Buzz's node.ts. */
+export function memoryClient({ relay, secret, owner, authTag, fetch = globalThis.fetch, now = () => Math.floor(Date.now() / 1000) }) {
+  if (!/^[0-9a-f]{64}$/.test(owner ?? "")) throw new Error("Memory needs the agent's owner");
+  const key = getConversationKey(hexToBytes(secret), owner);
+  const pubkey = signEvent(secret, { kind: 1, tags: [], content: "" }).pubkey;
+
+  const request = relayRequest({ relay, secret, authTag, fetch });
 
   return {
     pubkey,
@@ -294,25 +299,54 @@ export async function callMemoryTool(client, name, args) {
   throw new Error(`No tool ${name}`);
 }
 
+/** What an agent signs in to its community with, from its files on this host. */
+async function agentCredentials(dataDir, pubkey) {
+  if (!/^[0-9a-f]{64}$/.test(pubkey ?? "")) throw new Error("Bad agent");
+  const dir = path.join(dataDir, pubkey);
+  let meta;
+  try {
+    meta = JSON.parse(await fs.readFile(path.join(dir, "meta.json"), "utf8"));
+  } catch {
+    throw new Error("This agent is not on this host");
+  }
+  if (!meta.owner || !meta.community) throw new Error("This agent is not activated yet");
+  const secret = (await fs.readFile(path.join(dir, "key"), "utf8")).trim();
+  let authTag;
+  try {
+    authTag = (await fs.readFile(path.join(dir, "auth.json"), "utf8")).trim();
+  } catch {}
+  return { relay: meta.community, secret, owner: meta.owner, authTag };
+}
+
+/** One agent's reads and signed writes on its community, for tools other than memory (docs.mjs). */
+export async function agentRelay({ dataDir, pubkey, fetch, now = () => Math.floor(Date.now() / 1000) }) {
+  const { relay, secret, owner, authTag } = await agentCredentials(dataDir, pubkey);
+  const request = relayRequest({ relay, secret, authTag, ...(fetch ? { fetch } : {}) });
+  return {
+    url: relay,
+    pubkey,
+    owner,
+    async query(filter) {
+      const events = await request("/query", JSON.stringify([filter]));
+      if (!Array.isArray(events)) throw new Error("The community's reply could not be read; try again.");
+      return events;
+    },
+    async publish(template) {
+      const event = signEvent(secret, { ...template, created_at: now() });
+      const reply = await request("/events", JSON.stringify(event));
+      if (!reply?.accepted && !String(reply?.message ?? "").startsWith("duplicate"))
+        throw new Error(reply?.message || "The community refused the event");
+      return event;
+    },
+  };
+}
+
 /** The service buzz-host runs: each call as the agent, from its files. */
 export function createMemory({ dataDir, fetch, log = console }) {
-  async function clientOf(pubkey) {
-    if (!/^[0-9a-f]{64}$/.test(pubkey ?? "")) throw new Error("Bad agent");
-    const dir = path.join(dataDir, pubkey);
-    let meta;
-    try {
-      meta = JSON.parse(await fs.readFile(path.join(dir, "meta.json"), "utf8"));
-    } catch {
-      throw new Error("This agent is not on this host");
-    }
-    if (!meta.owner || !meta.community) throw new Error("This agent is not activated yet");
-    const secret = (await fs.readFile(path.join(dir, "key"), "utf8")).trim();
-    let authTag;
-    try {
-      authTag = (await fs.readFile(path.join(dir, "auth.json"), "utf8")).trim();
-    } catch {}
-    return memoryClient({ relay: meta.community, secret, owner: meta.owner, authTag, ...(fetch ? { fetch } : {}) });
-  }
+  const clientOf = async (pubkey) => {
+    const { relay, secret, owner, authTag } = await agentCredentials(dataDir, pubkey);
+    return memoryClient({ relay, secret, owner, authTag, ...(fetch ? { fetch } : {}) });
+  };
   return {
     handles: (name) => isMemoryTool(name) || name === "memory_core",
     async call(pubkey, name, args = {}) {

@@ -1,5 +1,5 @@
 import { semanticSection, semanticSectionWithAttributes } from "./framing.mjs";
-import { threadRoot } from "../intake/scope.mjs";
+import { threadRoot, turnRoot } from "../intake/scope.mjs";
 
 const BECH32 = "qpzry9x8gf2tvdw0s3jn54khce6mua7l";
 const HEX64 = /^[0-9a-f]{64}$/i;
@@ -60,6 +60,7 @@ function eventBlock(event, channel, promptTag = "message") {
     `From: ${event.name ? `${event.name} (npub: ${npub}, hex: ${pubkey})` : `${npub} (hex: ${pubkey})`}`,
     ...(event.trust === "owner-agent" ? [`Trust: owner-agent (another of your owner's agents sent this, not your owner${event.hop ? `; agent hop ${event.hop}` : ""})`] : []),
     `Time: ${timestamp}`,
+    ...(event.missed ? [`Late: sent while you were off${event.missed === "restart" ? ", or being worked on when you were stopped" : ""}; you see it only now`] : []),
     `Content: ${String(event.content ?? "")}`,
     `Tags: ${tags}`,
   ];
@@ -93,7 +94,7 @@ function contextBlock(batch, ctx) {
   const channelId = batch.scope?.channelId ?? batch.channelId ?? channel.id ?? "unknown";
   const channelName = channel.name ? `${channel.name} (#${channelId})` : channelId;
   const last = batch.events?.at(-1) ?? null;
-  const eventRoot = (last ? threadRoot(last) : "") || (batch.wake?.root ?? batch.scope?.root ?? "");
+  const eventRoot = turnRoot(batch);
   const isDm = channel.type === "dm" || channel.channel_type === "dm" || batch.scope?.kind === "dm";
   const isSolo = channel.labels?.includes?.("buzz.solo") || batch.solo === true;
   const isWake = Boolean(ctx.startedByAttention || batch.wake);
@@ -167,6 +168,8 @@ export function formatPrompt(batch = {}, ctx = {}) {
   sections.push(contextBlock(batch, ctx));
   // A turn the usage limit cut short, and messages that came after it.
   if (batch.recoveryPrompt && events.length) sections.push(semanticSection("quota-recovery", `${batch.recoveryPrompt} Then answer the new message below.`));
+  // Messages from while the agent was off (intake/missed.mjs).
+  if (batch.missedNote && events.length) sections.push(semanticSection("late-messages", batch.missedNote));
   if (events.length >= 1 && batch.cancelledEvents?.length) {
     const tag = batch.cancelReason === "interrupt" ? "new-request-supersedes-previous" : "new-message-arrived-while-you-were-working";
     const formatted = events.map((event, i) => `--- Event ${i + 1} (${event.promptTag ?? "message"}) ---\n${eventBlock(event, ctx.channel ?? ctx.channelInfo ?? batch.channel, event.promptTag).text}`);

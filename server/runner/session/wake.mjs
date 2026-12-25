@@ -3,6 +3,7 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { replaceFile } from "../../atomic-write.mjs";
+import { inChannelScope } from "../intake/scope.mjs";
 
 const ID_RE = /^[A-Za-z0-9._-]{1,128}$/;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -27,15 +28,62 @@ const UNWATCHED_INTERVAL_MS = 2_000;
 const WATCH_SETTLE_MS = 20;
 
 /**
- * A claimed wake whose runner is gone (killed, crashed) was running or waiting then: the next
- * runner takes it over, once. A second runner that dies with it doesn't get a third try, so a
- * wake that crashes the agent can't do so in a loop. Older than this, it is recorded as lost,
- * which is when Attention gives up on one too (attention.mjs LOST_AFTER_S).
+ * A claimed wake whose runner is gone was running or waiting then: the next runner takes it over.
+ * The claim's name says how far it was: `.waits` never started, `.cut` started but stopped by a
+ * restart (or waiting for its next try), neither: running. `.again`: a runner died with it once.
+ * One whose turn a second runner dies with gets no third try, so a wake that crashes the agent
+ * can't do so in a loop. Older than this, it is recorded as lost, which is when Attention gives up
+ * on one too (attention.mjs LOST_AFTER_S).
  */
 export const TAKEOVER_MAX_AGE_MS = 6 * 60 * 60_000;
-const CLAIM_RE = /^\.(.+\.json)\.(\d+)\.[0-9a-f-]{36}(\.again)?\.claimed$/;
+const CLAIM_RE = /^\.(.+\.json)\.(\d+)\.[0-9a-f-]{36}(\.again)?(?:\.(waits|cut))?\.claimed$/;
+/**
+ * A wake refused at a usage limit waits in `.held-<id>.json` ({ request, until, firstAt, began })
+ * and is tried again once that time has come, also by a later runner. `began`: it did something
+ * before the limit came. Given up (and recorded as lost) after this long; at most MAX_HELD wait.
+ */
+export const HELD_MAX_AGE_MS = 8 * 24 * 60 * 60_000;
+export const MAX_HELD = 100;
+/** Delegated tasks that ended while their chat waited (a usage limit, a crash) are told in one turn: this many, and bytes, at most. */
+export const MAX_JOINED = 25;
+const MAX_JOINED_BYTES = 64 * 1024;
+const heldName = (id) => `.held-${id}.json`;
 /** A delegated task's own turns: the orchestrator notices that their worker is gone and says how (worker-watch.mjs). */
 const isDelegatedTurn = (id) => id.startsWith("orch-") && !id.startsWith("orch-done-");
+const isTaskResult = (id) => id.startsWith("orch-done-");
+
+const scopeOf = (request) => (request.channel ? `${request.channel}${request.root ? `_${request.root}` : ""}` : "");
+const isIn = (scope, key) => scope === key || inChannelScope(scope, key);
+
+/**
+ * `items` ({ request, id, … }, in order) as groups that run as one turn each: only results of
+ * delegated tasks, of one conversation and with the same picks. One a runner died with runs alone:
+ * whichever of them did it takes no other along.
+ */
+export function joinResults(items) {
+  const groups = [];
+  const open = new Map();
+  for (const item of items) {
+    const { channel, root = "", model = "", effort = "", prompt } = item.request;
+    const key = isTaskResult(item.id) && channel && !item.died ? JSON.stringify([channel, root, model, effort, item.began === true]) : "";
+    const bytes = Buffer.byteLength(prompt, "utf8");
+    const group = key ? open.get(key) : null;
+    if (group && group.items.length < MAX_JOINED && group.bytes + bytes <= MAX_JOINED_BYTES) { group.items.push(item); group.bytes += bytes; continue; }
+    const next = { items: [item], bytes };
+    if (key) open.set(key, next);
+    groups.push(next);
+  }
+  return groups.map((group) => group.items);
+}
+
+/** One request for a group: the results one after the other. */
+function joinedRequest(items) {
+  if (items.length === 1) return items[0].request;
+  const prompt = [`${items.length} delegated tasks ended while this chat waited. Read all of them before you go on.`,
+    ...items.map(({ request }, i) => `--- Task ${i + 1} of ${items.length} ---\n${request.prompt}`)].join("\n\n");
+  return { ...items[0].request, prompt };
+}
+
 /** Claims held by this process, whichever scanner took them. */
 const heldClaims = new Set();
 
@@ -106,18 +154,34 @@ export function validateWakeRequest(request, filename = "") {
 }
 
 export class WakeScanner {
-  constructor({ wakeDir, runWake, isStopping = null, intervalMs = SCAN_INTERVAL_MS, unwatchedMs = UNWATCHED_INTERVAL_MS, watch = watchDir, log = console } = {}) {
+  /**
+   * `runWake(request, { begin, … })`. With `ownBegin` it calls `begin()` itself, right before its
+   * turn starts: `{ request, began, … }` to run, or null when it is not to start (any more).
+   * `whenRead(channelId)` resolves once the messages sent there while no runner was listening are
+   * known; what an earlier runner left behind waits for that. `isStopped(scope, ms)`: did a /stop
+   * cover what waits there since `ms`? `onLost([{ request, id, twice }])`: given up.
+   */
+  constructor({ wakeDir, runWake, ownBegin = false, whenRead = null, isStopped = () => false, onLost = null, isStopping = null, intervalMs = SCAN_INTERVAL_MS, unwatchedMs = UNWATCHED_INTERVAL_MS, watch = watchDir, clock = Date.now, log = console } = {}) {
     this.wakeDir = wakeDir;
     this.resultsDir = path.join(wakeDir, "results");
     this.acceptedDir = path.join(wakeDir, "accepted");
     this.lastPrune = 0;
     this.tookOver = false;
     this.runWake = runWake;
+    this.ownBegin = ownBegin;
+    this.whenRead = whenRead;
+    this.isStopped = isStopped;
+    this.onLost = onLost;
+    /** Items from before (an earlier runner's, or held ones) whose turn hasn't started: /stop drops them. */
+    this.left = new Set();
+    /** Resolves once an earlier runner's wakes are in `left`. */
+    this.taken = new Promise((resolve) => { this.setTaken = resolve; });
     this.isStopping = isStopping;
     this.intervalMs = intervalMs;
     this.log = log;
     this.unwatchedMs = unwatchedMs;
     this.watch = watch;
+    this.clock = clock;
     this.started = false;
     this.watcher = null;
     this.watchError = "";
@@ -130,6 +194,8 @@ export class WakeScanner {
     this.independent = Promise.resolve();
     this.inFlight = new Set();
     this.activeScopes = new Set();
+    /** id → { request, until, firstAt, began }: wakes that wait for a usage limit. */
+    this.held = new Map();
   }
 
   /** Wake files being handled right now (each becomes a turn). */
@@ -188,8 +254,72 @@ export class WakeScanner {
     if (!validation.valid) return { error: validation.errors.join("; ") };
     const id = validation.id;
     if (!(await this.markAccepted(id))) return { accepted: true, id, duplicate: true };
-    this.track(this.enqueueClaim(null, { request, id }));
+    // On disk before the ack, as a claimed wake file: a crash must not lose it.
+    const file = `${Date.now()}-${id}.json`;
+    let claim = this.claimName({ file }, "waits");
+    heldClaims.add(claim);
+    try {
+      await writePrivateJson(claim, request);
+    } catch (error) {
+      this.log.error?.(`wake ${id}: couldn't save it: ${error.message}`);
+      heldClaims.delete(claim);
+      claim = null;
+    }
+    this.track(this.enqueueClaim(claim, { request, id, file }));
     return { accepted: true, id };
+  }
+
+  claimName({ file, died = 0 }, state = "") {
+    return path.join(this.wakeDir, `.${file}.${process.pid}.${randomUUID()}${died ? ".again" : ""}${state ? `.${state}` : ""}.claimed`);
+  }
+
+  /** Say on disk how far `item` is (CLAIM_RE). Where that fails, the old name stays. */
+  async mark(item, state = "") {
+    if (!item.claim) return;
+    const old = item.claim;
+    const claim = this.claimName(item, state);
+    heldClaims.add(claim);
+    item.claim = claim;
+    if (await fs.rename(old, claim).then(() => true, () => false)) heldClaims.delete(old);
+    else { heldClaims.delete(claim); item.claim = old; }
+    if (item.gone) await this.unclaim(item);
+  }
+
+  async unclaim(item) {
+    const { claim } = item;
+    if (!claim) return;
+    item.claim = null;
+    await fs.rm(claim, { force: true });
+    heldClaims.delete(claim);
+  }
+
+  /** Run what is from before as soon as its chat was read, and nothing took it back until then. */
+  runLeft(items) {
+    for (const item of items) this.left.add(item);
+    for (const group of joinResults(items)) {
+      const { channel } = group[0].request;
+      if (!channel || !this.whenRead) { this.track(this.enqueueGroup(group)); continue; }
+      this.track(Promise.resolve(this.whenRead(channel)).then(() => {
+        const rest = group.filter((item) => !item.gone);
+        return rest.length ? this.enqueueGroup(rest) : undefined;
+      }));
+    }
+  }
+
+  hasLeft(key) { return [...this.left].some((item) => isIn(scopeOf(item.request), key)); }
+
+  /** /stop, /new or Stop in `key`: what waits there from before since `before` (ms) isn't started. How many. */
+  async dropLeft(key, before = Infinity) {
+    const over = [...this.left].filter((item) => item.at <= before && isIn(scopeOf(item.request), key));
+    await Promise.all(over.map((item) => this.dropItem(item)));
+    return over.length;
+  }
+
+  async dropItem(item) {
+    item.gone = true;
+    this.left.delete(item);
+    await this.writeResult({ id: item.id, turn_id: null, outcome: "cancelled", detail: "stopped before it was started again", finished_at: Math.floor(Date.now() / 1000) });
+    await this.unclaim(item);
   }
 
   track(work) {
@@ -210,14 +340,17 @@ export class WakeScanner {
 
   /** Once, at the first read: the wakes a runner that is gone left behind (TAKEOVER_MAX_AGE_MS). */
   async takeOver() {
+    const items = [];
+    const gaveUp = [];
     for (const name of (await fs.readdir(this.wakeDir).catch(() => [])).sort()) {
       const match = CLAIM_RE.exec(name);
       const left = path.join(this.wakeDir, name);
       if (!match || heldClaims.has(left) || await runnerAlive(Number(match[2]), path.basename(path.dirname(path.resolve(this.wakeDir))))) continue;
-      const [, file, , again] = match;
+      const [, file, , again, state] = match;
+      const died = (again ? 1 : 0) + (state ? 0 : 1);
       const stat = await fs.stat(left).catch(() => null);
       if (!stat) continue;
-      const claim = path.join(this.wakeDir, `.${file}.${process.pid}.${randomUUID()}.again.claimed`);
+      const claim = this.claimName({ file, died }, state === "waits" ? "waits" : "cut");
       heldClaims.add(claim);
       // The rename decides: whoever does it has the wake.
       if (!(await fs.rename(left, claim).then(() => true, () => false))) { heldClaims.delete(claim); continue; }
@@ -226,30 +359,112 @@ export class WakeScanner {
       const { id } = parsed;
       // It ended after all; only the file was left.
       const ended = await fs.stat(path.join(this.resultsDir, `${id}.json`)).then(() => true, () => false);
-      const lost = again ? "the agent stopped twice while this was running"
-        : Date.now() - stat.mtimeMs > TAKEOVER_MAX_AGE_MS ? "the agent stopped while this was running, too long ago to run it again"
+      const lost = died > 1 ? "the agent stopped twice while this was running"
+        : Date.now() - stat.mtimeMs > TAKEOVER_MAX_AGE_MS ? `the agent stopped while this was ${state === "waits" ? "waiting" : "running"}, too long ago to run it now`
           : "";
-      if (ended || lost || isDelegatedTurn(id)) {
-        if (!ended && !isDelegatedTurn(id)) {
+      if (ended || lost || isDelegatedTurn(id) || this.held.has(id)) {
+        if (!ended && !this.held.has(id) && !isDelegatedTurn(id)) {
           this.log.warn?.(`wake ${id}: ${lost}; not run again`);
           await this.writeResult({ id, turn_id: null, outcome: "lost", detail: lost, finished_at: Math.floor(Date.now() / 1000) });
+          gaveUp.push({ request: parsed.request, id, twice: died > 1 });
         }
         await fs.rm(claim, { force: true });
         heldClaims.delete(claim);
         continue;
       }
-      this.log.warn?.(`wake ${id}: the agent stopped while this was running; running it once more`);
+      const item = { claim, ...parsed, file, died, at: stat.mtimeMs, began: state !== "waits" };
+      if (this.isStopped(scopeOf(item.request), item.at)) { await this.dropItem(item); continue; }
+      this.log.warn?.(`wake ${id}: the agent stopped while this was ${item.began ? "running; running it once more" : "waiting; running it now"}`);
       await fs.rm(path.join(this.acceptedDir, id), { force: true }).catch(() => {});
       await this.markAccepted(id);
-      this.track(this.enqueueClaim(claim, parsed));
+      items.push(item);
     }
+    this.runLeft(items);
+    if (gaveUp.length) void Promise.resolve(this.onLost?.(gaveUp)).catch((error) => this.log.warn?.(`wake scanner: ${error.message}`));
+  }
+
+  // ---------- wakes that wait for a usage limit ----------
+
+  async loadHeld() {
+    for (const name of await fs.readdir(this.wakeDir).catch(() => [])) {
+      if (!name.startsWith(".held-") || !name.endsWith(".json")) continue;
+      const file = path.join(this.wakeDir, name);
+      try {
+        const { request, until, firstAt, began } = JSON.parse(await fs.readFile(file, "utf8"));
+        const { valid, id, errors } = validateWakeRequest(request);
+        if (!valid || name !== heldName(id)) throw new Error(errors.join("; ") || "another id");
+        this.held.set(id, { request, until: Number(until) || 0, firstAt: Number(firstAt) || this.clock(), began: began === true });
+      } catch (error) {
+        this.log.error?.(`wake scanner: ${name}: ${error.message}; removed`);
+        await fs.rm(file, { force: true }).catch(() => {});
+      }
+    }
+  }
+
+  /** Keep `request` until `until` (ms). An older one that says the same there gives way to it. */
+  async hold(request, { until, firstAt = this.clock(), began = false }) {
+    const id = String(request.id);
+    for (const [other, entry] of this.held) {
+      if (other !== id && entry.request.prompt === request.prompt && entry.request.channel === request.channel && entry.request.root === request.root) {
+        await this.endHeld(other, "cancelled", "a newer one with the same prompt waits for the usage limit");
+      }
+    }
+    const entry = { request, until, firstAt, began };
+    await writePrivateJson(path.join(this.wakeDir, heldName(id)), entry);
+    this.held.set(id, entry);
+    if (this.held.size > MAX_HELD) await this.endHeld(this.held.keys().next().value, "lost", "too many wakes wait for the usage limit");
+  }
+
+  async endHeld(id, outcome, detail) {
+    this.held.delete(id);
+    if (outcome === "lost") this.log.warn?.(`wake ${id}: ${detail}; not run`);
+    await this.writeResult({ id, turn_id: null, outcome, detail, finished_at: Math.floor(Date.now() / 1000) }).catch(() => {});
+    await fs.rm(path.join(this.wakeDir, heldName(id)), { force: true }).catch(() => {});
+  }
+
+  /** /stop in chat (or thread) `key`; "" = everywhere; `before` (ms): only those that wait since then. How many were dropped. */
+  async dropHeld(key, before = Infinity) {
+    const over = [...this.held].filter(([, { request, firstAt }]) => {
+      if (firstAt > before) return false;
+      return !key || isIn(scopeOf(request), key);
+    });
+    for (const [id] of over) await this.endHeld(id, "cancelled", "stopped while it waited for the usage limit");
+    return over.length;
+  }
+
+  /** The limit may be over: try them all at the next look. Still limited, each is refused without a call. */
+  retryHeld() {
+    if (!this.held.size || this.closed) return;
+    for (const entry of this.held.values()) entry.until = 0;
+    this.scan();
+  }
+
+  async runHeld(now = this.clock()) {
+    const due = [...this.held].filter(([, entry]) => entry.until <= now).sort(([, a], [, b]) => a.firstAt - b.firstAt);
+    const items = [];
+    for (const [id, { request, firstAt, began }] of due) {
+      if (this.closed) break;
+      if (now - firstAt > HELD_MAX_AGE_MS) { await this.endHeld(id, "lost", "the usage limit lasted too long"); continue; }
+      const file = `${Date.now()}-${id}.json`;
+      const claim = this.claimName({ file }, began ? "cut" : "waits");
+      heldClaims.add(claim);
+      this.held.delete(id);
+      if (!(await fs.rename(path.join(this.wakeDir, heldName(id)), claim).then(() => true, () => false))) { heldClaims.delete(claim); continue; }
+      await fs.utimes(claim, new Date(), new Date()).catch(() => {}); // its age counts from this try (takeOver)
+      items.push({ claim, request, id, file, firstAt, at: firstAt, began });
+    }
+    this.runLeft(items);
   }
 
   async scanDir() {
     if (!this.tookOver) {
       this.tookOver = true;
-      await this.takeOver();
+      try {
+        await this.loadHeld();
+        await this.takeOver();
+      } finally { this.setTaken(); }
     }
+    await this.runHeld();
     const files = (await fs.readdir(this.wakeDir, { withFileTypes: true }).catch(() => []))
       .filter((entry) => entry.isFile() && isWakeFile(entry.name))
       .map((entry) => entry.name)
@@ -257,7 +472,7 @@ export class WakeScanner {
     for (const name of files) {
       if (this.closed) break;
       const source = path.join(this.wakeDir, name);
-      const claim = path.join(this.wakeDir, `.${name}.${process.pid}.${randomUUID()}.claimed`);
+      const claim = this.claimName({ file: name }, "waits");
       heldClaims.add(claim);
       try { await fs.rename(source, claim); }
       catch (error) { heldClaims.delete(claim); if (error?.code === "ENOENT") continue; throw error; }
@@ -270,7 +485,7 @@ export class WakeScanner {
         heldClaims.delete(claim);
         continue;
       }
-      this.track(this.enqueueClaim(claim, parsed));
+      this.track(this.enqueueClaim(claim, { ...parsed, file: name }));
     }
     await this.pruneAccepted().catch(() => {});
   }
@@ -282,6 +497,8 @@ export class WakeScanner {
       const stat = await fs.stat(claim);
       if (stat.size > MAX_REQUEST_BYTES) throw new Error("wake request exceeds 64 KB");
       request = JSON.parse(await fs.readFile(claim, "utf8"));
+      // One that waited for a usage limit (hold) when its runner stopped.
+      if (request?.request && Number.isFinite(request.firstAt)) request = request.request;
       validation = validateWakeRequest(request, filename);
       if (!validation.valid) throw new Error(validation.errors.join("; "));
       return { request, id: validation.id };
@@ -294,26 +511,76 @@ export class WakeScanner {
     }
   }
 
-  enqueueClaim(claim, { request, id }) {
-    const scope = request.channel ? `${request.channel}${request.root ? `_${request.root}` : ""}` : "";
+  enqueueClaim(claim, item) { return this.enqueueGroup([{ claim, ...item }]); }
+
+  /** Run `items` ({ claim, request, id, file, firstAt, began, died, at }; joinResults) as one turn. Each keeps its own claim and gets its own result. */
+  enqueueGroup(items) {
+    const { id, request: { channel } } = items[0];
+    const scope = scopeOf(items[0].request);
+    const there = () => items.filter((item) => !item.gone);
+    let started = null;
+    const finished = async (result) => {
+      for (const item of there()) await this.writeResult({ ...result, id: item.id, finished_at: Math.floor(Date.now() / 1000) });
+    };
+    /** Its turn starts now: on disk first. Null: taken back, or this runner is stopping. */
+    const begin = async () => {
+      if (started) return started;
+      if (this.isStopping?.()) return null;
+      const now = there();
+      await Promise.all(now.map((item) => this.mark(item)));
+      for (const item of now) if (this.left.has(item) && this.isStopped(scope, item.at)) await this.dropItem(item);
+      const rest = there();
+      if (!rest.length) return null;
+      const from = rest.filter((item) => this.left.has(item));
+      started = { request: joinedRequest(rest), began: rest.some((item) => item.began), ...(from.length ? { leftAt: Math.min(...from.map((item) => item.at)) } : {}) };
+      return started;
+    };
+    /** Asked right before the agent gets it, with nothing awaited in between: was it taken back? */
+    const takenBack = () => {
+      const rest = there();
+      for (const item of rest) this.left.delete(item);
+      return !rest.length;
+    };
+    /** The claims stay for the next runner. */
+    const leave = async () => {
+      for (const item of there()) {
+        await this.mark(item, started || item.began ? "cut" : "waits");
+        heldClaims.delete(item.claim);
+        item.claim = null;
+      }
+    };
     const run = async () => {
+      if (!there().length) return;
       if (scope) this.activeScopes.add(scope);
       try {
-        const result = await this.runWake?.(request, { id, scope, wake: true, independent: !scope });
-        await this.writeResult({
-          id,
+        const first = this.isStopping?.() ? null : this.ownBegin ? { request: joinedRequest(there()), began: there().some((item) => item.began) } : await begin();
+        if (first && !this.ownBegin) takenBack();
+        const result = first ? await this.runWake?.(first.request, { id, scope, wake: true, independent: !scope, ...(first.began ? { began: true } : {}), ...(this.ownBegin ? { begin, takenBack, left: there().some((item) => this.left.has(item)) } : {}) }) : null;
+        if (!there().length) return;
+        // Never started because this runner is stopping: the next one does.
+        if (!started) {
+          if (there().every((item) => item.claim)) await leave();
+          else await finished({ turn_id: null, outcome: "error", detail: "the agent stopped before this was started" });
+          return;
+        }
+        if (result?.outcome === "held") {
+          for (const item of there()) await this.hold(item.request, { until: result.until, ...(item.firstAt ? { firstAt: item.firstAt } : {}), began: item.began === true || result.began === true });
+          return;
+        }
+        // Cut short because it is stopping: the next one starts it afresh, and that was no crash.
+        if (result?.restarted && channel && there().every((item) => item.claim && !isDelegatedTurn(item.id))) { await leave(); return; }
+        await finished({
           turn_id: result?.turnId ?? result?.turn_id ?? null,
           outcome: ["ok", "cancelled", "timeout", "error", "invalid"].includes(result?.outcome) ? result.outcome : "ok",
           detail: result?.detail ? String(result.detail).slice(0, 2_000) : "",
-          finished_at: Math.floor(Date.now() / 1000),
         });
       } catch (error) {
-        await this.writeResult({ id, turn_id: null, outcome: "error", detail: String(error?.message ?? error).slice(0, 2_000), finished_at: Math.floor(Date.now() / 1000) });
+        await finished({ turn_id: null, outcome: "error", detail: String(error?.message ?? error).slice(0, 2_000) });
       } finally {
         if (scope) this.activeScopes.delete(scope);
-        if (claim) {
-          await fs.rm(claim, { force: true });
-          heldClaims.delete(claim);
+        for (const item of items) {
+          this.left.delete(item);
+          await this.unclaim(item);
         }
       }
     };
@@ -378,6 +645,7 @@ export class WakeScanner {
 
   async stop() {
     this.closed = true;
+    this.setTaken();
     clearTimeout(this.timer);
     clearTimeout(this.settle);
     this.watcher?.close();

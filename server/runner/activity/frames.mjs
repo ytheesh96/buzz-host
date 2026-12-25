@@ -7,6 +7,8 @@ export const OBSERVER_KIND = 24200;
 export const OBSERVER_BYTE_BUDGET = 65_535;
 export const REPLAY_MAX_EVENTS = 1_000;
 export const REPLAY_MAX_BYTES = 4 * 1024 * 1024;
+/** Buzz drops a longer list of a turn's messages whole. */
+const TURN_TRIGGER_LIMIT = 64;
 /** Owner control frames older/newer than this are dropped (replay protection). */
 export const CONTROL_FRESHNESS_SECS = 120;
 export const CONTROL_REPLAY_TYPES = new Set(["replay", "replay_request", "request_replay"]);
@@ -154,7 +156,7 @@ function validSignature(event) {
 
 const EVENT_ID = /^[0-9a-f]{64}$/;
 function triggerPayload({ triggeringEventIds, threadRootEventId } = {}) {
-  const ids = [...new Set((Array.isArray(triggeringEventIds) ? triggeringEventIds : []).filter((id) => typeof id === "string" && EVENT_ID.test(id)))];
+  const ids = [...new Set((Array.isArray(triggeringEventIds) ? triggeringEventIds : []).filter((id) => typeof id === "string" && EVENT_ID.test(id)))].slice(0, TURN_TRIGGER_LIMIT);
   return {
     ...(ids.length ? { triggeringEventIds: ids } : {}),
     ...(typeof threadRootEventId === "string" && EVENT_ID.test(threadRootEventId) ? { threadRootEventId } : {}),
@@ -166,6 +168,8 @@ export function createActivityPublisher({ privateKey, agentPubkey, ownerPubkey, 
   const replay = [];
   let replayBytes = 0;
   const turnRequests = new Map();
+  /** turnId → { messages, root } of each running turn: the message ids it answers and its thread (null: the chat's top level). */
+  const turnPlaces = new Map();
   const conversationKey = ownerPubkey ? getConversationKey(hexToBytes(privateKey), ownerPubkey) : null;
   function envelope(frame) {
     return signEvent(privateKey, {
@@ -241,17 +245,41 @@ export function createActivityPublisher({ privateKey, agentPubkey, ownerPubkey, 
      * "Couldn't finish" outcome to the right chat message (buzz-acp parity).
      */
     async turnStarted(context = {}, triggers = {}) {
-      return publish("turn_started", triggerPayload(triggers), context);
+      const payload = triggerPayload(triggers);
+      const root = triggers.placeRoot;
+      turnPlaces.set(context.turnId, { messages: payload.triggeringEventIds ?? [], root: EVENT_ID.test(root ?? "") ? root : null });
+      return publish("turn_started", payload, context);
     },
     /** A message folded into a running turn (steer) joins that turn's triggers. */
     async turnSteered(context = {}, triggers = {}) {
       const payload = triggerPayload(triggers);
       if (!payload.triggeringEventIds) return null;
+      const place = turnPlaces.get(context.turnId);
+      if (place) place.messages = [...new Set([...place.messages, ...payload.triggeringEventIds])].slice(0, TURN_TRIGGER_LIMIT);
       return publish("turn_steered", payload, context);
     },
-    /** The turn is still running (a long tool call sends no other frame). */
-    async liveness(context = {}) {
-      return publish("turn_liveness", {}, context);
+    /**
+     * The turn is still running (a long tool call sends no other frame), and
+     * what an app opened mid-turn missed, since the relay keeps no frames:
+     * - Where it runs. Until Buzz knows, it shows none of the turn's steps, not
+     *   even new ones. So always the thread (`null`: the chat's top level) and
+     *   the messages it answers, as a steer: naming them again adds nothing.
+     * - `steps`, its unfinished tool calls (see openStepUpdate).
+     * All in one envelope, a `batch` Buzz unpacks: one event and one kept record.
+     */
+    async liveness(context = {}, steps = []) {
+      const { messages = [], root } = turnPlaces.get(context.turnId) ?? {};
+      const alive = root === undefined ? {} : { threadRootEventId: root };
+      if (!steps.length && !messages.length) return publish("turn_liveness", alive, context);
+      // Buzz tells a turn's frames apart by seq, in a batch too.
+      const child = (kind, payload) => ({ seq: seq++, timestamp: timestampNanos(), kind, agentIndex, ...context, payload });
+      return publish("batch", {
+        events: [
+          child("turn_liveness", alive),
+          ...(messages.length ? [child("turn_steered", { triggeringEventIds: messages })] : []),
+          ...steps.map((step) => child("acp_read", { method: "session/update", params: { sessionId: context.sessionId, update: openStepUpdate(step) } })),
+        ],
+      }, context);
     },
     async promptWrite(prompt, context = {}, requestId = randomUUID()) {
       turnRequests.set(context.turnId, requestId);
@@ -267,6 +295,7 @@ export function createActivityPublisher({ privateKey, agentPubkey, ownerPubkey, 
     },
     async finish({ error, ...context } = {}) {
       turnRequests.delete(context.turnId);
+      turnPlaces.delete(context.turnId);
       if (error) return publish("turn_error", { error: String(error) }, context);
       return publish("turn_completed", {}, context);
     },
@@ -288,7 +317,11 @@ export const TOOL_DESCRIPTION_MAX = 80;
  */
 export function toolDescription(kind, input) {
   if (!DESCRIBED_KINDS.has(kind) || !input || typeof input !== "object") return "";
-  const raw = input.description;
+  return compactLabel(input.description);
+}
+
+/** Untrusted text as one short line: no control or bidi characters, at most TOOL_DESCRIPTION_MAX characters. */
+export function compactLabel(raw) {
   if (typeof raw !== "string") return "";
   const text = raw
     .replace(/[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u2028-\u202e\u2060-\u206f\ufeff]/g, " ")
@@ -302,6 +335,35 @@ export function toolDescription(kind, input) {
 export function toolDescriptionMeta(kind, input) {
   const description = toolDescription(kind, input);
   return description ? { _meta: { buzz: { description } } } : {};
+}
+
+/** What a tool of each kind does, in Buzz's own words for its compact label. */
+const STEP_VERBS = new Map([
+  ["read", "Reading"],
+  ["edit", "Editing"],
+  ["delete", "Deleting"],
+  ["move", "Moving"],
+  ["search", "Searching"],
+  ["fetch", "Fetching"],
+  ["execute", "Running a command"],
+  ["think", "Working"],
+]);
+
+/** One short label for a turn's unfinished steps ({ kind, description }): never a command, argument or output. */
+export function stepLabel(steps) {
+  if (steps.length > 1) return `Running ${steps.length} tools`;
+  const [step] = steps;
+  if (!step) return "";
+  return step.description || STEP_VERBS.get(step.kind) || "Running a tool";
+}
+
+/**
+ * An unfinished tool call, sent again. An update, not a start, so Buzz folds it
+ * into the step it already shows and never reopens a finished one. It has no
+ * title: a title can hold the command.
+ */
+export function openStepUpdate({ id, kind, status, description }) {
+  return { sessionUpdate: "tool_call_update", toolCallId: id, status, kind, ...(description ? { _meta: { buzz: { description } } } : {}) };
 }
 
 export function buildAcpMessageUpdate(text) {

@@ -19,9 +19,21 @@ export function threadRoot(event) {
   return "";
 }
 
+/** The thread a turn runs in: its last message's, else its wake's or its session's own. "" at the chat's top level. */
+export function turnRoot(batch) {
+  const last = batch?.events?.at(-1);
+  return (last ? threadRoot(last) : "") || (batch?.wake?.root ?? batch?.scope?.root ?? "");
+}
+
 /** Is conversation key `key` in channel `channel` (the channel's own key or one of its `channel_<root>` scopes)? */
 export function inChannelScope(key, channel) {
   return Boolean(channel) && !channel.includes("_") && (key === channel || String(key ?? "").startsWith(`${channel}_`));
+}
+
+/** The channel and thread root ("" = none) of a conversation key. */
+export function conversationOf(key) {
+  const [channelId, root = ""] = String(key).split("_");
+  return { channelId, root };
 }
 
 export function scopeKey(scope) {
