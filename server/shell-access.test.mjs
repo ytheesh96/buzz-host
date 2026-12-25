@@ -65,15 +65,17 @@ test("which settings take the shell away", async (t) => {
   const deny = (...rules) => ({ permissions: { deny: rules } });
   const all = {
     no: [
-      deny("Bash"), deny("Bash(*)"), deny("Bash(:*)"), deny("Read", "B*"), deny("*"), deny("Bash(gh *)"), deny("Bash(gh:*)"), deny("Bash(* --force)"), deny("Bash(command gh *)"),
+      deny("Bash"), deny("Bash(*)"), deny("Bash(:*)"), deny("Read", "B*"), deny("*"), deny("Bash(gh *)"), deny("Bash(gh:*)"), deny("Bash(* --force)"), deny("Bash(command gh *)"), deny("Bash(*github.com*)"), { permissions: { ask: ["Bash(*graphql*)"] } },
       { permissions: { ask: ["Bash"] } }, { permissions: { disableBypassPermissionsMode: "disable" } }, { agent: "reader" }, { sandbox: { enabled: true } },
       hook("Bash"), hook("Edit|Bash"), hook("*"), hook(""), hook(undefined), hook(".*"),
+      // Names separated by a comma or with spaces, as Claude 2.1.354 takes them.
+      hook("Edit,Bash"), hook("Edit, Bash"), hook("Edit | Bash"), hook(" Bash "), hook("^Bash$"), { policyHelper: { path: "/x" } },
       // Not as Claude writes them.
       deny(7), deny("Bash("), hook("("), { permissions: null }, "[", "null", '"text"x',
     ],
     yes: [
-      {}, "", deny("Read(./.env)", "mcp__*", "WebFetch", "Bash(rm *)", "Bash(git push:*)"), { permissions: { allow: ["Bash"], defaultMode: "plan" } },
-      { model: "opus", sandbox: { enabled: false } }, hook("Edit|Write"), hook("mcp__.*"), { hooks: { Stop: [{ hooks: [] }] } },
+      {}, "", deny("Read(./.env)", "mcp__*", "WebFetch", "Bash(rm *)", "Bash(git push:*)", "Bash(*sudo*)"), { permissions: { allow: ["Bash"], defaultMode: "plan" } },
+      { model: "opus", sandbox: { enabled: false } }, hook("Edit|Write"), hook("mcp__.*"), hook("BashOutput"), hook("Bas"), { hooks: { Stop: [{ hooks: [] }] } },
     ],
   };
   for (const [answer, settings] of Object.entries(all))

@@ -68,21 +68,30 @@ async function settingsFiles(configDir, cwd, managedDir) {
 }
 
 const glob = (pattern) => new RegExp(`^${pattern.split("*").map((part) => part.replace(/[\\^$.+?()[\]{}|]/g, "\\$&")).join(".*")}$`);
-/** Whether a deny or ask rule is about the shell as a whole, or about `gh`: "Bash", "B*", "Bash(gh *)". */
+/** The command GitHub's tools start (its manifest's, in plugin-tools-list.mjs). */
+const GH = "gh api graphql --hostname github.com --input -";
+/** Whether a deny or ask rule is about the shell as a whole, or about `gh`: "Bash", "B*", "Bash(gh *)", "Bash(*github.com*)". */
 function coversShell(rule) {
   const [, tool, what = "*"] = rule.match(/^\s*([^(]*?)\s*(?:\((.*)\)\s*)?$/s) ?? [];
   if (tool === undefined) return true; // not a rule this can read
   const [first] = what.trim().split(/[\s:]/);
-  return glob(tool).test("Bash") && (!first || glob(first).test("gh") || /\bgh\b/.test(what));
+  return glob(tool).test("Bash") && (!first || glob(first).test("gh") || /\bgh\b/.test(what) || glob(what.trim()).test(GH));
+}
+/** Whether a hook is asked about the shell. As Claude reads a matcher: names separated by "|" or ",", else a regular expression. */
+function watchesShell(matcher) {
+  if (!matcher || matcher === "*") return true;
+  if (/^[\w|, -]+$/.test(matcher)) return matcher.split(/[|,]/).some((name) => name.trim() === "Bash");
+  return new RegExp(matcher).test("Bash");
 }
 
 /** Whether one settings file leaves the shell alone. */
 function leavesShell(settings) {
-  const { permissions = {}, hooks = {}, sandbox = {}, agent } = settings;
+  const { permissions = {}, hooks = {}, sandbox = {}, agent, policyHelper } = settings;
   if (agent || sandbox.enabled) return false; // another set of tools; commands in a box
+  if (policyHelper) return false; // an administrator's program makes the settings; they are in no file
   if (permissions.disableBypassPermissionsMode || [permissions.deny ?? [], permissions.ask ?? []].flat().some(coversShell)) return false;
   // A program decides about each command, and what it says can't be known here.
-  return !(hooks.PreToolUse ?? []).some(({ matcher }) => !matcher || matcher === "*" || new RegExp(matcher).test("Bash"));
+  return !(hooks.PreToolUse ?? []).some(({ matcher }) => watchesShell(matcher));
 }
 
 /** `runtime`: as runtimeLabel gives it. `cwd`: the session's folder. Reads the settings anew each time. */

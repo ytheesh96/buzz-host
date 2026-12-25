@@ -761,7 +761,7 @@ to agents it runs itself, so buzz-host runs them too, from the plugins' own code
 
   | The session runs on | May it run commands? |
   |---------------------|----------------------|
-  | Claude | Read from Claude's settings: the user's, the folder's and those above it, and an administrator's. No, when a `deny` or `ask` rule covers `Bash` or `gh`, a `PreToolUse` hook watches `Bash`, bypassing permissions is disabled, or `agent` or `sandbox.enabled` is set. No, when a file can't be read. |
+  | Claude | Read from Claude's settings: the user's, the folder's and those above it, and an administrator's. No, when a `deny` or `ask` rule covers `Bash` or `gh`, a `PreToolUse` hook watches `Bash`, bypassing permissions is disabled, or `agent`, `sandbox.enabled` or `policyHelper` is set. No, when a file can't be read. |
   | Hermes, Antigravity, custom runtimes | Not known, so no: they get no GitHub tools. |
 
   Not seen: hooks of Claude's own plugins, and options added by a wrapper around `claude`.
