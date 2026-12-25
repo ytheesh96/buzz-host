@@ -31,7 +31,7 @@ test("stopPlan: the panel's clients and xfsettingsd first, then the panel; plumb
     P(107, 105, L, "xfce4-panel"),
     P(108, 107, L, "xfwm4"),
     P(109, 107, L, "xfdesktop"),
-    P(110, 109, L, "bwrap"),
+    P(110, 109, L, "thunar"),
     P(111, 107, L, "wrapper-2.0"),
     P(112, 1, L, "xfsettingsd"),
     P(113, 1, L, "xfconfd"), // started by the bus
@@ -43,6 +43,39 @@ test("stopPlan: the panel's clients and xfsettingsd first, then the panel; plumb
   assert.deepEqual(plan.panel, [107]);
   // A launcher whose session never got as far as the panel.
   assert.deepEqual(stopPlan(procs.filter((p) => p.pid < 105), L), { clients: [], panel: [] });
+});
+
+// gdk-pixbuf loads images in a sandboxed helper that is a child of the program.
+// Killed under a running panel or xfdesktop, the icon it was loading comes back
+// empty and libwnck aborts (default_icon_at_size: assertion failed: (base)).
+test("stopPlan: image loaders are left to the program they belong to; a sandboxed app is closed", () => {
+  const L = 100;
+  const plan = stopPlan(
+    [
+      P(L, 1, L, "bash"),
+      P(105, L, L, "dbus-run-sessio"),
+      P(106, 105, L, "dbus-daemon"),
+      P(107, 105, L, "xfce4-panel"),
+      P(108, 107, L, "xfwm4"),
+      P(120, 108, L, "bwrap"), // xfwm4's loader
+      P(121, 120, L, "bwrap"),
+      P(122, 121, L, "glycin-image-rs"),
+      P(109, 107, L, "xfdesktop"),
+      P(130, 109, L, "bwrap"), // xfdesktop's loader
+      P(131, 130, L, "bwrap"),
+      P(132, 131, L, "glycin-image-rs"),
+      P(140, 107, L, "bwrap"), // the panel's own loader
+      P(141, 140, L, "bwrap"),
+      P(142, 141, L, "glycin-svg"),
+      P(150, 107, L, "bwrap"), // one that is still starting
+      P(160, 107, L, "bwrap"), // an app opened from the panel, in a sandbox
+      P(161, 160, L, "bwrap"),
+      P(162, 161, L, "someapp"),
+    ],
+    L,
+  );
+  assert.deepEqual(plan.clients.sort(), [108, 109, 160, 161, 162]);
+  assert.deepEqual(plan.panel, [107]);
 });
 
 test("processTable reads pid, ppid, session and a comm with spaces or parens", () => {
