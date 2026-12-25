@@ -2750,7 +2750,10 @@ export function createOrchestrator({
           ? `${status}: ${error}`
           : `Ended (${status}).`,
     );
+    const { revived } = task;
     await persistNow(pubkey, state);
+    // Revived meanwhile (reviveRemoteTask): its new end is the one to tell, under the wake id this one would take.
+    if (task.revived !== revived) return;
     // Checked before notifyWaiters clears them: an orch_wait in progress already gets the result.
     const waited = Boolean(waiters.get(task.taskId)?.size);
     notifyWaiters(task.taskId, { closed: false });
