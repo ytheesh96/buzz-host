@@ -46,8 +46,8 @@ test("buzz-mcp-bridge", async (t) => {
   const runtime = path.join(tmp, "runtime");
   const runDir = path.join(runtime, "buzz-host");
   const calls = [];
-  const callTool = async (pubkey, name, args) => {
-    calls.push({ pubkey, name, args });
+  const callTool = async (pubkey, name, args, { chat, runtime, cwd }) => {
+    calls.push({ pubkey, name, args, chat, runtime, cwd });
     if (name === "mem_get") return `core of ${pubkey.slice(0, 4)}: ${args.slug}`;
     if (name === "mem_set") return `saved ${args.slug}: ${args.text}`;
     if (name === "orch_list") return JSON.stringify({ chat: args.chat ?? null, cwd: args.cwd });
@@ -153,12 +153,14 @@ test("buzz-mcp-bridge", async (t) => {
     // Quotes, backslashes, a tab and a control character all survive the C→JSON hop.
     const chat = 'chat "quoted" \\ with\\backslash\nand\ttab\x01end';
 
-    const bridge = startBridge({ args: ["--orchestrate"], env: { BUZZHOST_CHAT: chat }, cwd });
+    const bridge = startBridge({ args: ["--orchestrate"], env: { BUZZHOST_CHAT: chat, BUZZHOST_RUNTIME: "claude:/a \"b\"" }, cwd });
     t.after(() => bridge.close());
 
     const got = await bridge.rpc("tools/call", { name: "mem_get", arguments: { slug: "core" } });
     assert.match(got.content[0].text, /core of aaaa: core/);
     assert.equal(calls.at(-1).pubkey, PUBKEY);
+    // Every call says where it comes from.
+    assert.deepEqual([calls.at(-1).chat, calls.at(-1).runtime, calls.at(-1).cwd], [chat, 'claude:/a "b"', await fs.realpath(cwd)]);
 
     const saved = await bridge.rpc("tools/call", { name: "mem_set", arguments: { slug: "notes", path: "notes.md" } });
     assert.equal(saved.content[0].text, "saved notes: notes from the session\n");
