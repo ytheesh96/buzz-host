@@ -202,11 +202,9 @@ run_tests() {
     (cd "$DEPLOY_REPO" && bash -c "$BUZZ_HOST_TEST_CMD")
     return $?
   fi
-  (
-    cd "$DEPLOY_REPO"
-    node --test server/
-    node --test attention/ memory/
-  )
+  # Joined: `set -e` is off in here, as the caller tests the result, so only the
+  # last command's would count.
+  (cd "$DEPLOY_REPO" && node --test server/ && node --test attention/ memory/)
 }
 
 log "testing $short_old -> $short_new"
