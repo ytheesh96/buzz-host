@@ -610,8 +610,9 @@ export async function createRunner(options = {}) {
     if (subscription.type === "observer-control") {
       const outcome = await activity.handleControl?.(event, {
         cancel: (key) => stopClicked(key, async () => {
+          const result = pool.cancel(key);
           await recovery.onOwnerCancel(key).catch(() => {});
-          return pool.cancel(key);
+          return result;
         }),
       });
       if (outcome && !outcome.handled && outcome.reason !== "not-control") (options.log ?? console).warn?.(`observer control ignored: ${outcome.reason}`);
@@ -663,6 +664,7 @@ export async function createRunner(options = {}) {
       // A thread wake's fallback reply belongs in its thread.
       if (request.channel && request.root) scope.replyTo = request.root;
       const execute = async (active = {}) => {
+        stoppable(active, metadata.takenBack);
         try {
           const now = await metadata.begin();
           if (!now) return null;
@@ -672,7 +674,7 @@ export async function createRunner(options = {}) {
           // A chat wake runs on the chat's (or thread's) own model and effort, as a message there does.
           // The request's own model/effort win (the orchestrator sends them with the wake).
           const pickResult = request.channel ? await wakePicks(scope, request) : null;
-          const baseOptions = { wake: true, stoppedBefore: metadata.takenBack, turnId: metadata.id, fresh: !request.channel, onHold: active.onHold, shouldYield: active.shouldYield, ...(pickResult ? { picks: pickResult } : {}) };
+          const baseOptions = { wake: true, stoppedBefore: active.stoppedBefore, isTakenBack: active.isTakenBack, turnId: metadata.id, fresh: !request.channel, onHold: active.onHold, shouldYield: active.shouldYield, ...(pickResult ? { picks: pickResult } : {}) };
           // Quota recovery: a chat wake may run on the backup runtime; a heartbeat only feeds the hold ledger.
           const result = await runRecoverable({ scope, batch, kind: request.channel ? "wake" : "heartbeat", pickResult, baseOptions });
           if (wakeNeedsRetry(result)) return { outcome: "held", until: result.wakeHeldUntil, began: Boolean(result.hadTool || result.fallbackPosted) };
@@ -807,6 +809,8 @@ export async function createRunner(options = {}) {
     // the reply. Before anything is awaited, so the look back can't decide about it in between.
     const unread = catchUp.waitsFor();
     const late = stops && !missed ? takeBack(settingsKey, Number(event.created_at)).then((back) => ({ ...back, unread })) : null;
+    // At once too: a turn that opens its session would send its prompt while the writes below are awaited.
+    const stopped = late && stopOf(event) === "stop" ? stopTurns(settingsKey, { inChannel: stopsAll }) : null;
     // A pick counts once per offer and person: a second tap (or a replay) can't swap the draft.
     if (event.choice) {
       const pickKey = `${event.choice.messageId}:${sender}`;
@@ -837,9 +841,8 @@ export async function createRunner(options = {}) {
         new: async (key) => ({ late: await late, ...await pool.newSession(key) }),
         cancel: async (key) => {
           const back = await late;
-          const result = await pool.cancel(key, { inChannel: stopsAll });
-          if (result.cancelled) await finishStopped(key, { inChannel: stopsAll });
-          return { ...result, late: back };
+          // Nothing to stop then: a wake that was being prepared may have reached the pool by now.
+          return { ...(await stopped ?? await stopTurns(key, { inChannel: stopsAll, prepared: false }) ?? { cancelled: false }), late: back };
         },
         state: async (key) => pool.getState(key),
       };
@@ -857,7 +860,7 @@ export async function createRunner(options = {}) {
     const batchHandler = async (batch, active) => {
       const fullBatch = { ...batch, scope, channelInfo, events: batch.events, steered: [] };
       runningBatches.set(scope.key, fullBatch);
-      if (active.late?.length) active.stoppedBefore = () => { active.reachedPool = !active.takenBack; return active.takenBack === true; };
+      stoppable(active);
       const taken = () => [...batch.events, ...fullBatch.steered].map((item) => item?.id).filter(Boolean);
       await inbox.begin(taken());
       let result;
@@ -1099,9 +1102,30 @@ export async function createRunner(options = {}) {
   }
 
   /** The messages of the turn that was just stopped in `key`: done, before anything says so. */
-  async function finishStopped(key, { inChannel = false } = {}) {
-    const over = [...runningBatches].filter(([scopeKey]) => scopeKey === key || (inChannel && inChannelScope(scopeKey, key)));
-    await inbox.finish(over.flatMap(([, batch]) => [...batch.events, ...batch.steered]).map((event) => event.id));
+  async function finishStopped(key, { inChannel = false, batches = batchesIn(key, { inChannel }) } = {}) {
+    await inbox.finish(batches.flatMap((batch) => [...batch.events, ...batch.steered]).map((event) => event.id));
+  }
+
+  /** The running message turns of `key`. */
+  function batchesIn(key, { inChannel = false } = {}) {
+    return [...runningBatches].filter(([scopeKey]) => scopeKey === key || (inChannel && inChannelScope(scopeKey, key))).map(([, batch]) => batch);
+  }
+
+  /** Lets /stop (stopPreparing) end the turn `active` until it reaches the pool. `alsoOver()`: taken back in another way? */
+  function stoppable(active, alsoOver = () => false) {
+    active.isTakenBack = () => active.takenBack === true;
+    active.stoppedBefore = () => {
+      const over = alsoOver() || active.isTakenBack();
+      active.reachedPool = !over;
+      return over;
+    };
+  }
+
+  /** /stop: ends what runs in `key`, opens its session or is being prepared. Null: nothing did. */
+  function stopTurns(key, { inChannel, prepared = true }) {
+    const running = pool.cancel(key, { inChannel }).cancelled;
+    const preparing = prepared && handlers.stopPreparing(key, { inChannel });
+    return running || preparing ? finishStopped(key, { inChannel }).then(() => ({ cancelled: true })) : null;
   }
 
   /**
@@ -1115,9 +1139,13 @@ export async function createRunner(options = {}) {
     const info = channelDirectory.channelInfo(channelId) ?? {};
     const thread = root && channelDirectory.isKnown?.(channelId) && (await scopeFor({ tags: [["e", root, "", "root"]] }, { sessionPolicy: config.sessionPolicy, channelInfo: info, channelId })).kind === "thread";
     const over = thread ? key : channelId;
-    const { count: back, tasks } = catchUp.active || handlers.hasLate(over) || wakeScanner?.hasLeft(over) ? await takeBack(over, Math.floor((options.clock ?? Date.now)() / 1000) + 60, { told: false }) : { count: 0, tasks: 0 };
+    const takingBack = catchUp.active || handlers.hasLate(over) || wakeScanner?.hasLeft(over) ? takeBack(over, Math.floor((options.clock ?? Date.now)() / 1000) + 60, { told: false }) : { count: 0, tasks: 0 };
+    // Before the writes of takeBack are awaited: meanwhile a turn that opens its session would start.
+    // A turn that starts while this is awaited is not one of them.
+    const batches = batchesIn(key, { inChannel });
     const result = await stop();
-    if (result?.cancelled) await finishStopped(key, { inChannel });
+    const { count: back, tasks } = await takingBack;
+    if (result?.cancelled) await finishStopped(key, { batches });
     if (back) {
       await chatReply({ channelId, replyTo: root }, `I also won't start on ${back === 1 ? "one message" : `${back} messages`} sent here before that. Send again what you still need.`).catch((error) => log.warn?.(`stop: ${error.message}`));
     } else if (tasks && !result?.cancelled) {
@@ -1149,6 +1177,8 @@ export async function createRunner(options = {}) {
       const settings = await settingsProvider(scope).catch(() => ({}));
       worker = config.noOrchestrate || wantedFor(settings, scope.key, scope.channelId).noOrchestrate === true;
     }
+    // Asked here too: at a usage limit it would be saved for later instead of run.
+    if (baseOptions.isTakenBack?.()) return { stopReason: "cancelled", stopRequested: true };
     return recovery.execute({
       scope,
       batch,
@@ -1191,6 +1221,7 @@ export async function createRunner(options = {}) {
     // Taken back, or a message's own turn took it along.
     if (pool.stopping || recovery.state?.pendingResumes?.[scope.key]?.deliveryId !== entry.deliveryId) return "busy";
     return handlers.beginRecovery(scope.key, async (active) => {
+      stoppable(active);
       const settings = await settingsProvider(scope).catch(() => ({}));
       if (config.noOrchestrate || wantedFor(settings, scope.key, scope.channelId).noOrchestrate === true) return "skipped";
       const channelInfo = channelDirectory.channelInfo(entry.channelId) ?? {};

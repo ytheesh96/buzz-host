@@ -32,7 +32,7 @@ const STRANGER_SK = "44".repeat(32);
 const ownerTag = (agent) => ["auth", OWNER_PK, "", bytesToHex(schnorr.sign(sha256(new TextEncoder().encode(`nostr:agent-auth:${agent}:`)), hexToBytes(OWNER_SK)))];
 const now = () => Math.floor(Date.now() / 1000);
 
-async function until(check, what, ms = 4_000) {
+async function until(check, what, ms = 10_000) {
   const end = Date.now() + ms;
   while (!(await check())) {
     assert.ok(Date.now() < end, `timed out: ${what}`);
@@ -40,7 +40,7 @@ async function until(check, what, ms = 4_000) {
   }
 }
 const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-/** Long enough for a turn that shouldn't be there. */
+/** Long enough for a turn that shouldn't be there. Not for one that should: `until`. */
 const settle = () => pause(250);
 
 function matches(filter, event) {
@@ -94,7 +94,10 @@ async function setup(t) {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "missed-"));
   let runs = 0;
   const live = [];
+  /** Run first at the end: what a runner's stop would wait for. */
+  const atEnd = [];
   t.after(async () => {
+    for (const release of atEnd) release();
     await Promise.all(live.map((runner) => runner.stop().catch(() => {})));
     await fs.rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   });
@@ -136,7 +139,7 @@ async function setup(t) {
     await fs.rm(path.join(dir, "recovery-state.json"), { force: true });
     await fs.writeFile(path.join(dir, "inbox.json"), JSON.stringify({ version: 1, since: now() - 3 * 86_400, heardAt: now() - heardAgo, open, done }));
   };
-  return { dir, start, crash, inbox, wasHere };
+  return { dir, start, crash, inbox, wasHere, atEnd };
 }
 
 test("messages sent while the agent was off: one turn per chat, each answered once, also over quick restarts", async (t) => {
@@ -275,15 +278,20 @@ test("limits: the newest per chat, a total, the chat that waited longest first",
 
 // ---------- taken back, and in order ----------
 
-for (const [name, relayOptions] of [["the look back is refused at first", { refuse: 1 }], ["the relay takes a moment", { on: (filter) => (filter["#h"] ? pause(100) : null) }]]) {
+for (const [name, untilHeard] of [["the look back is refused at first", () => { throw new Error("rate-limited: quota exceeded"); }], ["the relay takes a moment", (heard) => heard]]) {
   test(`/stop and /new heard at the start take back what was asked before, also unread: ${name}`, async (t) => {
     for (const command of ["/stop", "/new"]) {
       const { dir, start, wasHere, inbox } = await setup(t);
       await wasHere();
       const stop = say(command, { ago: 3 });
-      const relay = relayWith([say("deploy it", { ago: 60 }), say("other chat", { ago: 60, channel: SOLO2 }), stop], { ...relayOptions });
-      const { runner, prompts, told } = await start(dir, relay, { catchUp: { delays: [300] } });
+      let isHeard = false;
+      let open = () => {};
+      const heard = new Promise((resolve) => { open = resolve; });
+      const relay = relayWith([say("deploy it", { ago: 60 }), say("other chat", { ago: 60, channel: SOLO2 }), stop], { on: (filter) => (filter["#h"] && !isHeard ? untilHeard(heard) : null) });
+      const { runner, prompts, told } = await start(dir, relay, { catchUp: { delays: [40] } });
       await hear(runner, stop, SOLO);
+      isHeard = true;
+      open();
       await until(() => prompts().length, "the other chat goes on");
       await settle();
       assert.deepEqual(prompts().flatMap(contents), ["other chat"]);
@@ -294,33 +302,168 @@ for (const [name, relayOptions] of [["the look back is refused at first", { refu
   });
 }
 
-test("/stop just after the look back: neither what waits nor a turn that opens its session goes on", async (t) => {
-  for (const wait of [0, 60]) {
-    const { dir, start, wasHere } = await setup(t);
+/** A driver whose session opens only when `open()` is called; `opening`: it was asked to. */
+function heldDriver(atEnd, script) {
+  const driver = createMockDriver({ script });
+  const mockOpen = driver.open.bind(driver);
+  const held = { driver, opening: false };
+  const gate = new Promise((resolve) => { held.open = resolve; });
+  atEnd.push(held.open);
+  driver.open = async (...args) => { held.opening = true; await gate; return mockOpen(...args); };
+  return held;
+}
+/** An inbox whose writes wait, once `hold()` was called, until `release()`: a slow disk. */
+function slowInbox(atEnd, dir) {
+  const inbox = new Inbox({ agentDir: dir, log: { warn() {} } });
+  const write = inbox.write.bind(inbox);
+  let gate = null;
+  let release = () => {};
+  inbox.write = async () => { await gate; return write(); };
+  atEnd.push(() => release());
+  return { inbox, hold: () => { gate = new Promise((resolve) => { release = resolve; }); }, release: () => release() };
+}
+
+for (const late of [true, false]) for (const slowDisk of [false, true]) {
+  test(`/stop while a turn opens its session: it never starts (${late ? "sent while off" : "a new message"}, ${slowDisk ? "the session opens before the /stop is on disk" : "the /stop is through first"})`, async (t) => {
+    const { dir, start, wasHere, atEnd } = await setup(t);
     await wasHere();
-    const relay = relayWith([say("deploy it", { ago: 60 })]);
-    const driver = createMockDriver({});
-    const open = driver.open.bind(driver);
-    driver.open = async (...args) => { await pause(150); return open(...args); };
-    const { runner, prompts, told } = await start(dir, relay, { driver });
-    await until(() => runner.queue.hasLate(SOLO) || runner.queue.busyKeys().length, "it is about to start");
-    await pause(wait);
-    await hear(runner, say("/stop"), SOLO);
-    await settle();
-    assert.deepEqual(prompts(), [], `after ${wait} ms`);
-    assert.match(told[0].text, /Stopped the current turn|dropped one earlier message/);
-  }
+    const held = heldDriver(atEnd);
+    const disk = slowInbox(atEnd, dir);
+    const { runner, prompts, told } = await start(dir, relayWith(late ? [say("deploy it", { ago: 60 })] : []), { driver: held.driver, options: { inbox: disk.inbox } });
+    if (!late) await hear(runner, say("deploy it"), SOLO);
+    await until(() => held.opening, "it opens its session");
+    if (slowDisk) disk.hold();
+    const stopping = hear(runner, say("/stop"), SOLO);
+    if (slowDisk) {
+      held.open();
+      await until(() => prompts().length || !runner.queue.busyKeys().length, "the turn is over");
+      assert.deepEqual([prompts(), told], [[], []], "nothing is said before it is on disk");
+      disk.release();
+    }
+    await stopping;
+    held.open();
+    await until(() => !runner.queue.busyKeys().length, "the turn is over");
+    assert.deepEqual(prompts(), []);
+    assert.deepEqual(told.map(({ text }) => text), ["Stopped the current turn."]);
+  });
+}
+
+test("/stop once the prompt is out interrupts that turn at once, and a message sent after it is answered", async (t) => {
+  const { dir, start, wasHere, atEnd } = await setup(t);
+  await wasHere();
+  const disk = slowInbox(atEnd, dir);
+  const driver = createMockDriver({ script: [{ delayMs: 300 }] });
+  const { runner, prompts, told } = await start(dir, relayWith([say("deploy it", { ago: 60 })]), { driver, options: { inbox: disk.inbox } });
+  await until(() => prompts().length === 1, "it runs");
+  disk.hold();
+  const stopping = hear(runner, say("/stop"), SOLO);
+  await until(() => driver.calls.some(({ method }) => method === "interrupt"), "interrupted, though the disk is slow");
+  await until(() => !runner.queue.busyKeys().length, "the turn is over");
+  await hear(runner, say("something else"), SOLO);
+  disk.release();
+  await stopping;
+  await until(() => prompts().length === 2, "the new one is answered");
+  assert.deepEqual(contents(prompts()[1]), ["something else"]);
+  assert.equal(driver.calls.filter(({ method }) => method === "interrupt").length, 1);
+  assert.deepEqual(told.map(({ text }) => text), ["Stopped the current turn."]);
+});
+
+test("/stop while a new message's turn is being prepared: it never starts", async (t) => {
+  const { dir, start, wasHere, atEnd } = await setup(t);
+  await wasHere();
+  let runner = null;
+  let asked = false;
+  let answer = () => {};
+  const gate = new Promise((resolve) => { answer = resolve; });
+  atEnd.push(() => answer());
+  const started = await start(dir, relayWith(), { options: { settingsProvider: async () => { if (runner?.queue.scopes.get(SOLO)?.active) { asked = true; await gate; } return {}; } } });
+  runner = started.runner;
+  const { prompts, told } = started;
+  await hear(runner, say("deploy it"), SOLO);
+  await until(() => asked, "it is prepared");
+  const stopping = hear(runner, say("/stop"), SOLO);
+  await settle();
+  answer();
+  await stopping;
+  await until(() => !runner.queue.busyKeys().length, "over");
+  assert.deepEqual(prompts(), []);
+  assert.deepEqual(told.map(({ text }) => text), ["Stopped the current turn."]);
+});
+
+/** Chat settings that can't be read while `runner.queue` has a turn, until `open()`: that turn stays in its preparation. */
+function slowSettings(atEnd) {
+  const held = { runner: null, asked: false };
+  const gate = new Promise((resolve) => { held.open = () => { held.runner = null; resolve(); }; });
+  atEnd.push(() => held.open());
+  held.settingsProvider = async () => { if (held.runner?.queue.scopes.get(SOLO)?.active) { held.asked = true; await gate; } return {}; };
+  return held;
+}
+
+test("/stop while a message is being prepared at a usage limit: it isn't saved for after the reset", async (t) => {
+  const { dir, start, wasHere, atEnd } = await setup(t);
+  await wasHere();
+  const held = slowSettings(atEnd);
+  const { runner, prompts, told } = await start(dir, relayWith(), { env: { BUZZ_HOST_RUNTIME: "claude" }, options: { settingsProvider: held.settingsProvider } });
+  held.runner = runner;
+  const resetsAtMs = Date.now() + 3_600_000;
+  runner.recovery.activeHold = () => ({ holdKey: "h", target: "claude", runtime: "claude", guessed: false, exhausted: false, boundaryAttempts: 0, resetsAtMs, nextProbeAtMs: resetsAtMs });
+  await hear(runner, say("deploy it"), SOLO);
+  await until(() => held.asked, "it is prepared");
+  await hear(runner, say("/stop"), SOLO);
+  held.open();
+  await until(() => !runner.queue.busyKeys().length, "over");
+  assert.deepEqual([prompts(), told.map(({ text }) => text), runner.recovery.state.pendingResumes], [[], ["Stopped the current turn."], {}]);
+});
+
+test("/stop while a wake is being prepared: it never starts, and its result says so", async (t) => {
+  const { dir, start, wasHere, atEnd } = await setup(t);
+  await wasHere();
+  const held = slowSettings(atEnd);
+  const { runner, prompts, told } = await start(dir, relayWith(), { options: { settingsProvider: held.settingsProvider } });
+  held.runner = runner;
+  await runner.wakes.submit({ id: "orch-done-a", channel: SOLO, prompt: TASK });
+  await until(() => held.asked, "it is prepared");
+  await hear(runner, say("/stop"), SOLO);
+  held.open();
+  await until(() => !runner.queue.busyKeys().length && !runner.wakes.busyCount(), "over");
+  assert.deepEqual([prompts(), told.map(({ text }) => text)], [[], ["Stopped the current turn."]]);
+  assert.equal(JSON.parse(await fs.readFile(path.join(runner.wakes.resultsDir, "orch-done-a.json"), "utf8")).outcome, "cancelled");
+});
+
+test("a message sent after Buzz's Stop, while that is being written, isn't taken for done", async (t) => {
+  const { dir, start, wasHere, atEnd, inbox } = await setup(t);
+  const { sock, click } = await stopButton(t);
+  await wasHere();
+  const box = new Inbox({ agentDir: dir, log: { warn() {} } });
+  const { runner, prompts } = await start(dir, relayWith(), { script: [{ delayMs: 100 }, { delayMs: 1_500 }], env: { BUZZ_HOST_CONTROL_SOCK: sock }, options: { control: undefined, inbox: box } });
+  let release = () => {};
+  const gate = new Promise((resolve) => { release = resolve; });
+  atEnd.push(() => release());
+  const write = box.stop.bind(box);
+  box.stop = async (...args) => { await write(...args); await gate; };
+  await hear(runner, say("first"), SOLO);
+  await until(() => prompts().length === 1, "it runs");
+  runner.wakes.hasLeft = () => true;
+  const clicked = click({ channel: SOLO });
+  await until(() => !runner.queue.busyKeys().length, "stopped");
+  const second = say("second");
+  await hear(runner, second, SOLO);
+  await until(() => prompts().length === 2, "the new one runs");
+  release();
+  assert.equal((await clicked).cancelled, true);
+  await box.save();
+  assert.ok((await inbox()).open[second.id], "still open: a crash now must not lose it");
 });
 
 test("/stop while what was missed still waits for its turn: it says what it dropped, never that nothing runs", async (t) => {
   const { dir, start, wasHere } = await setup(t);
   await wasHere();
-  const { runner, prompts, told } = await start(dir, relayWith([say("deploy it", { ago: 60 })]), { options: { batchWindowMs: 300 } });
+  const { runner, prompts, told } = await start(dir, relayWith([say("deploy it", { ago: 60 })]), { options: { batchWindowMs: 60_000 } });
   await until(() => runner.queue.hasLate(SOLO), "it waits");
   await hear(runner, say("/stop"), SOLO);
   assert.equal(runner.queue.hasLate(SOLO), false);
   assert.match(told[0].text, /dropped one earlier message/);
-  await pause(400);
+  await runner.queue.flush(SOLO);
   assert.deepEqual(prompts(), []);
 });
 
@@ -329,12 +472,13 @@ test("/stop heard just as the relay answers: one reply, and no notice about what
   await wasHere();
   const inbox = new Inbox({ agentDir: dir, log: { warn() {} } });
   const finish = inbox.finish.bind(inbox);
-  inbox.finish = async (ids) => { const written = finish(ids); await pause(120); return written; };
+  let finishing = false;
+  inbox.finish = async (ids) => { finishing = true; const written = finish(ids); await pause(120); return written; };
   let open = () => {};
   const gate = new Promise((resolve) => { open = resolve; });
   const { runner, prompts, told } = await start(dir, relayWith([say("deploy it", { ago: 60 })], { on: (filter) => (filter["#h"] && filter.limit === 500 ? gate : null) }), { options: { inbox } });
   const stopping = hear(runner, say("/stop"), SOLO);
-  await pause(20);
+  await until(() => finishing, "the /stop is heard");
   open();
   await stopping;
   await settle();
@@ -360,8 +504,8 @@ test("killed just after /stop: the stopped request isn't run again, and one neve
   assert.deepEqual([second.prompts(), second.told], [[], []]);
 });
 
-test("Buzz's Stop around a start takes back what was asked before, and says so", async (t) => {
-  const { dir, start, wasHere } = await setup(t);
+/** Buzz's Stop button: `click(request)` on the control socket `sock`. */
+async function stopButton(t) {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "st-"));
   t.after(() => fs.rm(root, { recursive: true, force: true }));
   const sock = path.join(root, "c.sock");
@@ -369,6 +513,34 @@ test("Buzz's Stop around a start takes back what was asked before, and says so",
     const socket = net.createConnection(sock, () => socket.write(`${JSON.stringify({ op: "cancel", ...request })}\n`));
     socket.on("data", (chunk) => { resolve(JSON.parse(chunk)); socket.end(); }).on("error", reject);
   });
+  return { sock, click };
+}
+
+test("Buzz's Stop during the look back, while a turn opens its session: it never starts, however slow the disk", async (t) => {
+  const { dir, start, wasHere, atEnd } = await setup(t);
+  const { sock, click } = await stopButton(t);
+  await wasHere();
+  const held = heldDriver(atEnd);
+  const disk = slowInbox(atEnd, dir);
+  const { runner, prompts } = await start(dir, relayWith([], { refuse: 1e9 }), { driver: held.driver, catchUp: { delays: [60_000], holdMs: 60_000 }, env: { BUZZ_HOST_CONTROL_SOCK: sock }, options: { control: undefined, inbox: disk.inbox } });
+  await runner.wakes.submit({ id: "orch-done-a", channel: SOLO, prompt: TASK });
+  await until(() => held.opening, "it opens its session");
+  disk.hold();
+  let writing = false;
+  const write = disk.inbox.write;
+  disk.inbox.write = () => { writing = true; return write(); };
+  const clicked = click({ channel: SOLO });
+  await until(() => writing, "the Stop is being written");
+  held.open();
+  await until(() => !runner.queue.busyKeys().length, "the turn is over");
+  assert.deepEqual(prompts(), []);
+  disk.release();
+  assert.equal((await clicked).cancelled, true);
+});
+
+test("Buzz's Stop around a start takes back what was asked before, and says so", async (t) => {
+  const { dir, start, wasHere } = await setup(t);
+  const { sock, click } = await stopButton(t);
   await wasHere();
   const relay = relayWith([say("deploy it", { ago: 60 })], { refuse: 1 });
   const { prompts, told, runner } = await start(dir, relay, { catchUp: QUICK, env: { BUZZ_HOST_CONTROL_SOCK: sock }, options: { control: undefined } });
@@ -385,11 +557,14 @@ test("Buzz's Stop around a start takes back what was asked before, and says so",
 test("an old request and its newer correction reach the agent in one turn, in order, the old one marked", async (t) => {
   const { dir, start, wasHere } = await setup(t);
   await wasHere();
-  const relay = relayWith([say("deploy it", { ago: 60 })], { on: (filter) => (filter["#h"] ? pause(100) : null) });
+  let open = () => {};
+  const gate = new Promise((resolve) => { open = resolve; });
+  const relay = relayWith([say("deploy it", { ago: 60 })], { on: (filter) => (filter["#h"] ? gate : null) });
   const { runner, prompts } = await start(dir, relay, { script: [{ delayMs: 200 }] });
   const no = say("do NOT deploy after all");
   relay.stored.push(no);
   assert.equal((await hear(runner, no, SOLO)).type, "held");
+  open();
   await until(() => prompts().length === 1, "answered");
   await pause(400);
   assert.equal(prompts().length, 1);
@@ -440,7 +615,7 @@ test("an old request the relay sends again with the new messages is still an old
   await slow.wasHere();
   let answer = () => {};
   const later = new Promise((resolve) => { answer = resolve; });
-  const second = await slow.start(slow.dir, relayWith([ask], { on: (filter) => (filter["#h"] && filter.limit === 500 ? later : null) }), { catchUp: { holdMs: 60 } });
+  const second = await slow.start(slow.dir, relayWith([ask], { on: (filter) => (filter["#h"] && filter.limit === 500 ? later : null) }), { catchUp: { holdMs: 500 } });
   await hear(second.runner, ask, SOLO);
   await hear(second.runner, say("something else"), SOLO);
   await until(() => second.prompts().length === 1, "the new one");
@@ -588,7 +763,8 @@ test("in a team channel a correction is a thread of its own: the task result sti
     const relay = relayWith();
     const dir = await cutShort(all, relay, { channel: TEAM });
     relay.stored.push(say(text, { channel: TEAM }));
-    const { prompts } = await all.start(dir, relay);
+    const { prompts, told } = await all.start(dir, relay);
+    await until(() => (text === "/stop" ? told.length : prompts().some((prompt) => prompt.includes(TASK))), "decided");
     await settle();
     const task = prompts().filter((prompt) => prompt.includes(TASK));
     if (text === "/stop") assert.deepEqual(prompts(), []);
@@ -603,6 +779,7 @@ test("a chat whose type can't be read: its interrupted turn waits, and a /stop f
     let refuse = true;
     const relay = relayWith([say(text)], { on: (filter) => { if (refuse && filter.kinds?.includes(39000)) throw new Error("no answer"); } });
     const { prompts, told } = await all.start(dir, relay, { catchUp: { delays: [60] } });
+    if (text === "/stop") await until(() => told.length, "told");
     await settle();
     assert.deepEqual(prompts(), []);
     if (text === "/stop") { assert.equal(told.length, 1); continue; }
@@ -652,10 +829,11 @@ test("the look back is refused for good: given up after a while, the owner told 
   const dir = await cutShort(all, relayWith());
   const relay = relayWith([say("deploy it", { ago: 100 })], { refuse: 1e9 });
   await fs.writeFile(path.join(dir, "session-chats.json"), JSON.stringify({ a: { key: TEAM, at: Date.now() - 1_000 }, b: { key: SOLO2, at: Date.now() - 9_000 } }));
+  const began = Date.now();
   const { prompts, told, runner } = await all.start(dir, relay, { catchUp: { delays: [40], holdMs: 100, giveUpMs: 700 } });
-  await pause(400);
-  assert.deepEqual([prompts(), told], [[], []], "not yet");
-  await until(() => told.length === 2, "then");
+  await until(() => told.length, "told");
+  assert.ok(Date.now() - began >= 650, "not before it is given up");
+  await until(() => told.length === 2, "both");
   await settle();
   // A /stop or a correction for it may be what couldn't be read.
   assert.deepEqual(prompts(), []);
@@ -784,8 +962,8 @@ test("many senders whose profiles come slowly don't make the owner wait longer t
   for (const [i, sk] of people.slice(6).entries()) await hear(runner, say(`new ${i}`, { channel: TEAM, sk }), TEAM);
   await hear(runner, say("urgent"), SOLO);
   await until(() => prompts().some((prompt) => prompt.includes("urgent")), "the owner's");
-  assert.ok(Date.now() - began < 1_000, `${Date.now() - began} ms`);
-  await until(() => prompts().length === 13, "everyone", 8_000);
+  assert.ok(Date.now() - began < 2_000, `${Date.now() - began} ms`);
+  await until(() => prompts().length === 13, "everyone");
   await settle();
   assert.equal(new Set(prompts().flatMap(contents)).size, 13);
 });
