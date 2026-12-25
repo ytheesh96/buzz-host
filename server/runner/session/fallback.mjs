@@ -3,14 +3,13 @@
 // the chat. When a turn someone asked the agent for (a person's event that
 // tags it: a mention, a Solo chat or DM message), or a delegated worker
 // chat's turn, ends normally with text after its last tool call, and the
-// relay shows the agent posted nothing in that chat since the turn started,
-// that text is posted for it where its reply would go. Turns nobody
+// agent posted nothing in that chat during the turn (own-posts.mjs), that
+// text is posted for it where its reply would go. Turns nobody
 // addressed, and turns the relay can't be asked about, are left alone; a
 // rate-limited read is retried, then the text is posted anyway (#42).
-// "Since the turn started" reaches back to the newest addressed message when
-// that is older: a message the agent already answered (one replayed after a
-// restart) is not a missed reply, so the agent's note that it is skipping it
-// stays private.
+// A turn tried again (after a usage limit or a restart) counts from its first
+// try: a message the agent already answered is not a missed reply, so the
+// agent's note that it is skipping it stays private.
 //
 // An agent that decides not to reply ends its turn with NO_REPLY_SENTINEL
 // (the base prompt's REPLY_FALLBACK_NOTE tells it to): then nothing is posted
@@ -19,6 +18,7 @@
 // there was nothing new") is held back too, unless the message it was asked
 // is itself about replying.
 import { rateLimitRetryHintMs } from "../relay/client.mjs";
+import { OwnPosts } from "./own-posts.mjs";
 
 const HEX64 = /^[0-9a-f]{64}$/i;
 /** Characters of a fallback reply. */
@@ -88,41 +88,28 @@ export function addressesAgent(event, agentPubkey) {
   return (event.tags ?? []).some((tag) => Array.isArray(tag) && tag[0] === "p" && String(tag[1] ?? "").toLowerCase() === agent);
 }
 
-/** created_at of the newest event in `events` that addresses the agent; 0 when none has one. */
-function newestAskedAt(events, agentPubkey) {
-  let newest = 0;
-  for (const event of events ?? []) {
-    const at = Number(event?.created_at ?? 0);
-    if (addressesAgent(event, agentPubkey) && Number.isFinite(at) && at > newest) newest = Math.floor(at);
-  }
-  return newest;
-}
-
-/** The orchestrator's own visible prompt in a worker chat is not the agent's reply. */
-function isOrchPrompt(event) {
-  return (event?.tags ?? []).some((tag) => Array.isArray(tag) && tag[0] === "t" && tag[1] === "buzz.orch.prompt");
-}
-
-/** Whether the agent posted in `channelId` at or after `sinceSec`. Throws when the relay can't be asked. */
-export async function agentPosted(relay, { channelId, agentPubkey, sinceSec }) {
-  const events = await relay.query({ kinds: [9], authors: [agentPubkey], "#h": [channelId], since: Math.max(0, sinceSec - 2), limit: 200 }, POSTED_QUERY_TIMEOUT_MS);
-  return events.some((event) => String(event?.pubkey ?? "").toLowerCase() === agentPubkey.toLowerCase()
-    && Number(event?.created_at ?? 0) >= sinceSec
-    && !isOrchPrompt(event));
+/** Whether the agent posted during `turn` ({ key, channelId, since }; own-posts.mjs). Throws when the relay can't be asked. */
+async function agentPosted(relay, ownPosts, turn) {
+  // What the relay sent already needs no read.
+  if (ownPosts.answered(turn)) return true;
+  const sinceSec = Math.min(turn.since.at, turn.since.before);
+  const events = await relay.query({ kinds: [9], authors: [ownPosts.agentPubkey], "#h": [turn.channelId], since: Math.max(0, sinceSec - 2), limit: 200 }, POSTED_QUERY_TIMEOUT_MS);
+  return events.map((event) => ownPosts.saw(event, turn.channelId)).some((post) => ownPosts.answers(post, turn));
 }
 
 /**
  * The SessionPool `replyFallback`: resolves true when it posted.
  * `post(channelId, text, replyTo)` sends as the agent; `isWorkerChat(scope)`
  * marks delegated worker chats (their wake-driven turns still get a reply).
+ * `mark`: where the turn began (ownPosts.begin).
  */
-export function createReplyFallback({ relay, agentPubkey, post, isWorkerChat = async () => false, log = console, sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)), rateLimitBudgetMs = RATE_LIMIT_BUDGET_MS } = {}) {
+export function createReplyFallback({ relay, agentPubkey, ownPosts = new OwnPosts({ agentPubkey }), post, isWorkerChat = async () => false, log = console, sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)), rateLimitBudgetMs = RATE_LIMIT_BUDGET_MS } = {}) {
   /** true/false from the relay; "rate-limited" once the retry budget is spent. Other errors throw. */
-  async function postedWithRetry(query) {
+  async function postedWithRetry(turn) {
     let waited = 0;
     for (;;) {
       try {
-        return await agentPosted(relay, query);
+        return await agentPosted(relay, ownPosts, turn);
       } catch (error) {
         if (!isRateLimited(error)) throw error;
         const wait = Math.max(RATE_LIMIT_MIN_WAIT_MS, rateLimitRetryHintMs(error.message) ?? RATE_LIMIT_DEFAULT_WAIT_MS);
@@ -132,7 +119,7 @@ export function createReplyFallback({ relay, agentPubkey, post, isWorkerChat = a
       }
     }
   }
-  return async function replyFallback({ scope, batch, result, startedAtMs } = {}) {
+  return async function replyFallback({ scope, batch, result, startedAtMs, mark = { seq: 0, at: Math.floor(Number(startedAtMs ?? Date.now()) / 1000) } } = {}) {
     const { text, noReply } = splitNoReply(result?.text);
     const channelId = scope?.channelId;
     if (result?.noReply || noReply || !text || !channelId || typeof post !== "function" || typeof relay?.query !== "function") return false;
@@ -143,11 +130,10 @@ export function createReplyFallback({ relay, agentPubkey, post, isWorkerChat = a
       log.log?.(`${channelId}: the agent's final text reads as a note that it is not replying; not posting it (${text.length} chars)`);
       return false;
     }
-    const turnStartSec = Math.floor(Number(startedAtMs ?? Date.now()) / 1000);
-    const askedAtSec = newestAskedAt(batch?.events, agentPubkey);
-    const sinceSec = askedAtSec > 0 ? Math.min(turnStartSec, askedAtSec) : turnStartSec;
+    const addressed = [...(batch?.events ?? []), ...(batch?.steered ?? [])].filter((event) => addressesAgent(event, agentPubkey));
     try {
-      const posted = await postedWithRetry({ channelId, agentPubkey, sinceSec });
+      await ownPosts.settled(channelId);
+      const posted = await postedWithRetry({ key: scope.key, channelId, since: ownPosts.since(addressed, mark) });
       if (posted === true) return false;
       // Still rate-limited: post anyway. A rare duplicate beats a reply nobody sees.
       if (posted === "rate-limited") log.warn?.(`${channelId}: relay still rate-limited after ${Math.round(rateLimitBudgetMs / 1000)}s; posting the final text without the replied check`);
