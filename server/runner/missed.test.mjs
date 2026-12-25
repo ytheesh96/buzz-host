@@ -13,6 +13,7 @@ import { bytesToHex, hexToBytes, schnorr, sha256 } from "../noble.mjs";
 import { signEvent } from "../attention-relay.mjs";
 import { createRunner } from "./main.mjs";
 import { createMockDriver } from "./drivers/mock/driver.mjs";
+import { Inbox } from "./intake/inbox.mjs";
 import { MAX_NOTICES, MAX_PER_CHAT, noticesFor, planMissed } from "./intake/missed.mjs";
 
 const key = (sk) => bytesToHex(schnorr.getPublicKey(hexToBytes(sk)));
@@ -280,7 +281,7 @@ for (const [name, relayOptions] of [["the look back is refused at first", { refu
       await wasHere();
       const stop = say(command, { ago: 3 });
       const relay = relayWith([say("deploy it", { ago: 60 }), say("other chat", { ago: 60, channel: SOLO2 }), stop], { ...relayOptions });
-      const { runner, prompts, told } = await start(dir, relay, { catchUp: QUICK });
+      const { runner, prompts, told } = await start(dir, relay, { catchUp: { delays: [300] } });
       await hear(runner, stop, SOLO);
       await until(() => prompts().length, "the other chat goes on");
       await settle();
@@ -320,6 +321,25 @@ test("/stop while what was missed still waits for its turn: it says what it drop
   assert.match(told[0].text, /dropped one earlier message/);
   await pause(400);
   assert.deepEqual(prompts(), []);
+});
+
+test("/stop heard just as the relay answers: one reply, and no notice about what it stopped", async (t) => {
+  const { dir, start, wasHere } = await setup(t);
+  await wasHere();
+  const inbox = new Inbox({ agentDir: dir, log: { warn() {} } });
+  const finish = inbox.finish.bind(inbox);
+  inbox.finish = async (ids) => { const written = finish(ids); await pause(120); return written; };
+  let open = () => {};
+  const gate = new Promise((resolve) => { open = resolve; });
+  const { runner, prompts, told } = await start(dir, relayWith([say("deploy it", { ago: 60 })], { on: (filter) => (filter["#h"] && filter.limit === 500 ? gate : null) }), { options: { inbox } });
+  const stopping = hear(runner, say("/stop"), SOLO);
+  await pause(20);
+  open();
+  await stopping;
+  await settle();
+  assert.deepEqual(prompts(), []);
+  assert.equal(told.length, 1);
+  assert.match(told[0].text, /nothing you sent here before this will be started/);
 });
 
 test("killed just after /stop: the stopped request isn't run again, and one never read before isn't either", async (t) => {
@@ -397,6 +417,22 @@ test("an old request the relay sends again with the new messages is still an old
   assert.match(first.prompts()[0], /Late: sent while you were off/);
   await settle();
   assert.equal(first.prompts().length, 1);
+
+  // Only the subscription brings it; another agent's old one, which the look back read, is left out.
+  const alone = await setup(t);
+  await alone.wasHere();
+  const other = say("ping from an agent", { channel: TEAM, sk: OTHER_SK, ago: 3 });
+  let go = () => {};
+  const read = new Promise((resolve) => { go = resolve; });
+  const only = await alone.start(alone.dir, relayWith([other], { on: (filter) => (filter["#h"] && filter.limit === 500 ? read : null) }), { env: { BUZZ_ACP_RESPOND_TO: "anyone" } });
+  await hear(only.runner, ask, SOLO);
+  await hear(only.runner, other, TEAM);
+  go();
+  await until(() => only.prompts().length === 1, "answered");
+  await settle();
+  assert.equal(only.prompts().length, 1);
+  assert.deepEqual(contents(only.prompts()[0]), ["deploy it"]);
+  assert.match(only.prompts()[0], /Late: sent while you were off/);
 
   // The new message couldn't wait for the look back: the old one, already here, isn't run after it.
   const slow = await setup(t);

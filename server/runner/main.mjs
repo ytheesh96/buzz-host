@@ -783,6 +783,12 @@ export async function createRunner(options = {}) {
     if (!missed && answersMissed && inbox.isLeft(event.id)) return { type: "ignore", reason: "left-over" };
     // Dealt with before a restart, or sent twice by the relay.
     if (missed ? !inbox.wants(event.id) : !inbox.accept(event)) return { type: "ignore", reason: "already-taken" };
+    const settingsKey = threadRoot(event) ? scope.key : channelId;
+    // /stop, /new: what was asked there before no longer runs, known of or not; `late` says so in
+    // the reply. Before anything is awaited, so the look back can't decide about it in between.
+    const unread = catchUp.waitsFor();
+    const takesBack = !missed && ["stop", "new"].includes(incomingCommand?.name) && !commandForOther(event, { ownerPubkey: identity.ownerPubkey, agentPubkey: identity.agentPubkey });
+    const late = takesBack ? takeBack(settingsKey, Number(event.created_at)).then((count) => ({ count, unread })) : null;
     // A pick counts once per offer and person: a second tap (or a replay) can't swap the draft.
     if (event.choice) {
       const pickKey = `${event.choice.messageId}:${sender}`;
@@ -804,25 +810,18 @@ export async function createRunner(options = {}) {
       ...(decision.fromAgent ? { trust: "owner-agent", hop: decision.hop } : {}),
       ...(editOf ? { editOf } : {}),
     };
-    const topLevel = !threadRoot(event);
-    const settingsKey = topLevel ? channelId : scope.key;
     const command = commandOf(event, { ownerPubkey: identity.ownerPubkey, agentPubkey: identity.agentPubkey, agentName: options.agentName });
     if (command && missed) return commandForOther(event, { ownerPubkey: identity.ownerPubkey, agentPubkey: identity.agentPubkey }) ? { type: "ignore", reason: "command-for-other" } : { type: "missed", event, scope, channelId, settingsKey, command: command.name };
     if (command) {
       // Never run again after a restart.
       await inbox.finish([event.id]);
-      // What was asked there before no longer runs, known of or not: `late` says so in the reply.
-      const lateFor = async (key) => ({ count: await takeBack(key, Number(event.created_at)), unread: catchUp.waitsFor() });
       const control = {
-        new: async (key) => {
-          const late = await lateFor(key);
-          return { ...await pool.newSession(key), late };
-        },
+        new: async (key) => ({ late: await late, ...await pool.newSession(key) }),
         cancel: async (key) => {
-          const late = await lateFor(key);
+          const back = await late;
           const result = await pool.cancel(key);
           if (result.cancelled) await finishStopped(key);
-          return { ...result, late };
+          return { ...result, late: back };
         },
         state: async (key) => pool.getState(key),
       };
