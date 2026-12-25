@@ -5,7 +5,7 @@
 // this process. No network, no real services.
 
 import assert from "node:assert/strict";
-import { execFile, spawn } from "node:child_process";
+import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import fs from "node:fs/promises";
 import { createServer } from "node:http";
@@ -127,7 +127,7 @@ async function fakeBin(dir) {
   for (const name of ["systemctl", "loginctl", "launchctl"]) {
     await fs.writeFile(
       path.join(bin, name),
-      `#!/bin/sh\nprintf '%s %s\\n' "${name}" "$*" >> "$FAKE_LOG"\ncase "$*" in *show*buzz-host-iroh-gateway*) [ -n "$FAKE_GW_PID" ] && printf 'ActiveState=active\\nMainPID=%s\\n' "$FAKE_GW_PID" || printf 'ActiveState=inactive\\nMainPID=0\\n' ;; *is-active*buzz-host-deploy*) echo inactive; exit 3 ;; *is-active*buzz-host.service*) [ -e "$HOME/server-down" ] && { echo inactive; exit 3; }; echo active ;; *restart*buzz-host.service*) rm -f "$HOME/server-down" ;; *is-active*) echo active ;; *is-enabled*) echo enabled ;; *show-user*) echo Linger=yes ;; esac\nexit 0\n`,
+      `#!/bin/sh\nprintf '%s %s\\n' "${name}" "$*" >> "$FAKE_LOG"\ncase "$*" in *show*buzz-host-iroh-gateway*) [ -e "$HOME/gwctl" ] && sh "$HOME/gwctl" show || printf 'ActiveState=inactive\\nMainPID=0\\n' ;; *restart*buzz-host-iroh-gateway*) exec sh "$HOME/gwctl" restart ;; *is-active*buzz-host-deploy*) echo inactive; exit 3 ;; *is-active*buzz-host.service*) [ -e "$HOME/server-down" ] && { echo inactive; exit 3; }; echo active ;; *restart*buzz-host.service*) rm -f "$HOME/server-down" ;; *is-active*) echo active ;; *is-enabled*) echo enabled ;; *show-user*) echo Linger=yes ;; esac\nexit 0\n`,
       { mode: 0o755 },
     );
   }
@@ -147,7 +147,7 @@ async function healthServer(t, healthy) {
 }
 
 /** A temp HOME with 1.0.0 installed by install.sh and `buzz-host up`. */
-async function setup(t, { service = false } = {}) {
+async function setup(t, { service = false, patch } = {}) {
   const dir = await tmp(t);
   const home = path.join(dir, "home");
   await fs.mkdir(home);
@@ -165,7 +165,7 @@ async function setup(t, { service = false } = {}) {
     BUZZ_HOST_HEALTH_TIMEOUT_MS: "1500",
     CC: "false",
   };
-  const v1 = await makeTarball(dir, "1.0.0");
+  const v1 = await makeTarball(dir, "1.0.0", { patch });
   await run("sh", [path.join(REPO, "install.sh"), "--bundle", v1.file, "--sha256", v1.sha], { env });
   const bh = path.join(home, ".local/bin/buzz-host");
   const up = await run(bh, ["up", "--json", "--no-adapters", "--guest-port", String(guestPort), ...(service ? [] : ["--no-service"])], { env });
@@ -212,7 +212,7 @@ test("update argument parsing", () => {
   assert.equal(parseUpdateArgs(["--migrate-from-git", "--check", "--version", "v1.2.3"]).action, "migrate");
   assert.equal(parseUpdateArgs(["--no-doctor"]).doctor, false);
   assert.equal(parseUpdateArgs(["--restart-gateway"]).restartGateway, true);
-  assert.equal(parseUpdateArgs([]).restartGateway, undefined, "the gateway is never restarted by default");
+  assert.equal(parseUpdateArgs([]).restartGateway, undefined);
   assert.match(
     formatUpdate({ action: "updated", previous: "1.0.0", version: "1.1.0", agents: [], gateway: { state: "stale", pid: 9 } }),
     /running an old binary — restart when convenient: systemctl --user restart buzz-host-iroh-gateway/,
@@ -305,35 +305,163 @@ test("e2e: a checksum mismatch or a git-deployed host changes nothing", { skip: 
   assert.equal(r.json.action, "skipped");
 });
 
-test("e2e: a gateway unit still on the old buzz-host-iroh is reported, and restarted only with --restart-gateway", linuxOnly, async (t) => {
-  const h = await setup(t, { service: true });
-  await fs.mkdir(path.join(h.paths.lib, "bin"), { recursive: true });
-  await fs.writeFile(path.join(h.paths.lib, "bin/buzz-host-iroh"), "#!/bin/sh\n", { mode: 0o755 });
-  // A live process whose /proc/<pid>/exe is some other file: the "old binary".
-  const gw = spawn("sleep", ["300"], { stdio: "ignore" });
-  t.after(() => gw.kill());
-  h.env.FAKE_GW_PID = String(gw.pid);
-  await fs.writeFile(h.env.FAKE_LOG, "");
-  const gatewayRestarts = async () => (await h.log()).filter((l) => l.startsWith("systemctl --user restart buzz-host-iroh-gateway"));
+/**
+ * The iroh gateway unit, with a real process behind it: `gwctl` stands in for
+ * systemd. The binary is `sleep` with a version tacked on, so the bytes (and
+ * /proc/<pid>/exe) are what an update really replaces. $HOME/gw-mode makes a
+ * restart fail: "refused" (systemctl says no) or "dies" (it ends right away).
+ */
+async function gatewayHost(t) {
+  const sleepBin = await fs.realpath((await run("sh", ["-c", "command -v sleep"])).stdout.trim());
+  const iroh = (tag) => async (stage) => {
+    const file = path.join(stage, "bin/buzz-host-iroh");
+    await fs.copyFile(sleepBin, file);
+    await fs.appendFile(file, tag);
+    await fs.chmod(file, 0o755);
+  };
+  const h = await setup(t, { service: true, patch: iroh("one") });
+  const bin = path.join(h.paths.lib, "bin/buzz-host-iroh");
+  const pidFile = path.join(h.home, "gw.pid");
+  await fs.writeFile(
+    path.join(h.home, "gwctl"),
+    `case "$1" in
+show) pid=$(cat "$HOME/gw.pid" 2>/dev/null)
+  if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then printf 'ActiveState=active\\nMainPID=%s\\n' "$pid"
+  else printf 'ActiveState=%s\\nMainPID=0\\n' "$(cat "$HOME/gw.down" 2>/dev/null || echo inactive)"; fi ;;
+restart) mode=$(cat "$HOME/gw-mode" 2>/dev/null)
+  [ "$mode" = refused ] && { echo "Job for the gateway failed." >&2; exit 1; }
+  kill "$(cat "$HOME/gw.pid")" 2>/dev/null; rm -f "$HOME/gw.pid"
+  [ "$mode" = dies ] && { echo activating > "$HOME/gw.down"; exit 0; }
+  "${bin}" 300 >/dev/null 2>&1 & echo $! > "$HOME/gw.pid" ;;
+esac
+`,
+  );
+  const pid = async () => Number(await fs.readFile(pidFile, "utf8").catch(() => 0));
+  const stop = async () => {
+    const p = await pid();
+    if (p) process.kill(p);
+    await fs.rm(pidFile, { force: true });
+  };
+  return {
+    ...h,
+    iroh,
+    pid,
+    stop,
+    start: () => run("sh", [path.join(h.home, "gwctl"), "restart"], { env: h.env }),
+    mode: (m) => fs.writeFile(path.join(h.home, "gw-mode"), m),
+    restarts: async () => (await h.log()).filter((l) => l.startsWith("systemctl --user restart buzz-host-iroh-gateway")).length,
+    doctor: async () => (await h.cli(["doctor", "--json"])).json.checks.find((c) => c.id === "gateway"),
+  };
+}
 
-  await h.releases.publish(await makeTarball(h.dir, "1.1.0"));
-  let r = await h.cli(["update", "--json", "--no-adapters", "--no-agents"]);
-  assert.equal(r.code, 0, r.stderr);
-  assert.equal(r.json.action, "updated");
-  assert.deepEqual(r.json.gateway, { state: "stale", pid: gw.pid });
-  assert.deepEqual(await gatewayRestarts(), [], "not restarted by default");
+test("e2e: update restarts the gateway once when its binary changed, and --rollback does too", linuxOnly, async (t) => {
+  const h = await gatewayHost(t);
+  try {
+    await h.start();
+    const first = await h.pid();
+    assert.equal((await h.doctor()).status, "ok");
 
-  await h.releases.publish(await makeTarball(h.dir, "1.2.0"));
-  r = await h.cli(["update", "--json", "--no-adapters", "--no-agents", "--restart-gateway"]);
-  assert.equal(r.code, 0, r.stderr);
-  assert.deepEqual(r.json.gateway, { state: "restarted", previousPid: gw.pid });
-  assert.deepEqual(await gatewayRestarts(), ["systemctl --user restart buzz-host-iroh-gateway.service"]);
+    await h.releases.publish(await makeTarball(h.dir, "1.1.0", { patch: h.iroh("two") }));
+    let r = await h.cli(["update", "--json", "--no-agents"]);
+    assert.equal(r.code, 0, r.stderr);
+    assert.deepEqual([r.json.action, r.json.gateway], ["updated", { state: "restarted", previousPid: first }]);
+    const second = await h.pid();
+    assert.notEqual(second, first);
+    assert.equal(await h.restarts(), 1);
+    const log = await h.log();
+    assert.ok(
+      log.findIndex((l) => /restart buzz-host-iroh-gateway/.test(l)) > log.findLastIndex((l) => /restart buzz-host\.service/.test(l)),
+      "after buzz-host itself is back",
+    );
 
-  delete h.env.FAKE_GW_PID;
-  await h.releases.publish(await makeTarball(h.dir, "1.3.0"));
-  r = await h.cli(["update", "--json", "--no-adapters", "--no-agents"]);
-  assert.equal(r.json.action, "updated");
-  assert.equal("gateway" in r.json, false, "no gateway unit: nothing to say");
+    // The same binary in a newer release: open connections are left alone.
+    await h.releases.publish(await makeTarball(h.dir, "1.2.0", { patch: h.iroh("two") }));
+    r = await h.cli(["update", "--json", "--no-agents"]);
+    assert.deepEqual([r.json.action, r.json.gateway], ["updated", undefined], r.stderr);
+    assert.deepEqual([await h.pid(), await h.restarts()], [second, 1]);
+
+    await h.releases.publish(await makeTarball(h.dir, "1.3.0", { patch: h.iroh("three") }));
+    r = await h.cli(["update", "--json", "--no-agents"]);
+    assert.equal(r.json.gateway?.state, "restarted", r.stderr);
+    r = await h.cli(["update", "--rollback", "--json", "--no-agents"]);
+    assert.deepEqual([r.json.action, r.json.version, r.json.gateway?.state], ["rolled-back", "1.2.0", "restarted"], r.stderr);
+    assert.equal(await h.restarts(), 3);
+    assert.equal((await h.doctor()).status, "ok");
+
+    // Not running (or not installed): never started.
+    await h.stop();
+    r = await h.cli(["update", "--json", "--no-agents"]);
+    assert.deepEqual([r.json.action, r.json.gateway], ["updated", undefined], r.stderr);
+    assert.equal(await h.restarts(), 3);
+    assert.equal(await h.doctor(), undefined);
+  } finally {
+    await h.stop();
+  }
+});
+
+test("e2e: an update that is rolled back leaves the gateway and its connections alone", linuxOnly, async (t) => {
+  const h = await gatewayHost(t);
+  try {
+    await h.start();
+    const pid = await h.pid();
+    h.state.healthy = async () => (await fs.readlink(h.paths.current).catch(() => "")) === "1.0.0";
+    await h.releases.publish(await makeTarball(h.dir, "1.1.0", { patch: h.iroh("two") }));
+    const r = await h.cli(["update", "--json", "--no-agents"]);
+    assert.deepEqual([r.code, r.json.action, r.json.gateway], [1, "rolled-back", undefined], r.stderr);
+    assert.deepEqual([await h.pid(), await h.restarts()], [pid, 0]);
+    assert.equal((await h.doctor()).status, "ok", "the old binary is back, as another copy of the file");
+  } finally {
+    await h.stop();
+  }
+});
+
+test("e2e: a gateway that can't be restarted doesn't fail or undo the update; the output and doctor say so", linuxOnly, async (t) => {
+  const h = await gatewayHost(t);
+  try {
+    await h.start();
+    const pid = await h.pid();
+    await h.mode("refused");
+    await h.releases.publish(await makeTarball(h.dir, "1.1.0", { patch: h.iroh("two") }));
+    let r = await h.cli(["update", "--json", "--no-agents"]);
+    assert.deepEqual([r.code, r.json.action, r.json.version], [0, "updated", "1.1.0"], r.stderr);
+    assert.deepEqual(r.json.gateway, { state: "restart-failed", pid, running: true, error: "Job for the gateway failed." });
+    assert.match(formatUpdate(r.json), /updated buzz-host 1\.0\.0 -> 1\.1\.0\n.*gateway restart failed \(Job for the gateway failed\.\).*still runs the old binary/);
+    let c = await h.doctor();
+    assert.equal(c.status, "warn");
+    assert.match(`${c.message} ${c.hint}`, /still runs an old buzz-host-iroh.*systemctl --user restart buzz-host-iroh-gateway/);
+
+    // systemctl is happy, but the new program ends right away.
+    await h.mode("dies");
+    await h.releases.publish(await makeTarball(h.dir, "1.2.0", { patch: h.iroh("three") }));
+    r = await h.cli(["update", "--json", "--no-agents"]);
+    assert.deepEqual([r.code, r.json.action, r.json.version], [0, "updated", "1.2.0"], r.stderr);
+    assert.deepEqual([r.json.gateway.state, r.json.gateway.running], ["restart-failed", false]);
+    assert.match(r.json.gateway.error, /doesn't stay up: activating/);
+    assert.match(formatUpdate(r.json), /the gateway isn't running/);
+    c = await h.doctor();
+    assert.equal(c.status, "warn");
+    assert.match(c.message, /isn't running \(activating\)/);
+  } finally {
+    await h.stop();
+  }
+});
+
+test("e2e: BUZZ_HOST_RESTART_GATEWAY=0 leaves the restart to the owner, --restart-gateway overrides it", linuxOnly, async (t) => {
+  const h = await gatewayHost(t);
+  try {
+    await h.start();
+    const pid = await h.pid();
+    h.env.BUZZ_HOST_RESTART_GATEWAY = "0";
+    await h.releases.publish(await makeTarball(h.dir, "1.1.0", { patch: h.iroh("two") }));
+    let r = await h.cli(["update", "--json", "--no-agents"]);
+    assert.deepEqual(r.json.gateway, { state: "stale", pid }, r.stderr);
+    assert.deepEqual([await h.pid(), await h.restarts()], [pid, 0]);
+    await h.releases.publish(await makeTarball(h.dir, "1.2.0", { patch: h.iroh("two") }));
+    r = await h.cli(["update", "--json", "--no-agents", "--restart-gateway"]);
+    assert.equal(r.json.gateway?.state, "restarted", r.stderr);
+  } finally {
+    await h.stop();
+  }
 });
 
 test("e2e: a release that fails its health check is rolled back, and the daily job doesn't retry it", linuxOnly, async (t) => {

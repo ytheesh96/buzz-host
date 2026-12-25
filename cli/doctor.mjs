@@ -22,13 +22,14 @@ import {
   packageManager,
 } from "../server/desktop/requirements.mjs";
 import { resolvePublicUrl } from "../server/tokens-cli.mjs";
+import { GATEWAY_RESTART_COMMAND, GATEWAY_UNIT, gatewayBinaryState } from "../server/gateway-binary.mjs";
 import { readStatus, UPDATE_TIMER, updatePaths, updateSummary } from "../server/host-update.mjs";
 import { listenerPorts, parseArgs, printJson } from "./host.mjs";
 
 export const DOCTOR_USAGE = `Usage: buzz-host doctor [--json]
 
 Check this machine: user service manager, linger, installed files, config,
-buzz-host and its ports, iroh, agent runtimes (installed + signed in),
+buzz-host and its ports, iroh and its gateway, agent runtimes (installed + signed in),
 Docker, agent desktops (Linux) and tokens. Read-only; fixes are printed, never applied.
 Exits 1 when a check fails, 0 otherwise (warnings don't fail it).
 
@@ -186,6 +187,13 @@ export async function runChecks(host) {
     if (addr) add("iroh", "ok", "the iroh endpoint is up");
     else add("iroh", state === "active" ? "warn" : "info", "the iroh endpoint is not up yet", "give it a few seconds after start; see `buzz-host logs`");
   }
+
+  // --- the optional iroh gateway unit (never "fail", like updates: `buzz-host update` restarts it after its own doctor run)
+  const gw = await gatewayBinaryState({ platform: host.platform, run, fs, binPath: path.join(paths.bin, "buzz-host-iroh"), procRoot: host.procRoot });
+  if (gw.state === "current") add("gateway", "ok", "the iroh gateway (private link) is running");
+  else if (gw.state === "stale") add("gateway", "warn", "the iroh gateway (private link) still runs an old buzz-host-iroh", `restart it (open connections drop for a moment): \`${GATEWAY_RESTART_COMMAND}\``);
+  else if (gw.state === "unknown") add("gateway", "info", `the iroh gateway (private link) is running; can't tell which binary (${gw.error})`);
+  else if (gw.down) add("gateway", "warn", `the iroh gateway (private link) isn't running (${gw.down})`, `see \`journalctl --user -u ${GATEWAY_UNIT}\`, then \`${GATEWAY_RESTART_COMMAND}\``);
 
   // --- the binary every agent needs
   if (!(await exists(fs, path.join(paths.bin, "buzz")))) add("binaries", "fail", `missing from ${paths.bin}: buzz`, "run `buzz-host up` (bundle) or `./deploy.sh` (checkout)");

@@ -16,9 +16,11 @@
 //   6. Restart each running agent when it has no turn in progress
 //      (server/agent-restart.mjs), so it runs the new runner code.
 //   7. Keep the new and the previous version in runtime/, drop older ones.
-//   8. If the separate iroh gateway unit (docs/iroh-gateway.md) still runs the
-//      old buzz-host-iroh, say so (result.gateway). It is restarted only with
-//      --restart-gateway or BUZZ_HOST_RESTART_GATEWAY=1: it carries live chat.
+//   8. Before the agents (they can take hours to get idle): if the separate iroh
+//      gateway unit (docs/iroh-gateway.md) runs and its buzz-host-iroh changed,
+//      restart it (result.gateway). It carries live chat, so this happens once,
+//      after the new version is known to be good; a rollback checks it too. A
+//      gateway that doesn't come back never fails or undoes the update.
 //
 // `--rollback` points runtime/current back at the kept previous version (and
 // marks the one it left as failed, so the daily job doesn't reinstall it).
@@ -87,9 +89,9 @@ Options:
   --no-service         Install files only; don't restart anything (tests, containers)
   --no-adapters        Passed to \`up\`; only releases up to v0.1.5 use it
   --no-doctor          Don't run \`buzz-host doctor\` after the restart (no rollback on its failures)
-  --restart-gateway    Also restart the iroh gateway unit (buzz-host-iroh-gateway) when it
-                       still runs the old binary. Off by default: it drops people's live
-                       chat connections. Same as BUZZ_HOST_RESTART_GATEWAY=1
+  --restart-gateway    Restart the iroh gateway unit (buzz-host-iroh-gateway) if it runs and
+                       its binary changed. This is the default; the option only overrides
+                       BUZZ_HOST_RESTART_GATEWAY=0, which leaves that restart to you
   --scheduled          Run as the daily updater job (see README "Updates")
 
 Other actions (one at a time):
@@ -375,6 +377,8 @@ export async function update(opts = {}, deps = {}) {
       await setStatus({ state: "rolling-back", error: why });
       const rollbackError = await restoreVersion({ fs, run, env, log, paths, previous, upArgs: await upArgs() });
       if (path.resolve(paths.runtime, previous) !== dest) await fs.rm(dest, { recursive: true, force: true });
+      // It wasn't restarted for the new version, so this only does something if it restarted by itself meanwhile.
+      const gateway = rollbackError ? null : await updateGateway({ opts, deps, env, platform, fs, run, paths, log });
       await setStatus({
         state: rollbackError ? "failed" : "rolled-back",
         failedVersion: version,
@@ -383,7 +387,7 @@ export async function update(opts = {}, deps = {}) {
       });
       return {
         code: 1,
-        result: { ...result, action: rollbackError ? "failed" : "rolled-back", version: previous, error: why, ...(rollbackError ? { rollbackError } : {}) },
+        result: { ...result, action: rollbackError ? "failed" : "rolled-back", version: previous, error: why, ...(rollbackError ? { rollbackError } : {}), ...(gateway ? { gateway } : {}) },
       };
     }
 
@@ -398,22 +402,8 @@ export async function update(opts = {}, deps = {}) {
     log(`buzz-host ${version} is ${isDown ? "installed; it was stopped, so it isn't started" : "running"}`);
     if (isDown && (await endStopFor(dest, { deps, home, env, platform, fs, run, fetchImpl, log }))) isDown = false;
 
-    // ---- the separate iroh gateway unit: say so when it runs the old binary ----
-    let gateway = null;
-    if (opts.service !== false) {
-      const g = await gatewayAfterInstall({
-        platform,
-        run,
-        fs,
-        binPath: path.join(paths.lib, "bin/buzz-host-iroh"),
-        procRoot: deps.procRoot,
-        restart: opts.restartGateway === true || restartGatewayFromEnv(env),
-        log,
-      });
-      if (g.state !== "none" && g.state !== "current") gateway = g;
-      const line = describeGatewayBinary(g);
-      if (line) log(line);
-    }
+    // ---- the separate iroh gateway unit, when its binary changed ----
+    const gateway = await updateGateway({ opts, deps, env, platform, fs, run, paths, log });
 
     // ---- agents ----
     let agents = [];
@@ -540,6 +530,24 @@ async function endStopFor(dir, { deps, home, env, platform, fs, run, fetchImpl, 
   return true;
 }
 
+/** Restart the iroh gateway unit if its binary changed. What there is to say about it (result.gateway), or null. */
+async function updateGateway({ opts, deps, env, platform, fs, run, paths, log }) {
+  if (opts.service === false) return null;
+  const g = await gatewayAfterInstall({
+    platform,
+    run,
+    fs,
+    binPath: path.join(paths.lib, "bin/buzz-host-iroh"),
+    procRoot: deps.procRoot,
+    restart: opts.restartGateway === true || restartGatewayFromEnv(env),
+    ...(deps.sleep ? { sleep: deps.sleep } : {}),
+    log,
+  });
+  const line = describeGatewayBinary(g);
+  if (line && g.state !== "restarted") log(line);
+  return g.state === "none" || g.state === "current" ? null : g;
+}
+
 /** Restart each activated agent once it is idle (server/agent-restart.mjs). */
 export async function restartAgents({ opts, deps, home, env, platform, fs, run, fetchImpl, log, setStatus }) {
   const host = deps.host ?? createHost({ home, env, platform, fs, run, fetchImpl });
@@ -647,10 +655,11 @@ export async function rollback(opts = {}, deps = {}) {
     }
     let isDown = await stopped();
     if (isDown && (await endStopFor(path.resolve(paths.runtime, previous), { deps, home, env, platform, fs, run, fetchImpl, log }))) isDown = false;
+    const gateway = await updateGateway({ opts, deps, env, platform, fs, run, paths, log });
     let agents = [];
     if (opts.agents !== false && opts.service !== false) agents = await restartAgents({ opts, deps, home, env, platform, fs, run, fetchImpl, log, setStatus });
     await setStatus({ state: "rolled-back", error: undefined, failedVersion: from, previous: from, pendingAgents: undefined, finishedAt: new Date(now()).toISOString() });
-    return { code: 0, result: { action: "rolled-back", requested: true, installed: previous, version: previous, previous: from, agents, ...(isDown ? { stopped: true } : {}) } };
+    return { code: 0, result: { action: "rolled-back", requested: true, installed: previous, version: previous, previous: from, agents, ...(isDown ? { stopped: true } : {}), ...(gateway ? { gateway } : {}) } };
   } finally {
     await unlock();
   }
@@ -709,7 +718,6 @@ export function formatUpdate(result) {
     case "updated":
       lines.push(`updated buzz-host ${result.previous} -> ${result.version}`);
       for (const a of result.agents ?? []) lines.push(`  agent ${a.name}: ${a.result}`);
-      if (describeGatewayBinary(result.gateway)) lines.push(describeGatewayBinary(result.gateway));
       break;
     case "rolled-back":
       if (result.requested) {
@@ -737,6 +745,8 @@ export function formatUpdate(result) {
     default:
       lines.push(`update failed: ${result.error}`);
   }
+  const gateway = describeGatewayBinary(result.gateway);
+  if (gateway) lines.push(gateway);
   if (result.stopped && result.action !== "skipped") lines.push("buzz-host is stopped and stays stopped. Start it with `buzz-host up`.");
   return `${lines.join("\n")}\n`;
 }

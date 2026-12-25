@@ -69,7 +69,15 @@ test("gatewayBinaryState: none when the unit isn't running, not on Linux or syst
   assert.equal((await gatewayBinaryState({ ...broken, run: async () => { throw new Error("no bus"); } })).state, "none");
 });
 
-test("gatewayAfterInstall: never restarts without the opt-in", async (t) => {
+test("gatewayBinaryState: another copy of the same bytes is current; another size or content is stale", async (t) => {
+  const h = await setup(t, { exe: "old" });
+  await fs.writeFile(h.binPath, "old\n");
+  assert.equal((await gatewayBinaryState(h)).state, "current");
+  await fs.writeFile(h.binPath, "older\n");
+  assert.equal((await gatewayBinaryState(h)).state, "stale");
+});
+
+test("gatewayAfterInstall: restart: false only reports", async (t) => {
   const h = await setup(t, { exe: "old" });
   const g = await gatewayAfterInstall({ ...h, restart: false });
   assert.equal(g.state, "stale");
@@ -78,25 +86,25 @@ test("gatewayAfterInstall: never restarts without the opt-in", async (t) => {
   assert.ok(describeGatewayBinary(g).includes(GATEWAY_RESTART_COMMAND));
 });
 
-test("gatewayAfterInstall: with the opt-in, restarts a stale gateway once and leaves a current one alone", async (t) => {
+test("gatewayAfterInstall: restarts a stale gateway once and leaves a current one alone", async (t) => {
   const h = await setup(t, { exe: "old" });
-  const g = await gatewayAfterInstall({ ...h, restart: true });
+  const g = await gatewayAfterInstall({ ...h, sleep: async () => {} });
   assert.deepEqual(g, { state: "restarted", previousPid: 4242 });
   assert.deepEqual(h.calls.filter((c) => c[2] === "restart"), [["systemctl", "--user", "restart", GATEWAY_UNIT]]);
 
   const cur = await setup(t);
-  assert.equal((await gatewayAfterInstall({ ...cur, restart: true })).state, "current");
+  assert.equal((await gatewayAfterInstall(cur)).state, "current");
   assert.equal(cur.calls.filter((c) => c[2] === "restart").length, 0);
 
   const fail = await setup(t, { exe: "old" });
   fail.state.restartFails = true;
-  const f = await gatewayAfterInstall({ ...fail, restart: true });
+  const f = await gatewayAfterInstall(fail);
   assert.equal(f.state, "restart-failed");
   assert.equal(f.error, "Job failed");
   assert.match(describeGatewayBinary(f), /still runs the old binary/);
 });
 
-test("restartGatewayFromEnv: only an explicit yes", () => {
-  for (const v of ["1", "true", "YES", "on"]) assert.equal(restartGatewayFromEnv({ BUZZ_HOST_RESTART_GATEWAY: v }), true, v);
-  for (const v of [undefined, "", "0", "false", "no"]) assert.equal(restartGatewayFromEnv({ BUZZ_HOST_RESTART_GATEWAY: v }), false, String(v));
+test("restartGatewayFromEnv: only an explicit no turns it off", () => {
+  for (const v of ["0", "false", "NO", "off"]) assert.equal(restartGatewayFromEnv({ BUZZ_HOST_RESTART_GATEWAY: v }), false, v);
+  for (const v of [undefined, "", "1", "true", "yes"]) assert.equal(restartGatewayFromEnv({ BUZZ_HOST_RESTART_GATEWAY: v }), true, String(v));
 });
