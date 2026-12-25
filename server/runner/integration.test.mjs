@@ -1302,3 +1302,57 @@ test("a message folded into a running turn gets its answer, though the agent had
   await chat.turns(1);
   assert.deepEqual(chat.replies(), ["answer to the second"]);
 });
+
+test("a timer or watch of a thread that works at the same time: the answer in that thread is still the asker's", async (t) => {
+  for (const live of [true, false]) {
+    const R = "ab".repeat(32);
+    let chat;
+    let woken;
+    let release;
+    const started = new Promise((resolve) => { woken = resolve; });
+    const waiting = new Promise((resolve) => { release = resolve; });
+    chat = await chattingRunner(t, { live });
+    chat.driver.prompt = async (session, blocks) => {
+      if (blocks.join("\n").includes("WATCH")) { woken(); await waiting; return { stopReason: "end_turn", text: "", sessionId: session.id }; }
+      chat.post("the answer", { root: R });
+      return { stopReason: "end_turn", text: "closing words", sessionId: session.id };
+    };
+    await chat.runner.wakes.submit({ id: "watch-1", channel: CHANNEL, root: R, prompt: "WATCH" });
+    await started;
+    chat.ask("question in the thread", { tags: [["e", R, "", "root"]] });
+    await chat.turns(1);
+    release();
+    await chat.turns(2);
+    assert.deepEqual(chat.replies(), [], `live: ${live}`);
+  }
+});
+
+test("a wake that posts with the CLI and ends with a remark posts once; a message that waited behind it is answered", async (t) => {
+  for (const live of [true, false]) {
+    let chat;
+    chat = await chattingRunner(t, { live, env: { BUZZHOST_NO_ORCHESTRATE: "1" } });
+    chat.driver.prompt = async (session, blocks) => {
+      if (!blocks.join("\n").includes("WATCH")) return { stopReason: "end_turn", text: "the answer", sessionId: session.id };
+      chat.ask("question");
+      await new Promise((r) => setTimeout(r, 30));
+      chat.post("the report");
+      return { stopReason: "end_turn", text: "a remark", sessionId: session.id };
+    };
+    await chat.runner.wakes.submit({ id: "watch-2", channel: CHANNEL, prompt: "WATCH" });
+    await chat.turns(2);
+    assert.deepEqual(chat.replies(), ["the answer"], `live: ${live}`);
+  }
+});
+
+test("a turn Claude started by itself (its timer) that posts before it is taken over", async (t) => {
+  for (const live of [true, false]) for (const posts of [true, false]) {
+    const chat = await chattingRunner(t, { live, answers: ["hello"] });
+    chat.ask("first");
+    await chat.turns(1);
+    const state = chat.runner.pool.scopes.get(CHANNEL);
+    chat.runner.pool.adoptAutonomous(state, { id: "auto-1", sessionId: state.sessionId, source: "schedule_wakeup", startedAt: Date.now(), attach: async () => ({ stopReason: "end_turn", text: "timer words" }) });
+    if (posts) chat.post("timer report");
+    await chat.turns(2);
+    assert.deepEqual(chat.replies(), posts ? ["hello"] : ["hello", "timer words"], `live ${live} posts ${posts}`);
+  }
+});

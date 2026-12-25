@@ -100,11 +100,12 @@ export class OwnPosts {
     return { ...since, ...(latest ?? {}) };
   }
 
-  /** Is `post` an answer the agent gave in the turn of conversation `key`? */
-  answers(post, { key, channelId, since }) {
+  /** Is `post` an answer the agent gave in the turn of conversation `key`? `roots`: the threads it was asked in. */
+  answers(post, { key, channelId, since, roots = [] }) {
     if (!post || post.channelId !== channelId || post.orch || this.runners.has(post.id)) return false;
-    // It went where another conversation's turn was running.
-    if (post.turnKey && post.turnKey !== key) return false;
+    // It went where another conversation's turn was running. Not so in a thread this turn was asked in: in a
+    // Solo chat or DM a timer or watch of a thread is a conversation of its own, its messages are the chat's.
+    if (post.turnKey && post.turnKey !== key && !roots.some((root) => root && post.turnKey === `${channelId}_${root}`)) return false;
     if (post.at < this.startedAt && post.at >= since.before) return true;
     return post.seq > since.seq && post.at >= since.at;
   }

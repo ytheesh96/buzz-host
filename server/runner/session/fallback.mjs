@@ -18,6 +18,7 @@
 // there was nothing new") is held back too, unless the message it was asked
 // is itself about replying.
 import { rateLimitRetryHintMs } from "../relay/client.mjs";
+import { threadRoot } from "../intake/scope.mjs";
 import { OwnPosts } from "./own-posts.mjs";
 
 const HEX64 = /^[0-9a-f]{64}$/i;
@@ -88,7 +89,7 @@ export function addressesAgent(event, agentPubkey) {
   return (event.tags ?? []).some((tag) => Array.isArray(tag) && tag[0] === "p" && String(tag[1] ?? "").toLowerCase() === agent);
 }
 
-/** Whether the agent posted during `turn` ({ key, channelId, since }; own-posts.mjs). Throws when the relay can't be asked. */
+/** Whether the agent posted during `turn` ({ key, channelId, since, roots }; own-posts.mjs). Throws when the relay can't be asked. */
 async function agentPosted(relay, ownPosts, turn) {
   // What the relay sent already needs no read.
   if (ownPosts.answered(turn)) return true;
@@ -133,7 +134,7 @@ export function createReplyFallback({ relay, agentPubkey, ownPosts = new OwnPost
     const addressed = [...(batch?.events ?? []), ...(batch?.steered ?? [])].filter((event) => addressesAgent(event, agentPubkey));
     try {
       await ownPosts.settled(channelId);
-      const posted = await postedWithRetry({ key: scope.key, channelId, since: ownPosts.since(addressed, mark) });
+      const posted = await postedWithRetry({ key: scope.key, channelId, since: ownPosts.since(addressed, mark), roots: [scope.replyTo, ...addressed.map(threadRoot)] });
       if (posted === true) return false;
       // Still rate-limited: post anyway. A rare duplicate beats a reply nobody sees.
       if (posted === "rate-limited") log.warn?.(`${channelId}: relay still rate-limited after ${Math.round(rateLimitBudgetMs / 1000)}s; posting the final text without the replied check`);
