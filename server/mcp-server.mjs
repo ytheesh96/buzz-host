@@ -15,7 +15,7 @@
 //      tools/call, notifications.
 //
 // Tools are routed to `callTool(pubkey, name, args)`, which buzz-host wires to
-// Attention's handler chain (memory.mjs, orchestrator.mjs, attention.mjs).
+// Attention's handler chain (memory.mjs, docs.mjs, orchestrator.mjs, attention.mjs).
 // mem_set's `path` is read here, confined to the session's own folder, exactly
 // as buzz-mcp.mjs reads it in the session's process.
 
@@ -23,6 +23,7 @@ import fs from "node:fs/promises";
 import { createServer } from "node:net";
 import path from "node:path";
 import { ATTENTION_TOOLS } from "./attention-core.mjs";
+import { DOC_TOOLS, DOCS_SUMMARY } from "./docs.mjs";
 import { MEMORY_TOOLS } from "./memory.mjs";
 import { ORCHESTRATOR_TOOLS } from "./orchestrator.mjs";
 import { isWorkspaceTool, WORKSPACE_TOOLS } from "./sidebar-workspaces.mjs";
@@ -87,16 +88,18 @@ export function createMcpServer({ runDir, callTool, computerModule = null, log =
   const toolsFor = (session) => [
     ...MEMORY_TOOLS,
     ...WORKSPACE_TOOLS,
+    ...DOC_TOOLS,
     ...(session.attention ? ATTENTION_TOOLS : []),
     ...(session.orchestrate ? ORCHESTRATOR_TOOLS : []),
   ];
 
-  /** mem_set's `path`: a file inside this session's folder, sent as its text.
+  /** mem_set's and doc_set's `path`: a file inside this session's folder, sent as its text.
    *  orch_* tools: attach the session's chat key and working directory so
    *  buzz-host can enforce owner-initiated chat checks, scope tasks to the
    *  conversation, and default the worker workspace. */
   async function prepareArgs(session, name, args) {
-    if (name === "mem_set" && typeof args.path === "string" && args.path) {
+    if ((name === "mem_set" || name === "doc_set") && typeof args.path === "string" && args.path) {
+      if (name === "doc_set" && args.text !== undefined) throw new Error("Give exactly one of text or path.");
       const root = await fs.realpath(session.cwd);
       const full = await fs.realpath(path.resolve(root, args.path));
       const inside = path.relative(root, full);
@@ -151,6 +154,7 @@ export function createMcpServer({ runDir, callTool, computerModule = null, log =
       serverInfo: { name: "buzz", version: "1.0.0" },
       instructions: [
         MEMORY_GUIDE,
+        DOCS_SUMMARY,
         ...(session.attention ? [ATTENTION_GUIDE] : []),
         ...(session.computerInstructions ? [session.computerInstructions] : []),
         ...(session.orchestrate ? [ORCHESTRATE_GUIDE] : []),

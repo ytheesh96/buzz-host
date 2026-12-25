@@ -16,6 +16,7 @@ import { createConnection } from "node:net";
 import path from "node:path";
 import readline from "node:readline";
 import { ATTENTION_TOOLS } from "./attention-core.mjs";
+import { DOC_TOOLS, DOCS_SUMMARY } from "./docs.mjs";
 import { MEMORY_TOOLS } from "./memory.mjs";
 import { ORCHESTRATOR_TOOLS } from "./orchestrator.mjs";
 import { isWorkspaceTool, WORKSPACE_TOOLS } from "./sidebar-workspaces.mjs";
@@ -34,6 +35,7 @@ if (!/^[0-9a-f]{64}$/.test(pubkey)) {
 const TOOLS = [
   ...MEMORY_TOOLS,
   ...WORKSPACE_TOOLS,
+  ...DOC_TOOLS,
   ...(withAttention ? ATTENTION_TOOLS : []),
   ...(withOrchestrate ? ORCHESTRATOR_TOOLS : []),
 ];
@@ -54,7 +56,8 @@ async function computerTools() {
  *  and working directory so buzz-host can enforce owner-initiated chat checks,
  *  scope tasks to the conversation, and default the worker workspace. */
 async function prepareArgs(name, args) {
-  if (name === "mem_set" && typeof args.path === "string" && args.path) {
+  if ((name === "mem_set" || name === "doc_set") && typeof args.path === "string" && args.path) {
+    if (name === "doc_set" && args.text !== undefined) throw new Error("Give exactly one of text or path.");
     const root = await fs.realpath(process.cwd());
     const full = await fs.realpath(path.resolve(root, args.path));
     const inside = path.relative(root, full);
@@ -139,6 +142,7 @@ async function handle(request) {
         serverInfo: { name: "buzz", version: "1.0.0" },
         instructions: [
           "Your memory: core, injected into your context, and cold mem/ entries you read on demand. Your owner sees it in your Memory tab in Buzz.",
+          DOCS_SUMMARY,
           ...(withAttention
             ? [
                 "Your Attention: Interests you are responsible for, event watches that wake you when a matching message arrives, and timers that wake you on a schedule.",
