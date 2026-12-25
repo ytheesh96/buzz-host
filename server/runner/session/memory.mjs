@@ -17,6 +17,8 @@ import { readFileSync } from "node:fs";
 import path from "node:path";
 
 const MB = 1024 * 1024;
+/** In a reason: only this agent is short of memory, not the computer. */
+export const OWN_LIMIT = "this agent's memory limit";
 /** A new session needs this much free: itself, and room for a tool. */
 export const DEFAULT_FLOOR_BYTES = 512 * MB;
 /** What a session that has just been let through will take, before the readings show it. */
@@ -66,7 +68,7 @@ function linuxLowMemory(needed, { procDir = "/proc", cgroupDir = "/sys/fs/cgroup
   const dirs = cgroupDirs({ procDir, cgroupDir, read });
   for (const dir of dirs) {
     const left = headroom(dir, read);
-    if (left !== null && left < needed) return `${mb(left)} left before ${dir === dirs[0] ? "this agent's" : `${path.basename(dir)}'s`} memory limit`;
+    if (left !== null && left < needed) return `${mb(left)} left before ${dir === dirs[0] ? OWN_LIMIT : `${path.basename(dir)}'s memory limit`}`;
   }
   const kb = read(path.join(procDir, "meminfo")).match(/^MemAvailable:\s+(\d+) kB$/m)?.[1];
   if (kb && Number(kb) * 1024 < needed) return `${mb(Number(kb) * 1024)} of memory available`;

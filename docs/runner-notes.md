@@ -94,7 +94,9 @@ memory. On macOS only the kernel's critical pressure level counts.
 Without room, the runner first closes the agent's idle sessions (their next
 turn resumes them), then the turn waits, checked every 3 s. It is logged, its
 chat is told after 30 s (not for wakes or worker chats), `/stop` ends it, and
-after 5 minutes it starts anyway, one such turn a minute. Turns in open
+after 5 minutes it starts anyway, one such turn a minute; after 1 minute when
+only the agent's own limit is full. That limit is a quarter of the computer's
+memory (`MemoryHigh=25%`, `MemoryMax=50%` in `buzz-agent@.service`). Turns in open
 sessions go ahead meanwhile, and an agent with nothing else open never waits.
 
 ## Runtime switching

@@ -470,10 +470,12 @@ export async function createRunner(options = {}) {
     },
     memoryCheck: options.memoryCheck ?? null,
     // Only someone waiting for an answer is told: not a wake, and not a worker chat, where it would read as the result.
-    onMemoryWait: async (scope, batch) => {
+    onMemoryWait: async (scope, batch, { own = false } = {}) => {
       if (!scope?.channelId || !batch?.events?.length) return;
       if (config.noOrchestrate || wantedFor(await settingsProvider(scope).catch(() => ({})), scope.key, scope.channelId).noOrchestrate === true) return;
-      await chatReply(scope, "This computer is low on memory, so I'll start on this when some frees up, or in a few minutes either way.");
+      await chatReply(scope, own
+        ? "My other chats are using all the memory I may take, so I'll start on this when some frees up, or in a minute either way."
+        : "This computer is low on memory, so I'll start on this when some frees up, or in a few minutes either way.");
     },
     freshDir: config.freshDir,
     activity,

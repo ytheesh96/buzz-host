@@ -6,7 +6,7 @@ import { UsageTracker, usageOfTurn } from "../activity/usage.mjs";
 import { stepLabel, toolDescription, toolDescriptionMeta } from "../activity/frames.mjs";
 import { consumeFreshMarker, inChannelScope, threadRoot, turnRoot } from "../intake/scope.mjs";
 import { atClockTime } from "../clock-timer.mjs";
-import { SESSION_BYTES } from "./memory.mjs";
+import { OWN_LIMIT, SESSION_BYTES } from "./memory.mjs";
 
 /** A turn the runner's own stop cut short (systemd ends the runtime's process along with the runner). */
 export const RESTARTED = "The agent was restarted partway through this turn. Its files are as it left them.";
@@ -36,7 +36,7 @@ export function lostWakeupPrompt(fire = {}) {
   return `A ScheduleWakeup you set fired${at}. The Claude process that held it had stopped, so Buzz delivered it. Its prompt:\n\n${fire.prompt || "(no prompt)"}`;
 }
 /** A turn waiting for memory: how often to look again, when its chat is told, and when it starts anyway (one a minute). */
-export const MEMORY_WAIT = Object.freeze({ pollMs: 3_000, noticeMs: 30_000, maxMs: 5 * 60_000, spacingMs: 60_000, settleMs: 20_000 });
+export const MEMORY_WAIT = Object.freeze({ pollMs: 3_000, noticeMs: 30_000, maxMs: 5 * 60_000, ownMaxMs: 60_000, spacingMs: 60_000, settleMs: 20_000 });
 /** Buzz treats typing as fresh for 8 s: re-send well inside that. */
 export const TYPING_HEARTBEAT_MS = 5_000;
 /** Buzz treats a telemetry frame as fresh for 30 s. */
@@ -204,7 +204,7 @@ export class SessionPool {
             wait.reason = reason;
             if (!wait.told && this.clock() - wait.since >= this.memoryWait.noticeMs) {
               wait.told = true;
-              void this.bestEffort("memory notice", () => this.onMemoryWait?.(scope, batch, options));
+              void this.bestEffort("memory notice", () => this.onMemoryWait?.(scope, batch, { own: reason.endsWith(OWN_LIMIT) }));
             }
             await new Promise((resolve) => {
               const timer = setTimeout(resolve, this.memoryWait.pollMs);
@@ -245,7 +245,9 @@ export class SessionPool {
     }
     const now = this.clock();
     const waited = now - (wait?.since ?? now);
-    if (waited >= this.memoryWait.maxMs && now - this.forcedAt >= this.memoryWait.spacingMs) {
+    // At its own limit, waiting helps less: its other chats hold that memory, and the computer has some.
+    const { maxMs, ownMaxMs } = this.memoryWait;
+    if (waited >= (reason.endsWith(OWN_LIMIT) ? Math.min(ownMaxMs, maxMs) : maxMs) && now - this.forcedAt >= this.memoryWait.spacingMs) {
       this.forcedAt = now;
       this.log.warn?.(`${state.key}: still low on memory (${reason}) after ${Math.round(waited / 1000)}s; starting its session anyway`);
       return "";
