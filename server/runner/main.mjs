@@ -979,6 +979,16 @@ export async function createRunner(options = {}) {
       await recovery.onOwnerCancel(key, { before });
       if (tasks) await tellChat(key, `You wrote /${command || "stop"} while I was off, so I won't go on with ${tasks === 1 ? "what I was working on" : `the ${tasks} things I was working on or had waiting`} here.`);
     },
+    dropOld: async (before) => {
+      if (wakeScanner?.started) await wakeScanner.taken;
+      const why = "I couldn't read whether you wrote anything about it while I was off";
+      const dropped = (await wakeScanner?.dropFrom(before) ?? []).map(({ request, began }) => ({ request, why: `${began ? "I had already started on it, and " : ""}${why}` }));
+      for (const entry of Object.values(recovery.state?.pendingResumes ?? {}).filter(({ failedAtMs }) => failedAtMs <= before)) {
+        await recovery.onOwnerCancel(entry.scopeKey, { before });
+        dropped.push({ request: { channel: entry.channelId, root: entry.root, prompt: entry.replayEvents?.at(-1)?.content || "What waited for the usage limit" }, why });
+      }
+      return dropped;
+    },
     tellOwner: tellUnread,
     channelsKnown: () => channelsKnown,
     isStopping: () => pool.stopping === true,
@@ -1029,20 +1039,26 @@ export async function createRunner(options = {}) {
   /** Wakes that aren't tried again: their chat is told, once. */
   async function tellLost(items) {
     const chats = new Map();
-    for (const { request, twice } of items) {
+    for (const { request, twice, why = twice ? "I stopped twice while working on it" : "I was off for too long" } of items) {
       if (!request.channel) continue;
       const key = request.root ? `${request.channel}_${request.root}` : request.channel;
-      chats.set(key, [...(chats.get(key) ?? []), { twice, about: String(request.prompt).trim().split("\n", 1)[0].replaceAll("@", "").slice(0, 120) }]);
+      chats.set(key, [...(chats.get(key) ?? []), { why, about: String(request.prompt).trim().split("\n", 1)[0].replaceAll("@", "").slice(0, 120) }]);
     }
     for (const [key, lost] of chats) {
-      const text = lost.slice(0, 5).map(({ twice, about }) => `- ${JSON.stringify(about)}: ${twice ? "I stopped twice while working on it" : "I was off for too long"}`);
+      const text = lost.slice(0, 5).map(({ why, about }) => `- ${JSON.stringify(about)}: ${why}`);
       if (lost.length > text.length) text.push(`- and ${lost.length - text.length} more`);
       await tellChat(key, `I'm not going on with this:\n${text.join("\n")}\nTell me if you still need it.`).catch((error) => log.warn?.(`wake notice: ${error.message}`));
     }
   }
 
-  /** What was sent while the agent was off can't be read: said once, in the chat used last (one with the owner alone, if there is one). */
-  async function tellUnread() {
+  /**
+   * What was sent while the agent was off can't be read: said once, in the chat used last (one with
+   * the owner alone, if there is one). `started`: how many of the messages it had begun on;
+   * `dropped`: other work it won't go on with, each told in its own chat.
+   */
+  async function tellUnread({ started = 0, dropped = [] } = {}) {
+    await tellLost(dropped);
+    const begun = started ? `${started === 1 ? "One message" : `${started} messages`} I had already started on; check what is done before you send ${started === 1 ? "it" : "them"} again. I haven't started on any of the others, in any chat.` : "I haven't started on any of it, in any chat.";
     const used = new Map();
     for (const { key, at, lastTurnAt } of Object.values(await readSessionChats(config.agentDir).catch(() => ({})))) {
       const { channelId } = conversationOf(key ?? "");
@@ -1053,7 +1069,7 @@ export async function createRunner(options = {}) {
     const isPrivate = (channelId) => { const info = channelDirectory.channelInfo(channelId); return info?.solo === true || info?.type === "dm" ? 1 : 0; };
     for (const [channelId] of [...used].sort(([a, usedA], [b, usedB]) => isPrivate(b) - isPrivate(a) || usedB - usedA)) {
       if (await isWorkerChat(channelId)) continue;
-      return chatReply({ channelId }, "I couldn't read what was sent to me while I was off: the relay kept refusing. I haven't started on any of it, in any chat. Send again what you still need.");
+      return chatReply({ channelId }, `I couldn't read what was sent to me while I was off: the relay kept refusing. ${begun} Send again what you still need.`);
     }
     log.warn?.("missed messages: no chat to tell the owner in");
   }

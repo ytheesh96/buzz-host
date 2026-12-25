@@ -315,6 +315,15 @@ export class WakeScanner {
     return over.length;
   }
 
+  /** Everything of a chat that waits since before `before` (ms), also for a usage limit, isn't started. What it was. */
+  async dropFrom(before) {
+    const over = [...this.left].filter((item) => item.request.channel && item.at <= before);
+    const held = [...this.held].filter(([, { request, firstAt }]) => request.channel && firstAt <= before);
+    await Promise.all(over.map((item) => this.dropItem(item)));
+    for (const [id] of held) await this.endHeld(id, "cancelled", "what was sent meanwhile couldn't be read");
+    return [...over.map(({ request, began }) => ({ request, began })), ...held.map(([, { request, began }]) => ({ request, began }))];
+  }
+
   async dropItem(item) {
     item.gone = true;
     this.left.delete(item);

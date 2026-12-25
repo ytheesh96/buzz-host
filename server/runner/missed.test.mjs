@@ -646,7 +646,7 @@ test("/stop from a clock that is ahead takes back what was sent before it, and n
 
 // ---------- a relay that goes on refusing ----------
 
-test("the look back is refused for good: given up after a while, the owner told once, and what was saved goes on", async (t) => {
+test("the look back is refused for good: given up after a while, the owner told once, and the interrupted result isn't run but named", async (t) => {
   const all = await setup(t);
   const dir = await cutShort(all, relayWith());
   const relay = relayWith([say("deploy it", { ago: 100 })], { refuse: 1e9 });
@@ -654,17 +654,39 @@ test("the look back is refused for good: given up after a while, the owner told 
   const { prompts, told, runner } = await all.start(dir, relay, { catchUp: { delays: [40], holdMs: 100, giveUpMs: 700 } });
   await pause(400);
   assert.deepEqual([prompts(), told], [[], []], "not yet");
-  await until(() => prompts().length === 1 && told.length === 1, "then");
+  await until(() => told.length === 2, "then");
   await settle();
-  assert.match(prompts()[0], /merge its PR/);
-  assert.match(told[0].text, /couldn't read what was sent to me while I was off/);
-  assert.equal(told[0].channelId, SOLO2, "a chat with the owner alone");
-  assert.equal(told.length, 1);
+  // A /stop or a correction for it may be what couldn't be read.
+  assert.deepEqual(prompts(), []);
+  assert.match(told[0].text, /not going on with this:[\s\S]*merge its PR.*I had already started on it/);
+  assert.equal(told[0].channelId, SOLO, "in its own chat");
+  assert.match(told[1].text, /couldn't read what was sent to me while I was off.*I haven't started on any of it/);
+  assert.equal(told[1].channelId, SOLO2, "a chat with the owner alone");
+  assert.equal(told.length, 2);
+  assert.deepEqual(await claims(dir), []);
+  await hear(runner, say("something new"), SOLO);
+  await until(() => prompts().length === 1, "new messages are answered");
   await runner.stop();
   // It was told, so it doesn't run later either.
   const next = await all.start(dir, relayWith(relay.stored));
   await settle();
   assert.deepEqual([next.prompts(), next.told], [[], []]);
+});
+
+test("the look back is refused for good: a message half done before is said to be started, and a turn saved for the usage limit isn't run", async (t) => {
+  const { dir, start, wasHere } = await setup(t);
+  const [half, waited] = [say("deploy it", { ago: 100 }), say("only waited", { ago: 90 })];
+  await wasHere({ open: { [half.id]: { at: half.created_at, tries: 0, began: true }, [waited.id]: { at: waited.created_at, tries: 0, began: false } } });
+  await fs.writeFile(path.join(dir, "session-chats.json"), JSON.stringify({ b: { key: SOLO, at: Date.now() - 9_000 } }));
+  const at = Date.now() - 60_000;
+  await fs.writeFile(path.join(dir, "recovery-state.json"), JSON.stringify({ schemaVersion: 1, updatedAtMs: at, holds: {}, failovers: {}, pendingResumes: { [SOLO2]: { scopeKey: SOLO2, channelId: SOLO2, root: "", replyTo: "", scopeKind: "channel", holdKey: "", failedTurnId: "t", failedAtMs: at, resetsAtMs: at + 1_000, resumeAtMs: Date.now() + 1_500, attempt: 1, deliveryId: "d", mode: "continue", target: { target: "claude", runtime: "claude" }, replayEvents: [], sourceAuthor: OWNER_PK } } }));
+  const { prompts, told } = await start(dir, relayWith([half, waited], { refuse: 1e9 }), { catchUp: { delays: [40], holdMs: 100, giveUpMs: 300 } });
+  await until(() => told.length === 2, "told");
+  await pause(1_800);
+  assert.deepEqual(prompts(), []);
+  assert.deepEqual(told.map(({ channelId }) => channelId), [SOLO2, SOLO]);
+  assert.match(told[0].text, /What waited for the usage limit/);
+  assert.match(told[1].text, /One message I had already started on; check what is done before you send it again\. I haven't started on any of the others/);
 });
 
 test("a new message in a chat whose type couldn't be read is answered once it can, before later ones, though the look back is still refused", async (t) => {
