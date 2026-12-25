@@ -86,12 +86,36 @@ test("several computers: the switch flipped last counts, however often and in wh
 
 test("a computer whose clock is ahead does not win for ever", async (t) => {
   let now = 1_000;
-  const { switches } = await setup(t, { now: () => now });
+  const { switches, start } = await setup(t, { now: () => now });
   const owner = person();
   await switches.report(report(owner, false, 999_999), admin);
   now = 2_000;
   await switches.report(report(owner, true, 1_500), admin);
   assert.equal(switches.isOn(owner.pubkey, DOCS), true);
+  // Nor again when its app only connects: soon, after a restart, or once that time has come.
+  for (const [later, host] of [[3_000, switches], [4_000, start()], [2_000_000, start()]]) {
+    now = later;
+    await host.report(report(owner, false, 999_999), admin);
+    assert.equal(host.isOn(owner.pubkey, DOCS), true, String(later));
+  }
+  // A new flip there counts.
+  await switches.report(report(owner, false, 2_500_000), admin);
+  assert.equal(switches.isOn(owner.pubkey, DOCS), false);
+});
+
+test("a file it can't read, or only in part, leaves the plugins on and is made good by the next report", async (t) => {
+  const { file, start } = await setup(t);
+  const [owner, other] = [person(), person()];
+  const good = { plugins: { [DOCS]: { on: false, at: 1 } } };
+  const entries = [null, {}, { plugins: null }, { plugins: { [DOCS]: { on: "no" } } }].map((entry) => JSON.stringify({ [owner.pubkey]: entry, [other.pubkey]: good }));
+  for (const text of ["", "{", "null", ...entries]) {
+    await fs.writeFile(file, text);
+    const switches = start();
+    assert.equal(switches.isOn(owner.pubkey, DOCS), true, text);
+    assert.equal(switches.isOn(other.pubkey, DOCS), !entries.includes(text), text);
+    await switches.report(report(owner, false, 0), admin);
+    assert.equal(start().isOn(owner.pubkey, DOCS), false, text);
+  }
 });
 
 test("changes are told once each, and plugins this host doesn't run are ignored", async (t) => {

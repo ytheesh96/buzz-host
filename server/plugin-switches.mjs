@@ -19,12 +19,27 @@ import { verifySignedEvent } from "./delegate-executor.mjs";
 const KIND = 45010; // what Buzz's app lets its owner's key sign for a plugin: an artifact
 const TYPE = "buzz-host.plugins";
 const MAX_CONTENT = 16_384;
+const HEX64 = /^[0-9a-f]{64}$/;
+/** Flips dated later than this host's clock that are remembered for a switch. */
+const MAX_AHEAD = 16;
+
+/** What the file says of one owner, without what this version can't read. */
+function readOwner(entry) {
+  const plugins = Object.entries(entry?.plugins ?? {}).flatMap(([id, one]) => {
+    if (typeof one?.on !== "boolean" || !Number.isSafeInteger(one.at)) return [];
+    const ahead = Array.isArray(one.ahead) ? one.ahead.filter(Number.isSafeInteger) : [];
+    return [[id, { on: one.on, at: one.at, ...(ahead.length ? { ahead } : {}) }]];
+  });
+  return { plugins: Object.fromEntries(plugins), ...(typeof entry?.token === "string" ? { token: entry.token } : {}) };
+}
 
 export function createPluginSwitches({ file, plugins, now = Date.now, log = console }) {
-  /** owner -> { plugins: {id -> {on, at}}, token? } `token`: the guest token of someone not known here yet. */
+  /** owner -> { plugins: {id -> {on, at, ahead?}}, token? } `ahead`: the times of flips from a clock
+   * that was ahead, each counted once, when it came. `token`: the guest token of someone not known here yet. */
   let owners = new Map();
   try {
-    owners = new Map(Object.entries(JSON.parse(fs.readFileSync(file, "utf8"))));
+    const read = Object.entries(JSON.parse(fs.readFileSync(file, "utf8")));
+    owners = new Map(read.filter(([owner]) => HEX64.test(owner)).map(([owner, entry]) => [owner, readOwner(entry)]));
   } catch (error) {
     if (error.code !== "ENOENT") log.warn?.(`plugin switches not read: ${error.message}`);
   }
@@ -52,7 +67,7 @@ export function createPluginSwitches({ file, plugins, now = Date.now, log = cons
       if (!told || !Object.hasOwn(told, id)) return [];
       const { on, at } = told[id] ?? {}; // proto-safe: an own key, checked above
       if (typeof on !== "boolean" || !Number.isSafeInteger(at) || at < 0) throw new Error("This plugin report can't be read.");
-      return [[id, { on, at: Math.min(at, now()) }]]; // a clock that is ahead must not win for ever
+      return [[id, { on, at }]];
     });
   }
 
@@ -70,8 +85,14 @@ export function createPluginSwitches({ file, plugins, now = Date.now, log = cons
       if (token) for (const [other, entry] of owners) if (other !== owner && entry.token === token) owners.delete(other);
       const kept = { ...before?.plugins };
       const flipped = [];
-      for (const [id, next] of told) {
+      for (const [id, said] of told) {
         const had = kept[id];
+        // A clock that is ahead must not win for ever, nor again each time its app
+        // connects: its flip counts once, as made now.
+        if (had?.ahead?.includes(said.at)) continue;
+        const next = { on: said.on, at: Math.min(said.at, now()) };
+        const ahead = [...(had?.ahead ?? []), ...(said.at > next.at ? [said.at] : [])].slice(-MAX_AHEAD);
+        if (ahead.length) next.ahead = ahead;
         if (had && !(next.at > had.at || (next.at === had.at && next.on && !had.on))) continue;
         if (isOn(owner, id) !== next.on) flipped.push(id);
         kept[id] = next;
