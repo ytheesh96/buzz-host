@@ -390,6 +390,71 @@ test("/stop while a new message's turn is being prepared: it never starts", asyn
   assert.deepEqual(told.map(({ text }) => text), ["Stopped the current turn."]);
 });
 
+/** Chat settings that can't be read while `runner.queue` has a turn, until `open()`: that turn stays in its preparation. */
+function slowSettings(atEnd) {
+  const held = { runner: null, asked: false };
+  const gate = new Promise((resolve) => { held.open = () => { held.runner = null; resolve(); }; });
+  atEnd.push(() => held.open());
+  held.settingsProvider = async () => { if (held.runner?.queue.scopes.get(SOLO)?.active) { held.asked = true; await gate; } return {}; };
+  return held;
+}
+
+test("/stop while a message is being prepared at a usage limit: it isn't saved for after the reset", async (t) => {
+  const { dir, start, wasHere, atEnd } = await setup(t);
+  await wasHere();
+  const held = slowSettings(atEnd);
+  const { runner, prompts, told } = await start(dir, relayWith(), { env: { BUZZ_HOST_RUNTIME: "claude" }, options: { settingsProvider: held.settingsProvider } });
+  held.runner = runner;
+  const resetsAtMs = Date.now() + 3_600_000;
+  runner.recovery.activeHold = () => ({ holdKey: "h", target: "claude", runtime: "claude", guessed: false, exhausted: false, boundaryAttempts: 0, resetsAtMs, nextProbeAtMs: resetsAtMs });
+  await hear(runner, say("deploy it"), SOLO);
+  await until(() => held.asked, "it is prepared");
+  await hear(runner, say("/stop"), SOLO);
+  held.open();
+  await until(() => !runner.queue.busyKeys().length, "over");
+  assert.deepEqual([prompts(), told.map(({ text }) => text), runner.recovery.state.pendingResumes], [[], ["Stopped the current turn."], {}]);
+});
+
+test("/stop while a wake is being prepared: it never starts, and its result says so", async (t) => {
+  const { dir, start, wasHere, atEnd } = await setup(t);
+  await wasHere();
+  const held = slowSettings(atEnd);
+  const { runner, prompts, told } = await start(dir, relayWith(), { options: { settingsProvider: held.settingsProvider } });
+  held.runner = runner;
+  await runner.wakes.submit({ id: "orch-done-a", channel: SOLO, prompt: TASK });
+  await until(() => held.asked, "it is prepared");
+  await hear(runner, say("/stop"), SOLO);
+  held.open();
+  await until(() => !runner.queue.busyKeys().length && !runner.wakes.busyCount(), "over");
+  assert.deepEqual([prompts(), told.map(({ text }) => text)], [[], ["Stopped the current turn."]]);
+  assert.equal(JSON.parse(await fs.readFile(path.join(runner.wakes.resultsDir, "orch-done-a.json"), "utf8")).outcome, "cancelled");
+});
+
+test("a message sent after Buzz's Stop, while that is being written, isn't taken for done", async (t) => {
+  const { dir, start, wasHere, atEnd, inbox } = await setup(t);
+  const { sock, click } = await stopButton(t);
+  await wasHere();
+  const box = new Inbox({ agentDir: dir, log: { warn() {} } });
+  const { runner, prompts } = await start(dir, relayWith(), { script: [{ delayMs: 100 }, { delayMs: 1_500 }], env: { BUZZ_HOST_CONTROL_SOCK: sock }, options: { control: undefined, inbox: box } });
+  let release = () => {};
+  const gate = new Promise((resolve) => { release = resolve; });
+  atEnd.push(() => release());
+  const write = box.stop.bind(box);
+  box.stop = async (...args) => { await write(...args); await gate; };
+  await hear(runner, say("first"), SOLO);
+  await until(() => prompts().length === 1, "it runs");
+  runner.wakes.hasLeft = () => true;
+  const clicked = click({ channel: SOLO });
+  await until(() => !runner.queue.busyKeys().length, "stopped");
+  const second = say("second");
+  await hear(runner, second, SOLO);
+  await until(() => prompts().length === 2, "the new one runs");
+  release();
+  assert.equal((await clicked).cancelled, true);
+  await box.save();
+  assert.ok((await inbox()).open[second.id], "still open: a crash now must not lose it");
+});
+
 test("/stop while what was missed still waits for its turn: it says what it dropped, never that nothing runs", async (t) => {
   const { dir, start, wasHere } = await setup(t);
   await wasHere();
