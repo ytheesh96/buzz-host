@@ -74,8 +74,31 @@ export async function gatewayBinaryState({ platform = process.platform, run, fs 
   return { state: "unknown", pid, error: `can't read ${exe}` };
 }
 
+/**
+ * Why the installed binary can't take over from the running gateway, or null.
+ * It has to start at all, and to know every option the running one was given:
+ * one it doesn't know ends it at once, over and over (a rollback to a version
+ * from before an option in gateway.env, say). Ask before stopping what works.
+ */
+export async function gatewayBlocked({ run, fs = nodeFs, binPath, pid, procRoot = "/proc" }) {
+  let help;
+  try {
+    const { stdout, stderr } = await run(binPath, ["--help"], { timeout: 10_000 });
+    help = `${stdout ?? ""}${stderr ?? ""}`;
+  } catch (error) {
+    help = `${error.stdout ?? ""}${error.stderr ?? ""}`;
+    if (!/usage/i.test(help)) return `the new one doesn't start (${help.trim().split("\n")[0] || error.message})`;
+  }
+  const [, ...args] = (await fs.readFile(path.join(procRoot, String(pid), "cmdline"), "utf8").catch(() => "")).split("\0");
+  const words = args.filter((a, i) => /^--[a-z]/.test(a) || (i === 0 && /^[a-z]+$/.test(a)));
+  const known = new Set(help.split(/[^A-Za-z0-9-]+/));
+  const missing = [...new Set(words.map((w) => w.split("=")[0]))].filter((w) => !known.has(w));
+  return missing.length ? `the new one doesn't know ${missing.join(", ")}` : null;
+}
+
 /** One line for the user about a stale gateway, or null when there's nothing to say. */
 export function describeGatewayBinary(g) {
+  if (g?.state === "stale" && g.blocked) return `gateway (${GATEWAY_UNIT}) not restarted: ${g.blocked}, so the old one keeps running. Fix ~/.config/buzz-host/gateway/gateway.env or update buzz-host, then: ${GATEWAY_RESTART_COMMAND}`;
   if (g?.state === "stale") return `gateway (${GATEWAY_UNIT}) running an old binary — restart when convenient: ${GATEWAY_RESTART_COMMAND}`;
   if (g?.state === "restarted") return `gateway restarted on the new binary (${GATEWAY_UNIT})`;
   if (g?.state === "restart-failed") return `gateway restart failed (${g.error}); the update itself is fine, but the gateway ${g.running ? "still runs the old binary" : "isn't running"}. Try: ${GATEWAY_RESTART_COMMAND}`;
@@ -89,7 +112,8 @@ const defaultSleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 /**
  * After an install or a rollback: restart the gateway when it runs and its
- * binary changed (unless `restart` is false). Returns the state as
+ * binary changed (unless `restart` is false, or the new one can't take over:
+ * then the state is "stale" with `blocked`). Returns the state as
  * gatewayBinaryState does, with "restarted" / "restart-failed" when it tried.
  * `systemctl restart` is happy once the program was started, so look again
  * after `settleMs`: one that ends right away counts as a failed restart. Never
@@ -98,6 +122,8 @@ const defaultSleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 export async function gatewayAfterInstall({ platform, run, fs, binPath, procRoot, restart = true, sleep = defaultSleep, settleMs = 2_000, log = () => {} }) {
   const g = await gatewayBinaryState({ platform, run, fs, binPath, procRoot });
   if (g.state !== "stale" || !restart) return g;
+  const blocked = await gatewayBlocked({ run, fs, binPath, pid: g.pid, procRoot });
+  if (blocked) return { ...g, blocked };
   const unit = () => gatewayUnit(run).catch(() => ({ active: "", pid: 0 }));
   let error = null;
   try {

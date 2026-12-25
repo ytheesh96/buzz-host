@@ -22,7 +22,7 @@ import {
   packageManager,
 } from "../server/desktop/requirements.mjs";
 import { resolvePublicUrl } from "../server/tokens-cli.mjs";
-import { GATEWAY_RESTART_COMMAND, GATEWAY_UNIT, gatewayBinaryState } from "../server/gateway-binary.mjs";
+import { GATEWAY_RESTART_COMMAND, GATEWAY_UNIT, gatewayBinaryState, gatewayBlocked } from "../server/gateway-binary.mjs";
 import { readStatus, UPDATE_TIMER, updatePaths, updateSummary } from "../server/host-update.mjs";
 import { listenerPorts, parseArgs, printJson } from "./host.mjs";
 
@@ -191,7 +191,17 @@ export async function runChecks(host) {
   // --- the optional iroh gateway unit (never "fail", like updates: `buzz-host update` restarts it after its own doctor run)
   const gw = await gatewayBinaryState({ platform: host.platform, run, fs, binPath: path.join(paths.bin, "buzz-host-iroh"), procRoot: host.procRoot });
   if (gw.state === "current") add("gateway", "ok", "the iroh gateway (private link) is running");
-  else if (gw.state === "stale") add("gateway", "warn", "the iroh gateway (private link) still runs an old buzz-host-iroh", `restart it (open connections drop for a moment): \`${GATEWAY_RESTART_COMMAND}\``);
+  else if (gw.state === "stale") {
+    const blocked = await gatewayBlocked({ run, fs, binPath: path.join(paths.bin, "buzz-host-iroh"), pid: gw.pid, procRoot: host.procRoot });
+    add(
+      "gateway",
+      "warn",
+      `the iroh gateway (private link) still runs an old buzz-host-iroh${blocked ? `: ${blocked}` : ""}`,
+      blocked
+        ? "don't restart it yet: it wouldn't come back. Fix ~/.config/buzz-host/gateway/gateway.env or update buzz-host first"
+        : `restart it (open connections drop for a moment): \`${GATEWAY_RESTART_COMMAND}\``,
+    );
+  }
   else if (gw.state === "unknown") add("gateway", "info", `the iroh gateway (private link) is running; can't tell which binary (${gw.error})`);
   else if (gw.down) add("gateway", "warn", `the iroh gateway (private link) isn't running (${gw.down})`, `see \`journalctl --user -u ${GATEWAY_UNIT}\`, then \`${GATEWAY_RESTART_COMMAND}\``);
 

@@ -1186,7 +1186,7 @@ back, 2 for a bad command line.
 | `reason` / `error` | no | Why it was skipped / why it failed. `rolled-back` also has `error`, and `rollbackError` if the rollback failed too |
 | `managed` | no | `false` on `--check` when this host can't update itself (`reason` says why) |
 | `stopped` | no | `true` when buzz-host was stopped on purpose (`buzz-host down`): it isn't started |
-| `gateway` | no | `updated` or `rolled-back`, when the optional iroh gateway unit (`buzz-host-iroh-gateway`, [docs/iroh-gateway.md](docs/iroh-gateway.md)) is running and its `buzz-host-iroh` changed: `{"state":"restarted"}`, `{"state":"restart-failed","error":…,"running":…}` (the update stays; `running` says whether the old one still runs), `{"state":"stale","pid":…}` with `BUZZ_HOST_RESTART_GATEWAY=0`, or `{"state":"unknown","error":…}` |
+| `gateway` | no | `updated` or `rolled-back`, when the optional iroh gateway unit (`buzz-host-iroh-gateway`, [docs/iroh-gateway.md](docs/iroh-gateway.md)) is running and its `buzz-host-iroh` changed: `{"state":"restarted"}`, `{"state":"restart-failed","error":…,"running":…}` (the update stays; `running` says whether the old one still runs), `{"state":"stale","pid":…}` with `BUZZ_HOST_RESTART_GATEWAY=0`, the same with `blocked` (why) when the new one doesn't start or doesn't know an option the gateway runs with, or `{"state":"unknown","error":…}` |
 
 ### Update status for the app (RPC)
 

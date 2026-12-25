@@ -446,6 +446,32 @@ test("e2e: a gateway that can't be restarted doesn't fail or undo the update; th
   }
 });
 
+test("e2e: a rollback to a binary that can't start leaves the running gateway up, and doctor says why", linuxOnly, async (t) => {
+  const h = await gatewayHost(t);
+  try {
+    // 1.1.0's binary can't be run at all; 1.2.0 is fine and the gateway runs it.
+    const broken = async (stage) => {
+      const file = path.join(stage, "bin/buzz-host-iroh");
+      await fs.writeFile(file, "#!/nonexistent/interpreter\n", { mode: 0o755 });
+    };
+    await h.releases.publish(await makeTarball(h.dir, "1.1.0", { patch: broken }));
+    assert.equal((await h.cli(["update", "--json", "--no-agents"])).json.action, "updated");
+    await h.releases.publish(await makeTarball(h.dir, "1.2.0", { patch: h.iroh("two") }));
+    assert.equal((await h.cli(["update", "--json", "--no-agents"])).json.action, "updated");
+    await h.start();
+    const pid = await h.pid();
+    const r = await h.cli(["update", "--rollback", "--json", "--no-agents"]);
+    assert.deepEqual([r.json.action, r.json.version, r.json.gateway?.state], ["rolled-back", "1.1.0", "stale"], r.stderr);
+    assert.match(r.json.gateway.blocked, /doesn't start/);
+    assert.deepEqual([await h.pid(), await h.restarts()], [pid, 0]);
+    const c = await h.doctor();
+    assert.equal(c.status, "warn");
+    assert.match(`${c.message} ${c.hint}`, /doesn't start.*don't restart it yet/);
+  } finally {
+    await h.stop();
+  }
+});
+
 test("e2e: BUZZ_HOST_RESTART_GATEWAY=0 leaves the restart to the owner, --restart-gateway overrides it", linuxOnly, async (t) => {
   const h = await gatewayHost(t);
   try {

@@ -26,9 +26,10 @@ async function setup(t, { active = true, pid = 4242, exe = "installed" } = {}) {
   const target = exe === "installed" ? binPath : exe === "old" ? old : exe;
   await fs.symlink(target, path.join(procRoot, String(pid), "exe"));
   const calls = [];
-  const state = { restartFails: false };
+  const state = { restartFails: false, help: () => ({ stdout: "usage: buzz-host-iroh gateway --target <t> [--max-streams <n>]\n" }) };
   const run = async (cmd, args) => {
     calls.push([cmd, ...args]);
+    if (cmd === binPath) return state.help();
     if (cmd !== "systemctl") throw new Error(`unexpected ${cmd}`);
     if (args[1] === "show") return { stdout: active ? `MainPID=${pid}\nActiveState=active\n` : "MainPID=0\nActiveState=inactive\n" };
     if (args[1] === "restart") {
@@ -102,6 +103,30 @@ test("gatewayAfterInstall: restarts a stale gateway once and leaves a current on
   assert.equal(f.state, "restart-failed");
   assert.equal(f.error, "Job failed");
   assert.match(describeGatewayBinary(f), /still runs the old binary/);
+});
+
+test("gatewayAfterInstall: a binary that can't take over leaves the running gateway alone", async (t) => {
+  const h = await setup(t, { exe: "old" });
+  const cmdline = (...args) => fs.writeFile(path.join(h.procRoot, "4242/cmdline"), [h.binPath, ...args, ""].join("\0"));
+  const go = () => gatewayAfterInstall({ ...h, sleep: async () => {} });
+  const restarts = () => h.calls.filter((c) => c[2] === "restart").length;
+
+  // Rolled back to a version from before an option gateway.env uses. "--max-streams" must not pass for it.
+  await cmdline("gateway", "--target", "127.0.0.1:9", "--max-streams-per-peer", "4");
+  let g = await go();
+  assert.deepEqual(g, { state: "stale", pid: 4242, blocked: "the new one doesn't know --max-streams-per-peer" });
+  assert.match(describeGatewayBinary(g), /not restarted: .*--max-streams-per-peer, so the old one keeps running/);
+
+  await cmdline("gateway", "--target", "127.0.0.1:9");
+  h.state.help = () => { throw Object.assign(new Error("exit 1"), { stderr: "version `GLIBC_9.9' not found\n" }); };
+  g = await go();
+  assert.match(g.blocked, /doesn't start \(version `GLIBC_9\.9' not found\)/);
+  assert.equal(restarts(), 0);
+
+  // An exit code with the usage text is still an answer.
+  h.state.help = () => { throw Object.assign(new Error("exit 2"), { stderr: "usage: x gateway --target <t>\n" }); };
+  assert.equal((await go()).state, "restarted");
+  assert.equal(restarts(), 1);
 });
 
 test("restartGatewayFromEnv: only an explicit no turns it off", () => {

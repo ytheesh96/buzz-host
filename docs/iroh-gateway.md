@@ -351,6 +351,9 @@ was rolled back; `buzz-host update --rollback` restarts it if the older version
 has another binary. The unit file and `gateway.env` are never changed, and a
 gateway that is stopped stays stopped. If the restart fails, the update stays
 installed, and its output and `buzz-host doctor` say so.
+Before it stops the old one, it checks that the new `buzz-host-iroh` starts and
+knows every option the gateway runs with; if not, the old one keeps running and
+the output and `doctor` say why.
 
 To choose the moment yourself, set `BUZZ_HOST_RESTART_GATEWAY=0` for the update
 (the daily one too). After that, and after a `deploy.sh` or auto-deploy (which
