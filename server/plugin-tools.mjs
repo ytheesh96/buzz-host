@@ -50,6 +50,8 @@ const RULES = new Map([
         tag("d") === call.args.id &&
         tag("h") !== undefined &&
         tag("h") === call.channel,
+      /** Calls that make the same doc take turns: a retry can come while the first try still runs. */
+      turnOf: (tool, args) => (tool === "doc_set" && args.channel === undefined ? String(args.id) : undefined),
       channelLabels: (args) => [DOC_LABEL, `${DOC_LABEL}.${args.id}`],
     },
   ],
@@ -296,6 +298,7 @@ export function createPluginTools({
   log = console,
 }) {
   const processes = new Map(); // owner -> { process, idle }
+  const turns = new Map(); // agent and doc -> the last call that makes it
   const communities = new Map(); // relay url -> { at, info }
 
   /** The community's own key and what its relay can do (NIP-11). */
@@ -341,23 +344,38 @@ export function createPluginTools({
     entry.idle.unref();
   }
 
+  /** Runs `work` after the calls before it with the same `key`, however they ended. */
+  function inTurn(key, work) {
+    const mine = (turns.get(key) ?? Promise.resolve()).then(work, work);
+    turns.set(key, mine);
+    const leave = () => { if (turns.get(key) === mine) turns.delete(key); };
+    mine.then(leave, leave);
+    return mine;
+  }
+
+  async function run(pubkey, name, args, { signal }) {
+    const plugin = PLUGIN_OF.get(name);
+    if (!plugin) throw new Error(`No tool ${name}`);
+    if (!CAN_LOCK) throw new Error("Plugin tools need Node 25 or newer on this host; ask your owner to update it.");
+    const relay = await agentRelay({ dataDir, pubkey, fetch });
+    const agent = { pubkey, owner: relay.owner, community: communityOrigin(relay.url), ...(await communityInfo(relay.url)) };
+    const entry = processFor(relay.owner);
+    try {
+      return await entry.process.run(
+        { tool: name, args, relay, rules: RULES.get(plugin), channel: args.channel },
+        { agent, signal, callMs },
+      );
+    } finally {
+      rest(entry);
+    }
+  }
+
   return {
     handles: (name) => PLUGIN_OF.has(name),
-    async call(pubkey, name, args = {}, { signal } = {}) {
-      const plugin = PLUGIN_OF.get(name);
-      if (!plugin) throw new Error(`No tool ${name}`);
-      if (!CAN_LOCK) throw new Error("Plugin tools need Node 25 or newer on this host; ask your owner to update it.");
-      const relay = await agentRelay({ dataDir, pubkey, fetch });
-      const agent = { pubkey, owner: relay.owner, community: communityOrigin(relay.url), ...(await communityInfo(relay.url)) };
-      const entry = processFor(relay.owner);
-      try {
-        return await entry.process.run(
-          { tool: name, args, relay, rules: RULES.get(plugin), channel: args.channel },
-          { agent, signal, callMs },
-        );
-      } finally {
-        rest(entry);
-      }
+    async call(pubkey, name, args = {}, options = {}) {
+      const turn = RULES.get(PLUGIN_OF.get(name))?.turnOf(name, args);
+      const work = () => run(pubkey, name, args, options);
+      return turn === undefined ? work() : inTurn(`${pubkey}:${turn}`, work);
     },
     /** For tests and logs: the running processes by owner. */
     pids: () => new Map([...processes].map(([owner, entry]) => [owner, entry.process.pid])),

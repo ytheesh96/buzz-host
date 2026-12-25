@@ -202,10 +202,10 @@ test("a repeated create gives the same doc, also after buzz-host restarted halfw
     assert.equal(relay.revisions.filter((e) => tag(e, "d") === next.id).length, 1);
   }
 
-  // The first try is still running when the second starts, and neither sees the other's channel.
+  // The first try is still running when the second starts.
   const twice = { id: randomUUID(), title: "T", text: "twice" };
-  await Promise.allSettled([call("doc_set", twice), call("doc_set", twice)]);
-  assert.equal((await call("doc_set", twice)).markdown, "twice");
+  const [one, two] = await Promise.all([call("doc_set", twice), call("doc_set", twice)]);
+  assert.deepEqual(one, two);
   assert.equal((await call("doc_get")).docs.filter((d) => d.id === twice.id).length, 1);
   assert.equal(tools.pids().size, 1);
 });
