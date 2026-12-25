@@ -290,7 +290,7 @@ export class ChannelDirectory {
     for (const id of channelIds ?? []) this.startupChannels.add(id);
     // Channels admitted from stored kind:39002 replay no further back than the startup channels do.
     this.admitFloorSec = replayFloor || Math.max(0, Math.floor(this.clock() / 1000) - NOTICE_LOOKBACK_SECS);
-    this.seedMemberships(channelIds, replayFloor || undefined);
+    // The relay may let in only a few at a time, in this order: the chats, which are many, come last.
     const dmSub = this.relay.subscribeDirectMessages?.(replayFloor || undefined);
     if (dmSub) this.controlSubIds.push(dmSub);
     const metaSub = this.relay.subscribeChannelMetadata?.(channelIds);
@@ -300,6 +300,7 @@ export class ChannelDirectory {
     // The relay does not push kind:39002 live; 44100/44101 notices are the live signal for later joins/leaves.
     const noticeSub = this.relay.subscribeMembershipNotices?.(Math.max(0, Math.floor(this.clock() / 1000) - NOTICE_LOOKBACK_SECS));
     if (noticeSub) this.controlSubIds.push(noticeSub);
+    this.seedMemberships(channelIds, replayFloor || undefined);
     return this;
   }
 

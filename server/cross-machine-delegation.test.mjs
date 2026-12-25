@@ -204,7 +204,7 @@ async function writeAgent(dataDir, { keypair, owner, ownerSecret, name, runner =
 
 async function setupTwoHosts(
   t,
-  { access = "host", maxConcurrency = 2, leaseMs = 60_000, workspaces = [], wakeFiles = false, wakeNudgeMs, workerWatch = {}, limitsA = {} } = {},
+  { access = "host", maxConcurrency = 2, leaseMs = 60_000, workspaces = [], wakeFiles = false, wakeNudgeMs, workerWatch = {}, limitsA = {}, startGraceMs = 200 } = {},
 ) {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "buzz-xdelegate-"));
 
@@ -304,6 +304,7 @@ async function setupTwoHosts(
         return { cancelled: true };
       },
       leaseMs,
+      startGraceMs,
       workerWatch,
       log: { log: () => {}, warn: () => {}, error: () => {} },
     });
@@ -632,6 +633,118 @@ test("link drop mid-task keeps worker running and delegate.sync replays missed t
   assert.ok(st.task.transcript.some((e) => e.text.includes("link to m1 lost; reconnecting")));
 });
 
+// The link has closed just before a task's start goes out, so the start reopens it: a reconnect with
+// a task to sync that the peer hasn't been told of. `oldA` / `oldB`: that side as it was before.
+async function startOnReopenedLink(t, { oldA = false, oldB = false } = {}) {
+  const h = await setupTwoHosts(t, { access: "host" });
+  if (oldA) {
+    const { trackRef } = h.linkManagerA;
+    h.linkManagerA.trackRef = (linkId, ref, seq) => trackRef(linkId, ref, seq);
+  }
+  const { methods } = h.getExecutorB();
+  const sync = methods["delegate.sync"];
+  const syncs = [];
+  methods["delegate.sync"] = async (cfg, params, session) => {
+    const answer = await sync(cfg, params, session);
+    syncs.push(...params.refs);
+    if (oldB) {
+      for (const item of answer.tasks) {
+        if (item.phase === "unknown") item.events = [{ seq: (Number(params.after[item.ref]) || 0) + 1, type: "ended", at: Date.now(), reason: "interrupted", error: "Remote host has no record of task" }];
+      }
+    }
+    return answer;
+  };
+  const { watchChannel } = h.relay;
+  h.relay.watchChannel = async (args) => {
+    const unwatch = await watchChannel(args);
+    h.dropAllSocketsB();
+    while (h.linkManagerA.isConnected(h.link.id)) await new Promise((r) => setTimeout(r, 5));
+    return unwatch;
+  };
+  const task = await h.callA("orch_delegate", { host: "m1", agent: "M1Host", runtime: "claude", prompt: "Starts on a reopened link", wakeOnDone: true });
+  h.relay.watchChannel = watchChannel;
+  const finish = async () => {
+    const signal = (name, args = {}) => h.getExecutorB().onProxyTurnEvent(h.workerHost.pubkey, name, { channel: task.workerChannelId, ...args });
+    signal("_acp_turn_start");
+    await h.relay.postMessage({ pubkey: h.workerHost.pubkey, channelId: task.workerChannelId, content: "The report" });
+    signal("_acp_turn_done", { stopReason: "end_turn" });
+  };
+  const statusOnA = async () => (await h.callA("orch_status", { taskId: task.taskId })).task;
+  return { h, task, syncs, finish, statusOnA };
+}
+
+for (const [name, sides] of [["both sides new", {}], ["an older peer", { oldB: true }], ["an older asking side", { oldA: true }]]) {
+  test(`a sync before a task's start is answered doesn't end it: ${name}`, async (t) => {
+    const { h, syncs, finish, statusOnA, task } = await startOnReopenedLink(t, sides);
+    assert.equal(syncs.length, sides.oldA ? 1 : 0);
+    await new Promise((r) => setTimeout(r, 300)); // past B's startGraceMs
+    assert.equal(h.wakesB.length, 1, "B runs it");
+    assert.equal((await statusOnA()).status, "starting");
+    await finish();
+    const waited = await h.callA("orch_wait", { taskId: task.taskId, timeoutMs: 3_000 });
+    assert.equal(waited.task.status, "completed");
+    assert.equal(waited.task.result.text, "The report");
+  });
+}
+
+test("a task ended as unknown to the peer that then reports on it gets its result", async (t) => {
+  const { h, finish, statusOnA } = await startOnReopenedLink(t, { oldA: true, oldB: true });
+  assert.equal((await statusOnA()).status, "interrupted");
+  assert.equal(h.wakesB.length, 1, "B runs it all the same");
+  await finish();
+  for (let i = 0; i < 80 && (await statusOnA()).status !== "completed"; i++) await new Promise((r) => setTimeout(r, 25));
+  const done = await statusOnA();
+  assert.equal(done.status, "completed");
+  assert.equal(done.result.text, "The report");
+  assert.equal(done.error, "");
+  await waitFor(() => h.wakesA.length === 2);
+  assert.match(h.wakesA[1].prompt, /The report/);
+  assert.notEqual(h.wakesA[1].wakeId, h.wakesA[0].wakeId, "or its agent would drop it as one it had");
+  assert.equal(h.getExecutorB().liveCount(h.minted.record.id), 0, "and its slot on B is released");
+});
+
+test("the link drops before a start or a follow-up is answered: the task fails, says so, and nothing stays on the peer", async (t) => {
+  const h = await setupTwoHosts(t, { access: "host" });
+  const { methods } = h.getExecutorB();
+  const dropAfter = (name) => {
+    const real = methods[name];
+    methods[name] = async (...args) => {
+      const answer = await real(...args);
+      methods[name] = real;
+      h.dropAllSocketsB();
+      return answer;
+    };
+  };
+  const live = () => h.getExecutorB().liveCount(h.minted.record.id);
+  const ask = (prompt) => h.callA("orch_delegate", { host: "m1", agent: "M1Host", runtime: "claude", prompt });
+  dropAfter("delegate.start");
+  await assert.rejects(ask("One"), /closed/);
+  assert.ok(await waitFor(() => live() === 0), "its slot is free again");
+  assert.equal(h.cancelsB.length, 1, "and its worker stopped");
+
+  const task = await ask("Two");
+  await h.callA("orch_steer", { taskId: task.taskId, prompt: "And this" });
+  await h.callA("orch_steer", { taskId: task.taskId, prompt: "And that" });
+  dropAfter("delegate.followup");
+  h.getExecutorB().onProxyTurnEvent(h.workerHost.pubkey, "_acp_turn_done", { channel: task.workerChannelId, stopReason: "end_turn", finalText: "Done" });
+  const { task: failed } = await h.callA("orch_wait", { taskId: task.taskId, timeoutMs: 3_000 });
+  assert.equal(failed.status, "failed");
+  assert.match(failed.error, /m1 may have got "And this".*Not delivered: "And that"$/);
+});
+
+test("a sync of a task the peer never got ends it once its start stays out", async (t) => {
+  const h = await setupTwoHosts(t, { access: "host" });
+  const ref = `${h.machineA}:never-started`;
+  const session = { authenticated: true, role: "delegate", tokenId: h.minted.record.id };
+  const sent = [];
+  h.getExecutorB().registerSocket(session.tokenId, (text) => sent.push(JSON.parse(text).params));
+  const sync = (after) => h.getExecutorB().methods["delegate.sync"]({}, { refs: [ref], after: { [ref]: after } }, session);
+  assert.deepEqual((await sync(3)).tasks[0].events.map((e) => [e.seq, e.type]), [[4, "ended"]], "one it had reported on before ends at once");
+  assert.deepEqual((await sync(0)).tasks, [{ ref, phase: "unknown", events: [] }]);
+  await new Promise((r) => setTimeout(r, 300));
+  assert.deepEqual(sent.map((e) => [e.ref, e.seq, e.type, e.reason]), [[ref, 1, "ended", "interrupted"]]);
+});
+
 test("B restart mid-task: the worker carries on, and its result still reaches A", async (t) => {
   const h = await setupTwoHosts(t, { access: "host" });
   const task = await h.callA("orch_delegate", {
@@ -759,6 +872,32 @@ test("A restart: a follow-up queued with orch_steer before the restart is still 
   const waited = await h.callA("orch_wait", { taskId: task.taskId, timeoutMs: 5_000 });
   assert.equal(waited.task.status, "completed");
   assert.match(waited.task.result.text, /Part one done[\s\S]*Part two done/);
+});
+
+test("A restart while a refused follow-up waits to be posted again: it is still sent, once", async (t) => {
+  const h = await setupTwoHosts(t, { access: "host", limitsA: { postRetryMs: 10 } });
+  const task = await h.callA("orch_delegate", { host: "m1", agent: "M1Host", runtime: "claude", prompt: "Part one" });
+  await h.callA("orch_steer", { taskId: task.taskId, prompt: "Part two" });
+  const turnDone = async (content) => {
+    await h.relay.postMessage({ pubkey: h.workerHost.pubkey, channelId: task.workerChannelId, content });
+    h.getExecutorB().onProxyTurnEvent(h.workerHost.pubkey, "_acp_turn_done", { channel: task.workerChannelId, stopReason: "end_turn" });
+  };
+  const real = h.relay.postMessage;
+  const refusals = ["retry in 20ms", "retry in 20ms", "retry in 60s"];
+  h.relay.postMessage = async (req) => {
+    if (req.pubkey === h.orchAgent.pubkey && refusals.length) throw new Error(`rate-limited: quota exceeded; ${refusals.shift()}`);
+    return real(req);
+  };
+  await turnDone("Part one done");
+  assert.ok(await waitFor(() => refusals.length === 0), "refused twice, then told to wait longer");
+  await h.restartA();
+  assert.ok(await waitFor(() => h.wakesB.length === 2), "the follow-up reached the worker");
+  assert.match(h.wakesB[1].prompt, /Part two/);
+  await turnDone("Part two done");
+  const { task: done } = await h.callA("orch_wait", { taskId: task.taskId, timeoutMs: 5_000 });
+  assert.equal(done.status, "completed");
+  assert.equal(done.result.text, "Part one done\n\nPart two done");
+  assert.equal(h.relay.chats.get(task.workerChannelId).messages.filter((m) => m.content === "Part two").length, 1);
 });
 
 test("A restart: a task saved before remoteSeq existed is interrupted as before (no whole-history replay)", async (t) => {

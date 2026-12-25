@@ -62,10 +62,17 @@ async function tmpdir(t, prefix = "acp-") {
   return dir;
 }
 
+/** The fake's log so far. It may be writing right now: a long line can be there in part, and isn't read yet. */
 async function readLog(file) {
   const text = await fs.readFile(file, "utf8").catch(() => "");
-  return text.split("\n").filter(Boolean).map((line) => JSON.parse(line));
+  return text.slice(0, text.lastIndexOf("\n") + 1).split("\n").filter(Boolean).map((line) => JSON.parse(line));
 }
+
+test("readLog leaves out a line that is still being written", async (t) => {
+  const file = path.join(await tmpdir(t, "acp-log-"), "fake.jsonl");
+  await fs.writeFile(file, '{"n":1}\n{"n":2,"te');
+  assert.deepEqual(await readLog(file), [{ n: 1 }]);
+});
 
 /** Env that points every ACP target at the fake adapter (the sandbox/test override vector). */
 function fakeEnv(dir, { script = {}, targets = ["hermes", "antigravity"], extra = {} } = {}) {

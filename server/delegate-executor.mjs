@@ -41,6 +41,9 @@ const RELAY_AUTH_WAIT_MS = 5_000;
 // and A, which holds the delegator's key, mentions the worker in its chat.
 const DEFAULT_WAKE_NUDGE_MS = 15_000;
 
+// How long a delegate.sync leaves a task nobody started here before calling it lost.
+const DEFAULT_START_GRACE_MS = 10_000;
+
 const HEX64 = /^[0-9a-f]{64}$/;
 const SIG128 = /^[0-9a-f]{128}$/;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -399,6 +402,7 @@ export function createDelegateExecutor({
   leaseMs = DEFAULT_LEASE_MS,
   soloTtlSecs = DEFAULT_SOLO_TTL_SECS,
   wakeNudgeMs = DEFAULT_WAKE_NUDGE_MS,
+  startGraceMs = DEFAULT_START_GRACE_MS,
   workerWatch: workerWatchOptions = {},
   now = () => Date.now(),
   log = console,
@@ -429,6 +433,10 @@ export function createDelegateExecutor({
   const promptTimers = new Map();
   // `${tokenId}:${ref}` -> timeout handle (unclaimed-wake check)
   const wakeTimers = new Map();
+  // `${tokenId}:${ref}` -> timeout handle (a synced task not started here yet)
+  const unknownTimers = new Map();
+  // `${tokenId}:${ref}` of each delegate.start being answered
+  const startsUnderWay = new Set();
   // Per-token serialized disk persistence chains
   const saveChains = new Map();
   // Replay cache for delegate.start auth event ids
@@ -1027,6 +1035,19 @@ export function createDelegateExecutor({
     return { ok: true };
   }
 
+  function endUnlessStarted(tokenId, ref, ended) {
+    const k = taskKey(tokenId, ref);
+    clearTimeout(unknownTimers.get(k));
+    const t = setTimeout(() => {
+      unknownTimers.delete(k);
+      if (closed || byToken.get(tokenId)?.has(ref)) return;
+      if (startsUnderWay.has(k)) return endUnlessStarted(tokenId, ref, ended);
+      sendEvent(tokenId, { ref }, { ...ended, at: now() });
+    }, startGraceMs);
+    t.unref?.();
+    unknownTimers.set(k, t);
+  }
+
   async function handleSync(params = {}, session) {
     const token = await requireLiveToken(session);
     const refs = Array.isArray(params.refs) ? params.refs : [];
@@ -1038,11 +1059,10 @@ export function createDelegateExecutor({
       const floor = Number(after[ref]) || 0;
       const rec = tokenMap?.get(ref);
       if (!rec) {
-        tasks.push({
-          ref,
-          phase: "unknown",
-          events: [{ seq: floor + 1, type: "ended", at: now(), reason: "interrupted", error: "Remote host has no record of task" }],
-        });
+        const ended = { seq: floor + 1, type: "ended", at: now(), reason: "interrupted", error: "Remote host has no record of task" };
+        // Nothing seen of it yet: its start may be the peer's next message, so ending it waits for that.
+        if (!floor) endUnlessStarted(token.id, ref, ended);
+        tasks.push({ ref, phase: "unknown", events: floor ? [ended] : [] });
         continue;
       }
       const events = rec.events.filter((e) => e.seq > floor);
@@ -1209,6 +1229,8 @@ export function createDelegateExecutor({
     promptTimers.clear();
     for (const t of wakeTimers.values()) clearTimeout(t);
     wakeTimers.clear();
+    for (const t of unknownTimers.values()) clearTimeout(t);
+    unknownTimers.clear();
     workerWatch.close();
     tokenSockets.clear();
     await Promise.all([...saveChains.values()].map((p) => p.catch(() => {})));
@@ -1224,7 +1246,17 @@ export function createDelegateExecutor({
     onProxyTurnEvent,
     methods: {
       "delegate.hello": (_cfg, _params, session) => handleHello(session),
-      "delegate.start": (_cfg, params, session) => handleStart(params, session),
+      "delegate.start": async (_cfg, params, session) => {
+        const k = taskKey(session?.tokenId, String(params?.ref ?? "").trim());
+        clearTimeout(unknownTimers.get(k));
+        unknownTimers.delete(k);
+        startsUnderWay.add(k);
+        try {
+          return await handleStart(params, session);
+        } finally {
+          startsUnderWay.delete(k);
+        }
+      },
       "delegate.followup": (_cfg, params, session) => handleFollowup(params, session),
       "delegate.cancel": (_cfg, params, session) => handleCancel(params, session),
       "delegate.release": (_cfg, params, session) => handleRelease(params, session),

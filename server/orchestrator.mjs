@@ -30,6 +30,7 @@ import { CODEX_UNSUPPORTED, runtimeProblem } from "./runner/drivers/registry.mjs
 import { pruneExpiredChatSettingsInPlace, updateChatSettings } from "./runner/session/chat-settings.mjs";
 import { choiceReaction } from "./runner/intake/admission.mjs";
 import { compactLabel } from "./runner/activity/frames.mjs";
+import { rateLimitRetryHintMs } from "./runner/relay/client.mjs";
 
 export const RUNTIMES = {
   claude: { title: "Claude Code" },
@@ -96,11 +97,21 @@ const RELAY_RECONNECT_MAX_MS = 30_000;
 // A linked host out of reach this long has stopped our workers itself (its lease is 10 min).
 const LINK_LOST_MS = 15 * 60_000;
 
+// A post the relay refuses for its rate limit is sent again: this many tries, first after this long.
+const POST_TRIES = 5;
+const POST_RETRY_MS = 1_000;
+// Opening a task's chat and posting its first prompt may wait this long in all: orch_delegate
+// is waiting, and its caller gives up after a minute.
+const START_POST_BUDGET_MS = 40_000;
+const FOLLOW_UP_POST_BUDGET_MS = 5 * 60_000;
+
 // Steps change often: tell the app at most this often per orchestrator.
 const STEP_NOTICE_MS = 3_000;
 /** A longer turn id is cut (the runner's are UUIDs). */
 const TURN_ID_MAX = 128;
 
+/** What a peer's delegate.sync says of a task it doesn't have (delegate-executor.mjs). */
+const PEER_LOST_TASK = /has no record of task/;
 const LIVE_STATUSES = new Set(["starting", "running"]);
 const ACTIVE_STATUSES = new Set(["queued", "starting", "running"]);
 const TERMINAL_STATUSES = new Set(["completed", "failed", "cancelled", "timed_out", "interrupted"]);
@@ -401,6 +412,32 @@ function sleep(ms) {
     const t = setTimeout(resolve, ms);
     t.unref?.();
   });
+}
+
+/**
+ * Run `send`, again while the relay refuses it for its rate limit: after as long as the relay
+ * says, or longer each time. Only that refusal is tried again: the relay didn't keep the event,
+ * so nothing is posted twice (after a timeout it may have). null once `isOver()`.
+ */
+async function sendWhenAllowed(send, { isOver, retryMs, giveUpAt = Date.now() + FOLLOW_UP_POST_BUDGET_MS }) {
+  for (let tries = 1; ; tries++) {
+    if (tries > 1 && isOver()) return null;
+    try {
+      return await send();
+    } catch (error) {
+      const reason = String(error?.message ?? error);
+      if (!/^rate-limited\b/i.test(reason) || tries >= POST_TRIES) throw error;
+      const wait = Math.max(rateLimitRetryHintMs(reason) ?? 0, retryMs * 2 ** (tries - 1)) * (1 + Math.random() / 4);
+      const until = Date.now() + wait;
+      if (until > giveUpAt) throw error;
+      while (!isOver() && Date.now() < until) await sleep(Math.min(250, until - Date.now()));
+    }
+  }
+}
+
+/** For a task's error: the follow-ups its worker never got. */
+function notDelivered(prompts) {
+  return `Not delivered: ${prompts.map((p) => `"${snippet(p)}"`).join(", ")}`;
 }
 
 // ---------- relay transport (Nostr WebSocket, NIP-42 + NIP-OA) ----------
@@ -791,6 +828,7 @@ export function createOrchestrator({
   const authFailTtlMs = limits.authFailTtlMs ?? DEFAULT_AUTH_FAIL_TTL_MS;
   const catalogBudgetMs = limits.catalogBudgetMs ?? DEFAULT_CATALOG_BUDGET_MS;
   const linkLostMs = limits.linkLostMs ?? LINK_LOST_MS;
+  const postRetryMs = limits.postRetryMs ?? POST_RETRY_MS;
   const stepNoticeMs = limits.stepNoticeMs ?? STEP_NOTICE_MS;
   const soloTtlSecs = limits.soloTtlSecs ?? DEFAULT_SOLO_TTL_SECS;
 
@@ -1393,6 +1431,7 @@ export function createOrchestrator({
     const chatTitle = soloChatName(task.label, task.runtime, allRuntimes());
     const isAbortedBeforeStart = () =>
       closed || forgetting.has(pubkey) || startingCancelled.has(task.taskId) || TERMINAL_STATUSES.has(task.status);
+    const giveUpAt = Date.now() + START_POST_BUDGET_MS;
 
     if (!resume && task.runtime === "hermes" && !worker.sandboxed && typeof ensureHermes === "function") {
       await ensureHermes(worker.profile || "").catch((e) =>
@@ -1433,15 +1472,17 @@ export function createOrchestrator({
       }
 
       // 2. Create the private ephemeral Buzz Solo chat with owner + worker agent.
-      await relay.createSoloChat({
+      const chat = {
         pubkey,
         ownerPubkey: owner,
         workerPubkey: worker.pubkey,
         channelId,
         name: chatTitle,
         ttlSeconds: soloTtlSecs,
-      });
+      };
+      await sendWhenAllowed(() => relay.createSoloChat(chat), { isOver: isAbortedBeforeStart, retryMs: postRetryMs, giveUpAt });
 
+      if (closed) return; // ends as interrupted at the next start
       if (isAbortedBeforeStart()) {
         startingCancelled.delete(task.taskId);
         await finishTask(pubkey, state, task, { status: "cancelled", stopReason: "cancelled" });
@@ -1460,9 +1501,10 @@ export function createOrchestrator({
 
     // Kept on the task record, so a resumed task carries on.
     const promptQueue = resume && Array.isArray(task.steerPrompts) ? [...task.steerPrompts] : [];
+    let posting = []; // the follow-up being posted: still queued until the relay has it
     const saveQueue = () => {
-      task.steerPrompts = [...promptQueue];
-      task.steerQueued = promptQueue.length;
+      task.steerPrompts = [...posting, ...promptQueue];
+      task.steerQueued = task.steerPrompts.length;
     };
     const seenMessageIds = new Set(task.promptEventId ? [task.promptEventId] : []);
     let turnTimer = null;
@@ -1562,14 +1604,11 @@ export function createOrchestrator({
       if (finished || cancelling || timedOut || closed) return;
       const content = wakeNudgeContent(worker.name, isFollowUp);
       try {
-        const sent = await relay.postMessage({
-          pubkey,
-          channelId,
-          mentionPubkey: worker.pubkey,
-          content,
-          extraTags: [["t", "buzz.orch.nudge"]],
-        });
-        if (sent?.eventId) seenMessageIds.add(sent.eventId);
+        const nudge = { pubkey, channelId, mentionPubkey: worker.pubkey, content, extraTags: [["t", "buzz.orch.nudge"]] };
+        const isOver = () => finished || cancelling || timedOut || closed;
+        const sent = await sendWhenAllowed(() => relay.postMessage(nudge), { isOver, retryMs: postRetryMs });
+        if (!sent) return;
+        if (sent.eventId) seenMessageIds.add(sent.eventId);
         appendTranscript(task, "status", `${worker.name} was asleep and hadn't picked up the wake; mentioned it.`);
         persistSoon(pubkey, state);
       } catch (error) {
@@ -1629,6 +1668,7 @@ export function createOrchestrator({
     const settle = ({ status, stopReason, error, output, outputBytes, parentGone = false }) => {
       if (settlePromise) return settlePromise;
       finished = true;
+      task.turnOutputs = [...allOutputs];
       workerWatch.unwatch(task.taskId);
       clearTimers();
       clearPendingWake();
@@ -1669,16 +1709,25 @@ export function createOrchestrator({
       persistSoon(pubkey, state);
     };
 
-    const postVisiblePrompt = async (promptText) => {
-      turnStartedSec = Math.floor(Date.now() / 1000);
-      task.turnStartedSec = turnStartedSec;
+    const postVisiblePrompt = async (promptText, { giveUpAt } = {}) => {
       turnMessages = [];
-      const sent = await relay.postMessage({
-        pubkey,
-        channelId,
-        content: promptText,
-        extraTags: [["t", "buzz.orch.prompt"]],
-      });
+      const send = () => {
+        turnStartedSec = Math.floor(Date.now() / 1000);
+        return relay.postMessage({
+          pubkey,
+          channelId,
+          content: promptText,
+          extraTags: [["t", "buzz.orch.prompt"]],
+        });
+      };
+      const isOver = () => finished || cancelling || timedOut || isAbortedBeforeStart();
+      const sent = await sendWhenAllowed(send, { isOver, retryMs: postRetryMs, giveUpAt });
+      if (!sent) return null;
+      // Saved only now: after a restart during the wait, the turn before is handled again.
+      task.turnStartedSec = turnStartedSec;
+      task.turnOutputs = [...allOutputs];
+      posting = [];
+      saveQueue();
       if (sent?.eventId) {
         seenMessageIds.add(sent.eventId);
         if (!task.promptEventId) {
@@ -1725,6 +1774,7 @@ export function createOrchestrator({
       async onTurnDone({ stopReason = "", error = "", model = "", effort = "", finalText = "", fallbackPosted = false, restarted = false, turnId } = {}) {
         if (finished || closed) return;
         noteTurnEnd(task, turnId);
+        if (posting.length > 0) return; // another turn in the chat; the follow-up is still on its way
         pendingWakePath = "";
         workerWatch.unwatch(task.taskId); // a follow-up watches again
         if (turnTimer) {
@@ -1826,15 +1876,16 @@ export function createOrchestrator({
         }
 
         if (turnText) allOutputs.push(turnText);
-        task.turnOutputs = [...allOutputs];
         turnMessages = [];
 
         // If follow-up steer prompts are queued, post + wake the next one in the same Solo chat.
         if (promptQueue.length > 0) {
           const nextPrompt = promptQueue.shift();
+          posting = [nextPrompt];
           saveQueue();
           try {
             await postFollowUp(nextPrompt);
+            if (finished) return;
             if (timedOut || cancelling) {
               await settle({
                 status: timedOut ? "timed_out" : "cancelled",
@@ -1843,7 +1894,8 @@ export function createOrchestrator({
               });
             }
           } catch (err) {
-            await settle({ status: "failed", error: `Failed to post follow-up prompt: ${err.message ?? err}` });
+            if (finished) return;
+            await settle({ status: "failed", error: `Failed to post follow-up prompt: ${err.message ?? err}. ${notDelivered([nextPrompt, ...promptQueue])}` });
           }
           return;
         }
@@ -1945,9 +1997,10 @@ export function createOrchestrator({
         context: task.context,
         parentLink: buzzMessageLink(task.channelId, task.originEventId),
       });
-      await postVisiblePrompt(brief);
+      const sent = await postVisiblePrompt(brief, { giveUpAt });
 
-      if (isAbortedBeforeStart()) {
+      if (closed) return; // ends as interrupted at the next start
+      if (!sent || isAbortedBeforeStart()) {
         startingCancelled.delete(task.taskId);
         await settle({ status: "cancelled", stopReason: "cancelled" });
         return;
@@ -1991,20 +2044,23 @@ export function createOrchestrator({
     const failKey = runtimeFailKey(task.runtime, link.machineId);
     const isAbortedBeforeStart = () =>
       closed || forgetting.has(pubkey) || startingCancelled.has(task.taskId) || TERMINAL_STATUSES.has(task.status);
+    const giveUpAt = Date.now() + START_POST_BUDGET_MS;
 
     // 1. Create the private ephemeral Buzz Solo chat (only once per task, so retries
     //    after MAX_CONCURRENCY never create duplicate Solo chats).
     const alreadyCreatedChat = Boolean(task.workerChannelId);
     if (!alreadyCreatedChat) {
-      await relay.createSoloChat({
+      const chat = {
         pubkey,
         ownerPubkey: owner,
         workerPubkey: worker.pubkey,
         channelId,
         name: chatTitle,
         ttlSeconds: soloTtlSecs,
-      });
+      };
+      await sendWhenAllowed(() => relay.createSoloChat(chat), { isOver: isAbortedBeforeStart, retryMs: postRetryMs, giveUpAt });
 
+      if (closed) return { requeued: false };
       if (isAbortedBeforeStart()) {
         startingCancelled.delete(task.taskId);
         await finishTask(pubkey, state, task, { status: "cancelled", stopReason: "cancelled" });
@@ -2039,9 +2095,10 @@ export function createOrchestrator({
     let followSeq = resume ? Number(task.followSeq) || 0 : 0;
     const nudgedWakes = new Set();
     let linkLostTimer = null;
+    let posting = []; // the follow-up being posted: still queued until the relay has it
     const saveQueue = () => {
-      task.steerPrompts = [...promptQueue];
-      task.steerQueued = promptQueue.length;
+      task.steerPrompts = [...posting, ...promptQueue];
+      task.steerQueued = task.steerPrompts.length;
     };
     if (resume) task.steerQueued = promptQueue.length;
 
@@ -2105,6 +2162,7 @@ export function createOrchestrator({
     const settle = ({ status, stopReason, error, output, outputBytes, skipRelease = false }) => {
       if (settlePromise) return settlePromise;
       finished = true;
+      task.turnOutputs = [...allOutputs];
       clearTimers();
       clearTimeout(linkLostTimer);
       remoteByRef.delete(ref);
@@ -2150,16 +2208,25 @@ export function createOrchestrator({
       persistSoon(pubkey, state);
     };
 
-    const postVisiblePrompt = async (promptText) => {
-      turnStartedSec = Math.floor(Date.now() / 1000);
-      task.turnStartedSec = turnStartedSec;
+    const postVisiblePrompt = async (promptText, { giveUpAt } = {}) => {
       turnMessages = [];
-      const sent = await relay.postMessage({
-        pubkey,
-        channelId,
-        content: promptText,
-        extraTags: [["t", "buzz.orch.prompt"]],
-      });
+      const send = () => {
+        turnStartedSec = Math.floor(Date.now() / 1000);
+        return relay.postMessage({
+          pubkey,
+          channelId,
+          content: promptText,
+          extraTags: [["t", "buzz.orch.prompt"]],
+        });
+      };
+      const isOver = () => finished || cancelling || timedOut || isAbortedBeforeStart();
+      const sent = await sendWhenAllowed(send, { isOver, retryMs: postRetryMs, giveUpAt });
+      if (!sent) return null;
+      // Saved only now: after a restart during the wait, the turn before is handled again.
+      task.turnStartedSec = turnStartedSec;
+      task.turnOutputs = [...allOutputs];
+      posting = [];
+      saveQueue();
       if (sent?.eventId) {
         seenMessageIds.add(sent.eventId);
         if (!task.promptEventId) {
@@ -2198,6 +2265,7 @@ export function createOrchestrator({
       async onTurnDone({ stopReason = "", error = "", model = "", effort = "", finalText = "", fallbackPosted = false, turnId } = {}) {
         if (finished || closed) return;
         noteTurnEnd(task, turnId);
+        if (posting.length > 0) return; // another turn in the chat; the follow-up is still on its way
         if (turnTimer) {
           clearTimeout(turnTimer);
           turnTimer = null;
@@ -2274,11 +2342,11 @@ export function createOrchestrator({
         }
 
         if (turnText) allOutputs.push(turnText);
-        task.turnOutputs = [...allOutputs];
         turnMessages = [];
 
         if (promptQueue.length > 0) {
           const nextPrompt = promptQueue.shift();
+          posting = [nextPrompt];
           saveQueue();
           try {
             await postVisiblePrompt(nextPrompt);
@@ -2287,7 +2355,11 @@ export function createOrchestrator({
             await links.call(link.id, "delegate.followup", { ref, prompt: nextPrompt, seq: followSeq });
             if (!finished && !cancelling && !timedOut) resetTurnTimer();
           } catch (err) {
-            await settle({ status: "failed", error: `Failed to send remote follow-up: ${err.message ?? err}` });
+            if (finished) return;
+            // Once it is in the chat, the peer may have it too: only its answer is missing.
+            const undelivered = [...posting, ...promptQueue];
+            const maybe = posting.length ? "" : ` ${link.name} may have got "${snippet(nextPrompt)}" all the same; look in the worker's chat before sending it again.`;
+            await settle({ status: "failed", error: `Failed to send remote follow-up: ${err.message ?? err}.${maybe}${undelivered.length ? ` ${notDelivered(undelivered)}` : ""}` });
           }
           return;
         }
@@ -2338,14 +2410,17 @@ export function createOrchestrator({
         if (nudgedWakes.has(key)) return;
         nudgedWakes.add(key);
         try {
-          const sent = await relay.postMessage({
+          const nudge = {
             pubkey,
             channelId,
             mentionPubkey: worker.pubkey,
             content: wakeNudgeContent(worker.name, followUp === true),
             extraTags: [["t", "buzz.orch.nudge"]],
-          });
-          if (sent?.eventId) seenMessageIds.add(sent.eventId);
+          };
+          const isOver = () => finished || cancelling || timedOut || closed;
+          const sent = await sendWhenAllowed(() => relay.postMessage(nudge), { isOver, retryMs: postRetryMs });
+          if (!sent) return;
+          if (sent.eventId) seenMessageIds.add(sent.eventId);
           appendTranscript(task, "status", `${worker.name} on ${link.name} was asleep and hadn't picked up the wake; mentioned it.`);
           task.updatedAt = Date.now();
           persistSoon(pubkey, state);
@@ -2443,6 +2518,7 @@ export function createOrchestrator({
     remoteByRef.set(ref, driver);
     soloByChannel.set(channelId, driver);
 
+    let startSent = false;
     try {
       const brief = composeWorkerBrief({
         prompt: task.prompt,
@@ -2450,8 +2526,9 @@ export function createOrchestrator({
         parentLink: buzzMessageLink(task.channelId, task.originEventId),
       });
       if (!alreadyCreatedChat) {
-        await postVisiblePrompt(brief);
-        if (isAbortedBeforeStart()) {
+        const sent = await postVisiblePrompt(brief, { giveUpAt });
+        if (closed) return { requeued: false };
+        if (!sent || isAbortedBeforeStart()) {
           startingCancelled.delete(task.taskId);
           await settle({ status: "cancelled", stopReason: "cancelled", skipRelease: true });
           return { requeued: false };
@@ -2487,7 +2564,8 @@ export function createOrchestrator({
         workerPubkey: worker.pubkey,
       });
 
-      links.trackRef(link.id, ref, 0);
+      links.trackRef(link.id, ref, 0, { starting: true });
+      startSent = true;
       const started = await links.call(link.id, "delegate.start", {
         ref,
         auth,
@@ -2500,6 +2578,7 @@ export function createOrchestrator({
         label: task.label,
         prompt: brief,
       });
+      if (!finished) links.trackRef(link.id, ref);
       if (started?.workspace) {
         task.workspace = started.workspace;
         persistSoon(pubkey, state);
@@ -2522,6 +2601,8 @@ export function createOrchestrator({
         await persistNow(pubkey, state);
         return { requeued: true };
       }
+      // The peer may have started it before the link dropped: failed here, it is stopped there too.
+      if (startSent) void releaseRemoteRef(link.id, ref);
       throw error;
     }
   }
@@ -2576,6 +2657,27 @@ export function createOrchestrator({
     }
   }
 
+  /**
+   * The peer reports on a task that ended here because the peer had no record of it: it runs there
+   * after all. Follow it again, with all the peer has on it.
+   */
+  async function reviveRemoteTask(linkId, ref) {
+    for (const [pubkey, loading] of loaded) {
+      const state = await loading.catch(() => null);
+      const task = [...(state?.tasks.values() ?? [])].find((t) => t.remoteRef === ref);
+      if (!task) continue;
+      if (closed || task.status !== "interrupted" || task.host?.linkId !== linkId || !PEER_LOST_TASK.test(task.error)) return;
+      task.status = "starting";
+      task.revived = (Number(task.revived) || 0) + 1; // its end is told again: a wake id runs only once
+      task.error = "";
+      task.endedAt = 0;
+      task.updatedAt = Date.now();
+      appendTranscript(task, "status", `${task.host.name} is working on it after all; waiting for the result.`);
+      await persistNow(pubkey, state);
+      return resumeRemoteTask(pubkey, state, task);
+    }
+  }
+
   /** Re-attach a local task whose worker was already woken when this host restarted (see loadAgent). */
   async function resumeSoloTask(pubkey, state, task) {
     if (closed || TERMINAL_STATUSES.has(task.status)) return;
@@ -2616,7 +2718,7 @@ export function createOrchestrator({
     const error = task.error ? `\nError: ${task.error}` : "";
     const prompt = `Delegated task "${task.label}" (${task.taskId}${where}) ended: ${task.status}.${error}${result}\n\nUse orch_status ${task.taskId} for the full transcript, then carry on with the work it was for.`;
     try {
-      await wakeWorker({ workerPubkey: task.agentPubkey, wakeId: `orch-done-${task.taskId}`, channelId: task.channelId, root: task.threadRootId || "", prompt });
+      await wakeWorker({ workerPubkey: task.agentPubkey, wakeId: `orch-done-${task.taskId}${task.revived ? `-${task.revived}` : ""}`, channelId: task.channelId, root: task.threadRootId || "", prompt });
     } catch (error) {
       log.warn?.(`orchestrator: completion wake for ${task.taskId} failed: ${error?.message || error}`);
     }
@@ -3444,6 +3546,7 @@ export function createOrchestrator({
   function handleDelegateEvent(linkId, evt) {
     if (!evt || typeof evt.ref !== "string") return;
     const driver = remoteByRef.get(evt.ref);
+    if (!driver && !PEER_LOST_TASK.test(evt.error)) void reviveRemoteTask(linkId, evt.ref);
     if (!driver || driver.linkId !== linkId) {
       if (evt.type === "turn_done" || evt.type === "ended") pumpAllLoaded();
       return;
@@ -3451,7 +3554,7 @@ export function createOrchestrator({
     // The seq a resume replays after is saved only once its event is fully applied: if this
     // host stops mid-way (closed), the peer replays that event to the next run.
     const applied = () => {
-      if (!closed) driver.noteSeq?.(evt.seq);
+      if (!closed && !PEER_LOST_TASK.test(evt.error)) driver.noteSeq?.(evt.seq);
     };
     if (evt.type === "turn_step") {
       noteStep(driver, evt); // not numbered: never replayed

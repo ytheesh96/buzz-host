@@ -6,7 +6,8 @@
 //  - Commands never wait: /stop, /new and Stop take back what was asked before them, also what
 //    hasn't been read yet (inbox.stop).
 //  - Interrupted turns (task results, timers, resumes) wait until their chat was read (wasRead).
-//  - If the relay can't be read for GIVE_UP_MS, the owner is told and nothing old is run.
+//  - If the relay can't be read for GIVE_UP_MS, the owner is told and nothing old is run, interrupted
+//    turns included: a /stop or a correction for them may be what couldn't be read.
 //  - Nothing is decided about a chat whose type the relay didn't say, nor about a sender who may
 //    be another agent: asked again for UNSURE_MS, then given up and told.
 import { threadRoot } from "./scope.mjs";
@@ -38,10 +39,11 @@ export class CatchUp {
    * `tell(notice)` posts one (missed.mjs noticesFor). `stopEarlier(key, beforeMs)` drops other
    * work that waits in a conversation since before then (`command`: what the owner wrote). `channelsKnown()`: did startup read the
    * agent's channels. `stopOf(event)`: "stop" or "new" if it is that command for this agent.
-   * `tellOwner()`: the relay couldn't be read.
+   * `dropOld(beforeMs)`: drop all other work that waits since before then; resolves to what it was.
+   * `tellOwner({ started, dropped })`: the relay couldn't be read; `started` messages were begun, `dropped` was.
    */
-  constructor({ inbox, relay, directory, queue, me, owner = "", chatKinds, take, scopeOf, tell, stopEarlier = async () => {}, stopOf = () => "", tellOwner = async () => {}, channelsKnown = () => true, isStopping = () => false, delays = MISSED_RETRY_DELAYS_MS, holdMs = HOLD_MS, unsureMs = UNSURE_MS, giveUpMs = GIVE_UP_MS, clock = Date.now, log = console }) {
-    Object.assign(this, { inbox, relay, directory, queue, me: String(me).toLowerCase(), owner: String(owner ?? "").toLowerCase(), chatKinds, take, scopeOf, tell, stopEarlier, stopOf, tellOwner, channelsKnown, isStopping, delays, holdMs, unsureMs, giveUpMs, clock, log });
+  constructor({ inbox, relay, directory, queue, me, owner = "", chatKinds, take, scopeOf, tell, stopEarlier = async () => {}, stopOf = () => "", tellOwner = async () => {}, dropOld = async () => [], channelsKnown = () => true, isStopping = () => false, delays = MISSED_RETRY_DELAYS_MS, holdMs = HOLD_MS, unsureMs = UNSURE_MS, giveUpMs = GIVE_UP_MS, clock = Date.now, log = console }) {
+    Object.assign(this, { inbox, relay, directory, queue, me: String(me).toLowerCase(), owner: String(owner ?? "").toLowerCase(), chatKinds, take, scopeOf, tell, stopEarlier, stopOf, tellOwner, dropOld, channelsKnown, isStopping, delays, holdMs, unsureMs, giveUpMs, clock, log });
     /** From the start until nothing is left to find out. */
     this.active = false;
     /** When (seconds): the relay sends the last moments before it again, which are not new. */
@@ -269,20 +271,23 @@ export class CatchUp {
       });
   }
 
-  /** The relay can't be read: nothing from before is run, the owner is told, and what waits for it goes on. */
+  /** The relay can't be read: nothing from before is run, the owner is told, and new messages go on. */
   async giveUp(error) {
     if (this.isStopping()) return;
     this.log.warn?.(`missed messages: ${error.message}; giving up`);
     this.gaveUp = true;
     this.events = [];
     this.unsure = [];
-    void this.inbox.finish([...this.inbox.open.keys()].filter((id) => this.inbox.isLeft(id)));
+    const left = [...this.inbox.open].filter(([id]) => this.inbox.isLeft(id));
+    void this.inbox.finish(left.map(([id]) => id));
     // Not at a later start either: by then it may have been sent again.
     this.inbox.since = Math.max(this.inbox.since, this.beganAt);
+    // Before decide(), which lets what waits for the relay go on.
+    const dropped = await this.dropOld(this.startedAt).catch((failed) => { this.log.warn?.(`missed messages: ${failed.message}`); return []; });
     await this.decide();
     if (this.isStopping()) return;
     this.finish();
-    await this.tellOwner().catch((failed) => this.log.warn?.(`missed messages: ${failed.message}`));
+    await this.tellOwner({ started: left.filter(([, entry]) => entry.began).length, dropped }).catch((failed) => this.log.warn?.(`missed messages: ${failed.message}`));
   }
 
   async decide() {

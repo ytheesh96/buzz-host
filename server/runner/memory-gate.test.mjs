@@ -89,7 +89,7 @@ async function until(check, what = "condition") {
 
 /** A pool whose turns end when the test says, on a machine whose memory the test sets. */
 function harness({ low = "", maxConcurrent = 4, memoryWait = {}, ...over } = {}) {
-  const h = { low, opened: [], closed: [], running: new Map(), logs: [], notices: [], host: [], busyInBackground: new Set(), checks: [] };
+  const h = { low, opened: [], closed: [], running: new Map(), logs: [], notices: [], owns: [], host: [], busyInBackground: new Set(), checks: [] };
   const driver = {
     id: "fake",
     open: async ({ scopeKey }) => { h.opened.push(scopeKey); return { id: scopeKey, scopeKey }; },
@@ -103,7 +103,7 @@ function harness({ low = "", maxConcurrent = 4, memoryWait = {}, ...over } = {})
     driverFactory: async () => driver,
     memoryCheck: async (reserved) => { h.checks.push(reserved); return typeof h.low === "function" ? h.low(h) : h.low; },
     memoryWait: { pollMs: 10, noticeMs: 40, maxMs: 60_000, spacingMs: 60_000, ...memoryWait },
-    onMemoryWait: async (scope) => { h.notices.push(scope.key); },
+    onMemoryWait: async (scope, _batch, { own }) => { h.notices.push(scope.key); h.owns.push(own); },
     notifyHost: async (name, args) => { h.host.push({ name, ...args }); },
     log: { log: line, warn: line },
     ...over,
@@ -198,6 +198,24 @@ test("pool: after the longest wait a session starts anyway, one at a time, in or
   assert.ok(!h.opened.includes("c"), "c still waits its turn");
   await until(() => h.running.has("c"));
   assert.equal(h.logs.filter((l) => l.includes("anyway")).length, 2);
+  for (const key of ["a", "b", "c"]) await h.finish(key);
+  await Promise.all(turns);
+});
+
+test("pool: at the agent's own limit a turn waits less long than on a full computer, and its chat is told which it is", async () => {
+  const h = harness({ memoryWait: { noticeMs: 0, maxMs: 60_000, ownMaxMs: 60, spacingMs: 0 } });
+  const turns = [h.run("a")];
+  await until(() => h.running.has("a"));
+  h.low = await machine({ [`${UNIT}/memory.current`]: String(2 * GB) })();
+  turns.push(h.run("b"));
+  await until(() => h.running.has("b"));
+  h.low = "200 MB of memory available";
+  turns.push(h.run("c"));
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  assert.ok(!h.running.has("c"), "a full computer: the long wait");
+  assert.deepEqual(h.owns, [true, false]);
+  h.low = "";
+  await until(() => h.running.has("c"));
   for (const key of ["a", "b", "c"]) await h.finish(key);
   await Promise.all(turns);
 });

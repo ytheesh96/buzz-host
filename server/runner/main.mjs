@@ -32,7 +32,7 @@ import { memoryCheckFrom } from "./session/memory.mjs";
 import { createActivityPublisher, observerControlFilter } from "./activity/frames.mjs";
 import { createUsagePublisher } from "./activity/usage.mjs";
 import { serveControl } from "./session/control.mjs";
-import { WakeScanner } from "./session/wake.mjs";
+import { WakeScanner, isTaskResult, lastTimerText } from "./session/wake.mjs";
 import { commandForOther, commandOf, runCommand } from "./session/commands.mjs";
 import { applyTurnPicks, picksOf } from "./session/picks.mjs";
 import { latestSessionFor, readChatSettings, readSessionChats, setChatSetting, wantedFor } from "./session/chat-settings.mjs";
@@ -470,10 +470,12 @@ export async function createRunner(options = {}) {
     },
     memoryCheck: options.memoryCheck ?? null,
     // Only someone waiting for an answer is told: not a wake, and not a worker chat, where it would read as the result.
-    onMemoryWait: async (scope, batch) => {
+    onMemoryWait: async (scope, batch, { own = false } = {}) => {
       if (!scope?.channelId || !batch?.events?.length) return;
       if (config.noOrchestrate || wantedFor(await settingsProvider(scope).catch(() => ({})), scope.key, scope.channelId).noOrchestrate === true) return;
-      await chatReply(scope, "This computer is low on memory, so I'll start on this when some frees up, or in a few minutes either way.");
+      await chatReply(scope, own
+        ? "My other chats are using all the memory I may take, so I'll start on this when some frees up, or in a minute either way."
+        : "This computer is low on memory, so I'll start on this when some frees up, or in a few minutes either way.");
     },
     freshDir: config.freshDir,
     activity,
@@ -650,7 +652,8 @@ export async function createRunner(options = {}) {
     // A /stop or a correction sent while the agent was off counts for what was cut short: not before that was read.
     whenRead: (channelId) => catchUp.wasRead(channelId),
     isStopped: (key, ms) => Boolean(key && inbox.stopOver(key, Math.floor(ms / 1000))),
-    onLost: (items) => tellLost(items),
+    // From before this agent had an inbox, so left by an older version: that is only logged.
+    onLost: (items) => tellLost(items.filter(({ at }) => at >= inbox.since * 1000)),
     runWake: async (request, metadata) => {
       const scope = request.channel
         ? { kind: request.root ? "thread" : "channel", channelId: request.channel, root: request.root, key: metadata.scope }
@@ -979,6 +982,16 @@ export async function createRunner(options = {}) {
       await recovery.onOwnerCancel(key, { before });
       if (tasks) await tellChat(key, `You wrote /${command || "stop"} while I was off, so I won't go on with ${tasks === 1 ? "what I was working on" : `the ${tasks} things I was working on or had waiting`} here.`);
     },
+    dropOld: async (before) => {
+      if (wakeScanner?.started) await wakeScanner.taken;
+      const why = "I couldn't read whether you wrote anything about it while I was off";
+      const dropped = (await wakeScanner?.dropFrom(before) ?? []).map(({ request, id, began }) => ({ request, id, why: `${began ? "I had already started on it, and " : ""}${why}` }));
+      for (const entry of Object.values(recovery.state?.pendingResumes ?? {}).filter(({ failedAtMs }) => failedAtMs <= before)) {
+        await recovery.onOwnerCancel(entry.scopeKey, { before });
+        dropped.push({ request: { channel: entry.channelId, root: entry.root, prompt: entry.replayEvents?.at(-1)?.content || "What waited for the usage limit" }, why });
+      }
+      return dropped;
+    },
     tellOwner: tellUnread,
     channelsKnown: () => channelsKnown,
     isStopping: () => pool.stopping === true,
@@ -1026,34 +1039,59 @@ export async function createRunner(options = {}) {
     await chatReply({ channelId, replyTo: root }, text);
   }
 
-  /** Wakes that aren't tried again: their chat is told, once. */
+  /**
+   * Work that isn't tried again: its chat is told, once. Of wakes (`id`) only a delegated task's
+   * result, or a timer's last run (a one-time one may be a reminder the owner asked for): the
+   * agent's repeating timers and watches are for the log, nobody waits for one of them.
+   */
   async function tellLost(items) {
     const chats = new Map();
-    for (const { request, twice } of items) {
+    for (const { request, id, twice, why = twice ? "I stopped twice while working on it" : "I was off for too long" } of items) {
+      const reminder = id ? lastTimerText(request.prompt) : "";
+      if (id && !isTaskResult(id) && !reminder) {
+        log.warn?.(`wake ${id}: ${why}; not going on with it`);
+        continue;
+      }
       if (!request.channel) continue;
+      const quote = (text) => JSON.stringify(text.replaceAll("@", "").slice(0, 120));
+      const line = String(request.prompt).trim().split("\n", 1)[0];
+      const task = id && /^Delegated task "(.+)" \(/.exec(line)?.[1];
+      const about = !id ? quote(line) : reminder ? `the timer ${quote(reminder)}` : task ? `the result of the delegated task ${quote(task)}` : "the result of a delegated task";
       const key = request.root ? `${request.channel}_${request.root}` : request.channel;
-      chats.set(key, [...(chats.get(key) ?? []), { twice, about: String(request.prompt).trim().split("\n", 1)[0].replaceAll("@", "").slice(0, 120) }]);
+      chats.set(key, [...(chats.get(key) ?? []), { why, about }]);
     }
     for (const [key, lost] of chats) {
-      const text = lost.slice(0, 5).map(({ twice, about }) => `- ${JSON.stringify(about)}: ${twice ? "I stopped twice while working on it" : "I was off for too long"}`);
+      const text = lost.slice(0, 5).map(({ why, about }) => `- ${about}: ${why}`);
       if (lost.length > text.length) text.push(`- and ${lost.length - text.length} more`);
       await tellChat(key, `I'm not going on with this:\n${text.join("\n")}\nTell me if you still need it.`).catch((error) => log.warn?.(`wake notice: ${error.message}`));
     }
   }
 
-  /** What was sent while the agent was off can't be read: said once, in the chat used last (one with the owner alone, if there is one). */
-  async function tellUnread() {
+  /** Channel → when (ms) the agent last worked there. */
+  async function chatUse() {
     const used = new Map();
     for (const { key, at, lastTurnAt } of Object.values(await readSessionChats(config.agentDir).catch(() => ({})))) {
       const { channelId } = conversationOf(key ?? "");
-      if (channelDirectory.memberships.has(channelId)) used.set(channelId, Math.max(used.get(channelId) ?? 0, Number(lastTurnAt) || 0, Number(at) || 0));
+      used.set(channelId, Math.max(used.get(channelId) ?? 0, Number(lastTurnAt) || 0, Number(at) || 0));
     }
+    return used;
+  }
+
+  /**
+   * What was sent while the agent was off can't be read: said once, in the chat used last (one with
+   * the owner alone, if there is one). `started`: how many of the messages it had begun on;
+   * `dropped`: other work it won't go on with, each told in its own chat.
+   */
+  async function tellUnread({ started = 0, dropped = [] } = {}) {
+    await tellLost(dropped);
+    const begun = started ? `${started === 1 ? "One message" : `${started} messages`} I had already started on; check what is done before you send ${started === 1 ? "it" : "them"} again. I haven't started on any of the others, in any chat.` : "I haven't started on any of it, in any chat.";
+    const used = new Map([...await chatUse()].filter(([channelId]) => channelDirectory.memberships.has(channelId)));
     const latest = [...used].sort(([, a], [, b]) => b - a).slice(0, 5).map(([channelId]) => channelId);
     await Promise.all(latest.map((channelId) => channelDirectory.ensureChannelInfo(channelId)));
     const isPrivate = (channelId) => { const info = channelDirectory.channelInfo(channelId); return info?.solo === true || info?.type === "dm" ? 1 : 0; };
     for (const [channelId] of [...used].sort(([a, usedA], [b, usedB]) => isPrivate(b) - isPrivate(a) || usedB - usedA)) {
       if (await isWorkerChat(channelId)) continue;
-      return chatReply({ channelId }, "I couldn't read what was sent to me while I was off: the relay kept refusing. I haven't started on any of it, in any chat. Send again what you still need.");
+      return chatReply({ channelId }, `I couldn't read what was sent to me while I was off: the relay kept refusing. ${begun} Send again what you still need.`);
     }
     log.warn?.("missed messages: no chat to tell the owner in");
   }
@@ -1219,11 +1257,14 @@ export async function createRunner(options = {}) {
           }
         }
       }
-      await channelDirectory.start({ channelIds: [...new Set(channels)], replayFloor: config.replayFloor });
+      // Buzz's Stop comes in through this one, so it is asked for first; then the chats by latest use.
       if (config.observerEnabled && identity.ownerPubkey && typeof activity.handleControl === "function") {
         const id = relay.subscribeObserverControl?.(observerControlFilter({ agentPubkey: identity.agentPubkey, ownerPubkey: identity.ownerPubkey }));
         if (id) observerSubIds.push(id);
       }
+      const used = await chatUse();
+      const channelIds = [...new Set(channels)].sort((a, b) => (used.get(b) ?? 0) - (used.get(a) ?? 0));
+      await channelDirectory.start({ channelIds, replayFloor: config.replayFloor });
       relay.startPresence?.();
       wakeScanner?.start();
       // Claude timers saved before a restart: reopen their sessions before they are due, deliver lost wakeups.
