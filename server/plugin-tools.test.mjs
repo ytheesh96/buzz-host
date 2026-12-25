@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import fs from "node:fs/promises";
 import os from "node:os";
 import { createConnection, createServer } from "node:net";
@@ -827,26 +827,37 @@ test("a process that only waits for its turn on a busy computer is not stopped",
   assert.equal(tools.pids().get(owner.pubkey), pid);
 });
 
-test("a process that is busy without answering is stopped after two silent rounds, also at under half speed", { skip: process.platform !== "linux" }, async (t) => {
+test("a process that is busy without answering is stopped soon, also when it gets little processor time", { skip: process.platform !== "linux" }, async (t) => {
   const core = await stranger(t, `
     if (args.q !== "loop") return send({ id: m.id, result: "{}" });
     for (;;);`);
-  // Both in 2/5 of what they are, which gives 10 to 15 seconds.
-  const { tools, call, owner } = await setup(t, { core, pingMs: 2_000, stuckMs: 1_000 });
+  const pingMs = 2_000;
+  const { tools, call, owner } = await setup(t, { core, pingMs, stuckMs: 500 });
   await call("doc_get");
   const pid = tools.pids().get(owner.pubkey);
-  // Held still for 60 ms of every 100, as a busy computer would.
+  // Counted in its own processor time, which a busy computer can't stretch.
+  const used = () => {
+    try {
+      const [user, system] = readFileSync(`/proc/${pid}/stat`, "utf8").split(") ")[1].split(" ").slice(11, 13);
+      return (Number(user) + Number(system)) * 10;
+    } catch {
+      return 0; // gone
+    }
+  };
+  const before = used();
+  let most = before;
+  // Held still for 80 ms of every 100.
   const slow = setInterval(() => {
+    most = Math.max(most, used());
     try {
       process.kill(pid, "SIGSTOP");
-      setTimeout(() => { try { process.kill(pid, "SIGCONT"); } catch {} }, 60);
+      setTimeout(() => { try { process.kill(pid, "SIGCONT"); } catch {} }, 80);
     } catch {}
   }, 100);
   t.after(() => clearInterval(slow));
-  const at = performance.now();
   await assert.rejects(call("doc_get", { q: "loop" }), /stopped answering and were started again/);
-  const took = performance.now() - at;
-  assert.ok(took > 3_500 && took < 7_000, `${took} ms`);
+  // Three rounds at a fifth are 1.2 seconds. A limit that grew with the rounds would be 1.5 of them.
+  assert.ok(most - before < 1.25 * pingMs, `${most - before} ms`);
 });
 
 test("garbage from one owner's process leaves the others alone", async (t) => {
