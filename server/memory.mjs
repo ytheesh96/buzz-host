@@ -13,6 +13,7 @@
 // (POST /query, POST /events) as the agent, with NIP-98 and its NIP-OA tag,
 // as Buzz's tools and the buzz CLI do.
 
+import { isUtf8 } from "node:buffer";
 import { createHash, createHmac, randomUUID } from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
@@ -318,7 +319,25 @@ async function agentCredentials(dataDir, pubkey) {
   return { relay: meta.community, secret, owner: meta.owner, authTag };
 }
 
-/** One agent's reads and signed writes on its community, for tools other than memory (docs.mjs). */
+/** Far above what a memory or a doc holds. */
+const SESSION_FILE_MAX = 2 << 20;
+
+/** The text of a tool's `path`: a UTF-8 file inside the session's own folder. */
+export async function readSessionFile(folder, wanted) {
+  const root = await fs.realpath(folder);
+  const full = await fs.realpath(path.resolve(root, wanted));
+  const inside = path.relative(root, full);
+  if (inside.startsWith("..") || path.isAbsolute(inside)) throw new Error(`${wanted} is outside ${root}`);
+  const info = await fs.stat(full);
+  // Reading a pipe would wait for ever, in buzz-host itself.
+  if (!info.isFile()) throw new Error(`${wanted} is not a file`);
+  if (info.size > SESSION_FILE_MAX) throw new Error(`${wanted} is too large`);
+  const bytes = await fs.readFile(full);
+  if (!isUtf8(bytes)) throw new Error(`${wanted} is not a UTF-8 text file`);
+  return bytes.toString("utf8").replace(/^\uFEFF/, "");
+}
+
+/** One agent's reads and signed writes on its community, for tools other than memory (plugin-tools.mjs). */
 export async function agentRelay({ dataDir, pubkey, fetch, now = () => Math.floor(Date.now() / 1000) }) {
   const { relay, secret, owner, authTag } = await agentCredentials(dataDir, pubkey);
   const request = relayRequest({ relay, secret, authTag, ...(fetch ? { fetch } : {}) });
@@ -326,10 +345,24 @@ export async function agentRelay({ dataDir, pubkey, fetch, now = () => Math.floo
     url: relay,
     pubkey,
     owner,
-    async query(filter) {
-      const events = await request("/query", JSON.stringify([filter]));
+    /** One filter, or several read in one request. */
+    async query(filters) {
+      const events = await request("/query", JSON.stringify([filters].flat()));
       if (!Array.isArray(events)) throw new Error("The community's reply could not be read; try again.");
       return events;
+    },
+    /** An artifact summary read, which answers `{summaries}` instead of events. */
+    summaries: (filter) => request("/query", JSON.stringify([filter])),
+    /** A UUID only this agent can work out, always the same for the same `name`. */
+    uuidFor(name) {
+      const h = createHmac("sha256", secret).update(`buzz-host/uuid/v1\0${name}`).digest("hex");
+      return `${h.slice(0, 8)}-${h.slice(8, 12)}-8${h.slice(13, 16)}-a${h.slice(17, 20)}-${h.slice(20, 32)}`;
+    },
+    /** The owner's signed statement that this agent is theirs (NIP-OA), in an event
+     * that is never posted; undefined when this host has none. */
+    ownership() {
+      if (!authTag) return undefined;
+      return signEvent(secret, { kind: 0, content: "{}", tags: [JSON.parse(authTag)], created_at: 1 });
     },
     async publish(template) {
       const event = signEvent(secret, { ...template, created_at: now() });

@@ -21,3 +21,26 @@ jobs:
         with:
           node-version: "26.12.0"
       - run: node --test server/ attention/ memory/ cli/
+
+  # Buzz's own plugins, from the buzz-app commit the bundle was built from: do they
+  # still work in buzz-host, and is the bundle what that commit gives?
+  plugins:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "26.12.0"
+      - id: built-from
+        run: node -p '`commit=${require("./server/plugin-tools-list.mjs").BUILT_FROM.buzzApp.split(" ")[0]}`' >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v4
+        with:
+          repository: ytheesh96/buzz-app
+          ref: ${{ steps.built-from.outputs.commit }}
+          path: buzz-app
+          persist-credentials: false
+      - run: ./bin/pnpm install --frozen-lockfile --ignore-scripts
+        working-directory: buzz-app
+      - run: node plugin-tools/check.mjs buzz-app
+      - run: node plugin-tools/build.mjs buzz-app --check

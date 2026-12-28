@@ -29,8 +29,10 @@ import { createAttention } from "./attention.mjs";
 import { startedAgain } from "./host-stopped.mjs";
 import { createUpdateService } from "./host-update.mjs";
 import { createMcpServer } from "./mcp-server.mjs";
-import { createDocs } from "./docs.mjs";
 import { createMemory } from "./memory.mjs";
+import { createPluginSwitches } from "./plugin-switches.mjs";
+import { createPluginTools, GUEST_PLUGINS } from "./plugin-tools.mjs";
+import { PLUGINS } from "./plugin-tools-list.mjs";
 import { createOrchestrator, ORCHESTRATOR_TOOLS, TURN_SIGNALS } from "./orchestrator.mjs";
 import { createSidebarWorkspaces } from "./sidebar-workspaces.mjs";
 import { createRelayWatcher } from "./attention-relay.mjs";
@@ -1320,6 +1322,9 @@ const methods = {
         gatewayDevices: true,
         gatewayPairing: true,
         gatewayPersonPairing: true,
+        // plugins: the ones the owner's app reports the switches of (plugins.report).
+        // A guest's agents get fewer, and this host asks no more of a guest than it needs.
+        plugins: isGuest ? GUEST_PLUGINS : pluginSwitches.plugins,
         // claude: the version of the owner's claude.* methods (absent on hosts older than them).
         ...(isGuest ? {} : { claude: CLAUDE_RPC_VERSION }),
       },
@@ -2021,6 +2026,9 @@ const methods = {
     return orchestrator.retry({ pubkey, taskId });
   },
 
+  // Which plugins someone has on, signed by them, so guests say it for themselves (plugin-switches.mjs).
+  "plugins.report": (config, { event }, session) => pluginSwitches.report(event, session),
+
   // The owner's sidebar Workspaces (sidebar-workspaces.mjs): their app takes
   // its agents' requests and answers them. Admin only: never a guest's app.
   "workspaces.next": (config, params) => sidebarWorkspaces.next(params),
@@ -2462,7 +2470,8 @@ const revokeSweepTimer = setInterval(() => {
 }, REVOKE_SWEEP_MS);
 revokeSweepTimer.unref();
 const memory = createMemory({ dataDir: DATA });
-const docs = createDocs({ dataDir: DATA });
+const pluginSwitches = createPluginSwitches({ file: path.join(HOME, ".local/share/buzz-host/plugin-switches.json"), plugins: PLUGINS.map(({ id }) => id) });
+const pluginTools = createPluginTools({ dataDir: DATA, switches: pluginSwitches, isGuest: isGuestAgent, watches: () => attention.pluginWatches });
 const delegateExecutor = createDelegateExecutor({
   dataDir: DATA,
   stateDir: path.join(HOME, ".local/share/buzz-host/delegate"),
@@ -2634,7 +2643,13 @@ const hermesHostExtra = {
 const attention = createAttention({
   dataDir: DATA,
   runDir: RUN_DIR,
-  extra: [memory, docs, sidebarWorkspaces, turnAndOrchExtra, hermesHostExtra, runtimeTimersHost],
+  extra: [memory, pluginTools, sidebarWorkspaces, turnAndOrchExtra, hermesHostExtra, runtimeTimersHost],
+  pluginTools,
+  runtimeNow: async (pubkey, { channel, root }) => {
+    const m = await meta(pubkey);
+    const { runtime, profile } = runtimeOf(m);
+    return channel ? (await chatSettingsFor(pubkey, channel, root, runtime, profile, isSandboxed(m), await customRuntimesFor(m))).runtime : runtime;
+  },
 });
 const runnerManager = createRunnerManager({
   dataDir: DATA,
@@ -2645,9 +2660,9 @@ const runnerManager = createRunnerManager({
   // The bridge's allowlist decides what a sandboxed agent may call; Memory,
   // orchestrator and turn notices answer here, Attention the rest (no host
   // Hermes profile tools).
-  callTool: (pubkey, name, args) => {
-    const handler = [memory, docs, turnAndOrchExtra, runtimeTimersHost].find((h) => h?.handles?.(name));
-    return handler ? handler.call(pubkey, name, args ?? {}) : attention.callTool(pubkey, name, args);
+  callTool: (pubkey, name, args, call) => {
+    const handler = [memory, pluginTools, turnAndOrchExtra, runtimeTimersHost].find((h) => h?.handles?.(name));
+    return handler ? handler.call(pubkey, name, args ?? {}, call) : attention.callTool(pubkey, name, args, call);
   },
   isAttentionEnabled: async (pubkey) => (await attention.load(pubkey)).record.attentionEnabled,
   isOrchestrateEnabled: async (pubkey) => (await meta(pubkey).catch(() => ({}))).orchestrate === true,
@@ -2680,9 +2695,9 @@ await attention.start();
 // costs the tiny C bridge instead of a Node process per session.
 const mcpServer = createMcpServer({
   runDir: RUN_DIR,
-  callTool: async (pubkey, name, args) => {
-    const handler = [memory, docs, sidebarWorkspaces, orchestrator, hermesHostExtra].find((h) => h?.handles?.(name));
-    return handler ? handler.call(pubkey, name, args ?? {}) : attention.callTool(pubkey, name, args);
+  callTool: async (pubkey, name, args, call) => {
+    const handler = [memory, pluginTools, sidebarWorkspaces, orchestrator, hermesHostExtra].find((h) => h?.handles?.(name));
+    return handler ? handler.call(pubkey, name, args ?? {}, call) : attention.callTool(pubkey, name, args, call);
   },
   computerModule: () => import("./desktop/computer.mjs"),
 });
@@ -3155,6 +3170,10 @@ async function shutdown(signal) {
   server?.close();
   guestServer?.close();
   await mcpServer.stop().catch(() => {});
+  // Both at once: a tool call that sets up a watch may be waiting for its program.
+  const watchesStopped = attention.pluginWatches.stop();
+  pluginTools.stop();
+  await watchesStopped;
   await runnerManager.close().catch(() => {});
   await linkManager.close().catch(() => {});
   await delegateExecutor.close().catch(() => {});

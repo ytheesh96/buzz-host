@@ -11,14 +11,14 @@
 //
 //   buzz-mcp.mjs <agent-pubkey> [--attention] [--computer] [--orchestrate]   (buzz-host writes a per-agent wrapper)
 
-import fs from "node:fs/promises";
 import { createConnection } from "node:net";
 import path from "node:path";
 import readline from "node:readline";
 import { ATTENTION_TOOLS } from "./attention-core.mjs";
-import { DOC_TOOLS, DOCS_SUMMARY } from "./docs.mjs";
-import { MEMORY_TOOLS } from "./memory.mjs";
+import { MEMORY_TOOLS, readSessionFile } from "./memory.mjs";
 import { ORCHESTRATOR_TOOLS } from "./orchestrator.mjs";
+import { PLUGIN_TOOLS } from "./plugin-tools-list.mjs";
+import { sessionPlugins } from "./plugin-tools-on.mjs";
 import { isWorkspaceTool, WORKSPACE_TOOLS } from "./sidebar-workspaces.mjs";
 
 const pubkey = process.argv[2] ?? process.env.BUZZHOST_AGENT ?? "";
@@ -35,7 +35,7 @@ if (!/^[0-9a-f]{64}$/.test(pubkey)) {
 const TOOLS = [
   ...MEMORY_TOOLS,
   ...WORKSPACE_TOOLS,
-  ...DOC_TOOLS,
+  ...PLUGIN_TOOLS,
   ...(withAttention ? ATTENTION_TOOLS : []),
   ...(withOrchestrate ? ORCHESTRATOR_TOOLS : []),
 ];
@@ -58,12 +58,8 @@ async function computerTools() {
 async function prepareArgs(name, args) {
   if ((name === "mem_set" || name === "doc_set") && typeof args.path === "string" && args.path) {
     if (name === "doc_set" && args.text !== undefined) throw new Error("Give exactly one of text or path.");
-    const root = await fs.realpath(process.cwd());
-    const full = await fs.realpath(path.resolve(root, args.path));
-    const inside = path.relative(root, full);
-    if (inside.startsWith("..") || path.isAbsolute(inside)) throw new Error(`${args.path} is outside ${root}`);
-    const { path: _, ...rest } = args;
-    return { ...rest, text: await fs.readFile(full, "utf8") };
+    const { path: wanted, ...rest } = args;
+    return { ...rest, text: await readSessionFile(process.cwd(), wanted) };
   }
   if (isWorkspaceTool(name)) return { ...args, chat: process.env.BUZZHOST_CHAT || "" };
   if (name.startsWith("orch_")) {
@@ -86,7 +82,7 @@ function timeoutFor(name, args) {
   return Math.min(Math.max(requested, 1_000), ORCH_WAIT_MAX_MS) + 15_000;
 }
 
-function call(name, args, timeoutMs = CALL_TIMEOUT_MS) {
+function call(name, args, timeoutMs, signal) {
   return new Promise((resolve, reject) => {
     const sock = createConnection(SOCKET);
     let buf = "";
@@ -101,8 +97,13 @@ function call(name, args, timeoutMs = CALL_TIMEOUT_MS) {
       sock.destroy();
       finish(reject, new Error("buzz-host did not answer"));
     }, timeoutMs);
+    // Hanging up tells buzz-host to stop the call.
+    signal?.addEventListener("abort", () => {
+      sock.destroy();
+      finish(reject, new Error("The call was stopped."));
+    }, { once: true });
     sock.setEncoding("utf8");
-    sock.on("connect", () => sock.write(`${JSON.stringify({ pubkey, name, args })}\n`));
+    sock.on("connect", () => sock.write(`${JSON.stringify({ pubkey, name, args, chat: process.env.BUZZHOST_CHAT || "", runtime: process.env.BUZZHOST_RUNTIME || "", cwd: process.cwd() })}\n`));
     sock.on("data", (chunk) => {
       buf += chunk;
       const i = buf.indexOf("\n");
@@ -132,17 +133,16 @@ function call(name, args, timeoutMs = CALL_TIMEOUT_MS) {
 
 const send = (message) => process.stdout.write(`${JSON.stringify({ jsonrpc: "2.0", ...message })}\n`);
 
-async function handle(request) {
+async function handle(request, signal) {
   const { id, method, params } = request;
   switch (method) {
     case "initialize":
       return {
         protocolVersion: params?.protocolVersion ?? "2025-06-18",
-        capabilities: { tools: {} },
+        capabilities: { tools: { listChanged: true } },
         serverInfo: { name: "buzz", version: "1.0.0" },
         instructions: [
           "Your memory: core, injected into your context, and cold mem/ entries you read on demand. Your owner sees it in your Memory tab in Buzz.",
-          DOCS_SUMMARY,
           ...(withAttention
             ? [
                 "Your Attention: Interests you are responsible for, event watches that wake you when a matching message arrives, and timers that wake you on a schedule.",
@@ -161,7 +161,7 @@ async function handle(request) {
     case "tools/list":
       return {
         tools: [
-          ...TOOLS.map(({ name, description, inputSchema }) => ({ name, description, inputSchema })),
+          ...(await plugins.list(TOOLS)),
           // A desktop that cannot start must not take memory and Attention down with it.
           ...(await computerTools().catch((error) => {
             process.stderr.write(`buzz-mcp: computer tools unavailable: ${error.message}\n`);
@@ -178,7 +178,7 @@ async function handle(request) {
       try {
         if (!TOOLS.some((t) => t.name === name)) throw new Error(`No tool ${name}`);
         const prepared = await prepareArgs(name, params?.arguments ?? {});
-        const text = await call(name, prepared, timeoutFor(name, prepared));
+        const text = await call(name, prepared, timeoutFor(name, prepared), signal);
         return { content: [{ type: "text", text }] };
       } catch (error) {
         return { content: [{ type: "text", text: String(error.message ?? error) }], isError: true };
@@ -190,6 +190,12 @@ async function handle(request) {
   }
 }
 
+const plugins = sessionPlugins({
+  ask: (name, args, { signal, timeoutMs = CALL_TIMEOUT_MS }) => call(name, args, timeoutMs, signal),
+  changed: () => send({ method: "notifications/tools/list_changed" }),
+  signal: new AbortController().signal, // for as long as this process runs
+});
+const running = new Map(); // request id -> AbortController
 const lines = readline.createInterface({ input: process.stdin });
 lines.on("line", async (line) => {
   if (!line.trim()) return;
@@ -199,12 +205,17 @@ lines.on("line", async (line) => {
   } catch {
     return send({ id: null, error: { code: -32700, message: "Parse error" } });
   }
+  if (request.method === "notifications/cancelled") return running.get(request.params?.requestId)?.abort();
+  const stop = new AbortController();
+  if (request.id !== undefined) running.set(request.id, stop);
   try {
-    const result = await handle(request);
+    const result = await handle(request, stop.signal);
     if (request.id !== undefined && result !== undefined) send({ id: request.id, result });
   } catch (error) {
     if (request.id !== undefined)
       send({ id: request.id, error: { code: error.code ?? -32603, message: String(error.message ?? error) } });
+  } finally {
+    if (running.get(request.id) === stop) running.delete(request.id);
   }
 });
 lines.on("close", () => {

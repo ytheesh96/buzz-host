@@ -6,7 +6,7 @@
 // <runDir>/sandbox/<pubkey16>/mcp.sock that:
 //   1. Hardcodes the agent's pubkey server-side (ignores any spoofed pubkey)
 //   2. Only forwards allowlisted tools:
-//      - Memory tools (mem_get, mem_set, mem_rm) and Docs tools (doc_*) always
+//      - Memory tools (mem_get, mem_set, mem_rm) and plugins' tools (doc_*) always
 //      - Attention tools (interest_*, watch_*) only when Attention is enabled
 //      - Computer tools (cua-driver's, desktop/computer.mjs) only while the
 //        agent has a desktop; that desktop runs in its own sidecar container
@@ -27,10 +27,12 @@
 import { createServer } from "node:net";
 import fs from "node:fs/promises";
 import path from "node:path";
+import { PLUGIN_TOOLS } from "../plugin-tools-list.mjs";
+import { PLUGINS_ON } from "../plugin-tools-on.mjs";
 
 const HEX64 = /^[0-9a-f]{64}$/;
 const MEMORY_TOOL_NAMES = new Set(["mem_get", "mem_set", "mem_rm", "memory_core"]);
-const DOC_TOOL_NAMES = new Set(["doc_help", "doc_get", "doc_set", "doc_history", "doc_delete"]);
+const PLUGIN_TOOL_NAMES = new Set([PLUGINS_ON, ...PLUGIN_TOOLS.map((t) => t.name)]);
 const ATTENTION_TOOL_NAMES = new Set([
   "interest_list",
   "interest_show",
@@ -51,7 +53,7 @@ const ORCH_TOOL = /^orch_[a-z_]+$/;
 
 export function isAllowedSandboxTool(name, { attentionEnabled = false, orchestrateEnabled = false } = {}) {
   if (typeof name !== "string") return false;
-  if (MEMORY_TOOL_NAMES.has(name) || DOC_TOOL_NAMES.has(name)) return true;
+  if (MEMORY_TOOL_NAMES.has(name) || PLUGIN_TOOL_NAMES.has(name)) return true;
   if (TURN_NOTICE_NAMES.has(name)) return true;
   if (attentionEnabled && ATTENTION_TOOL_NAMES.has(name)) return true;
   if (orchestrateEnabled && ORCH_TOOL.test(name)) return true;
@@ -110,7 +112,7 @@ export function createSandboxMcpBridge({
     if (req?.op === "computer.tools") return { result: await computerTools(pubkey) };
     const name = req?.name;
     if (typeof name !== "string" || !computerModule || !isDesktopEnabled) return null;
-    if (MEMORY_TOOL_NAMES.has(name) || DOC_TOOL_NAMES.has(name) || ATTENTION_TOOL_NAMES.has(name) || TURN_NOTICE_NAMES.has(name) || ORCH_TOOL.test(name)) return null;
+    if (MEMORY_TOOL_NAMES.has(name) || PLUGIN_TOOL_NAMES.has(name) || ATTENTION_TOOL_NAMES.has(name) || TURN_NOTICE_NAMES.has(name) || ORCH_TOOL.test(name)) return null;
     if (!(await isDesktopEnabled(pubkey))) return null;
     const entry = await computerFor(pubkey);
     if (!entry.names) await computerTools(pubkey);
@@ -131,9 +133,15 @@ export function createSandboxMcpBridge({
     await fs.mkdir(path.dirname(sockPath), { recursive: true, mode: 0o700 });
     await fs.rm(sockPath, { force: true });
 
+    const open = new Set();
     const server = createServer((socket) => {
+      open.add(socket);
+      socket.on("close", () => open.delete(socket));
       socket.setEncoding("utf8");
       let buf = "";
+      // container-mcp.mjs hangs up on a call its runtime cancelled (a Stop).
+      const gone = new AbortController();
+      socket.on("close", () => gone.abort());
       socket.on("data", async (chunk) => {
         buf += chunk;
         let idx;
@@ -162,7 +170,7 @@ export function createSandboxMcpBridge({
               throw new Error(`Tool "${name}" is not permitted in a sandboxed agent`);
             }
             // Pin pubkey to this socket's owner regardless of req.pubkey.
-            const result = await callTool(pubkey, name, args);
+            const result = await callTool(pubkey, name, args, { signal: gone.signal });
             reply = { result };
           } catch (error) {
             reply = { error: String(error?.message ?? error) };
@@ -178,7 +186,7 @@ export function createSandboxMcpBridge({
       server.listen(sockPath, resolve);
     });
     await fs.chmod(sockPath, 0o600);
-    servers.set(pubkey, { server, sockPath });
+    servers.set(pubkey, { server, sockPath, open });
     return { sockPath };
   }
 
@@ -196,7 +204,10 @@ export function createSandboxMcpBridge({
     const entry = servers.get(pubkey);
     servers.delete(pubkey);
     if (entry?.server) {
-      await new Promise((resolve) => entry.server.close(() => resolve()));
+      await new Promise((resolve) => {
+        entry.server.close(() => resolve());
+        for (const socket of entry.open) socket.destroy(); // a session waiting to hear of changes stays connected
+      });
     }
     await fs.rm(sockPathFor(pubkey), { force: true }).catch(() => {});
   }

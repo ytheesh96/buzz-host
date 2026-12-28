@@ -69,8 +69,8 @@ export function buildHandoffHistory(messages = [], { channelId = "", root = "", 
   return lines.join("\n");
 }
 
-/** Build once-per-session memory notes plus per-turn workspace and Attention notes. */
-export function createTurnNotes({ agentDir = "", memoryCore = async () => "", workspace = async () => ({}), attentionEnabled = true, ownerReviewDrafts = OWNER_REVIEW_DRAFTS_NOTE } = {}) {
+/** Build once-per-session memory notes plus per-turn workspace, plugin and Attention notes. */
+export function createTurnNotes({ agentDir = "", memoryCore = async () => "", workspace = async () => ({}), attentionEnabled = true, ownerReviewDrafts = OWNER_REVIEW_DRAFTS_NOTE, pluginNotes = async () => [] } = {}) {
   const initialized = new Set();
   return async function turnNotes({ scope, sessionId, key, runtime = "" } = {}) {
     const id = sessionId || scope?.key || key || "default";
@@ -84,6 +84,8 @@ export function createTurnNotes({ agentDir = "", memoryCore = async () => "", wo
     const workspaceData = await workspace({ scope, sessionId, key }).catch(() => ({}));
     const note = workspaceNote(workspaceData);
     if (note) notes.push(note);
+    // As in the app: every turn, so a session never keeps the note of a plugin that is gone.
+    notes.push(...(await pluginNotes()));
     let attentionText = "";
     if (agentDir) attentionText = await fs.readFile(path.join(agentDir, "attention-note.txt"), "utf8").catch(() => "");
     notes.push(attentionNote(attentionText, attentionEnabled, { runtime }));
