@@ -34,6 +34,14 @@ jobs:
           node-version: "26.12.0"
       - id: built-from
         run: node -p '`commit=${require("./server/plugin-tools-list.mjs").BUILT_FROM.buzzApp.split(" ")[0]}`' >> "$GITHUB_OUTPUT"
+      # Only a commit that was merged there. Its history alone, without the files.
+      - run: |
+          [[ "$COMMIT" =~ ^[0-9a-f]{40}$ ]]
+          git clone --quiet --bare --filter=tree:0 --single-branch --branch patched https://github.com/ytheesh96/buzz-app "$RUNNER_TEMP/patched"
+          git -C "$RUNNER_TEMP/patched" merge-base --is-ancestor "$COMMIT" refs/heads/patched ||
+            { echo "::error::The bundle's buzz-app commit $COMMIT is not on buzz-app's patched branch."; exit 1; }
+        env:
+          COMMIT: ${{ steps.built-from.outputs.commit }}
       - uses: actions/checkout@v4
         with:
           repository: ytheesh96/buzz-app

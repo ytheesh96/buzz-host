@@ -79,6 +79,7 @@ function makeFixture(t) {
     "plugin-tools-list.mjs",
     "plugin-tools-on.mjs",
     "plugin-watches.mjs",
+    "graphql-reads.mjs",
     "source-prompt.mjs",
     "shell-access.mjs",
     "nip44.mjs",

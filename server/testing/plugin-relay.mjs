@@ -134,6 +134,7 @@ export async function fakePulls(dir) {
   await fs.writeFile(path.join(dir, "gh"), `#!${process.execPath}
 import("node:fs").then(({ appendFileSync, readFileSync }) => {
   const { query, variables = {} } = JSON.parse(readFileSync(0, "utf8"));
+  appendFileSync(${JSON.stringify(path.join(dir, "queries.log"))}, JSON.stringify(query) + "\\n");
   appendFileSync(${JSON.stringify(path.join(dir, "gh.log"))}, (variables.ids ? "text" : "pulls " + Object.keys(variables).filter((key) => key[0] === "p").map((key) => variables[key])) + "\\n");
   const now = JSON.parse(readFileSync(${JSON.stringify(file)}, "utf8"));
   if (now.signedOut) { console.error("To get started with GitHub CLI, please run:  gh auth login"); process.exit(4); }
@@ -168,5 +169,7 @@ import("node:fs").then(({ appendFileSync, readFileSync }) => {
     set: (number, change) => ((now.pulls[number] = { ...now.pulls[number], ...change }), save()), // proto-safe: a number
     /** What it was asked, a line for each start. */
     log: async () => (await fs.readFile(path.join(dir, "gh.log"), "utf8").catch(() => "")).split("\n").filter(Boolean),
+    /** The queries themselves. */
+    queries: async () => (await fs.readFile(path.join(dir, "queries.log"), "utf8").catch(() => "")).split("\n").filter(Boolean).map((line) => JSON.parse(line)),
   };
 }
