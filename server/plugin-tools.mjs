@@ -581,7 +581,7 @@ export function createPluginTools({
   }
 
   let stopping = false;
-  const waiting = new Set(); // { owner, wake }: questions answered when that owner's switches change
+  const waiting = new Set(); // { owner, signal, wake }: questions answered when that owner's switches change
   switches.onChange((owner) => {
     const process = processes.get(owner)?.process;
     const off = plugins.filter(({ id }) => !switches.isOn(owner, id));
@@ -640,7 +640,9 @@ export function createPluginTools({
     return { ...result, storage, trouble };
   }
 
-  /** The tools and standing notes an agent has now. None on a Node that can't lock the process. */
+  /** The tools and standing notes an agent has now. None on a Node that can't lock the process.
+   * `signal` is the connection's own, one for all it asks: each has one question waiting at
+   * most, and a new one answers the old. */
   async function pluginsOn(pubkey, { known }, { signal, ...session }) {
     const { owner, may } = await agentOf(pubkey, session);
     const read = () => {
@@ -651,14 +653,16 @@ export function createPluginTools({
         notes: [...on.map((plugin) => plugin.note), awayNote(on)].filter(Boolean),
       };
     };
-    if (known === read().key && !signal?.aborted && !stopping)
+    if (known === read().key && !signal?.aborted && !stopping) {
+      for (const one of [...waiting]) if (signal && one.signal === signal) one.wake();
       await new Promise((resolve) => {
-        const one = { owner, wake: () => { clearTimeout(timer); waiting.delete(one); resolve(); } };
+        const one = { owner, signal, wake: () => { clearTimeout(timer); signal?.removeEventListener("abort", one.wake); waiting.delete(one); resolve(); } };
         const timer = setTimeout(one.wake, WAIT_MS);
         timer.unref();
         signal?.addEventListener("abort", one.wake, { once: true });
         waiting.add(one);
       });
+    }
     // An open question would keep the socket it came over, and so buzz-host, from closing.
     if (stopping) throw new Error("buzz-host is stopping.");
     return read();
