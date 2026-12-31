@@ -1236,6 +1236,27 @@ esac`,
   assert.match(r.stdout, /ufw is active: added/);
 });
 
+test("install-firewall.sh: a filter that is on is reloaded in one step, never restarted (no moment without it)", async (t) => {
+  const here = path.dirname(new URL(import.meta.url).pathname);
+  const script = await fs.readFile(path.join(here, "install-firewall.sh"), "utf8");
+  const install = script.slice(script.indexOf('systemctl enable "$unit"'), script.lastIndexOf('systemctl is-active --quiet "$unit"'));
+  const { env } = await forwarderBlock(t, "# --- host firewall", "# --- end host firewall ---", {
+    systemctl: `echo "systemctl $*" >> "$LOG"; case "$1 $3" in "is-active buzz-sandbox-firewall.service") [[ -n "$FILTER_ON" ]] ;; "is-active buzz-sandbox-relay.socket") [[ -n "$SOCKET_ON" ]] ;; esac`,
+    nft: `echo "nft $*" >> "$LOG"`,
+  });
+  const calls = async (more) => {
+    await fs.rm(env.LOG, { force: true });
+    const r = await runBlock("unit=buzz-sandbox-firewall.service", install, { ...env, ...more });
+    assert.equal(r.code, 0, r.stderr);
+    return (await readLog(env.LOG)).split("\n").filter((l) => l && !l.includes("is-active") && !l.includes(" enable "));
+  };
+  assert.deepEqual(await calls({}), ["systemctl restart buzz-sandbox-firewall.service"]);
+  assert.deepEqual(await calls({ FILTER_ON: "1", SOCKET_ON: "1" }), ["systemctl reload buzz-sandbox-firewall.service", "systemctl try-restart buzz-sandbox-relay.socket"]);
+  assert.deepEqual(await calls({ FILTER_ON: "1" }), [
+    "systemctl reload buzz-sandbox-firewall.service", "systemctl try-restart buzz-sandbox-relay.socket", "nft flush chain inet buzz_sandbox relay_forwarder",
+  ]);
+});
+
 test("install-relay-forwarder.sh: a ufw refusal stops the install before the socket is enabled or started", async (t) => {
   const here = path.dirname(new URL(import.meta.url).pathname);
   const script = await fs.readFile(path.join(here, "install-relay-forwarder.sh"), "utf8");

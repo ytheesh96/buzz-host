@@ -23,7 +23,20 @@ install -m 644 "$dir/buzz-sandbox.nft" /etc/buzz-host/buzz-sandbox.nft
 install -m 644 "$dir/$unit" "/etc/systemd/system/$unit"
 systemctl daemon-reload
 systemctl enable "$unit"
-systemctl restart "$unit"
+if systemctl is-active --quiet "$unit"; then
+  # Already on: the file replaces the rules in one transaction, so sandboxed
+  # agents that run now are never without the filter. A restart deletes the
+  # table first, and for that moment they reach this host and the LAN.
+  systemctl reload "$unit"
+  # The reload leaves the forwarder's opening as it is. The socket closes and
+  # opens its own again (also over a table that was lost); without an active
+  # socket nothing may be left of it.
+  relay=buzz-sandbox-relay.socket
+  systemctl try-restart "$relay" 2>/dev/null || true
+  systemctl is-active --quiet "$relay" || nft flush chain inet buzz_sandbox relay_forwarder
+else
+  systemctl restart "$unit"
+fi
 systemctl is-active --quiet "$unit"
 echo "installed and started $unit"
 nft list table inet buzz_sandbox | sed -n '1,4p'

@@ -190,9 +190,11 @@ What it can and can't do:
   possible opening is TCP 443 to the bridge gateway `172.30.0.1`, from the
   bridge only, and it exists only while `buzz-sandbox-relay.socket` is active:
   the socket adds that accept once it listens and removes it before it stops, or
-  when anything fails. Re-running `install-firewall.sh` or a reboot loads the
-  filter with port 443 closed, and only the socket's own start opens it again. A
-  reload of the filter leaves the opening as it is. So without the
+  when anything fails. A reboot loads the filter with port 443 closed, and only
+  the socket's own start opens it again. A reload of the filter leaves the opening
+  as it is. Re-running `install-firewall.sh` replaces the rules in one step, so
+  running agents are never without the filter, and restarts the socket, which
+  drops their relay connections for a moment. So without the
   forwarder (never installed, or `--remove`), nothing on this host's port 443
   is reachable from a container, even a service listening on `0.0.0.0:443`.
   The socket pipes the bytes, unchanged, to the relay's TLS front door, which
