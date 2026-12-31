@@ -199,8 +199,14 @@ fi
 # Local relay path: while the relay forwarder is active, the relay's name points
 # at it (the bridge gateway; buzz-sandbox.nft allows only its port 443). TLS,
 # the name and the sign-in are unchanged. Without the forwarder, the agent uses
-# the relay's public name as before.
-if [[ -s "$agent_dir/sandbox-relay-host" ]] && systemctl is-active --quiet "$relay_unit"; then
+# the relay's public name as before; if it is installed but off, say so.
+if [[ ! -s "$agent_dir/sandbox-relay-host" ]]; then
+  :
+elif ! systemctl is-active --quiet "$relay_unit"; then
+  if systemctl is-enabled --quiet "$relay_unit" 2>/dev/null; then
+    echo "$relay_unit is installed but not active; this agent uses the relay's public name (see: systemctl status $relay_unit; start it with: sudo systemctl start $relay_unit, then restart this agent)" >&2
+  fi
+else
   relay_host="$(head -n1 "$agent_dir/sandbox-relay-host")"
   gateway="$(docker network inspect -f '{{range .IPAM.Config}}{{.Gateway}} {{end}}' "$network" 2>/dev/null || true)"
   if ! [[ "$relay_host" =~ ^[a-z0-9-]+(\.[a-z0-9-]+)+$ ]]; then

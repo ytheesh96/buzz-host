@@ -193,7 +193,9 @@ systemctl daemon-reload
 # behind a closed host firewall would time them out. If ufw refuses, set -e
 # ends the script here with the socket as it was.
 open_host_firewall
-systemctl enable "$socket"
+# reenable, not enable: it first drops the links an older version of the unit
+# made (sockets.target.wants, which kept the socket off after a reboot).
+systemctl reenable "$socket"
 systemctl restart "$socket"
 systemctl try-restart "$service" || true
 systemctl is-active --quiet "$socket"

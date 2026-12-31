@@ -910,6 +910,100 @@ test("egress filter: the only opening is the relay forwarder on the bridge gatew
   else assert.equal(check, "ok");
 });
 
+// A unit folder as `systemctl enable` leaves it, with the shipped units, a stand-in
+// Docker, and the relay socket (`socket` is its text) wanted by `wantedBy`.
+async function bootUnits(t, { socket, wantedBy }) {
+  const here = path.dirname(new URL(import.meta.url).pathname);
+  const dir = await makeTempDir("buzz-boot-units-");
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  for (const name of [SANDBOX_FIREWALL_UNIT, "buzz-sandbox-relay.service"]) await fs.copyFile(path.join(here, "firewall", name), path.join(dir, name));
+  await fs.writeFile(path.join(dir, SANDBOX_RELAY_UNIT), socket);
+  await fs.writeFile(path.join(dir, "docker.service"), "[Unit]\nRequires=docker.socket\nAfter=docker.socket\n[Service]\nExecStart=/bin/true\n");
+  await fs.writeFile(path.join(dir, "docker.socket"), "[Socket]\nListenStream=/run/docker.sock\n");
+  for (const [target, unit] of [
+    ["multi-user.target", SANDBOX_FIREWALL_UNIT],
+    ["multi-user.target", "docker.service"],
+    ["sockets.target", "docker.socket"],
+    [wantedBy, SANDBOX_RELAY_UNIT],
+  ]) {
+    await fs.mkdir(path.join(dir, `${target}.wants`), { recursive: true });
+    await fs.symlink(`../${unit}`, path.join(dir, `${target}.wants`, unit));
+  }
+  return dir;
+}
+
+/** What systemd says about starting multi-user.target with those units: its "ordering cycle" lines, or null without systemd-analyze. */
+async function bootCycles(dir) {
+  const vendor = "/usr/lib/systemd/system";
+  const have = await promisify(execFile)("systemd-analyze", ["--version"]).then(() => fs.access(path.join(vendor, "multi-user.target"))).then(() => true, () => false);
+  if (!have) return null;
+  // Never /etc: this computer's own units (maybe the old ones) must not be read.
+  const env = { PATH: process.env.PATH, SYSTEMD_UNIT_PATH: `${dir}:${vendor}` };
+  const out = await promisify(execFile)("systemd-analyze", ["verify", "--man=no", "multi-user.target"], { env }).then(
+    (r) => r.stdout + r.stderr,
+    (e) => `${e.stdout}${e.stderr}`,
+  );
+  return out.split("\n").filter((l) => /ordering cycle/.test(l) && l.includes("buzz-sandbox"));
+}
+
+test("relay forwarder: the socket starts at boot (no ordering cycle), after the filter and before Docker", async (t) => {
+  const here = path.dirname(new URL(import.meta.url).pathname);
+  const socket = await fs.readFile(path.join(here, "firewall", SANDBOX_RELAY_UNIT), "utf8");
+  const lines = socket.split("\n");
+  for (const line of [
+    `Requires=${SANDBOX_FIREWALL_UNIT}`,
+    `After=${SANDBOX_FIREWALL_UNIT}`,
+    "DefaultDependencies=no",
+    "Requires=sysinit.target",
+    "After=sysinit.target",
+    "Conflicts=shutdown.target",
+    "Before=shutdown.target",
+    "Before=docker.service",
+  ])
+    assert.ok(lines.includes(line), line);
+  assert.deepEqual(lines.filter((l) => l.startsWith("WantedBy=")), ["WantedBy=multi-user.target"]);
+
+  const cycles = async (text, wantedBy) => bootCycles(await bootUnits(t, { socket: text, wantedBy }));
+  const now = await cycles(socket, "multi-user.target");
+  if (now === null) {
+    t.diagnostic("skipped the boot check (no systemd-analyze here)");
+    return;
+  }
+  assert.deepEqual(now, []);
+  // An install that stopped half-way (new unit, old link) boots too.
+  assert.deepEqual(await cycles(socket, "sockets.target"), []);
+  // The check does find the cycle: the unit as it was before, and with only its WantedBy= changed.
+  const old = lines.filter((l) => !/^(DefaultDependencies|(Requires|After)=sysinit|(Conflicts|Before)=)/.test(l)).join("\n");
+  assert.notDeepEqual(await cycles(old, "sockets.target"), []);
+  assert.notDeepEqual(await cycles(old, "multi-user.target"), []);
+});
+
+test("install-relay-forwarder.sh: re-running it moves the old sockets.target link over, --remove leaves none", async (t) => {
+  const here = path.dirname(new URL(import.meta.url).pathname);
+  const script = await fs.readFile(path.join(here, "install-relay-forwarder.sh"), "utf8");
+  // The script's own enable and disable commands, on a throwaway root.
+  const enable = script.match(/^systemctl (\S*enable) "\$socket"$/m)[1];
+  assert.match(script, /^ {2}systemctl disable --now "\$socket"/m);
+  const root = await makeTempDir("buzz-fwd-root-");
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const units = path.join(root, "etc/systemd/system");
+  await fs.mkdir(path.join(units, "sockets.target.wants"), { recursive: true });
+  await fs.copyFile(path.join(here, "firewall", SANDBOX_RELAY_UNIT), path.join(units, SANDBOX_RELAY_UNIT));
+  await fs.symlink(`/etc/systemd/system/${SANDBOX_RELAY_UNIT}`, path.join(units, "sockets.target.wants", SANDBOX_RELAY_UNIT));
+  const links = async () => (await fs.readdir(units, { recursive: true })).filter((f) => f.endsWith(`.wants/${SANDBOX_RELAY_UNIT}`));
+  const systemctl = (verb) => promisify(execFile)("systemctl", [`--root=${root}`, verb, SANDBOX_RELAY_UNIT]);
+  if (!(await promisify(execFile)("systemctl", ["--version"]).then(() => true, () => false))) {
+    t.diagnostic("skipped (no systemctl here)");
+    return;
+  }
+  for (const run of ["first", "second"]) {
+    await systemctl(enable);
+    assert.deepEqual(await links(), [`multi-user.target.wants/${SANDBOX_RELAY_UNIT}`], run);
+  }
+  await systemctl("disable");
+  assert.deepEqual(await links(), []);
+});
+
 test("egress filter: port 443 opens with the forwarder and closes on re-install without it and on --remove (nft in a user namespace)", async (t) => {
   const here = path.dirname(new URL(import.meta.url).pathname);
   const nftFile = path.join(here, "firewall", "buzz-sandbox.nft");
@@ -1163,7 +1257,7 @@ test("install-relay-forwarder.sh: a ufw refusal stops the install before the soc
   assert.deepEqual(await calls(), [
     "systemctl daemon-reload",
     `ufw allow in on buzzsbx0 to 172.30.0.1 port 443 proto tcp comment buzz-sandbox-relay`,
-    "systemctl enable buzz-sandbox-relay.socket",
+    "systemctl reenable buzz-sandbox-relay.socket",
     "systemctl restart buzz-sandbox-relay.socket",
     "systemctl try-restart buzz-sandbox-relay.service",
     "systemctl is-active --quiet buzz-sandbox-relay.socket",
@@ -1240,7 +1334,7 @@ test("install-relay-forwarder.sh: opens the host firewall before the socket star
   const remove = script.slice(script.indexOf('if [[ "${1:-}" == "--remove" ]]; then'), script.indexOf('upstream="${1:-}"'));
   assert.match(remove, /\n  close_host_firewall \|\| true\n/);
   const open = script.indexOf("\nopen_host_firewall\n");
-  assert.ok(open > 0 && open < script.indexOf('systemctl enable "$socket"\n'));
+  assert.ok(open > 0 && open < script.indexOf('systemctl reenable "$socket"\n'));
   // The listener check runs before anything is installed.
   assert.ok(script.indexOf("# --- upstream listener ---") < script.indexOf('install -m 644 "$dir/$socket"'));
   assert.ok(script.indexOf("# --- upstream listener ---") > script.indexOf("systemctl is-active --quiet buzz-sandbox-firewall.service"));
@@ -1437,10 +1531,11 @@ test("docker-run maps the relay name to the forwarder only while it is active", 
   const stubs = path.join(tmp, "stubs");
   await fs.mkdir(stubs);
   const argsLog = path.join(tmp, "docker-args");
-  // systemctl: the firewall is always active; the relay socket only when RELAY_ACTIVE=1.
+  // systemctl: the firewall is always active; the relay socket only when RELAY_ACTIVE=1,
+  // and it is installed (enabled) when RELAY_ENABLED=1.
   await fs.writeFile(
     path.join(stubs, "systemctl"),
-    `#!/bin/sh\ncase "$*" in\n  *${SANDBOX_RELAY_UNIT}*) [ "$RELAY_ACTIVE" = 1 ] ;;\n  *) exit 0 ;;\nesac\n`,
+    `#!/bin/sh\ncase "$*" in\n  *is-enabled*) [ "$RELAY_ENABLED" = 1 ] ;;\n  *${SANDBOX_RELAY_UNIT}*) [ "$RELAY_ACTIVE" = 1 ] ;;\n  *) exit 0 ;;\nesac\n`,
     { mode: 0o755 },
   );
   await fs.writeFile(
@@ -1457,7 +1552,7 @@ test("docker-run maps the relay name to the forwarder only while it is active", 
   await new Promise((resolve) => sock.listen(path.join(sockDir, "proxy.sock"), resolve));
   t.after(() => sock.close());
 
-  const added = async ({ relayActive, gateway = SANDBOX_GATEWAY, relayHost = "relay.example.ts.net\n" }) => {
+  const added = async ({ relayActive, relayEnabled = relayActive, gateway = SANDBOX_GATEWAY, relayHost = "relay.example.ts.net\n" }) => {
     await fs.writeFile(path.join(agentDir, "sandbox-relay-host"), relayHost);
     await fs.rm(argsLog, { force: true });
     const { stderr } = await promisify(execFile)("bash", [path.join(here, "docker-run"), PUBKEY_A], {
@@ -1466,6 +1561,7 @@ test("docker-run maps the relay name to the forwarder only while it is active", 
         HOME: tmp,
         XDG_RUNTIME_DIR: path.join(tmp, "run"),
         RELAY_ACTIVE: relayActive ? "1" : "0",
+        RELAY_ENABLED: relayEnabled ? "1" : "0",
         GATEWAY: gateway,
       },
     });
@@ -1477,7 +1573,16 @@ test("docker-run maps the relay name to the forwarder only while it is active", 
   assert.deepEqual(on.hosts, [`relay.example.ts.net:${SANDBOX_GATEWAY}`]);
   assert.ok(on.args.indexOf("--add-host") < on.args.indexOf("buzz-host-sandbox:latest"));
   // Forwarder not running: public name, as before (dual-stack with Funnel).
-  assert.deepEqual((await added({ relayActive: false })).hosts, []);
+  const never = await added({ relayActive: false });
+  assert.deepEqual(never.hosts, []);
+  assert.equal(never.stderr, "");
+  assert.equal(on.stderr, "");
+  // Installed but off: the agent still starts, on the public name, and one line says so.
+  const off = await added({ relayActive: false, relayEnabled: true });
+  assert.deepEqual(off.hosts, []);
+  assert.ok(off.args.includes("buzz-host-sandbox:latest"));
+  assert.match(off.stderr, /^buzz-sandbox-relay\.socket is installed but not active; this agent uses the relay's public name .*\n$/);
+  assert.equal((await added({ relayActive: false, relayEnabled: true, relayHost: "" })).stderr, "");
   // A network with another gateway would point the name at an unfiltered address.
   const wrongGw = await added({ relayActive: true, gateway: "172.31.0.1" });
   assert.deepEqual(wrongGw.hosts, []);

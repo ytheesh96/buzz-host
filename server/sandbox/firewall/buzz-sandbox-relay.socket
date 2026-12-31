@@ -8,6 +8,21 @@ Documentation=https://github.com/ytheesh96/buzz-host
 # and only while this socket is active (see ExecStartPre/ExecStopPost).
 Requires=buzz-sandbox-firewall.service
 After=buzz-sandbox-firewall.service
+# Not a boot-time socket like the ones in sockets.target. The filter is an
+# ordinary service, so it starts after basic.target, which waits for
+# sockets.target; and every socket is ordered before sockets.target by default,
+# whatever its WantedBy= says. Together with the After= above that is a loop,
+# and systemd breaks it by not starting this socket (or any socket) at boot. So:
+# no default dependencies (the other ones are spelled out below), and
+# multi-user.target pulls it in. The filter keeps its own ordering.
+DefaultDependencies=no
+Requires=sysinit.target
+After=sysinit.target
+Conflicts=shutdown.target
+Before=shutdown.target
+# docker-run looks at this socket once, when it creates a container, so it must
+# be up (or have failed) before Docker can run one at boot.
+Before=docker.service
 
 [Socket]
 # The firewall's port 443 opening exists only while this socket is active:
@@ -26,4 +41,4 @@ IPAddressDeny=any
 IPAddressAllow=172.30.0.0/24
 
 [Install]
-WantedBy=sockets.target
+WantedBy=multi-user.target
