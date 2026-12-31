@@ -193,10 +193,15 @@ systemctl daemon-reload
 # behind a closed host firewall would time them out. If ufw refuses, set -e
 # ends the script here with the socket as it was.
 open_host_firewall
-systemctl enable "$socket"
+# reenable, not enable: it first drops the links an older version of the unit
+# made (sockets.target.wants, which kept the socket off after a reboot).
+systemctl reenable "$socket"
 systemctl restart "$socket"
 systemctl try-restart "$service" || true
-systemctl is-active --quiet "$socket"
+systemctl is-active --quiet "$socket" || {
+  echo "$socket was installed and enabled but did not start (sandboxed agents keep using the relay's public name); see: systemctl status $socket" >&2
+  exit 1
+}
 echo "installed $socket -> $upstream"
 echo "Test it from a throwaway container before restarting agents (want the relay's NIP-11 JSON, not a timeout):"
 echo "  docker run --rm --network buzz-sandbox --add-host <relay-name>:172.30.0.1 curlimages/curl -sS -m 8 https://<relay-name>/ -H 'Accept: application/nostr+json'"

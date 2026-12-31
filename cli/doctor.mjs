@@ -21,6 +21,7 @@ import {
   missingDesktopPrograms,
   packageManager,
 } from "../server/desktop/requirements.mjs";
+import { SANDBOX_RELAY_UNIT } from "../server/sandbox/docker.mjs";
 import { resolvePublicUrl } from "../server/tokens-cli.mjs";
 import { GATEWAY_RESTART_COMMAND, GATEWAY_UNIT, gatewayBinaryState, gatewayBlocked } from "../server/gateway-binary.mjs";
 import { readStatus, UPDATE_TIMER, updatePaths, updateSummary } from "../server/host-update.mjs";
@@ -30,7 +31,7 @@ export const DOCTOR_USAGE = `Usage: buzz-host doctor [--json]
 
 Check this machine: user service manager, linger, installed files, config,
 buzz-host and its ports, iroh and its gateway, agent runtimes (installed + signed in),
-Docker, agent desktops (Linux) and tokens. Read-only; fixes are printed, never applied.
+Docker, the sandbox relay forwarder, agent desktops (Linux) and tokens. Read-only; fixes are printed, never applied.
 Exits 1 when a check fails, 0 otherwise (warnings don't fail it).
 
 Options:
@@ -266,6 +267,9 @@ export async function runChecks(host) {
   const docker = await onPath(fs, "docker", env);
   add("docker", "info", docker ? "docker is on PATH (sandboxed agents available)" : "docker is not on PATH (only host agents; sandboxed agents need it)");
 
+  // --- the sandbox relay forwarder (optional system unit): say so when it's installed but off
+  if (host.platform === "linux") await relayForwarderCheck(host, add);
+
   // --- agent desktops (Linux): warn only when an agent has one turned on
   if (host.platform === "linux") await desktopChecks(host, add);
 
@@ -334,6 +338,17 @@ export async function updateChecks(host, config, add, { now = Date.now } = {}) {
       "the daily update skips that version; `buzz-host update` retries it");
   else if (status?.state === "failed") add("last-update", "warn", `the last update failed: ${status.error ?? "unknown error"}`, "see `journalctl --user -u buzz-host-update`, then `buzz-host update`");
   else if (status?.state === "done" && status.finishedAt) add("last-update", "info", `last update ${status.from ?? "?"} -> ${status.to ?? "?"} ${ago(now() - Date.parse(status.finishedAt))}`);
+}
+
+/** Never "fail": sandboxed agents then use the relay's public name. Nothing when it isn't installed. */
+async function relayForwarderCheck({ run }, add) {
+  const ask = (verb) => run("systemctl", [verb, SANDBOX_RELAY_UNIT], { timeout: 15_000 }).then((r) => String(r.stdout).trim(), (e) => String(e.stdout ?? "").trim());
+  if ((await ask("is-enabled")) !== "enabled") return;
+  const state = await ask("is-active");
+  if (state === "active") add("relay-forwarder", "ok", "the sandbox relay forwarder is on (sandboxed agents reach the relay on this computer)");
+  else
+    add("relay-forwarder", "warn", `the sandbox relay forwarder is installed but ${state || "its state is unknown"}: sandboxed agents started now use the relay's public name, and ones started while it was on can't reach the relay`,
+      `see \`systemctl status ${SANDBOX_RELAY_UNIT}\`, run \`sudo systemctl start ${SANDBOX_RELAY_UNIT}\`, then restart the sandboxed agents (if it is off after every reboot, re-run \`sudo server/sandbox/install-relay-forwarder.sh 127.0.0.1:<port>\` with the same port as before; see docs/relay-front-door.md)`);
 }
 
 /** Xvnc, Xfce, a browser and cua-driver for this CPU, with the one command that installs what's missing. */
