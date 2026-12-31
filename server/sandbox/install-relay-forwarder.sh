@@ -118,7 +118,7 @@ if [[ "${1:-}" == "--remove" ]]; then
   rm -f "/etc/systemd/system/$socket" "/etc/systemd/system/$service"
   rm -rf "$dropin_dir"
   systemctl daemon-reload
-  # The socket's ExecStopPost already did this; make sure the opening is gone
+  # The socket already did this when it stopped; make sure the opening is gone
   # even if the socket was never started from this checkout.
   nft flush chain inet buzz_sandbox relay_forwarder 2>/dev/null || true
   close_host_firewall || true

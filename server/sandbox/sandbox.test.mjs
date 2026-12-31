@@ -867,7 +867,8 @@ test("egress filter: the only opening is the relay forwarder on the bridge gatew
   assert.match(code, /chain relay_forwarder \{\s*\}/);
   // Base chains stay policy accept for other traffic, so default-deny for the
   // bridge comes from the catch-all drops, which must follow the jump.
-  const input = code.slice(code.indexOf("chain input"), code.indexOf("chain forward"));
+  const rules = code.slice(code.lastIndexOf("table inet buzz_sandbox {")); // what comes before only clears the old ones
+  const input = rules.slice(rules.indexOf("chain input"), rules.indexOf("chain forward"));
   const inputRules = input.split("\n").map((l) => l.trim()).filter((l) => l.startsWith("iifname"));
   assert.deepEqual(inputRules, [
     `iifname "${SANDBOX_BRIDGE}" ip daddr ${SANDBOX_GATEWAY} tcp dport ${SANDBOX_RELAY_PORT} jump relay_forwarder`,
@@ -876,17 +877,26 @@ test("egress filter: the only opening is the relay forwarder on the bridge gatew
   ]);
   assert.equal(code.match(/jump relay_forwarder/g).length, 1);
   // The forward chain (LAN, tailnet, IPv6, other containers) has no exception.
-  const forward = code.slice(code.indexOf("chain forward"));
+  const forward = rules.slice(rules.indexOf("chain forward"));
   assert.ok(!/\baccept\b/.test(forward.replace(/policy accept;/, "")));
 
-  // The socket opens the chain on start and flushes it on stop; the firewall
-  // unit only puts the accept back while the socket is active.
-  const open = "'flush chain inet buzz_sandbox relay_forwarder; add rule inet buzz_sandbox relay_forwarder counter accept'";
-  assert.deepEqual(socket.match(/^ExecStartPre=.*$/gm), [`ExecStartPre=/usr/bin/nft ${open}`]);
-  assert.deepEqual(socket.match(/^ExecStopPost=.*$/gm), ["ExecStopPost=-/usr/bin/nft flush chain inet buzz_sandbox relay_forwarder"]);
-  const reopen = `/bin/sh -c '! systemctl -q is-active ${SANDBOX_RELAY_UNIT} || /usr/bin/nft "${open.slice(1, -1)}"'`;
-  assert.deepEqual(firewallUnit.match(/^ExecStartPost=.*$/gm), [`ExecStartPost=${reopen}`]);
-  assert.deepEqual(firewallUnit.match(/^ExecReload=.*$/gm), ["ExecReload=/usr/bin/nft -f /etc/buzz-host/buzz-sandbox.nft", `ExecReload=${reopen}`]);
+  // Only the socket opens the chain, once it is bound. It closes it before it lets go of
+  // the address, and after any failure. The firewall unit starts with it closed, and its
+  // reload leaves it alone.
+  const execs = (unit) => unit.match(/^Exec.*$/gm);
+  const flush = "/usr/bin/nft flush chain inet buzz_sandbox relay_forwarder";
+  const load = "/usr/bin/nft -f /etc/buzz-host/buzz-sandbox.nft";
+  assert.deepEqual(execs(socket), [
+    "ExecStartPost=/usr/bin/nft 'flush chain inet buzz_sandbox relay_forwarder; add rule inet buzz_sandbox relay_forwarder counter accept'",
+    `ExecStopPre=-${flush}`,
+    `ExecStopPost=-${flush}`,
+  ]);
+  assert.deepEqual(execs(firewallUnit), [`ExecStartPre=-${flush}`, `ExecStart=${load}`, `ExecReload=${load}`, "ExecStop=/usr/bin/nft delete table inet buzz_sandbox"]);
+  // Loading the file replaces every set and chain in it but that one.
+  assert.deepEqual(
+    [...code.matchAll(/^delete (set|chain) inet buzz_sandbox (\w+)$/gm)].map(([, kind, name]) => `${kind} ${name}`).sort(),
+    [...rules.matchAll(/^\t(set|chain) (\w+) \{/gm)].map(([, kind, name]) => `${kind} ${name}`).filter((one) => one !== "chain relay_forwarder").sort(),
+  );
 
   // The forwarder listens on that same address and port, only for the sandbox subnet.
   assert.match(socket, new RegExp(`^ListenStream=${SANDBOX_GATEWAY.replaceAll(".", "\\.")}:${SANDBOX_RELAY_PORT}$`, "m"));
@@ -911,14 +921,14 @@ test("egress filter: the only opening is the relay forwarder on the bridge gatew
 });
 
 // A unit folder as `systemctl enable` leaves it, with the shipped units, a stand-in
-// Docker, and the relay socket (`socket` is its text) wanted by `wantedBy`.
-async function bootUnits(t, { socket, wantedBy }) {
+// Docker (`docker`: more of its [Unit]), and the relay socket (`socket` is its text) wanted by `wantedBy`.
+async function bootUnits(t, { socket, wantedBy, docker }) {
   const here = path.dirname(new URL(import.meta.url).pathname);
   const dir = await makeTempDir("buzz-boot-units-");
   t.after(() => fs.rm(dir, { recursive: true, force: true }));
   for (const name of [SANDBOX_FIREWALL_UNIT, "buzz-sandbox-relay.service"]) await fs.copyFile(path.join(here, "firewall", name), path.join(dir, name));
   await fs.writeFile(path.join(dir, SANDBOX_RELAY_UNIT), socket);
-  await fs.writeFile(path.join(dir, "docker.service"), "[Unit]\nRequires=docker.socket\nAfter=docker.socket\n[Service]\nExecStart=/bin/true\n");
+  await fs.writeFile(path.join(dir, "docker.service"), `[Unit]\n${docker}Requires=docker.socket\nAfter=docker.socket\n[Service]\nExecStart=/bin/true\n`);
   await fs.writeFile(path.join(dir, "docker.socket"), "[Socket]\nListenStream=/run/docker.sock\n");
   for (const [target, unit] of [
     ["multi-user.target", SANDBOX_FIREWALL_UNIT],
@@ -964,13 +974,15 @@ test("relay forwarder: the socket starts at boot (no ordering cycle), after the 
     assert.ok(lines.includes(line), line);
   assert.deepEqual(lines.filter((l) => l.startsWith("WantedBy=")), ["WantedBy=multi-user.target"]);
 
-  const cycles = async (text, wantedBy) => bootCycles(await bootUnits(t, { socket: text, wantedBy }));
+  const cycles = async (text, wantedBy, docker = "") => bootCycles(await bootUnits(t, { socket: text, wantedBy, docker }));
   const now = await cycles(socket, "multi-user.target");
   if (now === null) {
     t.diagnostic("skipped the boot check (no systemd-analyze here)");
     return;
   }
   assert.deepEqual(now, []);
+  // Some systems' Docker has no default dependencies, so it isn't ordered after basic.target.
+  assert.deepEqual(await cycles(socket, "multi-user.target", "DefaultDependencies=no\n"), []);
   // An install that stopped half-way (new unit, old link) boots too.
   assert.deepEqual(await cycles(socket, "sockets.target"), []);
   // The check does find the cycle: the unit as it was before, and with only its WantedBy= changed.
@@ -1005,7 +1017,7 @@ test("install-relay-forwarder.sh: re-running it moves the old sockets.target lin
   assert.deepEqual(await links(), []);
 });
 
-test("egress filter: port 443 opens with the forwarder and closes on re-install without it and on --remove (nft in a user namespace)", async (t) => {
+test("egress filter: port 443 opens and closes with the forwarder only, and a reload leaves it as it is (nft in a user namespace)", async (t) => {
   const here = path.dirname(new URL(import.meta.url).pathname);
   const nftFile = path.join(here, "firewall", "buzz-sandbox.nft");
   const socket = await fs.readFile(path.join(here, "firewall", "buzz-sandbox-relay.socket"), "utf8");
@@ -1013,38 +1025,32 @@ test("egress filter: port 443 opens with the forwarder and closes on re-install 
   const installer = await fs.readFile(path.join(here, "install-relay-forwarder.sh"), "utf8");
   // Run the units' own commands (systemd word splitting is plain shell quoting here).
   const cmd = (unit, key) => unit.match(new RegExp(`^${key}=(.*)$`, "m"))[1].replace(/^-/, "");
-  const startSocket = cmd(socket, "ExecStartPre");
-  const stopSocket = cmd(socket, "ExecStopPost");
-  const firewallPost = cmd(firewallUnit, "ExecStartPost");
+  const local = (command) => command.replaceAll("/usr/bin/nft", "nft").replace("/etc/buzz-host/buzz-sandbox.nft", `"${nftFile}"`);
+  const [open, close, closed, before, load, reload, unload] = [
+    [socket, "ExecStartPost"], [socket, "ExecStopPre"], [socket, "ExecStopPost"],
+    [firewallUnit, "ExecStartPre"], [firewallUnit, "ExecStart"], [firewallUnit, "ExecReload"], [firewallUnit, "ExecStop"],
+  ].map(([unit, key]) => local(cmd(unit, key)));
   const removeFlush = installer.match(/^\s*(nft flush chain inet buzz_sandbox relay_forwarder) 2>\/dev\/null \|\| true$/m)[1];
-  const tmp = await makeTempDir("buzz-nft-relay-");
-  t.after(() => fs.rm(tmp, { recursive: true, force: true }));
-  // `systemctl -q is-active <socket>` answers from a flag file the script flips.
-  await fs.writeFile(
-    path.join(tmp, "systemctl"),
-    `#!/bin/bash\n[[ "$1 $2" == "-q is-active" && "$3" == "${SANDBOX_RELAY_UNIT}" && -e "${tmp}/socket-active" ]]\n`,
-    { mode: 0o755 },
-  );
   const state = (label) => `printf '%s ' ${label}; nft list chain inet buzz_sandbox relay_forwarder | grep -c 'accept' || true`;
+  const others = "nft list table inet buzz_sandbox | grep -v 'counter packets 0 bytes 0 accept'";
+  const start = `{ ${before} 2>/dev/null || true; }; ${load}`;
   const script = [
     "set -e",
-    `export PATH="${tmp}:$PATH"`,
-    `install_firewall() { nft -f "${nftFile}"; ${firewallPost.replaceAll("/usr/bin/nft", "nft")}; }`,
-    "install_firewall",
-    state("fresh"),
-    // install-relay-forwarder.sh: socket starts.
-    `touch "${tmp}/socket-active"; ${startSocket.replaceAll("/usr/bin/nft", "nft")}`,
-    state("installed"),
-    // install-firewall.sh re-run with the forwarder still active: the accept comes back once.
-    "install_firewall",
-    state("rerun-with-forwarder"),
-    // --remove: the socket stops (ExecStopPost) and the installer flushes too.
-    `rm "${tmp}/socket-active"; ${stopSocket.replaceAll("/usr/bin/nft", "nft")}; ${removeFlush}`,
-    state("removed"),
-    // install-firewall.sh re-run without the forwarder: nothing is re-opened.
-    `touch "${tmp}/socket-active"; ${startSocket.replaceAll("/usr/bin/nft", "nft")}; rm "${tmp}/socket-active"`,
-    "install_firewall",
-    state("rerun-without-forwarder"),
+    start, state("fresh"), `all="$(${others})"`,
+    open, state("socket-on"),
+    // A reload, twice: open as before, once, and the other rules made anew.
+    "nft add rule inet buzz_sandbox forward counter accept; nft add element inet buzz_sandbox blocked4 '{ 203.0.113.0/24 }'",
+    reload, reload, state("reload-on"), `[[ "$(${others})" == "$all" ]] && echo same-rules`,
+    close, state("socket-stops"), closed,
+    reload, state("reload-off"),
+    // The filter starts closed, also over what an earlier run left.
+    open, start, state("filter-starts"),
+    // A restart of it: the socket is stopped first and opens the port again after it.
+    open, close, closed, unload, start, state("filter-restarts"), open, state("socket-back"),
+    removeFlush, state("removed"),
+    // Over the rules an older version loaded.
+    unload, "nft 'table inet buzz_sandbox { set blocked4 { type ipv4_addr; flags interval; }; chain relay_forwarder { }; chain input { type filter hook input priority filter - 10; policy accept; iifname \"buzzsbx0\" drop; }; chain forward { type filter hook forward priority filter - 10; policy accept; ip daddr @blocked4 drop; }; }'",
+    load, `[[ "$(${others})" == "$all" ]] && echo same-rules`,
   ].join("\n");
   const run = await promisify(execFile)("unshare", ["-rn", "bash", "-c", script]).then(
     ({ stdout }) => stdout,
@@ -1055,11 +1061,8 @@ test("egress filter: port 443 opens with the forwarder and closes on re-install 
     return;
   }
   assert.deepEqual(run.trim().split("\n"), [
-    "fresh 0",
-    "installed 1",
-    "rerun-with-forwarder 1",
-    "removed 0",
-    "rerun-without-forwarder 0",
+    "fresh 0", "socket-on 1", "reload-on 1", "same-rules", "socket-stops 0", "reload-off 0",
+    "filter-starts 0", "filter-restarts 0", "socket-back 1", "removed 0", "same-rules",
   ]);
 });
 
@@ -1231,6 +1234,27 @@ esac`,
   // A wider or different rule doesn't count as either.
   r = await runBlock(block, "open_host_firewall", { ...env, SHOWN: `ufw allow in on buzzsbx0 to any port 443 proto tcp comment 'buzz-sandbox-relay'` });
   assert.match(r.stdout, /ufw is active: added/);
+});
+
+test("install-firewall.sh: a filter that is on is reloaded in one step, never restarted (no moment without it)", async (t) => {
+  const here = path.dirname(new URL(import.meta.url).pathname);
+  const script = await fs.readFile(path.join(here, "install-firewall.sh"), "utf8");
+  const install = script.slice(script.indexOf('systemctl enable "$unit"'), script.lastIndexOf('systemctl is-active --quiet "$unit"'));
+  const { env } = await forwarderBlock(t, "# --- host firewall", "# --- end host firewall ---", {
+    systemctl: `echo "systemctl $*" >> "$LOG"; case "$1 $3" in "is-active buzz-sandbox-firewall.service") [[ -n "$FILTER_ON" ]] ;; "is-active buzz-sandbox-relay.socket") [[ -n "$SOCKET_ON" ]] ;; esac`,
+    nft: `echo "nft $*" >> "$LOG"`,
+  });
+  const calls = async (more) => {
+    await fs.rm(env.LOG, { force: true });
+    const r = await runBlock("unit=buzz-sandbox-firewall.service", install, { ...env, ...more });
+    assert.equal(r.code, 0, r.stderr);
+    return (await readLog(env.LOG)).split("\n").filter((l) => l && !l.includes("is-active") && !l.includes(" enable "));
+  };
+  assert.deepEqual(await calls({}), ["systemctl restart buzz-sandbox-firewall.service"]);
+  assert.deepEqual(await calls({ FILTER_ON: "1", SOCKET_ON: "1" }), ["systemctl reload buzz-sandbox-firewall.service", "systemctl try-restart buzz-sandbox-relay.socket"]);
+  assert.deepEqual(await calls({ FILTER_ON: "1" }), [
+    "systemctl reload buzz-sandbox-firewall.service", "systemctl try-restart buzz-sandbox-relay.socket", "nft flush chain inet buzz_sandbox relay_forwarder",
+  ]);
 });
 
 test("install-relay-forwarder.sh: a ufw refusal stops the install before the socket is enabled or started", async (t) => {

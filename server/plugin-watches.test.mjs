@@ -22,6 +22,10 @@ after(() => rmSync(HOME, { recursive: true, force: true }));
 const posix = { skip: process.platform === "win32" };
 const quiet = { log() {}, warn() {}, error() {} };
 const MINUTE = 60_000;
+const until = async (what) => {
+  for (let i = 0; i < 500 && !what(); i += 1) await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.ok(what());
+};
 const pull = (number) => `https://github.com/example-org/demo/pull/${number}`;
 
 /** buzz-host's Attention with one agent of one owner. `wait(ms)`: the clock goes on, and
@@ -192,6 +196,33 @@ test("whose a pull request is, is asked for each wake; without an answer it isn'
   await it.restart({ killed: true });
   await it.wait(5_000);
   assert.deepEqual((await it.wakes()).map(({ observed }) => observed[0].kind), [9]);
+});
+
+test("whose a pull request is, is asked once more when gh fails or hangs, and not a third time", posix, async (t) => {
+  const it = await setup(t);
+  const url = pull(7);
+  const asked = async (ownerFails, more) => {
+    const before = (await it.gh.log()).length;
+    await it.gh.all({ ownerFails });
+    const own = await it.tools.ownPulls([url], undefined, { timeout: 2_000, ...more });
+    return [own.has(url), (await it.gh.log()).length - before];
+  };
+  assert.deepEqual(await asked([]), [true, 1]);
+  for (const how of ["down", "half", "hangs"]) assert.deepEqual(await asked([how]), [true, 2], how);
+  assert.deepEqual(await asked(["down", "half", "down"]), [false, 2]);
+  // An answer that says no is an answer.
+  await it.gh.set(7, { gone: true });
+  assert.deepEqual(await asked([]), [false, 1]);
+  // Stopped during the pause: not asked again.
+  const stop = new AbortController();
+  const before = (await it.gh.log()).length;
+  await it.gh.all({ ownerFails: ["down"] });
+  const own = it.tools.ownPulls([url], stop.signal);
+  while ((await it.gh.log()).length === before) await new Promise((resolve) => setTimeout(resolve, 20));
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  stop.abort();
+  assert.equal((await own).size, 0);
+  assert.equal((await it.gh.log()).length, before + 1);
 });
 
 test("each fixed sentence is one the plugin says", posix, async (t) => {
@@ -372,7 +403,8 @@ test("all that GitHub's tools and watches ask gh is let through", posix, async (
   const asked = async (work) => {
     const before = (await it.gh.queries()).length;
     await work();
-    return (await it.gh.queries()).slice(before).map((query) => [/^query \( \$ids :/, /viewer \{ login \}/, /viewerDefaultMergeMethod/].findIndex((part) => part.test(query))).map((n) => ["text", "watch", "details", "state"].at(n)).join();
+    const known = [["text", /^query \( \$ids :/], ["watch", /viewer \{ login \}/], ["details", /viewerDefaultMergeMethod/], ["state", /\{ pullRequest \( number : \$p0 \) \{ state title isDraft /]];
+    return (await it.gh.queries()).slice(before).map((query) => known.find(([, part]) => part.test(query))?.[0] ?? `unknown: ${query}`).join();
   };
   const state = (more) => () => it.tools.call(it.agent.pubkey, "github_pr_state", { url: pull(7), ...more }, it.session);
   await it.gh.set(7, { said: [{ id: "C_1", by: "example", text: "An old remark." }] });
@@ -549,7 +581,7 @@ test("a chat moved to a runtime whose shell isn't known rests its watches", posi
 // ---------- scheduling and saving, with a made-up plugin ----------
 
 /** `it.check(storage, slugs)`: what the plugin does each time. */
-async function madeUp(t) {
+async function madeUp(t, more) {
   let it;
   it = await setup(t, {
     tools: () => ({
@@ -560,6 +592,7 @@ async function madeUp(t) {
         const { said = [], over = [], failed = [], trouble, ...stored } = (await it.check?.(storage, slugs, signal)) ?? {};
         return { said, over, failed, trouble, storage: stored.storage ?? storage };
       },
+      ...more,
     }),
   });
   it.checks = [];
@@ -611,6 +644,29 @@ test("news is told once, wherever buzz-host was stopped", async (t) => {
   }
   await it.wait(5 * MINUTE);
   assert.deepEqual(await it.wakes(), []);
+});
+
+test("while GitHub is asked whose a pull request is, what was said is saved, and other agents' checks go on", async (t) => {
+  let answer;
+  const it = await madeUp(t, { ownPulls: () => new Promise((resolve) => (answer = resolve)) });
+  await it.call("watch_add", { id: "x", interest: "pr", type: "source", provider: "attention/github-pr", config: { pr: pull(7) }, channel: it.chat, enabled: true, expected_state: ABSENT });
+  const other = await addAgent(it.dataDir, it.owner);
+  await it.attention.setEnabled(other.pubkey, true);
+  const call = (name, args) => it.attention.callTool(other.pubkey, name, args, it.session);
+  await call("interest_set", { id: "pr", instructions: "Get it merged.", expected_state: ABSENT });
+  await call("watch_add", { id: "other", interest: "pr", type: "source", provider: "made/up", config: { of: "pot" }, enabled: true, expected_state: ABSENT });
+  const text = `CI passed for ${pull(7)}.`;
+  it.check = (storage, [slug]) => (slug === "watch/x" && !storage.told ? { said: [{ slug, text }], storage: { told: true } } : {});
+  mock.timers.tick(MINUTE);
+  await it.attention.tick();
+  await until(() => answer);
+  assert.equal((await it.state()).sources.watches["watch/x"].said, text, "saved before the question");
+  await it.attention.pluginWatches.settled(other.pubkey);
+  assert.deepEqual(it.checks.flat().sort(), ["watch/other", "watch/w", "watch/x"]);
+  assert.deepEqual(await it.wakes(), []);
+  answer(new Set([pull(7)]));
+  await it.attention.pluginWatches.settled(it.agent.pubkey);
+  assert.deepEqual((await it.wakes()).map(({ observed }) => observed[0].kind), [FIXED_TEXT]);
 });
 
 test("another source's words are never fixed text, even GitHub's", async (t) => {

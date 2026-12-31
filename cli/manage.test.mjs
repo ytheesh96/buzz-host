@@ -5,9 +5,11 @@ import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import fs from "node:fs/promises";
+import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import tls from "node:tls";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { createTokenStore } from "../server/auth.mjs";
@@ -63,6 +65,7 @@ async function setup(t, { platform = "linux", config = { port: 8457, guestPort: 
     state.calls.push([cmd, ...args]);
     if (cmd === "systemctl") {
       // System units (no --user): the sandbox relay forwarder, not installed unless a test says so.
+      if (args[0] === "show" && args.at(-1) === "buzz-sandbox-relay.service") return { stdout: state.system.show ?? "\n" };
       if (args[0] !== "--user") {
         const s = state.system?.[args[0]] ?? (args[0] === "is-enabled" ? "not-found" : "inactive");
         if (s === "enabled" || s === "active") return { stdout: `${s}\n` };
@@ -722,6 +725,12 @@ test("doctor: version, daily updates, last check and last update; never a failur
   assert.equal(c["update-check"].status, "info");
 });
 
+async function selfSigned(t) {
+  const cwd = await tmp(t);
+  await realRun("openssl", ["req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-days", "1", "-subj", "/CN=relay.example.org", "-keyout", "key", "-out", "cert"], { cwd });
+  return { key: await fs.readFile(path.join(cwd, "key")), cert: await fs.readFile(path.join(cwd, "cert")) };
+}
+
 test("doctor: the sandbox relay forwarder: silent when not installed, a warning when installed but off", async (t) => {
   const check = async (system, platform = "linux") => {
     const { host, io, state } = await setup(t, { platform, extra: { system } });
@@ -732,7 +741,36 @@ test("doctor: the sandbox relay forwarder: silent when not installed, a warning 
   assert.equal(none.c, undefined);
   assert.deepEqual(none.state.calls.filter((c) => c.includes("buzz-sandbox-relay.socket")), [["systemctl", "is-enabled", "buzz-sandbox-relay.socket"]]);
   assert.equal((await check({ "is-enabled": "disabled" })).c, undefined);
-  assert.equal((await check({ "is-enabled": "enabled", "is-active": "active" })).c.status, "ok");
+
+  // On, but only as good as the front door behind it: a real one, one that is gone, one that hangs, and others.
+  const { key, cert } = await selfSigned(t);
+  const listen = async (server, host = "127.0.0.1") => {
+    const open = new Set();
+    server.on("connection", (socket) => { socket.on("error", () => {}); open.add(socket); }).on("tlsClientError", () => {});
+    await new Promise((resolve, reject) => server.once("error", reject).listen(0, host, resolve));
+    t.after(() => { for (const socket of open) socket.destroy(); server.close(); });
+    return `${server.address().port}`;
+  };
+  const on = async (upstream, more = "") => (await check({ "is-enabled": "enabled", "is-active": "active", show: `${more}BUZZ_SANDBOX_RELAY_UPSTREAM=${upstream}\n` })).c;
+  const door = await listen(tls.createServer({ key, cert }));
+  assert.equal((await on(`127.0.0.1:${door}`)).status, "ok");
+  assert.equal((await on(`127.0.0.1:${door}`, "OTHER=1 ")).status, "ok");
+  // Caddy has no certificate for a connection that gives no name, and says so: an answer too.
+  assert.equal((await on(`127.0.0.1:${await listen(tls.createServer())}`)).status, "ok");
+  const six = await listen(tls.createServer({ key, cert }), "::1").catch(() => null);
+  if (six) assert.equal((await on(`[::1]:${six}`)).status, "ok");
+  const gone = net.createServer();
+  const free = await listen(gone);
+  await new Promise((resolve) => gone.close(resolve));
+  for (const port of [free, await listen(net.createServer(() => {})), await listen(net.createServer((socket) => socket.end("HTTP/1.1 400 Bad Request\r\n\r\n")))]) {
+    const c = await on(`127.0.0.1:${port}`);
+    assert.equal(c.status, "warn");
+    assert.match(c.message, new RegExp(`is on, but .*front door .*doesn't answer \\(port ${port}\\)`));
+    assert.match(c.hint, /sudo systemctl restart buzz-relay-front-door/);
+  }
+  const unknown = (await check({ "is-enabled": "enabled", "is-active": "active" })).c;
+  assert.deepEqual([unknown.status, /isn't known/.test(unknown.message)], ["warn", true]);
+
   for (const s of ["inactive", "failed"]) {
     const { c } = await check({ "is-enabled": "enabled", "is-active": s });
     assert.equal(c.status, "warn");

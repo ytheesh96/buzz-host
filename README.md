@@ -189,9 +189,12 @@ What it can and can't do:
   need its public name (for example once Funnel is off). The filter's only
   possible opening is TCP 443 to the bridge gateway `172.30.0.1`, from the
   bridge only, and it exists only while `buzz-sandbox-relay.socket` is active:
-  the socket adds that accept when it starts and removes it when it stops.
-  Re-running `install-firewall.sh` or a reboot loads the filter with port 443
-  closed, and it reopens only if the socket is active. So without the
+  the socket adds that accept once it listens and removes it before it stops, or
+  when anything fails. A reboot loads the filter with port 443 closed, and only
+  the socket's own start opens it again. A reload of the filter leaves the opening
+  as it is. Re-running `install-firewall.sh` replaces the rules in one step, so
+  running agents are never without the filter, and restarts the socket, which
+  drops their relay connections for a moment. So without the
   forwarder (never installed, or `--remove`), nothing on this host's port 443
   is reachable from a container, even a service listening on `0.0.0.0:443`.
   The socket pipes the bytes, unchanged, to the relay's TLS front door, which
@@ -813,7 +816,7 @@ to agents it runs itself, so buzz-host runs them too, from the plugins' own code
     exception: the wake is only the plugin's own fixed sentences (merged, closed, CI passed, conflicts,
     ready to merge), the account `gh` is signed in to opened the pull request, and both its repository
     and the one its branch comes from belong to that account. buzz-host asks GitHub that right before
-    the wake. Organizations' repositories, forks by others, pull requests opened by others or by an app
+    the wake, and once more if `gh` brings no answer. Organizations' repositories, forks by others, pull requests opened by others or by an app
     such as Dependabot, and anything it can't find out don't count. Then the next timer or
     task result counts as before the wake. Background work that comes back before that is refused as the
     wake's turn is, also when the owner's own turn started it. All this is only about what buzz-host tells
@@ -1348,7 +1351,7 @@ exits 2).
 | `claude-token set \| clear \| status` | Store or remove the long-lived `claude setup-token` sign-in for Claude agents (read from stdin; see [Claude sign-in that doesn't expire](#claude-sign-in-that-doesnt-expire-claude-setup-token)) |
 | `runtimes add \| list \| show \| rm \| enable \| disable \| secret \| test` | Custom runtimes: any CLI that speaks ACP over stdio (see [Custom runtimes](#custom-runtimes-bring-your-own-harness)) |
 | `desktop install-driver [--force]` | Install cua-driver for this CPU (linux x64 or arm64) for agent desktops; the download must match the pinned sha256 (see [Agent desktops](#agent-desktops)) |
-| `doctor` | Read-only checks: user service manager and linger, installed files, config, buzz-host and its ports, iroh and its gateway, runtimes installed and signed in (Claude, Hermes, Antigravity; custom runtimes installed and usable), agents still on Codex, Docker, the sandbox relay forwarder when it is installed but off, agent desktop packages and cua-driver (Linux), tokens, and the installed version with daily updates on/off, the last release check and the last update (these never fail). Prints a fix for each problem; exit 1 if a check fails |
+| `doctor` | Read-only checks: user service manager and linger, installed files, config, buzz-host and its ports, iroh and its gateway, runtimes installed and signed in (Claude, Hermes, Antigravity; custom runtimes installed and usable), agents still on Codex, Docker, the sandbox relay forwarder when it is installed but off or the front door behind it does not answer, agent desktop packages and cua-driver (Linux), tokens, and the installed version with daily updates on/off, the last release check and the last update (these never fail). Prints a fix for each problem; exit 1 if a check fails |
 
 An `agent` is a name (case-insensitive) or a pubkey prefix of 4+ hex digits. `status --json` looks like
 the block below. `gateway` is `null` unless the optional iroh gateway unit runs; then it is

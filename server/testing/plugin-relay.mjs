@@ -132,7 +132,7 @@ export async function fakePulls(dir) {
   };
   await save();
   await fs.writeFile(path.join(dir, "gh"), `#!${process.execPath}
-import("node:fs").then(({ appendFileSync, readFileSync }) => {
+import("node:fs").then(({ appendFileSync, readFileSync, writeFileSync }) => {
   const { query, variables = {} } = JSON.parse(readFileSync(0, "utf8"));
   appendFileSync(${JSON.stringify(path.join(dir, "queries.log"))}, JSON.stringify(query) + "\\n");
   appendFileSync(${JSON.stringify(path.join(dir, "gh.log"))}, (variables.ids ? "text" : "pulls " + Object.keys(variables).filter((key) => key[0] === "p").map((key) => variables[key])) + "\\n");
@@ -147,7 +147,11 @@ import("node:fs").then(({ appendFileSync, readFileSync }) => {
     }) } }));
   // The question whose a pull request is (plugin-tools.mjs ownPulls) can go wrong by itself.
   const asksOwner = query.includes("headRepository{owner{id}}");
-  if (asksOwner && now.ownerDown) { console.error("error connecting to api.github.com"); process.exit(1); }
+  const fails = asksOwner && now.ownerFails?.shift();
+  if (fails) writeFileSync(${JSON.stringify(file)}, JSON.stringify(now));
+  if (fails === "hangs") return void setTimeout(() => {}, 60_000);
+  if (fails === "half") return console.log('{"data":{"viewer":');
+  if (asksOwner && (now.ownerDown || fails)) { console.error("error connecting to api.github.com"); process.exit(1); }
   const owner = (id) => (id === null ? null : { owner: { id } });
   const data = { viewer: { login: now.login, id: now.id } };
   const errors = [];
@@ -168,7 +172,8 @@ import("node:fs").then(({ appendFileSync, readFileSync }) => {
 });
 `, { mode: 0o755 });
   return {
-    /** `change`: signedOut, down, ownerDown, id. */
+    /** `change`: signedOut, down, ownerDown, id. ownerFails: how the next questions go wrong, one
+     * each: "down", "hangs", "half". */
     all: (change) => (Object.assign(now, change), save()),
     /** `base`, `from`: ids of the accounts its repository and its branch's belong to. `by`: of who
      * opened it; null: an app. */

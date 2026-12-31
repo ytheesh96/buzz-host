@@ -152,7 +152,8 @@ switch by itself:
 
 Restart one agent with `buzz-host restart <agent>`.
 
-If the forwarder is installed but off, `buzz-host doctor` warns, and each
+If the forwarder is installed but off, or on while the front door behind it doesn't
+answer, `buzz-host doctor` warns. If it is off, each
 sandboxed agent logs one line when it starts without it (`buzz-host logs <agent>`).
 
 **Off after every reboot?** The first version of the socket unit didn't start after
@@ -160,6 +161,12 @@ a reboot: it waited for the filter, which starts later than sockets do, so syste
 dropped it (`journalctl -b | grep 'ordering cycle'` shows it). Run step 4 again
 from an updated checkout, with the same port, then restart the sandboxed agents.
 The installer replaces the unit and removes its old start link.
+
+**Updated units.** A buzz-host update never changes the installed filter and
+forwarder units. To move to newer ones, run steps 3 and 4 again from an updated
+checkout (with the same port). Open relay connections of sandboxed agents drop for
+a moment and come back by themselves. The older units keep working, also together
+with a newer one of the other.
 
 ## Host firewall (ufw and others)
 

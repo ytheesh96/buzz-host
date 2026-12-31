@@ -25,6 +25,7 @@ import { spawn } from "node:child_process";
 import { constants, readFileSync } from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { readOnly } from "./graphql-reads.mjs";
 import { agentRelay } from "./memory.mjs";
@@ -48,11 +49,27 @@ const MEMORY_MB = 256;
 const MAX_LINE = 16 << 20;
 const MAX_FILTERS = 50;
 const COMMUNITY_INFO_MS = 60 * 60_000;
+/** Questions about its plugins that wait for one agent. Each session asks one. */
+const MAX_WAITING = 8;
 
 const DOC_LABEL = "buzz.docs";
-/** Programs this host starts for plugins, of those their manifests name. */
-const PROGRAMS = new Set(["gh"]);
+/** What this host starts for plugins, of what their manifests name: each program with its whole
+ * arguments, and what it is given to read. A manifest that names anything else, also the same
+ * program with other arguments, needs a line here first. */
+const GRAPHQL = { program: "gh", args: ["api", "graphql", "--hostname", "github.com", "--input", "-"] };
+const QUERY = "one query that only reads";
+const NOTHING = "nothing";
+const PROGRAMS = new Map([
+  [GRAPHQL, QUERY],
+  [{ program: "gh", args: ["api", "--hostname", "github.com", "--method", "GET", "--header", "Accept: application/vnd.github.diff"] }, NOTHING],
+].map(([one, input]) => [startOf(one), input]));
+function startOf({ program, args = [] }) {
+  return JSON.stringify([program, ...args]);
+}
 const PROGRAM_MS = 25_000;
+/** Whose a pull request is, is asked twice at most, so in 25 seconds together. */
+const OWN_MS = 12_000;
+const OWN_PAUSE_MS = 1_000;
 /** What a program that failed is about, in words for the owner; else its own first line. */
 const TROUBLE = new Map([
   ["gh", [[/auth login|bad credentials|HTTP 401/i, "gh isn't signed in to GitHub on this computer. `gh auth login` signs it in."]]],
@@ -258,15 +275,15 @@ const requests = {
   },
 };
 
-/** Runs one of the programs a plugin's manifest names, to its end, or to `signal`'s. */
-function runProgram({ program, args }, input = "", signal) {
+/** Runs one of the programs a plugin's manifest names, to its end, to `signal`'s, or for `timeout` ms. */
+function runProgram({ program, args }, input = "", signal, timeout = PROGRAM_MS) {
   if (typeof input !== "string") throw new Error("Bad program call.");
   return new Promise((resolve, reject) => {
     const child = spawn(program, args, {
       cwd: "/",
       env: { ...process.env, GH_PROMPT_DISABLED: "1", GH_NO_UPDATE_NOTIFIER: "1", NO_COLOR: "1" },
       stdio: ["pipe", "pipe", "pipe"],
-      timeout: PROGRAM_MS,
+      timeout,
       killSignal: "SIGKILL",
       signal,
     });
@@ -283,7 +300,6 @@ function runProgram({ program, args }, input = "", signal) {
   });
 }
 
-const GRAPHQL = { program: "gh", args: ["api", "graphql", "--hostname", "github.com", "--input", "-"] };
 const PULL_PARTS = /^https:\/\/github\.com\/([^/]+)\/([^/]+)\/pull\/(\d+)$/;
 /** Those of pull requests' addresses where the account `gh` is signed in to opened it, and both the
  * repository and the one the branch comes from belong to that account. An app such as Dependabot
@@ -291,15 +307,25 @@ const PULL_PARTS = /^https:\/\/github\.com\/([^/]+)\/([^/]+)\/pull\/(\d+)$/;
  * it has no id here. The plugin asks for none of this, so buzz-host asks GitHub
  * itself, each time. It compares accounts' ids, which stay as they are when a repository or an
  * account is renamed; after a transfer GitHub names the new owner. An organization isn't the
- * account. A deleted repository, or anything else missing or failed, is not theirs. */
-async function ownPulls(urls, signal) {
+ * account. A deleted repository, or anything else missing or failed, is not theirs. When `gh`
+ * brings no answer in time, it is asked once more. */
+async function ownPulls(urls, signal, { timeout = OWN_MS } = {}) {
+  const ask = async (request) => {
+    const { code, stdout } = await runProgram(GRAPHQL, request, signal, timeout);
+    const answer = JSON.parse(stdout);
+    if (!answer.data?.viewer) throw new Error("no answer");
+    return { ...answer, code };
+  };
   try {
     const pulls = [...new Set(urls)].map((url) => PULL_PARTS.exec(url));
     const variables = Object.fromEntries(pulls.flatMap(([, owner, name, number], i) => [[`o${i}`, owner], [`n${i}`, name], [`p${i}`, Number(number)]]));
     const query = `query(${pulls.map((_, i) => `$o${i}:String!,$n${i}:String!,$p${i}:Int!`).join()}){viewer{id} ${pulls
       .map((_, i) => `r${i}:repository(owner:$o${i},name:$n${i}){owner{id} pullRequest(number:$p${i}){author{...on User{id}} headRepository{owner{id}}}}`).join(" ")}}`;
-    const { code, stdout } = await runProgram(GRAPHQL, JSON.stringify({ query, variables }), signal);
-    const { data, errors } = JSON.parse(stdout);
+    const request = JSON.stringify({ query, variables });
+    const { code, data, errors } = await ask(request).catch(async () => {
+      await sleep(OWN_PAUSE_MS, undefined, { signal });
+      return ask(request);
+    });
     const me = data.viewer.id;
     if (code !== 0 || errors || typeof me !== "string" || !me) return new Set();
     const isOwn = (found) => found?.owner?.id === me && found.pullRequest?.author?.id === me && found.pullRequest.headRepository?.owner?.id === me;
@@ -407,12 +433,13 @@ function startProcess({ core, node, pingMs, stuckMs, log, onEnd }) {
   async function startProgram({ plugin, program, args, input }) {
     const call = [...calls.values()].find((one) => one.plugin.id === plugin);
     const wanted = call?.plugin.programs?.find(({ id }) => id === program);
-    if (!wanted || !PROGRAMS.has(wanted.program)) throw new Error("This plugin may not start that program here.");
+    const reads = wanted && PROGRAMS.get(startOf(wanted));
+    if (!reads) throw new Error("This plugin may not start that program here.");
     // No tool here adds any, and one of gh's could name another host, or a file to send.
     if (args?.length) throw new Error("This plugin may not add to that program's arguments here.");
     // What the plugins' tools and watches ask GitHub only reads. Their code for the app's
     // panel, which also merges and comments, is in the bundle too.
-    const ran = runProgram(wanted, wanted.args.includes("graphql") ? readOnly(input) : input);
+    const ran = runProgram(wanted, reads === NOTHING ? "" : readOnly(input));
     // A check hears what became of the programs it needed.
     call.ran?.push(ran.then((result) => troubleOf(wanted.program, result), (error) => ({ reason: error.message, partly: false })));
     return ran;
@@ -611,7 +638,7 @@ export function createPluginTools({
   }
 
   let stopping = false;
-  const waiting = new Set(); // { owner, signal, wake }: questions answered when that owner's switches change
+  const waiting = new Set(); // { pubkey, owner, signal, wake }, the oldest first: questions answered when that owner's switches change
   switches.onChange((owner) => {
     const process = processes.get(owner)?.process;
     const off = plugins.filter(({ id }) => !switches.isOn(owner, id));
@@ -631,7 +658,7 @@ export function createPluginTools({
   }
   /** The programs a plugin needs that aren't installed here. */
   async function missingFor(plugin) {
-    const programs = [...new Set((plugin.programs ?? []).map(({ program }) => program))].filter((program) => PROGRAMS.has(program));
+    const programs = [...new Set((plugin.programs ?? []).filter((one) => PROGRAMS.has(startOf(one))).map(({ program }) => program))];
     const found = await Promise.all(programs.map(installed));
     return programs.filter((_, i) => !found[i]);
   }
@@ -672,7 +699,7 @@ export function createPluginTools({
 
   /** The tools and standing notes an agent has now. None on a Node that can't lock the process.
    * `signal` is the connection's own, one for all it asks: each has one question waiting at
-   * most, and a new one answers the old. */
+   * most, and a new one answers the old. Of an agent's connections together, MAX_WAITING wait. */
   async function pluginsOn(pubkey, { known }, { signal, ...session }) {
     const { owner, may } = await agentOf(pubkey, session);
     const read = () => {
@@ -685,8 +712,10 @@ export function createPluginTools({
     };
     if (known === read().key && !signal?.aborted && !stopping) {
       for (const one of [...waiting]) if (signal && one.signal === signal) one.wake();
+      const others = [...waiting].filter((one) => one.pubkey === pubkey);
+      for (const one of others.slice(0, Math.max(0, others.length - MAX_WAITING + 1))) one.wake();
       await new Promise((resolve) => {
-        const one = { owner, signal, wake: () => { clearTimeout(timer); signal?.removeEventListener("abort", one.wake); waiting.delete(one); resolve(); } };
+        const one = { pubkey, owner, signal, wake: () => { clearTimeout(timer); signal?.removeEventListener("abort", one.wake); waiting.delete(one); resolve(); } };
         const timer = setTimeout(one.wake, WAIT_MS);
         timer.unref();
         signal?.addEventListener("abort", one.wake, { once: true });
