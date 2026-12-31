@@ -41,6 +41,7 @@ import path from "node:path";
 import { replaceFile } from "./atomic-write.mjs";
 import * as core from "./attention-core.mjs";
 import { createPluginWatches } from "./plugin-watches.mjs";
+import { FIXED_TEXT, OUTSIDE } from "./runner/session/chat-settings.mjs";
 
 const TICK_MS = 5_000;
 const HISTORY_LIMIT = 100;
@@ -355,10 +356,10 @@ export function createAttention({ dataDir, runDir, log = console, extra, pluginT
   }
 
   /** Takes room for a wake of `interest` that starts now, if there is any. */
-  function room(pubkey, state, interest) {
+  function room(pubkey, state, interest, { take = true } = {}) {
     const rt = runtime(pubkey);
     if (interestBusy(state, interest) || lanesFull(state) || rateAdmitted(rt) + 1 > RATE_LIMIT) return false;
-    rt.rate.admitted++;
+    if (take) rt.rate.admitted++;
     return true;
   }
 
@@ -510,7 +511,10 @@ export function createAttention({ dataDir, runDir, log = console, extra, pluginT
       .sort((a, b) => (a.created_at ?? 0) - (b.created_at ?? 0))
       .slice(-MAX_OBSERVED)
       .map((event) => {
-        const kind = Number.isInteger(event.kind) ? event.kind : 9;
+        // Only a plugin's wake (plugin-watches.mjs) may say FIXED_TEXT: an event heard on the relay
+        // quotes whoever wrote it, whatever its pubkey and kind say.
+        const fixed = event.pubkey.toLowerCase() === OUTSIDE && event.kind === FIXED_TEXT;
+        const kind = Number.isInteger(event.kind) && !fixed ? event.kind : 9;
         const target = kind === 7 ? reactionTargetOf(event) : "";
         return { id: event.id.toLowerCase(), pubkey: event.pubkey.toLowerCase(), kind, ...(target ? { target } : {}) };
       });

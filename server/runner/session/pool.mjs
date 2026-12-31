@@ -501,7 +501,9 @@ export class SessionPool {
       // off the last message, to the events a watch observed when the wake names them.
       const events = Array.isArray(batch?.events) ? batch.events : [];
       if (this.agentDir && (events.length || options.wake === true)) {
-        const wake = !events.length ? { observed: batch?.wake?.observed ?? [] } : null;
+        // Work of an earlier turn that came back, or was stopped, goes on with that turn.
+        const continues = Boolean(options.adopt ? !options.adopt.timer : batch?.timerFire?.workStopped);
+        const wake = !events.length ? { observed: batch?.wake?.observed ?? [], continues } : null;
         await recordTurnAuthor(this.agentDir, state.key, events, this.agentPubkey, this.clock(), this.ownerPubkey, wake);
       }
       const active = { turnId, stop: turn.stop, driver: state.driver, session, wake: options.wake === true, compacting: false, route: options.route ?? "", startedAt: startedAtMs };

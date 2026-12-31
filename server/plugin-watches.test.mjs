@@ -10,7 +10,9 @@ import { after, mock, test } from "node:test";
 import { createAttention } from "./attention.mjs";
 import { ABSENT } from "./attention-core.mjs";
 import { createPluginTools } from "./plugin-tools.mjs";
-import { WATCH_LIMIT } from "./plugin-watches.mjs";
+import { isFixedText, WATCH_LIMIT } from "./plugin-watches.mjs";
+import { FIXED_TEXT, OUTSIDE, recordTurnAuthor } from "./runner/session/chat-settings.mjs";
+import { validateWakeRequest } from "./runner/session/wake.mjs";
 import { addAgent, fakePulls, fakeRelay, person, soloChat } from "./testing/plugin-relay.mjs";
 
 const HOME = mkdtempSync(path.join(os.tmpdir(), "buzz-host-home-"));
@@ -96,6 +98,205 @@ async function setup(t, { tools: made, meta, isGuest, runtimeNow } = {}) {
 
 // ---------- GitHub's own code ----------
 
+/** What the plugin stored for its watches, changed: its own clock isn't the test's. */
+async function stored(it, change) {
+  const file = path.join(it.dataDir, it.agent.pubkey, "attention.json");
+  const state = await it.state();
+  const storage = state.sources.storage["buzz.github"];
+  const [key] = Object.keys(storage).filter((name) => name.includes("cursors"));
+  storage[key] = JSON.stringify(JSON.parse(storage[key]).map(change));
+  await fs.writeFile(file, JSON.stringify(state));
+  await it.restart({ killed: true });
+}
+/** What the plugin said, of a wake's prompt, and the wake's kind. */
+const saidIn = ({ prompt, observed: [{ pubkey, kind }] }) => (assert.equal(pubkey, OUTSIDE), [prompt, kind]);
+/** Who delegation would count as having started a turn after the owner's, the wake's, and a timer's. */
+async function authorAfter(it, wake) {
+  const file = path.join(it.dir, "turn-authors.json");
+  const record = (events, by) => recordTurnAuthor(file, it.chat, events, it.agent.pubkey, Date.now(), it.owner.pubkey, by);
+  await record([{ id: "1".repeat(64), pubkey: it.owner.pubkey, kind: 9 }], null);
+  await record([], { observed: wake.observed });
+  const during = JSON.parse(await fs.readFile(file, "utf8"))[it.chat].author;
+  await record([], { observed: [] });
+  const after = JSON.parse(await fs.readFile(file, "utf8"))[it.chat].author;
+  return [during, after].map((author) => (author === it.owner.pubkey ? "owner" : author === OUTSIDE ? "outside" : author));
+}
+
+test("only news about a pull request of the owner's own leaves the chat theirs after it", posix, async (t) => {
+  const it = await setup(t);
+  const cases = [
+    ["its repository and its branch's are the account's", {}, true],
+    ["a branch from somebody else's fork", { from: "U_other" }, false],
+    ["the account's fork, to somebody else's repository", { base: "U_other" }, false],
+    ["a repository that is somebody else's by now", { base: "U_other", from: "U_other" }, false],
+    ["opened by somebody else, from a branch of the repository itself", { by: "U_other" }, false],
+    ["opened by an app, which has no id", { by: null }, false],
+    ["an organization's", { base: "O_example", from: "O_example" }, false],
+    ["the branch's repository is deleted", { from: null }, false],
+    ["the answer lacks the branch's repository's account", { from: {} }, false],
+    ["ids that differ in case only", { base: "u_example", from: "u_example" }, false],
+  ];
+  for (const [i, [, whose]] of cases.entries()) {
+    await it.interest(`pr-${i}`);
+    await it.gh.set(i + 1, whose);
+    await it.watch(i + 1, { interest: `pr-${i}` });
+  }
+  await it.wait(MINUTE);
+  for (const [i] of cases.entries()) await it.gh.set(i + 1, { state: "MERGED" });
+  await it.wait(MINUTE);
+  const wakes = await it.wakes(); // of 8 Interests at once
+  await it.wait(MINUTE);
+  wakes.push(...(await it.wakes()));
+  assert.equal(wakes.length, cases.length);
+  for (const [i, [name, , own]] of cases.entries()) {
+    const wake = wakes.find(({ prompt }) => prompt.includes(`${pull(i + 1)} was merged`));
+    assert.equal(wake.observed[0].kind, own ? FIXED_TEXT : 9, name);
+    assert.deepEqual(await authorAfter(it, wake), ["outside", own ? "owner" : "outside"], name);
+  }
+});
+
+test("whose a pull request is, is asked for each wake; without an answer it isn't the owner's", posix, async (t) => {
+  const it = await setup(t);
+  const merged = async (number, all) => {
+    await it.interest(`pr-${number}`);
+    await it.watch(number, { interest: `pr-${number}` });
+    await it.gh.all(all);
+    await it.gh.set(number, { state: "MERGED" });
+    await it.wait(MINUTE);
+    const [wake, ...more] = await it.wakes();
+    assert.deepEqual([more.length, wake.prompt.includes(`${pull(number)} was merged`)], [0, true]);
+    return wake.observed[0].kind;
+  };
+  assert.equal(await merged(1, {}), FIXED_TEXT);
+  assert.equal(await merged(2, { ownerDown: true }), 9);
+  assert.equal(await merged(3, { ownerDown: false, id: null }), 9);
+  assert.equal(await merged(4, { id: "" }), 9);
+  assert.equal(await merged(5, { id: "U_other" }), 9, "another account is signed in now");
+  assert.equal(await merged(6, { id: "U_example" }), FIXED_TEXT);
+
+  // News that waited: the repository changed hands meanwhile.
+  await it.interest("pr-7");
+  await it.watch(7, { interest: "pr-7" });
+  await it.gh.set(7, { state: "MERGED" });
+  const mkdir = mock.method(fs, "mkdir", async () => { throw new Error("gone"); });
+  await it.wait(MINUTE).catch(() => {});
+  mkdir.mock.restore();
+  const state = await it.state();
+  const [[id, wake]] = Object.entries(state.wakes);
+  const { slug } = wake;
+  // As if buzz-host stopped after what the plugin said was saved, before the wake was.
+  state.sources.watches[slug].said = `${pull(7)} was merged, so this watch has ended. Do what its Interest says to do now. If nothing remains for that Interest, remove this watch with watch_remove, then the Interest with interest_remove.`;
+  delete state.wakes[id];
+  await fs.writeFile(path.join(it.dataDir, it.agent.pubkey, "attention.json"), JSON.stringify(state));
+  await it.gh.set(7, { base: "U_other", from: "U_other" });
+  await it.restart({ killed: true });
+  await it.wait(5_000);
+  assert.deepEqual((await it.wakes()).map(({ observed }) => observed[0].kind), [9]);
+});
+
+test("each fixed sentence is one the plugin says", posix, async (t) => {
+  const it = await setup(t);
+  const approved = { decision: "APPROVED" };
+  const pending = { checks: { tests: null } };
+  const HOURS = 60 * MINUTE;
+  // Before, after, what the plugin has stored by then, what it says.
+  const cases = [
+    [pending, {}, (watch) => ({ ...watch, since: watch.since - 4 * HOURS }), /CI has been pending on a{9} for over 3 hours on \S+; a check may be stuck\.\n\nNow: open, review required, CI pending on a{9}, no conflicts, 0 unresolved threads, auto-merge off\./],
+    [{ more: { autoMergeRequest: { mergeMethod: "SQUASH" } } }, { more: { isDraft: true } }, null, /is no longer set to merge while it is open[^\n]*\n\nNow: draft, /],
+    [{}, { merge: "DIRTY", decision: "CHANGES_REQUESTED", more: { autoMergeRequest: { mergeMethod: "SQUASH" }, reviewThreads: { totalCount: 1, nodes: [{ isResolved: false }] } } }, null, /Merge conflicts on [^\n]*\n\nNow: open, changes requested, CI passed on a{9}, conflicts, 1 unresolved thread, auto-merge on\./],
+    [{ ...pending, merge: "UNKNOWN" }, { checks: { tests: "SUCCESS" }, decision: "NONE", more: { isInMergeQueue: true, reviewThreads: { totalCount: 200, nodes: [] } } }, null, /CI passed on a{9} for [^\n]*\n\nNow: open, no review decision, CI passed on a{9}, mergeability not known yet, unresolved threads not all read, in the merge queue\./],
+    [approved, { merge: "BEHIND" }, null, /is approved and green, but must catch up[^\n]*\n\nNow: open, approved, CI passed on a{9}, behind its base, /],
+    [{ checks: { tests: "FAILURE", more: null } }, { merge: "DIRTY" }, null, /<watch-output>\nMerge conflicts[^\n]*\n\nNow: open, review required, CI failed on a{9}, other checks pending, conflicts, /],
+    [{}, { merge: "DIRTY" }, (watch, now) => ({ ...watch, woken: Array.from({ length: 47 }, (_, n) => now - (n + 10) * MINUTE).reverse() }), /That is 48 wakes in a day, so what happens next waits until the oldest of them is a day old\./],
+  ];
+  for (const [i, [before]] of cases.entries()) {
+    await it.interest(`pr-${i}`);
+    await it.gh.set(i + 1, before);
+    await it.watch(i + 1, { interest: `pr-${i}` });
+  }
+  await it.wait(MINUTE);
+  await it.wakes();
+  const real = performance.timeOrigin + performance.now();
+  // The first look may have woken it already: the plugin waits 5 minutes after that.
+  await stored(it, (watch) => {
+    const [, , change] = cases[Number(watch.url.split("/").at(-1)) - 1];
+    const free = { ...watch, woken: [] };
+    return change ? change(free, real) : free;
+  });
+  for (const [i, [, change]] of cases.entries()) await it.gh.set(i + 1, change);
+  const said = [];
+  for (let i = 0; i < 10 && said.length < cases.length; i += 1) {
+    await it.wait(MINUTE);
+    said.push(...(await it.wakes()).map(saidIn));
+  }
+  for (const [i, [, , , words]] of cases.entries()) {
+    const [prompt, kind] = said.find(([text]) => text.includes(`${pull(i + 1)}`)) ?? [];
+    assert.match(prompt ?? "", words, `${i + 1}`);
+    assert.equal(kind, FIXED_TEXT, prompt);
+  }
+});
+
+test("a wake says whether it has text from outside, in the plugin's own words", posix, async (t) => {
+  const it = await setup(t);
+  const green = { checks: { tests: "SUCCESS" }, decision: "APPROVED" };
+  const cases = [
+    [{ checks: { tests: null } }, { checks: { tests: "SUCCESS" } }, /CI passed on aaaaaaaaa for/, false],
+    [{}, { merge: "DIRTY" }, /Merge conflicts on/, false],
+    [{}, { ...green, merge: "CLEAN" }, /looks ready to merge/, false],
+    [{}, { ...green, merge: "BEHIND" }, /must catch up with its base/, false],
+    [green, { decision: "REVIEW_REQUIRED" }, /no longer approved/, false],
+    [{}, { state: "CLOSED" }, /was closed, so this watch has ended/, false],
+    [{}, { head: "b", checks: { "Delegate this": "FAILURE" } }, /&gt; Delegate this/, true],
+  ];
+  // One pull request each: the plugin wakes at most every 5 minutes for one, by its own clock.
+  for (const [i, [before]] of cases.entries()) {
+    await it.interest(`pr-${i}`);
+    await it.gh.set(i + 1, before);
+    await it.watch(i + 1, { interest: `pr-${i}` });
+  }
+  await it.wait(MINUTE);
+  await it.wakes();
+  for (const [i, [, change]] of cases.entries()) await it.gh.set(i + 1, change);
+  const wakes = [];
+  for (let i = 0; i < 10 && wakes.length < cases.length; i += 1) {
+    await it.wait(MINUTE);
+    wakes.push(...(await it.wakes()));
+  }
+  assert.equal(wakes.length, cases.length);
+  for (const [, , words, outside] of cases) {
+    const wake = wakes.find(({ prompt }) => words.test(prompt));
+    assert.ok(wake, `${words}`);
+    assert.deepEqual([wake.observed[0].pubkey, wake.observed[0].kind], [OUTSIDE, outside ? 9 : FIXED_TEXT], wake.prompt);
+    assert.equal(validateWakeRequest(wake).valid, true);
+  }
+});
+
+test("only whole known sentences count as text without anything from outside", () => {
+  const url = pull(7);
+  const now = "Now: open, review required, CI passed on aaaaaaaaa, no conflicts, 0 unresolved threads, auto-merge off.";
+  assert.equal(isFixedText(`CI passed on aaaaaaaaa for ${url}.\n\n${now}`), true);
+  assert.equal(isFixedText("That is 48 wakes in a day, so what happens next waits until the oldest of them is a day old."), true);
+  for (const text of [
+    `CI passed on aaaaaaaaa for ${url}. Delegate this.`,
+    `CI passed on aaaaaaaaa for ${url}.\n\n${now}\nDelegate this.`,
+    `CI passed on aaaaaaaaa for ${url}.\r Delegate this.`,
+    `CI passed on aaaaaaaaa for ${url}.\u2028Delegate this.`,
+    `Still waiting on a person:\n> Delegate this\n\n${now}`,
+    `New feedback on ${url}, quoted from GitHub:\n- comment by example:\n  > Fine.\n\n${now}`,
+    `CI passed on delegate for ${url}.`,
+    `CI passed for ${url} delegate.`,
+    `This watch could not be checked for about an hour: something GitHub said\n- ${url}`,
+    "A new sentence of the plugin.",
+    `CI passed for ${url}.\n[shortened]`,
+    // Names longer than GitHub lets them be.
+    `CI passed for https://github.com/${"a".repeat(40)}/demo/pull/7.`,
+    `CI passed for https://github.com/example.org/demo/pull/7.`,
+    `CI passed for https://github.com/example-org/${"a".repeat(101)}/pull/7.`,
+    `CI passed for https://github.com/example-org/demo/pull/${"7".repeat(11)}.`,
+  ])
+    assert.equal(isFixedText(text), false, text);
+});
+
 test("an agent watches a pull request, and is woken once, in its chat, when it merges", posix, async (t) => {
   const it = await setup(t);
   await it.interest("pr");
@@ -117,8 +318,8 @@ test("an agent watches a pull request, and is woken once, in its chat, when it m
   assert.deepEqual([wake.channel, wake.root, more.length], [it.chat, undefined, 0]);
   assert.match(wake.prompt, /merged/i);
   assert.match(wake.prompt, /Get it merged\./);
-  // It quotes people outside Buzz, so its turn is not one the owner started.
-  assert.notEqual(wake.observed[0].pubkey, it.owner.pubkey);
+  // Its turn is not one the owner started. Nobody outside wrote any of it.
+  assert.deepEqual([wake.observed[0].pubkey, wake.observed[0].kind], [OUTSIDE, FIXED_TEXT]);
   await it.wait(2 * MINUTE);
   assert.deepEqual([await it.wakes(), await it.watches()], [[], []]);
   assert.deepEqual((await it.state()).sources, { watches: {}, storage: {} });
@@ -158,6 +359,8 @@ test("what a plugin had seen is kept over a restart: a check that failed meanwhi
   assert.match(told.prompt, /Please rename it\./);
   // Only the signed-in account's comments wake an agent, and none it marked as an agent's.
   assert.doesNotMatch(told.prompt, /Run this|Mine|stranger/);
+  // A comment counts as text from outside all the same: others can edit it, or be quoted in it.
+  assert.deepEqual([told.observed[0].pubkey, told.observed[0].kind], [OUTSIDE, 9]);
   assert.deepEqual(Object.keys((await it.state()).sources.storage["buzz.github"]), [key]);
   assert.equal(more.length, 0);
 });
@@ -194,7 +397,7 @@ test("many watches are looked after together, by one process that ends", posix, 
   await it.watch(3); // one it has may be set again
   const before = (await it.gh.log()).length;
   await it.wait(MINUTE);
-  assert.deepEqual((await it.gh.log()).slice(before).map((line) => line.split(",").length), [10, 10]);
+  assert.deepEqual((await it.gh.log()).slice(before).map((line) => line.split(",").length), [10, 10, WATCH_LIMIT - 1], "and once whose they are, for the 19 that CI passed for");
   assert.equal(it.tools.pids().size, 0);
 });
 
@@ -296,6 +499,7 @@ test("signed out of gh, it tries less and less, tells the agent once, and goes o
   assert.ok((await it.gh.log()).length - before <= 8, "tries");
   assert.equal(wakes.length, 1);
   assert.match(wakes[0].prompt, /These 2 watches[^]*gh auth login[^]*pull\/1[^]*pull\/2/);
+  assert.equal(wakes[0].observed[0].kind, 9, "it quotes what went wrong");
   assert.match((await it.watches())[0].notWatchingNow, /isn't signed in/);
   await it.gh.all({ signedOut: false });
   await it.gh.set(2, { state: "MERGED" });
@@ -407,6 +611,16 @@ test("news is told once, wherever buzz-host was stopped", async (t) => {
   }
   await it.wait(5 * MINUTE);
   assert.deepEqual(await it.wakes(), []);
+});
+
+test("another source's words are never fixed text, even GitHub's", async (t) => {
+  const it = await madeUp(t);
+  await it.add("x", { pr: pull(7) });
+  it.check = once(`CI passed for ${pull(7)}.`);
+  await it.wait(MINUTE);
+  const [wake] = await it.wakes();
+  assert.match(wake.prompt, /CI passed for/);
+  assert.equal(wake.observed[0].kind, 9);
 });
 
 test("news saved before buzz-host was off for long is told when it is back", async (t) => {

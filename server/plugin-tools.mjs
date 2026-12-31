@@ -258,8 +258,8 @@ const requests = {
   },
 };
 
-/** Runs one of the programs a plugin's manifest names, to its end. */
-function runProgram({ program, args }, input = "") {
+/** Runs one of the programs a plugin's manifest names, to its end, or to `signal`'s. */
+function runProgram({ program, args }, input = "", signal) {
   if (typeof input !== "string") throw new Error("Bad program call.");
   return new Promise((resolve, reject) => {
     const child = spawn(program, args, {
@@ -268,6 +268,7 @@ function runProgram({ program, args }, input = "") {
       stdio: ["pipe", "pipe", "pipe"],
       timeout: PROGRAM_MS,
       killSignal: "SIGKILL",
+      signal,
     });
     child.on("error", () => reject(new Error(`${program} can't be started on this computer.`)));
     const out = { stdout: "", stderr: "" };
@@ -280,6 +281,32 @@ function runProgram({ program, args }, input = "") {
     child.stdin?.on("error", () => {});
     child.stdin?.end(input);
   });
+}
+
+const GRAPHQL = { program: "gh", args: ["api", "graphql", "--hostname", "github.com", "--input", "-"] };
+const PULL_PARTS = /^https:\/\/github\.com\/([^/]+)\/([^/]+)\/pull\/(\d+)$/;
+/** Those of pull requests' addresses where the account `gh` is signed in to opened it, and both the
+ * repository and the one the branch comes from belong to that account. An app such as Dependabot
+ * opens its pull requests from a branch of the repository itself, with text from elsewhere in them;
+ * it has no id here. The plugin asks for none of this, so buzz-host asks GitHub
+ * itself, each time. It compares accounts' ids, which stay as they are when a repository or an
+ * account is renamed; after a transfer GitHub names the new owner. An organization isn't the
+ * account. A deleted repository, or anything else missing or failed, is not theirs. */
+async function ownPulls(urls, signal) {
+  try {
+    const pulls = [...new Set(urls)].map((url) => PULL_PARTS.exec(url));
+    const variables = Object.fromEntries(pulls.flatMap(([, owner, name, number], i) => [[`o${i}`, owner], [`n${i}`, name], [`p${i}`, Number(number)]]));
+    const query = `query(${pulls.map((_, i) => `$o${i}:String!,$n${i}:String!,$p${i}:Int!`).join()}){viewer{id} ${pulls
+      .map((_, i) => `r${i}:repository(owner:$o${i},name:$n${i}){owner{id} pullRequest(number:$p${i}){author{...on User{id}} headRepository{owner{id}}}}`).join(" ")}}`;
+    const { code, stdout } = await runProgram(GRAPHQL, JSON.stringify({ query, variables }), signal);
+    const { data, errors } = JSON.parse(stdout);
+    const me = data.viewer.id;
+    if (code !== 0 || errors || typeof me !== "string" || !me) return new Set();
+    const isOwn = (found) => found?.owner?.id === me && found.pullRequest?.author?.id === me && found.pullRequest.headRepository?.owner?.id === me;
+    return new Set(pulls.filter((_, i) => isOwn(data[`r${i}`])).map(([url]) => url));
+  } catch {
+    return new Set();
+  }
 }
 
 // ---------- the process ----------
@@ -706,6 +733,7 @@ export function createPluginTools({
     },
     whyNot,
     check,
+    ownPulls,
     /** The plugin that looks after the watches of a source. */
     pluginOf: (provider) => sourceOf.get(provider)?.id,
     /** For tests and logs: the running processes by owner. */
