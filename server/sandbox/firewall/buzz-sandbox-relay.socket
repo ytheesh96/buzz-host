@@ -31,6 +31,9 @@ Before=docker.service
 # puts the accept back only if this socket is active then.
 ExecStartPre=/usr/bin/nft 'flush chain inet buzz_sandbox relay_forwarder; add rule inet buzz_sandbox relay_forwarder counter accept'
 ExecStopPost=-/usr/bin/nft flush chain inet buzz_sandbox relay_forwarder
+# Docker waits for this socket at boot (Before=docker.service): a hung nft
+# fails the socket after 15 s (port 443 stays closed) instead of the default 90 s.
+TimeoutSec=15s
 ListenStream=172.30.0.1:443
 # The bridge (and so the address) only exists once Docker has created the
 # buzz-sandbox network; bind anyway so the socket survives reboots and

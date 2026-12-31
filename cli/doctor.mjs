@@ -348,7 +348,7 @@ async function relayForwarderCheck({ run }, add) {
   if (state === "active") add("relay-forwarder", "ok", "the sandbox relay forwarder is on (sandboxed agents reach the relay on this computer)");
   else
     add("relay-forwarder", "warn", `the sandbox relay forwarder is installed but ${state || "its state is unknown"}: sandboxed agents started now use the relay's public name, and ones started while it was on can't reach the relay`,
-      `see \`systemctl status ${SANDBOX_RELAY_UNIT}\`, run \`sudo systemctl start ${SANDBOX_RELAY_UNIT}\`, then restart the sandboxed agents (if it is off after every reboot, re-run server/sandbox/install-relay-forwarder.sh)`);
+      `see \`systemctl status ${SANDBOX_RELAY_UNIT}\`, run \`sudo systemctl start ${SANDBOX_RELAY_UNIT}\`, then restart the sandboxed agents (if it is off after every reboot, re-run \`sudo server/sandbox/install-relay-forwarder.sh 127.0.0.1:<port>\` with the same port as before; see docs/relay-front-door.md)`);
 }
 
 /** Xvnc, Xfce, a browser and cua-driver for this CPU, with the one command that installs what's missing. */
