@@ -2,14 +2,21 @@
 // (plugin-tools.mjs). It reads the whole request, as GraphQL's grammar has it, and
 // takes what it can't follow for one that doesn't.
 
-const TOKEN = /[\t\n\r ,\uFEFF]+|#[^\n\r]*|("""(?:\\"""|(?!\\?""")[^])*"""|"(?!"")(?:\\.|[^"\\\n\r])*"|\.\.\.|[A-Za-z_][0-9A-Za-z_]*|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?(?![\w.])|[!$&():=@[\]{|}])/y;
+// Stricter than the grammar, since GitHub's own reader follows it in its own way: no block
+// strings, only the grammar's escapes and numbers. What is sent is written again from the
+// tokens read here, so what was checked and what GitHub reads are the same.
+const TOKEN = /[\t\n\r ,\uFEFF]+|#[^\n\r]*(?=\r?\n|$)|("(?!"")(?:\\(?:["\\/bfnrt]|u[0-9A-Fa-f]{4})|[^"\\\n\r])*"|\.\.\.|[A-Za-z_][0-9A-Za-z_]*|-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?(?![\w.])|[!$&():=@[\]{|}])/y;
+const MAX_QUERY = 1 << 20;
 const NAME = /^[A-Za-z_]/;
 const LITERAL = /^["\d-]/;
 const KEYS = new Set(["query", "variables"]);
 
-/** The operations of a document, by type. Fails on anything but operations and fragments. */
-function operationsOf(text) {
-  if (typeof text !== "string") throw new Error("no text");
+/** A document's operations, by type, and the document written again from its tokens alone.
+ * Fails on anything but operations and fragments. */
+function documentOf(text) {
+  if (typeof text !== "string" || text.length > MAX_QUERY) throw new Error("no text");
+  // Nothing a reader might take for the end of a line or of the text.
+  if (/[^\t\n\r\x20-\x7e\xa0-\u2027\u202a-\ud7ff\ue000-\uffff]/.test(text.replace(/[\ud800-\udbff][\udc00-\udfff]/g, ""))) throw new Error("unknown text");
   const tokens = [];
   TOKEN.lastIndex = 0;
   while (TOKEN.lastIndex < text.length) {
@@ -66,15 +73,17 @@ function operationsOf(text) {
     }
     selections();
   }
-  return operations;
+  // `$` and `@` stay on their names, as everybody writes them.
+  return { operations, text: tokens.join(" ").replace(/([$@]) /g, "$1") };
 }
 
-/** `input`, a request as JSON, as it may be sent: exactly what was checked, so nothing
- * another reader of JSON could see differently. Fails unless it is one query. */
+/** `input`, a request as JSON, as it may be sent: written again from what was checked, so
+ * nothing another reader of JSON or of GraphQL could see differently. Fails unless it is one query. */
 export function readOnly(input) {
   try {
     const request = JSON.parse(input);
-    if (Object.keys(request).every((key) => KEYS.has(key)) && operationsOf(request.query).join() === "query") return JSON.stringify(request);
+    const { operations, text } = documentOf(request.query);
+    if (Object.keys(request).every((key) => KEYS.has(key)) && operations.join() === "query") return JSON.stringify({ ...request, query: text });
   } catch {}
   throw new Error("This plugin may only read from GitHub here, with one query at a time.");
 }
