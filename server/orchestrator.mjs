@@ -160,7 +160,7 @@ export const ORCHESTRATOR_TOOLS = [
           "The owner's sidebar Workspace to put the worker's chat in: an ID from workspace_list or workspace_create, or the exact name. Unrelated to `workspace`, the folder. The result's sidebarWorkspace.status says whether it is there yet: `filed`, `waiting` (until the owner's app opens) or `failed`.",
       },
       label: str,
-      timeoutMs: { type: "number" },
+      timeoutMs: { type: "number", description: "The most each of the worker's turns may take: 20 minutes, or 2 hours (the maximum) for a task started in your owner's DM, unless you give less." },
       wakeOnDone: { type: "boolean" },
     },
     ["runtime", "prompt"],
@@ -3017,6 +3017,13 @@ export function createOrchestrator({
     );
   }
 
+  /** A task's time limit. A job from the owner's DM gets the most there is, unless less was asked for. */
+  function taskTimeout(asked, ownerDm) {
+    const ms = Number(asked);
+    if (!Number.isFinite(ms)) return ownerDm ? maxTimeoutMs : defaultTimeoutMs;
+    return Math.min(Math.max(Math.round(ms), minTimeoutMs), maxTimeoutMs);
+  }
+
   /** What orch_delegate answers: the owner's DM is woken when the task ends, so its turn needn't stay open. */
   const started = (task) => ({ ...toFullView(task, { includeTranscript: false }), ...(task.ownerDm ? { note: DM_WAKE_NOTE } : {}) });
 
@@ -3098,10 +3105,7 @@ export function createOrchestrator({
       const taskId = `task-${now.toString(36)}-${randomBytes(3).toString("hex")}`;
       const remoteRef = `${machineId || "local"}:${taskId}`;
       const chatInfo = parseChat(args.chat);
-      const reqTimeout = Number(args.timeoutMs);
-      const timeoutMs = Number.isFinite(reqTimeout)
-        ? Math.min(Math.max(Math.round(reqTimeout), minTimeoutMs), maxTimeoutMs)
-        : defaultTimeoutMs;
+      const timeoutMs = taskTimeout(args.timeoutMs, ownerDm);
       const labelRaw = typeof args.label === "string" ? args.label.trim().slice(0, 120) : "";
       const remoteWs = typeof args.workspace === "string" ? args.workspace.trim() : "";
 
@@ -3211,10 +3215,7 @@ export function createOrchestrator({
     const now = Date.now();
     const taskId = `task-${now.toString(36)}-${randomBytes(3).toString("hex")}`;
     const chatInfo = parseChat(args.chat);
-    const reqTimeout = Number(args.timeoutMs);
-    const timeoutMs = Number.isFinite(reqTimeout)
-      ? Math.min(Math.max(Math.round(reqTimeout), minTimeoutMs), maxTimeoutMs)
-      : defaultTimeoutMs;
+    const timeoutMs = taskTimeout(args.timeoutMs, ownerDm);
     const labelRaw = typeof args.label === "string" ? args.label.trim().slice(0, 120) : "";
 
     const task = {

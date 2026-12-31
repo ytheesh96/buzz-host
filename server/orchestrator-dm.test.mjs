@@ -147,3 +147,13 @@ test("a DM stays one over wakes; a turn someone else started may not use orch_* 
   await h.turn(DM, OTHER);
   await assert.rejects(() => h.delegate(), /owner-initiated/);
 });
+
+test("a job from the owner's DM may take 2 hours, unless less is asked; a channel's 20 minutes", async (t) => {
+  const h = await harness(t);
+  const saved = async (task) => JSON.parse(await fs.readFile(path.join(h.dir, "orchestrator", `${BOSS}.json`), "utf8")).tasks.find((x) => x.taskId === task.taskId).timeoutMs;
+  const limit = async (args) => { const task = await h.delegate(args); return until(() => saved(task).catch(() => 0)); };
+  assert.equal(await limit(), 2 * 3600_000);
+  assert.equal(await limit({ timeoutMs: 15 * 60_000 }), 15 * 60_000);
+  assert.equal(await limit({ timeoutMs: 9 * 3600_000 }), 2 * 3600_000);
+  assert.equal(await limit({ chat: CHAT }), 20 * 60_000);
+});
