@@ -1442,6 +1442,9 @@ const methods = {
       owner: auth[1],
       ...mergedSettings,
     };
+    // A new agent of the machine's owner may hand out tasks ("orchestrator.set" turns it off). One set up
+    // before keeps what it has, and so do a guest's, also when the admin makes it for them.
+    if (!m.activated && m.orchestrate === undefined && session?.role !== "guest" && !(await isGuestAgent(next))) next.orchestrate = true;
     assertSandboxRestrictions(next);
     await claudeRpc.assertOn(next.runtime);
     await checkProfile(next.profile);
@@ -1452,6 +1455,7 @@ const methods = {
       next.hasInstructions = settings.instructions.trim().length > 0;
     }
     await writePrivate(path.join(dir(pubkey), "auth.json"), JSON.stringify(auth));
+    if (next.orchestrate !== m.orchestrate) await saveMeta(pubkey, { ...m, orchestrate: next.orchestrate }); // writeBuzzMcp reads it there
     await writeRuntimeEnv(pubkey, next);
     await fs.mkdir(path.join(WORK, pubkey), { recursive: true });
     await publishProfile(pubkey, next.name, next.picture);
