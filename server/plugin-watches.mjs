@@ -317,10 +317,14 @@ export function createPluginWatches({ tools, attention, runtimeNow, log = consol
       const key = alone ? object.slug : object.value.provider;
       groups.set(key, [...(groups.get(key) ?? []), object]);
     }
-    for (const group of groups.values()) await inTurn(signal, () => check(pubkey, group, signal));
+    for (const group of groups.values()) {
+      const looked = await inTurn(signal, () => check(pubkey, group, signal));
+      // After its turn: this may ask GitHub something, and other agents' checks need not wait for that.
+      if (looked) await wakeAgent(pubkey, signal);
+    }
   }
 
-  /** One check of watches with the same source, and what comes of it. */
+  /** One check of watches with the same source, and saving what it found. -> whether it did */
   async function check(pubkey, group, signal) {
     const { provider } = group[0].value;
     const plugin = tools.pluginOf(provider);
@@ -336,7 +340,7 @@ export function createPluginWatches({ tools, attention, runtimeNow, log = consol
     // Stopped, or switched off meanwhile: as if it had not looked.
     if (signal.aborted || (await whyNot(pubkey, group[0].value, kept(state, group[0].slug).session))) return;
     await mutate(pubkey, (current) => settle(pubkey, current, group, plugin, result));
-    await wakeAgent(pubkey, signal);
+    return true;
   }
 
   function settle(pubkey, state, group, plugin, { said, over, failed, storage, trouble }) {

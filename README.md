@@ -813,7 +813,7 @@ to agents it runs itself, so buzz-host runs them too, from the plugins' own code
     exception: the wake is only the plugin's own fixed sentences (merged, closed, CI passed, conflicts,
     ready to merge), the account `gh` is signed in to opened the pull request, and both its repository
     and the one its branch comes from belong to that account. buzz-host asks GitHub that right before
-    the wake. Organizations' repositories, forks by others, pull requests opened by others or by an app
+    the wake, and once more if `gh` brings no answer. Organizations' repositories, forks by others, pull requests opened by others or by an app
     such as Dependabot, and anything it can't find out don't count. Then the next timer or
     task result counts as before the wake. Background work that comes back before that is refused as the
     wake's turn is, also when the owner's own turn started it. All this is only about what buzz-host tells

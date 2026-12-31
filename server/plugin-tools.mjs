@@ -25,6 +25,7 @@ import { spawn } from "node:child_process";
 import { constants, readFileSync } from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { readOnly } from "./graphql-reads.mjs";
 import { agentRelay } from "./memory.mjs";
@@ -66,6 +67,9 @@ function startOf({ program, args }) {
   return JSON.stringify([program, ...args]);
 }
 const PROGRAM_MS = 25_000;
+/** Whose a pull request is, is asked twice at most, so in 25 seconds together. */
+const OWN_MS = 12_000;
+const OWN_PAUSE_MS = 1_000;
 /** What a program that failed is about, in words for the owner; else its own first line. */
 const TROUBLE = new Map([
   ["gh", [[/auth login|bad credentials|HTTP 401/i, "gh isn't signed in to GitHub on this computer. `gh auth login` signs it in."]]],
@@ -271,15 +275,15 @@ const requests = {
   },
 };
 
-/** Runs one of the programs a plugin's manifest names, to its end, or to `signal`'s. */
-function runProgram({ program, args }, input = "", signal) {
+/** Runs one of the programs a plugin's manifest names, to its end, to `signal`'s, or for `timeout` ms. */
+function runProgram({ program, args }, input = "", signal, timeout = PROGRAM_MS) {
   if (typeof input !== "string") throw new Error("Bad program call.");
   return new Promise((resolve, reject) => {
     const child = spawn(program, args, {
       cwd: "/",
       env: { ...process.env, GH_PROMPT_DISABLED: "1", GH_NO_UPDATE_NOTIFIER: "1", NO_COLOR: "1" },
       stdio: ["pipe", "pipe", "pipe"],
-      timeout: PROGRAM_MS,
+      timeout,
       killSignal: "SIGKILL",
       signal,
     });
@@ -303,15 +307,25 @@ const PULL_PARTS = /^https:\/\/github\.com\/([^/]+)\/([^/]+)\/pull\/(\d+)$/;
  * it has no id here. The plugin asks for none of this, so buzz-host asks GitHub
  * itself, each time. It compares accounts' ids, which stay as they are when a repository or an
  * account is renamed; after a transfer GitHub names the new owner. An organization isn't the
- * account. A deleted repository, or anything else missing or failed, is not theirs. */
-async function ownPulls(urls, signal) {
+ * account. A deleted repository, or anything else missing or failed, is not theirs. When `gh`
+ * brings no answer in time, it is asked once more. */
+async function ownPulls(urls, signal, { timeout = OWN_MS } = {}) {
+  const ask = async (request) => {
+    const { code, stdout } = await runProgram(GRAPHQL, request, signal, timeout);
+    const answer = JSON.parse(stdout);
+    if (!answer.data?.viewer) throw new Error("no answer");
+    return { ...answer, code };
+  };
   try {
     const pulls = [...new Set(urls)].map((url) => PULL_PARTS.exec(url));
     const variables = Object.fromEntries(pulls.flatMap(([, owner, name, number], i) => [[`o${i}`, owner], [`n${i}`, name], [`p${i}`, Number(number)]]));
     const query = `query(${pulls.map((_, i) => `$o${i}:String!,$n${i}:String!,$p${i}:Int!`).join()}){viewer{id} ${pulls
       .map((_, i) => `r${i}:repository(owner:$o${i},name:$n${i}){owner{id} pullRequest(number:$p${i}){author{...on User{id}} headRepository{owner{id}}}}`).join(" ")}}`;
-    const { code, stdout } = await runProgram(GRAPHQL, JSON.stringify({ query, variables }), signal);
-    const { data, errors } = JSON.parse(stdout);
+    const request = JSON.stringify({ query, variables });
+    const { code, data, errors } = await ask(request).catch(async () => {
+      await sleep(OWN_PAUSE_MS, undefined, { signal });
+      return ask(request);
+    });
     const me = data.viewer.id;
     if (code !== 0 || errors || typeof me !== "string" || !me) return new Set();
     const isOwn = (found) => found?.owner?.id === me && found.pullRequest?.author?.id === me && found.pullRequest.headRepository?.owner?.id === me;
