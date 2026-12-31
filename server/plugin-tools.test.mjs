@@ -849,15 +849,17 @@ test("a plugin posts as its agent, never who the agent is, and starts only gh as
     send({ id: m.id, result: JSON.stringify({
       own: await post(45010), never: await Promise.all([0, 5, 22242, 24242, 27235, 30174, "1", null].map(post)),
       channel: await attempt(() => ask("channel.create", { input: { name: "x", visibility: "private", system: true, labels: [] } })),
-      gh: await run("buzz.github", "graphql", { input: "{}" }), more: await run("buzz.github", "diff", { args: ["--hostname", "example.org", "--input", "/etc/passwd"] }), unnamed: await run("buzz.github", "sh"), other: await run("buzz.agents", "attention-command"),
+      gh: await run("buzz.github", "graphql", { input: JSON.stringify({ query: "{viewer{login}}" }) }),
+      changes: await run("buzz.github", "graphql", { input: JSON.stringify({ query: "query A{a} mutation B{b}" }) }), noInput: await run("buzz.github", "graphql"), more: await run("buzz.github", "diff", { args: ["--hostname", "example.org", "--input", "/etc/passwd"] }), unnamed: await run("buzz.github", "sh"), other: await run("buzz.agents", "attention-command"),
     }) });`);
   const { relay, tools, agent, owner } = await setup(t, { core });
   const chat = soloChat(relay, owner, agent);
   const post = "This plugin may not post that.";
   const program = "This plugin may not start that program here.";
+  const reads = "This plugin may only read from GitHub here, with one query at a time.";
   assert.deepEqual(JSON.parse(await tools.call(agent.pubkey, "github_pr_state", { url: PULL, chat }, CLAUDE)), {
     own: `GOT "${agent.pubkey}"`, never: Array(8).fill(post), channel: "This plugin may not make that channel.",
-    gh: "GOT 0", more: "This plugin may not add to that program's arguments here.", unnamed: program, other: program,
+    gh: "GOT 0", changes: reads, noInput: reads, more: "This plugin may not add to that program's arguments here.", unnamed: program, other: program,
   });
   assert.equal(JSON.parse(await tools.call(agent.pubkey, "doc_get")), program);
   assert.equal(relay.sent.length, 1);

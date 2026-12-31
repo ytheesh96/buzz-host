@@ -26,6 +26,7 @@ import { constants, readFileSync } from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { readOnly } from "./graphql-reads.mjs";
 import { agentRelay } from "./memory.mjs";
 import { PLUGINS } from "./plugin-tools-list.mjs";
 import { PLUGINS_ON, WAIT_MS } from "./plugin-tools-on.mjs";
@@ -382,7 +383,9 @@ function startProcess({ core, node, pingMs, stuckMs, log, onEnd }) {
     if (!wanted || !PROGRAMS.has(wanted.program)) throw new Error("This plugin may not start that program here.");
     // No tool here adds any, and one of gh's could name another host, or a file to send.
     if (args?.length) throw new Error("This plugin may not add to that program's arguments here.");
-    const ran = runProgram(wanted, input);
+    // What the plugins' tools and watches ask GitHub only reads. Their code for the app's
+    // panel, which also merges and comments, is in the bundle too.
+    const ran = runProgram(wanted, wanted.args.includes("graphql") ? readOnly(input) : input);
     // A check hears what became of the programs it needed.
     call.ran?.push(ran.then((result) => troubleOf(wanted.program, result), (error) => ({ reason: error.message, partly: false })));
     return ran;
