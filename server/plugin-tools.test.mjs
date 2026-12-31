@@ -915,6 +915,35 @@ test("a plugin posts as its agent, never who the agent is, and starts only gh as
   assert.equal((await gh.log()).split("\n").filter((line) => line.startsWith("api")).length, 1);
 });
 
+test("a program gets one query that only reads, or nothing, and one this host's list doesn't have is refused", { skip: process.platform === "win32" }, async (t) => {
+  const gh = await programs(t);
+  const github = PLUGINS.find(({ id }) => id === "buzz.github");
+  const [graphql, diff] = github.programs;
+  const more = [
+    { id: "post", program: "gh", args: ["api", "--hostname", "github.com", "--method", "POST", "--input", "-"] },
+    { id: "host", program: "gh", args: graphql.args.with(3, "example.org") },
+    { id: "longer", program: "gh", args: [...diff.args, "user"] },
+    { id: "none", program: "gh", args: [] },
+    { id: "sh", program: "sh", args: graphql.args },
+  ];
+  const core = await stranger(t, `
+    const run = (program, input) => attempt(async () => (await ask("spawn", { plugin: "buzz.github", program, input })).code);
+    const inputs = ['{"query":"{a}"}', '{"query":"mutation{a}"}', "text", undefined];
+    const all = {};
+    for (const id of ${JSON.stringify([graphql.id, diff.id, ...more.map(({ id }) => id)])}) all[id] = await Promise.all(inputs.map((input) => run(id, input)));
+    send({ id: m.id, result: JSON.stringify(all) });`);
+  const { relay, tools, agent, owner } = await setup(t, { core, plugins: PLUGINS.map((plugin) => (plugin === github ? { ...github, programs: [graphql, diff, ...more] } : plugin)) });
+  const reads = "This plugin may only read from GitHub here, with one query at a time.";
+  const refused = Array(4).fill("This plugin may not start that program here.");
+  assert.deepEqual(JSON.parse(await tools.call(agent.pubkey, "github_pr_state", { url: PULL, chat: soloChat(relay, owner, agent) }, CLAUDE)), {
+    graphql: ["GOT 0", reads, reads, reads],
+    diff: Array(4).fill("GOT 0"),
+    ...Object.fromEntries(more.map(({ id }) => [id, refused])),
+  });
+  // `diff` never got what the plugin gave it.
+  assert.deepEqual((await gh.log()).split("\n").filter((line) => line && !line.startsWith("api")), ['{"query":"{ a }"}']);
+});
+
 test("a process that only waits for its turn on a busy computer is not stopped", { skip: process.platform !== "linux" }, async (t) => {
   const { tools, call, owner } = await setup(t, { pingMs: 100 });
   await call("doc_get");

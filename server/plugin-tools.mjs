@@ -52,8 +52,19 @@ const COMMUNITY_INFO_MS = 60 * 60_000;
 const MAX_WAITING = 8;
 
 const DOC_LABEL = "buzz.docs";
-/** Programs this host starts for plugins, of those their manifests name. */
-const PROGRAMS = new Set(["gh"]);
+/** What this host starts for plugins, of what their manifests name: each program with its whole
+ * arguments, and what it is given to read. A manifest that names anything else, also the same
+ * program with other arguments, needs a line here first. */
+const GRAPHQL = { program: "gh", args: ["api", "graphql", "--hostname", "github.com", "--input", "-"] };
+const QUERY = "one query that only reads";
+const NOTHING = "nothing";
+const PROGRAMS = new Map([
+  [GRAPHQL, QUERY],
+  [{ program: "gh", args: ["api", "--hostname", "github.com", "--method", "GET", "--header", "Accept: application/vnd.github.diff"] }, NOTHING],
+].map(([one, input]) => [startOf(one), input]));
+function startOf({ program, args }) {
+  return JSON.stringify([program, ...args]);
+}
 const PROGRAM_MS = 25_000;
 /** What a program that failed is about, in words for the owner; else its own first line. */
 const TROUBLE = new Map([
@@ -285,7 +296,6 @@ function runProgram({ program, args }, input = "", signal) {
   });
 }
 
-const GRAPHQL = { program: "gh", args: ["api", "graphql", "--hostname", "github.com", "--input", "-"] };
 const PULL_PARTS = /^https:\/\/github\.com\/([^/]+)\/([^/]+)\/pull\/(\d+)$/;
 /** Those of pull requests' addresses where the account `gh` is signed in to opened it, and both the
  * repository and the one the branch comes from belong to that account. An app such as Dependabot
@@ -409,12 +419,13 @@ function startProcess({ core, node, pingMs, stuckMs, log, onEnd }) {
   async function startProgram({ plugin, program, args, input }) {
     const call = [...calls.values()].find((one) => one.plugin.id === plugin);
     const wanted = call?.plugin.programs?.find(({ id }) => id === program);
-    if (!wanted || !PROGRAMS.has(wanted.program)) throw new Error("This plugin may not start that program here.");
+    const reads = wanted && PROGRAMS.get(startOf(wanted));
+    if (!reads) throw new Error("This plugin may not start that program here.");
     // No tool here adds any, and one of gh's could name another host, or a file to send.
     if (args?.length) throw new Error("This plugin may not add to that program's arguments here.");
     // What the plugins' tools and watches ask GitHub only reads. Their code for the app's
     // panel, which also merges and comments, is in the bundle too.
-    const ran = runProgram(wanted, wanted.args.includes("graphql") ? readOnly(input) : input);
+    const ran = runProgram(wanted, reads === NOTHING ? "" : readOnly(input));
     // A check hears what became of the programs it needed.
     call.ran?.push(ran.then((result) => troubleOf(wanted.program, result), (error) => ({ reason: error.message, partly: false })));
     return ran;
@@ -633,7 +644,7 @@ export function createPluginTools({
   }
   /** The programs a plugin needs that aren't installed here. */
   async function missingFor(plugin) {
-    const programs = [...new Set((plugin.programs ?? []).map(({ program }) => program))].filter((program) => PROGRAMS.has(program));
+    const programs = [...new Set((plugin.programs ?? []).filter((one) => PROGRAMS.has(startOf(one))).map(({ program }) => program))];
     const found = await Promise.all(programs.map(installed));
     return programs.filter((_, i) => !found[i]);
   }
