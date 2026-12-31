@@ -263,6 +263,20 @@ test("a failed job goes on; the limits on tasks at once count", async (t) => {
   assert.equal((await h.status(failed)).status, "completed", "refused: as it was");
 });
 
+test("a job a usage limit stopped goes on, and its worker is told where to find the brief it may never have read", async (t) => {
+  const h = await harness(t);
+  for (const done of [{ stopReason: "error", error: "You've hit your usage limit", errorCode: -32001, usageLimited: true }, { stopReason: "end_turn", finalText: "Usage limit reached. Resets at 3pm." }]) {
+    const task = await h.delegate();
+    await h.work(task, 1, "", done);
+    assert.match((await h.wake(BOSS, `orch-done-${task.taskId}`)).prompt, /ended: failed[\s\S]*usage limit/i);
+    await h.turn(DM);
+    await steer(h, task, "Go on now.");
+    const wake = await h.work(task, 2, "Finished it.");
+    assert.ok(wake.prompt.includes(`read this chat first (\`buzz messages get --channel ${task.workerChannelId}\`)`));
+    assert.match((await h.wake(BOSS, `orch-done-${task.taskId}-1`)).prompt, /completed[\s\S]*Finished it/);
+  }
+});
+
 test("two answers at once continue a job once", async (t) => {
   const h = await harness(t);
   const task = await h.delegate();
