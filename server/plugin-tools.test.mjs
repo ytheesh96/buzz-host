@@ -23,7 +23,7 @@ import { listed } from "../plugin-tools/bundle.mjs";
 import { offer } from "../plugin-tools/offer.mjs";
 import { communityOrigin, createPluginTools, GUEST_PLUGINS } from "./plugin-tools.mjs";
 import { BUILT_FROM, PLUGINS, PLUGIN_TOOLS } from "./plugin-tools-list.mjs";
-import { PLUGINS_ON } from "./plugin-tools-on.mjs";
+import { PLUGINS_ON, sessionPlugins } from "./plugin-tools-on.mjs";
 import { WORKSPACE_TOOLS } from "./sidebar-workspaces.mjs";
 import { addAgent, fakeGh, fakeRelay, person, soloChat, tag } from "./testing/plugin-relay.mjs";
 import { createTurnNotes } from "./runner/prompt/notes.mjs";
@@ -568,6 +568,55 @@ test("a connection has one question about its plugins waiting at most: a new one
   changed(owner.pubkey);
   assert.equal((await Promise.all(asked)).filter(({ key }) => key === "buzz.docs").length, 1);
   assert.equal(getEventListeners(signal, "abort").length, 0);
+});
+
+test("an agent has 8 questions about its plugins waiting at most: more answer the oldest", async (t) => {
+  let changed;
+  const on = new Set(["buzz.docs"]);
+  const { tools, agent, owner, join } = await setup(t, { switches: { isOn: (_, id) => on.has(id), onChange: (listener) => (changed = listener) } });
+  const other = await join(owner);
+  const answered = [];
+  const ask = (who, name) => tools.call(who.pubkey, PLUGINS_ON, { known: "buzz.docs" }, { signal: new AbortController().signal }).then(({ key }) => answered.push([name, key]));
+  const pause = () => new Promise((resolve) => setTimeout(resolve, 100));
+  const all = [ask(other, "another agent's")];
+  for (let n = 1; n <= 8; n += 1) {
+    all.push(ask(agent, n));
+    await pause();
+  }
+  assert.deepEqual(answered, []);
+  for (const n of [9, 10]) {
+    all.push(ask(agent, n));
+    await until(() => answered.length === n - 8);
+  }
+  await pause();
+  assert.deepEqual(answered, [[1, "buzz.docs"], [2, "buzz.docs"]]);
+  // Those that wait hear of a change as before.
+  on.clear();
+  changed(owner.pubkey);
+  await Promise.all(all);
+  assert.deepEqual(answered.slice(2).map(([name, key]) => [name, key]).sort(), [[10, ""], [3, ""], [4, ""], [5, ""], [6, ""], [7, ""], [8, ""], [9, ""], ["another agent's", ""]]);
+});
+
+test("a session whose question was answered without news asks again after a pause, and still hears of a change", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const settle = () => new Promise((resolve) => setImmediate(resolve));
+  const asked = [];
+  let changes = 0;
+  const stop = new AbortController();
+  t.after(() => stop.abort());
+  sessionPlugins({ ask: (_, { known }) => new Promise((resolve) => asked.push({ known, answer: (key) => resolve({ key }) })), changed: () => (changes += 1), signal: stop.signal });
+  asked[0].answer("a");
+  await settle();
+  assert.deepEqual(asked.map(({ known }) => known), [undefined, "a"], "the first answer is news");
+  asked[1].answer("a");
+  await settle();
+  assert.equal(asked.length, 2);
+  t.mock.timers.tick(5_000);
+  await settle();
+  assert.equal(asked.length, 3);
+  asked[2].answer("b");
+  await settle();
+  assert.deepEqual([asked.length, asked[3].known, changes], [4, "b", 1], "after news it asks at once");
 });
 
 /** Runs `body` in place of the plugins' code, in the same kind of process. `ask` is its way to buzz-host. */

@@ -48,6 +48,8 @@ const MEMORY_MB = 256;
 const MAX_LINE = 16 << 20;
 const MAX_FILTERS = 50;
 const COMMUNITY_INFO_MS = 60 * 60_000;
+/** Questions about its plugins that wait for one agent. Each session asks one. */
+const MAX_WAITING = 8;
 
 const DOC_LABEL = "buzz.docs";
 /** Programs this host starts for plugins, of those their manifests name. */
@@ -611,7 +613,7 @@ export function createPluginTools({
   }
 
   let stopping = false;
-  const waiting = new Set(); // { owner, signal, wake }: questions answered when that owner's switches change
+  const waiting = new Set(); // { pubkey, owner, signal, wake }, the oldest first: questions answered when that owner's switches change
   switches.onChange((owner) => {
     const process = processes.get(owner)?.process;
     const off = plugins.filter(({ id }) => !switches.isOn(owner, id));
@@ -672,7 +674,7 @@ export function createPluginTools({
 
   /** The tools and standing notes an agent has now. None on a Node that can't lock the process.
    * `signal` is the connection's own, one for all it asks: each has one question waiting at
-   * most, and a new one answers the old. */
+   * most, and a new one answers the old. Of an agent's connections together, MAX_WAITING wait. */
   async function pluginsOn(pubkey, { known }, { signal, ...session }) {
     const { owner, may } = await agentOf(pubkey, session);
     const read = () => {
@@ -685,8 +687,10 @@ export function createPluginTools({
     };
     if (known === read().key && !signal?.aborted && !stopping) {
       for (const one of [...waiting]) if (signal && one.signal === signal) one.wake();
+      const others = [...waiting].filter((one) => one.pubkey === pubkey);
+      for (const one of others.slice(0, Math.max(0, others.length - MAX_WAITING + 1))) one.wake();
       await new Promise((resolve) => {
-        const one = { owner, signal, wake: () => { clearTimeout(timer); signal?.removeEventListener("abort", one.wake); waiting.delete(one); resolve(); } };
+        const one = { pubkey, owner, signal, wake: () => { clearTimeout(timer); signal?.removeEventListener("abort", one.wake); waiting.delete(one); resolve(); } };
         const timer = setTimeout(one.wake, WAIT_MS);
         timer.unref();
         signal?.addEventListener("abort", one.wake, { once: true });
