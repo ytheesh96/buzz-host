@@ -5,7 +5,7 @@ Documentation=https://github.com/ytheesh96/buzz-host
 # docker-run gives each container "--add-host <relay-name>:172.30.0.1" only
 # while this socket is active, so stopping it sends agents back to the public
 # name. buzz-sandbox.nft allows exactly this address and port from buzzsbx0,
-# and only while this socket is active (see ExecStartPre/ExecStopPost).
+# and only while this socket is active (see ExecStartPost/ExecStopPre).
 Requires=buzz-sandbox-firewall.service
 After=buzz-sandbox-firewall.service
 # Not a boot-time socket like the ones in sockets.target. The filter is an
@@ -25,11 +25,14 @@ Before=shutdown.target
 Before=docker.service
 
 [Socket]
-# The firewall's port 443 opening exists only while this socket is active:
-# open it on start, close it on stop (and if start fails part-way). A firewall
-# reload or reinstall empties the chain again; buzz-sandbox-firewall.service
-# puts the accept back only if this socket is active then.
-ExecStartPre=/usr/bin/nft 'flush chain inet buzz_sandbox relay_forwarder; add rule inet buzz_sandbox relay_forwarder counter accept'
+# The firewall's port 443 opening exists only while this socket listens: it
+# opens once the address is bound (so never for another program that has the
+# port), closes before the address is let go, and also closes (ExecStopPost)
+# when anything fails, such as the bind or the opening itself. A reload of
+# buzz-sandbox-firewall.service leaves it as it is; a restart restarts this
+# socket too (Requires=), which opens it again.
+ExecStartPost=/usr/bin/nft 'flush chain inet buzz_sandbox relay_forwarder; add rule inet buzz_sandbox relay_forwarder counter accept'
+ExecStopPre=-/usr/bin/nft flush chain inet buzz_sandbox relay_forwarder
 ExecStopPost=-/usr/bin/nft flush chain inet buzz_sandbox relay_forwarder
 # Docker waits for this socket at boot (Before=docker.service): a hung nft
 # fails the socket after 15 s (port 443 stays closed) instead of the default 90 s.
