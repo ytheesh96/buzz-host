@@ -4,7 +4,8 @@
 // tags it: a mention, a Solo chat or DM message), or a delegated worker
 // chat's turn, ends normally with text after its last tool call, and the
 // agent posted nothing in that chat during the turn (own-posts.mjs), that
-// text is posted for it where its reply would go. Turns nobody
+// text is posted for it where its reply would go. So is that of the turn in
+// which the owner's DM hears that a job it handed out ended. Turns nobody
 // addressed, and turns the relay can't be asked about, are left alone; a
 // rate-limited read is retried, then the text is posted anyway (#42).
 // A turn tried again (after a usage limit or a restart) counts from its first
@@ -17,9 +18,11 @@
 // but writes only a short note about not replying ("I didn't reply because
 // there was nothing new") is held back too, unless the message it was asked
 // is itself about replying.
+import { isDmChannel } from "../intake/admission.mjs";
 import { rateLimitRetryHintMs } from "../relay/client.mjs";
 import { threadRoot } from "../intake/scope.mjs";
 import { OwnPosts } from "./own-posts.mjs";
+import { isTaskResult } from "./wake.mjs";
 
 const HEX64 = /^[0-9a-f]{64}$/i;
 /** Characters of a fallback reply. */
@@ -124,8 +127,10 @@ export function createReplyFallback({ relay, agentPubkey, ownPosts = new OwnPost
     const { text, noReply } = splitNoReply(result?.text);
     const channelId = scope?.channelId;
     if (result?.noReply || noReply || !text || !channelId || typeof post !== "function" || typeof relay?.query !== "function") return false;
-    // A quota-recovery continuation answers an earlier addressed message; a fired Claude timer answers whoever set it.
-    const asked = Boolean(batch?.recoveryPrompt) || Boolean(batch?.timerFire) || (batch?.events ?? []).some((event) => addressesAgent(event, agentPubkey));
+    // A quota-recovery continuation answers an earlier addressed message; a fired Claude timer answers whoever set it;
+    // the end of a job from the owner's DM answers the owner, who asked for it there.
+    const jobEnded = isTaskResult(String(batch?.wake?.id ?? "")) && isDmChannel(batch.channelInfo ?? {});
+    const asked = Boolean(batch?.recoveryPrompt) || Boolean(batch?.timerFire) || jobEnded || (batch?.events ?? []).some((event) => addressesAgent(event, agentPubkey));
     if (!asked && !(await isWorkerChat(scope).catch(() => false))) return false;
     if (isSilenceNote(text, batch?.events)) {
       log.log?.(`${channelId}: the agent's final text reads as a note that it is not replying; not posting it (${text.length} chars)`);

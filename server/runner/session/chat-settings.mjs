@@ -223,8 +223,9 @@ function originOf(event) {
  *   turn's. Whose it is isn't known: an earlier owner turn's is refused too, and once a timer has
  *   put the author back, that turn's own is allowed. Any other outside wake drops `before`: its text
  *   stays in the conversation, and only a new owner turn unlocks.
+ * - `dm`: the chat is a DM. Kept over wakes, which may not know it.
  */
-export async function recordTurnAuthor(agentDirOrFile, key, events, agentPubkey, now = Date.now(), ownerPubkey = "", wake = null) {
+export async function recordTurnAuthor(agentDirOrFile, key, events, agentPubkey, now = Date.now(), ownerPubkey = "", wake = null, dm = false) {
   const file = agentDirOrFile.endsWith(".json") ? agentDirOrFile : path.join(agentDirOrFile, "turn-authors.json");
   const agent = String(agentPubkey).toLowerCase();
   const observed = !events?.length && Array.isArray(wake?.observed) && wake.observed.length ? wake.observed : events;
@@ -237,7 +238,7 @@ export async function recordTurnAuthor(agentDirOrFile, key, events, agentPubkey,
   const save = (record) => updateJsonLocked(file, (records) => {
     const next = record(records[key]);
     if (!next) return records;
-    records[key] = next;
+    records[key] = { ...next, ...(dm || records[key]?.dm === true ? { dm: true } : {}) };
     const keys = Object.keys(records).sort((a, b) => Number(records[b]?.at ?? 0) - Number(records[a]?.at ?? 0));
     for (const stale of keys.slice(MAX_TURN_AUTHORS)) delete records[stale];
     return records;

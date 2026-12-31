@@ -527,6 +527,13 @@ test("turn author: recorded before the prompt runs, so the owner-chat check pass
   await pool.runTurn({ kind: "thread", channelId: CHANNEL, root: ROOT, key }, { prompt: "hi", events: [ev] });
   assert.equal(seen?.[key]?.author, OWNER);
   assert.equal(seen?.[key]?.eventId, ev.id);
+  assert.equal(seen?.[key]?.dm, undefined);
+  // A DM says so, and still does in a wake's turn that doesn't know.
+  const dm = { kind: "channel", channelId: CHANNEL, key: CHANNEL };
+  await pool.runTurn(dm, { prompt: "hi", events: [ev], channelInfo: { type: "dm" } });
+  assert.deepEqual([seen[CHANNEL].dm, seen[CHANNEL].eventId], [true, ev.id]);
+  await pool.runTurn(dm, { prompt: "woken", events: [], channelInfo: null }, { wake: true });
+  assert.deepEqual([seen[CHANNEL].dm, seen[CHANNEL].eventId], [true, undefined]);
 });
 
 test("turn origin: a reaction records the message it is on; a wake drops the stale message but keeps who; another author refuses", async (t) => {
@@ -771,6 +778,10 @@ test("reply fallback: posts an addressed turn's text only when the agent didn't 
   assert.equal(await fallback({ scope, batch: { events: [{ pubkey: STRANGER, tags: [] }] }, result, startedAtMs }), false, "nobody asked");
   assert.equal(await fallback({ scope, batch: { events: [{ pubkey: AGENT, tags: [["p", AGENT]] }] }, result, startedAtMs }), false, "its own event");
   assert.equal(await fallback({ scope, batch: { events: [] }, result, startedAtMs }), false, "a wake");
+  const wake = (id, type) => ({ events: [], wake: { id }, channelInfo: { type } });
+  assert.equal(await fallback({ scope, batch: wake("orch-done-task-1", "dm"), result, startedAtMs }), true, "a job of the owner's DM ended");
+  assert.equal(await fallback({ scope, batch: wake("orch-done-task-1", "stream"), result, startedAtMs }), false, "in a channel");
+  assert.equal(await fallback({ scope, batch: wake("timer-1", "dm"), result, startedAtMs }), false, "another wake in a DM");
   worker = true;
   assert.equal(await fallback({ scope, batch: { events: [] }, result, startedAtMs }), true, "a worker chat's wake still gets its reply");
   worker = false;

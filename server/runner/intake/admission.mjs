@@ -28,7 +28,7 @@ function hasTextMention(event, pubkey, npub = "") {
   return text.includes(pubkey.toLowerCase()) || (npub && text.includes(npub.toLowerCase()));
 }
 
-function isDmChannel(channelInfo = {}, context = {}) {
+export function isDmChannel(channelInfo = {}, context = {}) {
   return channelInfo.type === "dm" || channelInfo.channel_type === "dm" || context.isDm === true;
 }
 

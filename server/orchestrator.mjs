@@ -79,6 +79,9 @@ const DEFAULT_CANCEL_GRACE_MS = 5_000;
 // takes it back and mentions the worker instead, so it runs exactly once.
 const DEFAULT_WAKE_NUDGE_MS = 15_000;
 
+const DM_WAKE_NOTE =
+  "Not finished yet. This is your owner's DM, so don't wait for it here: end your turn. You will be woken in this chat when the task ends.";
+
 /** The one mention that wakes a worker whose pool slept through its wake file. */
 function wakeNudgeContent(workerName, isFollowUp = false) {
   const what = isFollowUp ? "the follow-up above" : "the task above";
@@ -141,7 +144,7 @@ export const ORCHESTRATOR_TOOLS = [
   ),
   tool(
     "orch_delegate",
-    "Delegate work to a real Solo-chat worker on another runtime (claude, hermes, antigravity, or a custom runtime listed in orch_capabilities). Runs on yourself by default, on any other local Omarchy agent named by `agent`, or on a paired remote machine named by `host` (name, machineId, or linkId from orch_capabilities.hosts). The worker sees no parent chat history: `prompt` must be a self-contained brief, and `context` (optional) carries background such as decisions, constraints, or findings so far. The worker chat links back to the owner's message here. Returns workerChannelId and a buzz://message link to the worker chat (the owner's app already links it from a delegation line in this chat, so don't paste the link into your messages); then call orch_wait for the answer (or pass wakeOnDone: true to be woken in this chat when the task ends, instead of waiting). The worker is already started: don't post in or @mention it in its Solo chat yourself (that runs a duplicate turn); use orch_steer for follow-ups.",
+    "Delegate work to a real Solo-chat worker on another runtime (claude, hermes, antigravity, or a custom runtime listed in orch_capabilities). Runs on yourself by default, on any other local Omarchy agent named by `agent`, or on a paired remote machine named by `host` (name, machineId, or linkId from orch_capabilities.hosts). The worker sees no parent chat history: `prompt` must be a self-contained brief, and `context` (optional) carries background such as decisions, constraints, or findings so far. The worker chat links back to the owner's message here. Returns workerChannelId and a buzz://message link to the worker chat (the owner's app already links it from a delegation line in this chat, so don't paste the link into your messages); then call orch_wait for the answer (or pass wakeOnDone: true to be woken in this chat when the task ends, instead of waiting). In your owner's DM you are always woken: end your turn there instead of waiting. The worker is already started: don't post in or @mention it in its Solo chat yourself (that runs a duplicate turn); use orch_steer for follow-ups.",
     {
       runtime: str,
       prompt: str,
@@ -164,7 +167,7 @@ export const ORCHESTRATOR_TOOLS = [
   ),
   tool(
     "orch_wait",
-    "Wait for a worker task to finish (up to 10 minutes).",
+    "Wait for a worker task to finish (up to 10 minutes). For a task started in your owner's DM it returns at once: you are woken there when the task ends.",
     {
       taskId: str,
       timeoutMs: { type: "number" },
@@ -1305,7 +1308,7 @@ export function createOrchestrator({
     const originEventId = HEX64.test(String(entry.eventId ?? "")) ? String(entry.eventId).toLowerCase() : "";
     const proofId = HEX64.test(String(entry.proof ?? "")) ? String(entry.proof).toLowerCase() : originEventId;
     if (isSandboxed(meta)) await requireOwnerOrigin(pubkey, owner, channelId, proofId, originEventId);
-    return { meta, owner, originEventId };
+    return { meta, owner, originEventId, ownerDm: entry.dm === true };
   }
 
   // ---------- Solo-chat worker driver ----------
@@ -2712,7 +2715,8 @@ export function createOrchestrator({
   /** wakeOnDone: tell the parent chat its task ended, unless the parent is already in orch_wait for it. */
   async function wakeParentOnDone(task) {
     if (!task.wakeOnDone || task.cancelRequested || !task.channelId || !HEX64.test(String(task.agentPubkey ?? ""))) return;
-    if (waiters.get(task.taskId)?.size) return;
+    // The owner's DM is always woken: an orch_wait for one of its tasks is in another chat.
+    if (waiters.get(task.taskId)?.size && !task.ownerDm) return;
     const where = task.host?.name ? ` on ${task.host.name}` : "";
     const result = task.result?.text ? `\n\nResult:\n${clipBytes(task.result.text, 4_000)}` : "";
     const error = task.error ? `\nError: ${task.error}` : "";
@@ -2757,7 +2761,7 @@ export function createOrchestrator({
     // Checked before notifyWaiters clears them: an orch_wait in progress already gets the result.
     const waited = Boolean(waiters.get(task.taskId)?.size);
     notifyWaiters(task.taskId, { closed: false });
-    if (!waited || parentGone) void wakeParentOnDone(task);
+    if (!waited || parentGone || task.ownerDm) void wakeParentOnDone(task);
     void pumpQueue(pubkey);
   }
 
@@ -3013,9 +3017,12 @@ export function createOrchestrator({
     );
   }
 
+  /** What orch_delegate answers: the owner's DM is woken when the task ends, so its turn needn't stay open. */
+  const started = (task) => ({ ...toFullView(task, { includeTranscript: false }), ...(task.ownerDm ? { note: DM_WAKE_NOTE } : {}) });
+
   async function delegate(rawPubkey, args = {}) {
     const pubkey = checkPubkey(rawPubkey);
-    const { meta: orchMeta, originEventId } = await requireOwnerChat(pubkey, args.chat);
+    const { meta: orchMeta, originEventId, ownerDm } = await requireOwnerChat(pubkey, args.chat);
 
     const runtime = String(args.runtime ?? "").trim();
     const known = allRuntimes();
@@ -3133,7 +3140,8 @@ export function createOrchestrator({
         result: null,
         transcript: [],
         timeoutMs,
-        wakeOnDone: args.wakeOnDone === true,
+        wakeOnDone: ownerDm || args.wakeOnDone === true,
+        ownerDm,
         ...(sidebarWorkspace ? { sidebarWorkspace: { workspace: sidebarWorkspace, status: "pending" } } : {}),
         remoteSeq: 0,
       };
@@ -3170,7 +3178,7 @@ export function createOrchestrator({
         await persistNow(pubkey, state);
       }
       await filings.get(taskId);
-      return toFullView(task, { includeTranscript: false });
+      return started(task);
     }
 
     const { worker, error: workerError } = await resolveTargetAgent(pubkey, orchMeta, args.agent);
@@ -3248,7 +3256,8 @@ export function createOrchestrator({
       result: null,
       transcript: [],
       timeoutMs,
-      wakeOnDone: args.wakeOnDone === true,
+      wakeOnDone: ownerDm || args.wakeOnDone === true,
+      ownerDm,
       ...(sidebarWorkspace ? { sidebarWorkspace: { workspace: sidebarWorkspace, status: "pending" } } : {}),
     };
 
@@ -3275,10 +3284,10 @@ export function createOrchestrator({
       await persistNow(pubkey, state);
     }
     await filings.get(taskId);
-    return toFullView(task, { includeTranscript: false });
+    return started(task);
   }
 
-  async function wait(rawPubkey, { taskId, timeoutMs } = {}) {
+  async function wait(rawPubkey, { taskId, timeoutMs, chat } = {}) {
     const pubkey = checkPubkey(rawPubkey);
     await requireOptIn(pubkey);
     if (typeof taskId !== "string" || !taskId) throw new Error("taskId is required");
@@ -3290,6 +3299,11 @@ export function createOrchestrator({
     }
     if (closed) {
       return { task: toFullView(task, { includeTranscript: false }), timedOut: false, closed: true };
+    }
+    // A turn that waits keeps the owner out of their DM: it is woken instead.
+    const from = typeof chat === "string" ? chat.trim() : "";
+    if (task.ownerDm && (!from || from === task.chat)) {
+      return { task: toFullView(task, { includeTranscript: false }), timedOut: false, note: DM_WAKE_NOTE };
     }
 
     const budget = Number.isFinite(Number(timeoutMs))

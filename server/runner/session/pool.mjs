@@ -4,6 +4,7 @@ import { splitNoReply } from "./fallback.mjs";
 import { applyModelEffortToSession } from "./picks.mjs";
 import { UsageTracker, usageOfTurn } from "../activity/usage.mjs";
 import { stepLabel, toolDescription, toolDescriptionMeta } from "../activity/frames.mjs";
+import { isDmChannel } from "../intake/admission.mjs";
 import { consumeFreshMarker, inChannelScope, threadRoot, turnRoot } from "../intake/scope.mjs";
 import { atClockTime } from "../clock-timer.mjs";
 import { OWN_LIMIT, SESSION_BYTES } from "./memory.mjs";
@@ -504,7 +505,7 @@ export class SessionPool {
         // Work of an earlier turn that came back, or was stopped, goes on with that turn.
         const continues = Boolean(options.adopt ? !options.adopt.timer : batch?.timerFire?.workStopped);
         const wake = !events.length ? { observed: batch?.wake?.observed ?? [], continues } : null;
-        await recordTurnAuthor(this.agentDir, state.key, events, this.agentPubkey, this.clock(), this.ownerPubkey, wake);
+        await recordTurnAuthor(this.agentDir, state.key, events, this.agentPubkey, this.clock(), this.ownerPubkey, wake, isDmChannel(batch?.channelInfo ?? {}));
       }
       const active = { turnId, stop: turn.stop, driver: state.driver, session, wake: options.wake === true, compacting: false, route: options.route ?? "", startedAt: startedAtMs };
       state.active = active;
