@@ -155,7 +155,7 @@ import("node:fs").then(({ appendFileSync, readFileSync }) => {
     const alias = "r" + key.slice(1);
     if (pull.gone) { data[alias] = { pullRequest: null }; errors.push({ type: "NOT_FOUND", path: [alias], message: "Could not resolve to a PullRequest with the number of " + number + "." }); continue; }
     const checks = Object.entries(pull.checks ?? { tests: "SUCCESS" }).map(([name, conclusion]) => ({ __typename: "CheckRun", name, status: conclusion ? "COMPLETED" : "IN_PROGRESS", conclusion }));
-    data[alias] = { ...owner(pull.base ?? "U_example"), pullRequest: { headRepository: owner(pull.from === undefined ? "U_example" : pull.from),
+    data[alias] = { ...owner(pull.base ?? "U_example"), pullRequest: { ...(asksOwner ? { author: pull.by === null ? {} : { id: pull.by ?? "U_example" } } : {}), headRepository: owner(pull.from === undefined ? "U_example" : pull.from),
       state: pull.state ?? "OPEN", title: "Add a kettle", isDraft: false, mergeStateStatus: pull.merge ?? "BLOCKED", headRefOid: (pull.head ?? "a").repeat(40), reviewDecision: pull.decision ?? "REVIEW_REQUIRED",
       latestOpinionatedReviews: { nodes: [], pageInfo: { hasNextPage: false } }, reviews: { nodes: [] }, comments: { nodes: (pull.said ?? []).map(({ id }) => ({ id })) },
       isInMergeQueue: false, autoMergeRequest: null, reviewThreads: { totalCount: 0, nodes: [] }, ...pull.more,
@@ -169,7 +169,8 @@ import("node:fs").then(({ appendFileSync, readFileSync }) => {
   return {
     /** `change`: signedOut, down, ownerDown, id. */
     all: (change) => (Object.assign(now, change), save()),
-    /** `base`, `from`: ids of the accounts its repository and its branch's belong to. */
+    /** `base`, `from`: ids of the accounts its repository and its branch's belong to. `by`: of who
+     * opened it; null: an app. */
     set: (number, change) => ((now.pulls[number] = { ...now.pulls[number], ...change }), save()), // proto-safe: a number
     /** What it was asked, a line for each start. */
     log: async () => (await fs.readFile(path.join(dir, "gh.log"), "utf8").catch(() => "")).split("\n").filter(Boolean),

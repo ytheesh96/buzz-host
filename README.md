@@ -806,9 +806,10 @@ to agents it runs itself, so buzz-host runs them too, from the plugins' own code
   - *Whose turn it is.* A turn such a watch starts never counts as started by the owner, so the agent can't
     delegate in it. After it the chat doesn't count as the owner's until they write again, with one
     exception: the wake is only the plugin's own fixed sentences (merged, closed, CI passed, conflicts,
-    ready to merge), and both the pull request's repository and the one its branch comes from belong to
-    the account `gh` is signed in to. buzz-host asks GitHub that right before the wake. Organizations'
-    repositories, forks by others, and anything it can't find out don't count. Then the next timer or
+    ready to merge), the account `gh` is signed in to opened the pull request, and both its repository
+    and the one its branch comes from belong to that account. buzz-host asks GitHub that right before
+    the wake. Organizations' repositories, forks by others, pull requests opened by others or by an app
+    such as Dependabot, and anything it can't find out don't count. Then the next timer or
     task result counts as before the wake. Background work that comes back before that is refused as the
     wake's turn is, also when the owner's own turn started it. All this is only about what buzz-host tells
     the agent. It doesn't know what an agent reads by itself, in this or any other turn: anybody may
