@@ -71,8 +71,7 @@ async function setup(t, { env = {}, settings = {} } = {}) {
     signEvent(OWNER_SK, { kind: 9, tags: [["h", chat], ["p", AGENT_PK], ["n", String(++count)]], content }),
     { channelId: chat, channelInfo: { type } },
   );
-  const wake = async (chat, prompt) => {
-    const id = `w-${++count}`;
+  const wake = async (chat, prompt, id = `w-${++count}`) => {
     await fs.writeFile(path.join(dir, "wake", `${count}-${id}.json`), JSON.stringify({ id, prompt, channel: chat }));
     await runner.wakes.scanOnce();
   };
@@ -133,4 +132,35 @@ test("the rule to keep the DM free: only in the owner's own turns there, with th
     await off.started(DM, "build me a page");
     assert.ok(!promptOf(off, "build me a page").includes(RULE));
   }
+});
+
+test("a guest's agent keeps its number of turns at once", async (t) => {
+  // BUZZ_ACP_AGENTS is the guest token's cap (auth.mjs enforceGuestSettings); the caps flag marks a guest's agent.
+  const h = await setup(t, { env: { BUZZ_ACP_AGENTS: "1", BUZZ_HOST_GUEST_TIMER_CAPS: "1" } });
+  await h.say(channel(1), "long work");
+  await until(() => h.running.size === 1, "the one place taken");
+  await h.say(DM, "one more");
+  await new Promise((r) => setTimeout(r, 150));
+  assert.deepEqual([...h.running.keys()], [channel(1)], "the DM waits for the guest's one place");
+  h.end(channel(1));
+  await h.started(DM, "one more");
+});
+
+test("a turn that a job's end began says so in turn-authors.json, until the owner writes", async (t) => {
+  const h = await setup(t);
+  const turn = async (begin, text) => {
+    await begin;
+    await h.started(DM, text);
+    const { jobEnded, jobsSince } = JSON.parse(await fs.readFile(path.join(h.dir, "turn-authors.json"), "utf8"))[DM];
+    h.end(DM);
+    await until(() => !h.running.has(DM), "its end");
+    return [jobEnded, jobsSince];
+  };
+  assert.deepEqual(await turn(h.say(DM, "build me a page"), "build me a page"), [undefined, undefined]);
+  const [ended, since] = await turn(h.wake(DM, "job one ended", "orch-done-task-1"), "job one ended");
+  assert.equal(ended, true);
+  assert.ok(since > 0);
+  assert.deepEqual(await turn(h.wake(DM, "a timer"), "a timer"), [undefined, since]);
+  assert.deepEqual(await turn(h.wake(DM, "job two ended", "orch-done-task-2-1"), "job two ended"), [true, since]);
+  assert.deepEqual(await turn(h.say(DM, "thanks"), "thanks"), [undefined, undefined]);
 });

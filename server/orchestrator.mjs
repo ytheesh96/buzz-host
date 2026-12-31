@@ -56,6 +56,8 @@ export const MAX_LIVE = 6;
 export const MAX_QUEUE = 16;
 export const MAX_STEERS = 16;
 export const MAX_DEPTH = 1;
+/** Tasks a chat may start in turns that a task's end began, until its owner writes there again. */
+export const MAX_CHAINED_JOBS = 20;
 
 const MAX_TASKS_SAVED = 200;
 const MAX_PROMPT_BYTES = 60 * 1024;
@@ -1312,7 +1314,15 @@ export function createOrchestrator({
     const originEventId = HEX64.test(String(entry.eventId ?? "")) ? String(entry.eventId).toLowerCase() : "";
     const proofId = HEX64.test(String(entry.proof ?? "")) ? String(entry.proof).toLowerCase() : originEventId;
     if (isSandboxed(meta)) await requireOwnerOrigin(pubkey, owner, channelId, proofId, originEventId);
-    return { meta, owner, originEventId, ownerDm: entry.dm === true };
+    return {
+      meta,
+      owner,
+      originEventId,
+      observed: entry.observed === true,
+      ownerDm: entry.dm === true,
+      jobEnded: entry.jobEnded === true,
+      jobsSince: Number(entry.jobsSince) || 0,
+    };
   }
 
   // ---------- Solo-chat worker driver ----------
@@ -1471,6 +1481,7 @@ export function createOrchestrator({
           ...(model ? { model } : {}),
           ...(effort ? { effort } : {}),
           ...(followUp ? data[channelId] : {}),
+          runtime: task.runtime, // the one that was checked, whatever the file said
           noOrchestrate: true,
           ...(expiresAt ? { expiresAt } : {}),
         };
@@ -3132,9 +3143,24 @@ export function createOrchestrator({
   /** What orch_delegate answers: the owner's DM is woken when the task ends, so its turn needn't stay open. */
   const started = (task) => ({ ...toFullView(task, { includeTranscript: false }), ...(task.ownerDm ? { note: DM_WAKE_NOTE } : {}) });
 
-  async function delegate(rawPubkey, args = {}) {
+  /**
+   * A task's end wakes the chat, which may start the next task, and so on with nobody looking: only so
+   * many until the owner writes there. Checked right before the task is added, with no await in between.
+   */
+  function checkChain(state, chat, { jobEnded, jobsSince }) {
+    if (!jobEnded) return;
+    const started = [...state.tasks.values()].filter((t) => t.afterJob && t.chat === chat && t.createdAt >= jobsSince).length;
+    if (started >= MAX_CHAINED_JOBS) {
+      throw new Error(`This chat has started ${started} tasks one after another since your owner last wrote here, which is the limit. Tell your owner where things stand and what would come next, and end your turn; you can go on once they reply.`);
+    }
+  }
+
+  /** `byOwner`: the owner's own Retry in the app, which no chain of tasks counts or stops. */
+  async function delegate(rawPubkey, args = {}, { byOwner = false } = {}) {
     const pubkey = checkPubkey(rawPubkey);
-    const { meta: orchMeta, originEventId, ownerDm } = await requireOwnerChat(pubkey, args.chat);
+    const from = await requireOwnerChat(pubkey, args.chat);
+    const { meta: orchMeta, originEventId, ownerDm } = from;
+    const chain = { jobEnded: from.jobEnded && !byOwner, jobsSince: from.jobsSince };
 
     const runtime = String(args.runtime ?? "").trim();
     const known = allRuntimes();
@@ -3172,6 +3198,7 @@ export function createOrchestrator({
 
       const state = await loadAgent(pubkey);
       checkQueueRoom(state);
+      checkChain(state, parseChat(args.chat).chat, chain);
 
       const now = Date.now();
       const taskId = `task-${now.toString(36)}-${randomBytes(3).toString("hex")}`;
@@ -3220,6 +3247,7 @@ export function createOrchestrator({
         timeoutMs,
         wakeOnDone: ownerDm || args.wakeOnDone === true,
         ownerDm,
+        ...(chain.jobEnded ? { afterJob: true } : {}),
         ...(sidebarWorkspace ? { sidebarWorkspace: { workspace: sidebarWorkspace, status: "pending" } } : {}),
         remoteSeq: 0,
       };
@@ -3250,6 +3278,7 @@ export function createOrchestrator({
 
     const state = await loadAgent(pubkey);
     checkQueueRoom(state);
+    checkChain(state, parseChat(args.chat).chat, chain);
 
     const now = Date.now();
     const taskId = `task-${now.toString(36)}-${randomBytes(3).toString("hex")}`;
@@ -3298,6 +3327,7 @@ export function createOrchestrator({
       timeoutMs,
       wakeOnDone: ownerDm || args.wakeOnDone === true,
       ownerDm,
+      ...(chain.jobEnded ? { afterJob: true } : {}),
       ...(sidebarWorkspace ? { sidebarWorkspace: { workspace: sidebarWorkspace, status: "pending" } } : {}),
     };
 
@@ -3394,11 +3424,15 @@ export function createOrchestrator({
       }
     };
     checkEnded();
-    if (!from.originEventId) {
+    if (!from.originEventId || from.observed) { // a message a watch saw wasn't written to this agent
       throw new Error("A finished task goes on only in a turn that your owner's message started. Tell or ask them what is needed, and end your turn.");
     }
     if (!task.workerChannelId) throw new Error("This task never got a Solo chat, so there is nothing to continue. Start it again with orch_delegate.");
     if (!Object.hasOwn(allRuntimes(), task.runtime)) throw new Error(runtimeProblem(task.runtime) || `Unknown runtime "${task.runtime}".`);
+    // As orch_delegate: the agent may have been boxed, or become a guest's, since it started the task.
+    const boxed = isSandboxed(from.meta);
+    if (task.host?.linkId && boxed) throw new Error("A sandboxed agent can only delegate to its owner's sandboxed agents on this machine.");
+    if (isCustomId(task.runtime) && (boxed || !(await ownerOnlyOk(from.meta)))) throw new Error(`Runtime ${task.runtime} is a custom runtime: only the owner's own host agents can use it.`);
     let link = null;
     let atCap = false;
     let worker;
@@ -3563,7 +3597,7 @@ export function createOrchestrator({
       ...(old.sidebarWorkspace ? { sidebarWorkspace: old.sidebarWorkspace.workspace } : {}),
       ...(Number.isFinite(Number(old.timeoutMs)) ? { timeoutMs: Number(old.timeoutMs) } : {}),
       wakeOnDone: old.wakeOnDone === true,
-    });
+    }, { byOwner: true });
     return { task };
   }
 

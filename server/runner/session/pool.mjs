@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { forgetSessionChats, moveModelRestore, recordTurnAuthor, requestFresh, touchSessionChat, writeSessionChat } from "./chat-settings.mjs";
 import { splitNoReply } from "./fallback.mjs";
+import { isTaskResult } from "./wake.mjs";
 import { applyModelEffortToSession } from "./picks.mjs";
 import { UsageTracker, usageOfTurn } from "../activity/usage.mjs";
 import { stepLabel, toolDescription, toolDescriptionMeta } from "../activity/frames.mjs";
@@ -508,7 +509,7 @@ export class SessionPool {
       if (this.agentDir && (events.length || options.wake === true)) {
         // Work of an earlier turn that came back, or was stopped, goes on with that turn.
         const continues = Boolean(options.adopt ? !options.adopt.timer : batch?.timerFire?.workStopped);
-        const wake = !events.length ? { observed: batch?.wake?.observed ?? [], continues } : null;
+        const wake = !events.length ? { observed: batch?.wake?.observed ?? [], continues, jobEnded: isTaskResult(String(batch?.wake?.id ?? "")) } : null;
         await recordTurnAuthor(this.agentDir, state.key, events, this.agentPubkey, this.clock(), this.ownerPubkey, wake, isDmChannel(batch?.channelInfo ?? {}));
       }
       const active = { turnId, stop: turn.stop, driver: state.driver, session, wake: options.wake === true, compacting: false, route: options.route ?? "", startedAt: startedAtMs };

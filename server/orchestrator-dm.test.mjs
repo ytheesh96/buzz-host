@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { createOrchestrator } from "./orchestrator.mjs";
+import { createOrchestrator, MAX_CHAINED_JOBS } from "./orchestrator.mjs";
 import { recordTurnAuthor } from "./runner/session/chat-settings.mjs";
 
 const OWNER = "1".repeat(64);
@@ -62,6 +62,7 @@ async function harness(t, { limits = {} } = {}) {
     stateDir: path.join(dir, "orchestrator"),
     runDir: path.join(dir, "run"),
     relay: h.relay,
+    customRuntimes: () => [{ id: "custom:mine", title: "Mine" }],
     cancelWorker: async (_worker, channelId) => { h.cancelled.push(channelId); return { cancelled: true }; },
     limits: { cancelGraceMs: 30, wakeNudgeMs: 0, workerWatch: { intervalMs: 60_000, state: async () => "running" }, ...limits },
     log: quiet,
@@ -70,8 +71,8 @@ async function harness(t, { limits = {} } = {}) {
   h.restart = async ({ whileDown } = {}) => { await h.orch.close(); await whileDown?.(); h.orch = open(); return h.orch.resumeTasks(); };
   let n = 0;
   /** A turn of the boss in `chat`, as its runner records it: started by `author`'s message, or by a wake (""). */
-  h.turn = (chat, author = OWNER) =>
-    recordTurnAuthor(path.join(dataDir, BOSS), chat, author ? [{ id: (++n).toString(16).padStart(64, "9"), pubkey: author, kind: 9, tags: [] }] : [], BOSS, Date.now(), OWNER, author ? null : { observed: [] }, chat === DM);
+  h.turn = (chat, author = OWNER, wake = {}) =>
+    recordTurnAuthor(path.join(dataDir, BOSS), chat, author ? [{ id: (++n).toString(16).padStart(64, "9"), pubkey: author, kind: 9, tags: [] }] : [], BOSS, Date.now(), OWNER, author ? null : { observed: [], ...wake }, chat === DM);
   h.call = async (name, args = {}, pubkey = BOSS) => JSON.parse(await h.orch.call(pubkey, name, { chat: DM, cwd: dir, ...args }));
   h.delegate = (args = {}) => h.call("orch_delegate", { runtime: "claude", prompt: "Build it", agent: "Worker", ...args });
   h.status = async (task) => (await h.call("orch_status", { taskId: task.taskId })).task;
@@ -209,6 +210,8 @@ test("only a turn the owner's message started continues a job", async (t) => {
     assert.equal(posted(h, task).length, 1);
   };
   await h.turn(DM, ""); // woken by the job's end, a timer or Attention
+  await refused(/only in a turn that your owner's message started/);
+  await h.turn(DM, "", { observed: [{ id: "8".repeat(64), pubkey: OWNER, kind: 9 }] }); // a watch saw a message of theirs
   await refused(/only in a turn that your owner's message started/);
   await h.turn(DM, OTHER);
   await refused(/owner-initiated/);
@@ -357,4 +360,87 @@ test("continued in another chat than it was started in: that one hears of it", a
   assert.match((await h.call("orch_wait", { taskId: task.taskId, timeoutMs: 60_000 })).note, /woken/);
   await h.work(task, 2, "Did one.");
   assert.equal((await h.wake(BOSS, `orch-done-${task.taskId}-1`)).channel, DM);
+});
+
+test("a continued job runs on the runtime that was checked, whatever its chat's settings say by then", async (t) => {
+  const h = await harness(t);
+  const task = await h.delegate();
+  await h.work(task, 1, "Which colour?");
+  await until(async () => (await h.status(task)).status === "completed");
+  const file = path.join(h.dataDir, WORKER, "chat-settings.json");
+  const data = JSON.parse(await fs.readFile(file, "utf8"));
+  data[task.workerChannelId] = { ...data[task.workerChannelId], runtime: "hermes", model: "picked", noOrchestrate: false };
+  await fs.writeFile(file, JSON.stringify(data));
+  await h.turn(DM);
+  await h.call("orch_steer", { taskId: task.taskId, prompt: "Blue." });
+  await h.wake(WORKER, `orch-${task.taskId}-2`);
+  const { runtime, model, noOrchestrate } = (await h.settings())[task.workerChannelId];
+  assert.deepEqual([runtime, model, noOrchestrate], ["claude", "picked", true]);
+});
+
+test("continuing asks again what the agent itself may use", async (t) => {
+  const h = await harness(t);
+  const task = await h.delegate();
+  await h.work(task, 1, "Which colour?");
+  await until(async () => (await h.status(task)).status === "completed");
+  // As saved for a job on a custom runtime, or on a paired host; since then the agent became a guest's, or boxed.
+  const as = async (change, meta, reason) => {
+    await h.restart({ whileDown: async () => {
+      const file = path.join(h.dir, "orchestrator", `${BOSS}.json`);
+      const data = JSON.parse(await fs.readFile(file, "utf8"));
+      Object.assign(data.tasks[0], { host: null, runtime: "claude" }, change);
+      await fs.writeFile(file, JSON.stringify(data));
+    } });
+    await h.meta(BOSS, meta);
+    if (meta.runner) { // a boxed agent's own record, and the owner's message it names
+      const state = path.join(h.dir, "run", "sandbox", BOSS.slice(0, 16), "agent");
+      await fs.mkdir(state, { recursive: true });
+      const said = h.relay.say(DM, OWNER, "Blue.");
+      await recordTurnAuthor(state, DM, [{ id: said.id, pubkey: OWNER, kind: 9, tags: [] }], BOSS, Date.now(), OWNER, null, true);
+    } else await h.turn(DM);
+    await assert.rejects(() => steer(h, task, "Blue."), reason);
+    await h.meta(BOSS);
+  };
+  await as({ host: { linkId: "l1", name: "peer" } }, { runner: "docker", respondTo: "owner-only" }, /sandboxed agent can only delegate/);
+  await as({ runtime: "custom:mine" }, { createdByTokenId: "tok_1" }, /custom runtime: only the owner's own host agents/);
+});
+
+test("tasks that a task's end starts: 20 until the owner writes again, also over a restart", async (t) => {
+  const h = await harness(t, { limits: { maxLive: 100 } });
+  const limit = /20 tasks one after another[\s\S]*Tell your owner where things stand/;
+  const ended = (chat = DM) => h.turn(chat, "", { jobEnded: true });
+  await h.delegate(); // the owner's own turn doesn't count
+  await ended();
+  const last = [];
+  for (let i = 0; i < MAX_CHAINED_JOBS; i++) {
+    if (i === 5) await h.turn(DM, ""); // neither counts, nor starts the count again
+    if (i === 5) await h.delegate();
+    if (i === 5) await ended();
+    if (i === 10) await h.restart();
+    last.push(await h.delegate());
+  }
+  await assert.rejects(() => h.delegate(), limit);
+  await h.restart();
+  await ended();
+  await assert.rejects(() => h.delegate(), limit);
+  // The rest of such a turn's work, once it comes back, is still that turn's.
+  await h.turn(DM, "", { continues: true });
+  await assert.rejects(() => h.delegate(), limit);
+  // A message a watch saw doesn't start the count again.
+  await h.turn(DM, "", { observed: [{ id: "8".repeat(64), pubkey: OWNER, kind: 9 }] });
+  await ended();
+  await assert.rejects(() => h.delegate(), limit);
+  // Another chat has its own count, a timer's turn none, and the owner's Retry goes through.
+  await ended(CHAT);
+  await h.delegate({ chat: CHAT });
+  await h.turn(DM, "");
+  await h.delegate();
+  await ended();
+  await h.call("orch_cancel", { taskId: last[0].taskId });
+  await until(async () => (await h.status(last[0])).status === "cancelled");
+  await h.orch.retry({ pubkey: BOSS, taskId: last[0].taskId });
+  await assert.rejects(() => h.delegate(), limit);
+  await h.turn(DM);
+  await ended();
+  await h.delegate();
 });

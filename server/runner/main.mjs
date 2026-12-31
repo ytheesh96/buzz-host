@@ -980,7 +980,8 @@ export async function createRunner(options = {}) {
       return steered;
     };
     const route = turnRoute(event, channelInfo);
-    const ownerDm = isOwner && isDmChannel(channelInfo);
+    // Not a guest's agent: its number of turns at once is the cap of the guest's token.
+    const ownerDm = isOwner && isDmChannel(channelInfo) && !config.guestTimerCaps;
     if (missed || prepare) return { type: "missed", event: promptEvent, scope, channelId, settingsKey, route, handler: batchHandler, ownerDm };
     if (catchUp.takenBack.has(event.id)) {
       void inbox.finish([event.id]);

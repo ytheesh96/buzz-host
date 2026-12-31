@@ -183,15 +183,28 @@ Over `attention.sock` (internal only; never listed in `ORCHESTRATOR_TOOLS`):
   time limit (`timeoutMs`, optional) and the checks and limits of a new task; the
   task record goes back to `queued`/`starting` with an empty `result`. Beyond the
   check above, the turn must have been started by the owner's own message: not by
-  a wake, so a job's end can't keep a job going. A `cancelled` or `timed_out` task
+  a wake, so a job's end can't keep a job going, and not by a message an Attention
+  watch observed (`observed: true` in `turn-authors.json`). A `cancelled` or `timed_out` task
   is refused. `noOrchestrate` is written again first. The worker is told it may
   end with one clear question, and the woken chat that a result can be one.
+- **Chained tasks (`MAX_CHAINED_JOBS = 20`)**: the runner marks a turn that a task's
+  end began (`jobEnded: true` in `turn-authors.json`, also while such a turn's
+  background work goes on) and when the first since the owner's last message in that
+  chat was (`jobsSince`). `orch_delegate` marks the tasks it starts in such turns
+  (`afterJob: true`) and refuses the 21st since then. A message or pick of the
+  owner's there clears it. Turns from the owner or a timer neither count nor are
+  refused, nor is the owner's Retry. Both records survive a restart. A sandboxed
+  agent writes its own `turn-authors.json`, so there this only guards against mistakes.
 - **No recursion (`MAX_DEPTH = 1`)**: worker Solo chats set `noOrchestrate: true`
   in `chat-settings.json`, hiding `orch_*` in `buzz-mcp.mjs` and refusing any
   `orch_*` call originating from a worker chat in `orchestrator.mjs`.
 - **Opt-in**: `orch_*` tools are only served while `meta.orchestrate === true`.
   It starts on for a new agent of the machine's owner (set at its first
-  `activate`), and off for a guest's; an agent made before keeps what it has.
+  `activate`), and off for anyone else's; an agent made before keeps what it has.
+  The machine's owner is `config.ownerPubkey`, else the admin token's; with neither
+  known, every agent the admin makes counts. `meta.orchestrateByDefault` marks one
+  that nobody set by hand: a host-runner agent loses it when its owner is bound to a
+  guest token (runtime.env and MCP wrapper rewritten, agent restarted).
 
 ## Host RPCs (WebSocket methods)
 

@@ -577,12 +577,12 @@ test("turn origin: a reaction records the message it is on; a wake drops the sta
   await record([]);
   assert.deepEqual(await read(), { author: OWNER, proof: MSG, at: 1_000 });
 
-  // An Attention watch that observed the owner's reaction: as the pick.
+  // An Attention watch that observed the owner's reaction: as the pick, but marked.
   await record([], { observed: [{ id: PICK, pubkey: OWNER, kind: 7, target: QUESTION }] });
-  assert.deepEqual(await read(), { author: OWNER, eventId: QUESTION, proof: PICK, at: 1_000 });
+  assert.deepEqual(await read(), { author: OWNER, eventId: QUESTION, proof: PICK, at: 1_000, observed: true });
   // ... and the owner's message.
   await record([], { observed: [{ id: MSG, pubkey: OWNER, kind: 9 }] });
-  assert.deepEqual(await read(), { author: OWNER, eventId: MSG, at: 1_000 });
+  assert.deepEqual(await read(), { author: OWNER, eventId: MSG, at: 1_000, observed: true });
 
   // Another author anywhere in the batch, or among a watch's events: not owner-initiated.
   await record([{ id: MSG, pubkey: OWNER, kind: 9 }, { id: OTHER_MSG, pubkey: STRANGER, kind: 9 }, { id: "5".repeat(64), pubkey: OWNER, kind: 9 }]);
