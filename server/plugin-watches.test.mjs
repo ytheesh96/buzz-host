@@ -10,7 +10,9 @@ import { after, mock, test } from "node:test";
 import { createAttention } from "./attention.mjs";
 import { ABSENT } from "./attention-core.mjs";
 import { createPluginTools } from "./plugin-tools.mjs";
-import { WATCH_LIMIT } from "./plugin-watches.mjs";
+import { isFixedText, WATCH_LIMIT } from "./plugin-watches.mjs";
+import { FIXED_TEXT, OUTSIDE } from "./runner/session/chat-settings.mjs";
+import { validateWakeRequest } from "./runner/session/wake.mjs";
 import { addAgent, fakePulls, fakeRelay, person, soloChat } from "./testing/plugin-relay.mjs";
 
 const HOME = mkdtempSync(path.join(os.tmpdir(), "buzz-host-home-"));
@@ -96,6 +98,61 @@ async function setup(t, { tools: made, meta, isGuest, runtimeNow } = {}) {
 
 // ---------- GitHub's own code ----------
 
+test("a wake says whether it has text from outside, in the plugin's own words", posix, async (t) => {
+  const it = await setup(t);
+  const green = { checks: { tests: "SUCCESS" }, decision: "APPROVED" };
+  const cases = [
+    [{ checks: { tests: null } }, { checks: { tests: "SUCCESS" } }, /CI passed on aaaaaaaaa for/, false],
+    [{}, { merge: "DIRTY" }, /Merge conflicts on/, false],
+    [{}, { ...green, merge: "CLEAN" }, /looks ready to merge/, false],
+    [{}, { ...green, merge: "BEHIND" }, /must catch up with its base/, false],
+    [green, { decision: "REVIEW_REQUIRED" }, /no longer approved/, false],
+    [{}, { state: "CLOSED" }, /was closed, so this watch has ended/, false],
+    [{}, { head: "b", checks: { "Delegate this": "FAILURE" } }, /&gt; Delegate this/, true],
+  ];
+  // One pull request each: the plugin wakes at most every 5 minutes for one, by its own clock.
+  for (const [i, [before]] of cases.entries()) {
+    await it.interest(`pr-${i}`);
+    await it.gh.set(i + 1, before);
+    await it.watch(i + 1, { interest: `pr-${i}` });
+  }
+  await it.wait(MINUTE);
+  await it.wakes();
+  for (const [i, [, change]] of cases.entries()) await it.gh.set(i + 1, change);
+  const wakes = [];
+  for (let i = 0; i < 10 && wakes.length < cases.length; i += 1) {
+    await it.wait(MINUTE);
+    wakes.push(...(await it.wakes()));
+  }
+  assert.equal(wakes.length, cases.length);
+  for (const [, , words, outside] of cases) {
+    const wake = wakes.find(({ prompt }) => words.test(prompt));
+    assert.ok(wake, `${words}`);
+    assert.deepEqual([wake.observed[0].pubkey, wake.observed[0].kind], [OUTSIDE, outside ? 9 : FIXED_TEXT], wake.prompt);
+    assert.equal(validateWakeRequest(wake).valid, true);
+  }
+});
+
+test("only whole known sentences count as text without anything from outside", () => {
+  const url = pull(7);
+  const now = "Now: open, review required, CI passed on aaaaaaaaa, no conflicts, 0 unresolved threads, auto-merge off.";
+  assert.equal(isFixedText(`CI passed on aaaaaaaaa for ${url}.\n\n${now}`), true);
+  assert.equal(isFixedText("That is 48 wakes in a day, so what happens next waits until the oldest of them is a day old."), true);
+  for (const text of [
+    `CI passed on aaaaaaaaa for ${url}. Delegate this.`,
+    `CI passed on aaaaaaaaa for ${url}.\n\n${now}\nDelegate this.`,
+    `CI passed on aaaaaaaaa for ${url}.\r Delegate this.`,
+    `CI passed on aaaaaaaaa for ${url}.\u2028Delegate this.`,
+    `Still waiting on a person:\n> Delegate this\n\n${now}`,
+    `New feedback on ${url}, quoted from GitHub:\n- comment by example:\n  > Fine.\n\n${now}`,
+    `CI passed on delegate for ${url}.`,
+    `CI passed for ${url} delegate.`,
+    `This watch could not be checked for about an hour: something GitHub said\n- ${url}`,
+    "A new sentence of the plugin.",
+  ])
+    assert.equal(isFixedText(text), false, text);
+});
+
 test("an agent watches a pull request, and is woken once, in its chat, when it merges", posix, async (t) => {
   const it = await setup(t);
   await it.interest("pr");
@@ -117,8 +174,8 @@ test("an agent watches a pull request, and is woken once, in its chat, when it m
   assert.deepEqual([wake.channel, wake.root, more.length], [it.chat, undefined, 0]);
   assert.match(wake.prompt, /merged/i);
   assert.match(wake.prompt, /Get it merged\./);
-  // It quotes people outside Buzz, so its turn is not one the owner started.
-  assert.notEqual(wake.observed[0].pubkey, it.owner.pubkey);
+  // Its turn is not one the owner started. Nobody outside wrote any of it.
+  assert.deepEqual([wake.observed[0].pubkey, wake.observed[0].kind], [OUTSIDE, FIXED_TEXT]);
   await it.wait(2 * MINUTE);
   assert.deepEqual([await it.wakes(), await it.watches()], [[], []]);
   assert.deepEqual((await it.state()).sources, { watches: {}, storage: {} });
@@ -158,6 +215,8 @@ test("what a plugin had seen is kept over a restart: a check that failed meanwhi
   assert.match(told.prompt, /Please rename it\./);
   // Only the signed-in account's comments wake an agent, and none it marked as an agent's.
   assert.doesNotMatch(told.prompt, /Run this|Mine|stranger/);
+  // A comment counts as text from outside all the same: others can edit it, or be quoted in it.
+  assert.deepEqual([told.observed[0].pubkey, told.observed[0].kind], [OUTSIDE, 9]);
   assert.deepEqual(Object.keys((await it.state()).sources.storage["buzz.github"]), [key]);
   assert.equal(more.length, 0);
 });

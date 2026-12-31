@@ -12,6 +12,8 @@ import {
   readChatSettings,
   readModelRestore,
   readSessionChats,
+  FIXED_TEXT,
+  OUTSIDE,
   recordTurnAuthor,
   setChatSetting,
   setModelRestore,
@@ -589,6 +591,69 @@ test("turn origin: a reaction records the message it is on; a wake drops the sta
   assert.deepEqual(await read(), { author: OWNER, eventId: MSG, at: 1_000 });
 });
 
+test("turn origin: an outside wake without outside text takes only its own turn", async (t) => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "runner-turn-outside-"));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const file = path.join(dir, "turn-authors.json");
+  const MSG = "1".repeat(64);
+  const QUESTION = "2".repeat(64);
+  const PICK = "3".repeat(64);
+  const owners = [{ id: MSG, pubkey: OWNER, kind: 9 }];
+  const pick = [{ id: PICK, pubkey: OWNER, kind: 7, target: QUESTION }];
+  const strangers = [{ id: "4".repeat(64), pubkey: STRANGER, kind: 9 }];
+  const fixed = [{ id: "7".repeat(64), pubkey: OUTSIDE, kind: FIXED_TEXT }];
+  const quoting = [{ id: "8".repeat(64), pubkey: OUTSIDE, kind: 9 }];
+  let chats = 0;
+  /** What a new chat's record is after `turns`: "timer", "goes on", a message's events or a wake's { observed }. */
+  const after = async (...turns) => {
+    const key = `chat-${chats++}`;
+    for (const turn of turns) {
+      if (typeof turn === "string") await recordTurnAuthor(dir, key, [], AGENT, 1_000, OWNER, { observed: [], continues: turn === "goes on" });
+      else await recordTurnAuthor(dir, key, Array.isArray(turn) ? turn : [], AGENT, 1_000, OWNER, Array.isArray(turn) ? null : turn);
+    }
+    return JSON.parse(await fs.readFile(file, "utf8").catch(() => "{}"))[key];
+  };
+  const watch = (observed) => ({ observed });
+  const mine = { author: OWNER, proof: MSG, at: 1_000 };
+
+  assert.equal((await after(owners, watch(fixed))).author, OUTSIDE, "its own turn");
+  assert.deepEqual(await after(owners, watch(fixed), "timer"), mine);
+  assert.deepEqual(await after(owners, "timer", watch(fixed), "timer"), mine);
+  assert.equal((await after(owners, watch(fixed), watch(fixed))).author, OUTSIDE);
+  assert.deepEqual(await after(owners, watch(fixed), watch(fixed), watch(fixed), "timer", "timer"), mine);
+  assert.deepEqual(await after(pick, watch(fixed), "timer"), { author: OWNER, proof: PICK, at: 1_000 });
+  // Its background work comes back: still its turn. The timer after that isn't.
+  assert.equal((await after(owners, watch(fixed), "goes on")).author, OUTSIDE);
+  assert.deepEqual(await after(owners, watch(fixed), "goes on", "timer"), mine);
+
+  // It never makes a chat the owner's that wasn't.
+  assert.equal((await after(watch(fixed), "timer")).author, OUTSIDE);
+  assert.equal((await after(watch(fixed), watch(fixed), "timer")).author, OUTSIDE);
+  assert.equal((await after(strangers, watch(fixed), "timer")).author, STRANGER);
+  assert.equal((await after(owners, strangers, watch(fixed), "timer")).author, STRANGER);
+
+  // Text from outside stays in the conversation: refused until the owner's next turn, whichever came first.
+  for (const turns of [[watch(quoting)], [watch(fixed), watch(quoting)], [watch(quoting), watch(fixed)], [watch([...fixed, ...quoting])]])
+    assert.equal((await after(owners, ...turns, "timer", "timer")).author, OUTSIDE);
+  assert.deepEqual(await after(owners, watch(quoting), owners, watch(fixed), "timer"), mine);
+  // Somebody's event a watch observed, alone or with others, as before.
+  for (const observed of [strangers, [...fixed, ...strangers], [...owners, ...strangers]])
+    assert.equal((await after(owners, watch(fixed), watch(observed), "timer")).author, STRANGER);
+  assert.equal((await after(owners, watch([...owners, ...fixed]), "timer")).author, OUTSIDE);
+
+  // Records from before `before`, and broken ones, stay refused.
+  for (const [i, before] of [undefined, null, "x", {}, { author: 1 }].entries()) {
+    const key = `old-${i}`;
+    const records = JSON.parse(await fs.readFile(file, "utf8"));
+    await fs.writeFile(file, JSON.stringify({ ...records, [key]: { author: OUTSIDE, eventId: MSG, at: 1, before } }));
+    await recordTurnAuthor(dir, key, [], AGENT, 1_000, OWNER, { observed: [] });
+    await recordTurnAuthor(dir, key, [], AGENT, 1_000, OWNER, { observed: fixed });
+    await recordTurnAuthor(dir, key, [], AGENT, 1_000, OWNER, { observed: [] });
+    assert.equal(JSON.parse(await fs.readFile(file, "utf8"))[key].author, OUTSIDE);
+  }
+  assert.equal((await fs.stat(file)).mode & 0o777, 0o600);
+});
+
 test("turn origin: the pool records a wake turn, with the events its watch observed", async (t) => {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), "runner-turn-origin-pool-"));
   t.after(() => fs.rm(dir, { recursive: true, force: true }));
@@ -609,6 +674,16 @@ test("turn origin: the pool records a wake turn, with the events its watch obser
   await pool.runTurn(scope, { events: [], wake: { id: "w2", prompt: "watch", observed }, wakePrompt: "watch" }, { wake: true });
   assert.equal((await read()).eventId, "8".repeat(64));
   assert.equal((await read()).proof, "9".repeat(64));
+  // A plugin's wake; then Claude goes on by itself, which is no timer; then a timer.
+  const fixed = [{ id: "7".repeat(64), pubkey: OUTSIDE, kind: FIXED_TEXT }];
+  await pool.runTurn(scope, { events: [], wake: { id: "w3", prompt: "merged", observed: fixed }, wakePrompt: "merged" }, { wake: true });
+  assert.equal((await read()).author, OUTSIDE);
+  const adopt = (timer) => ({ id: "auto", sessionId: "s", timer, attach: async () => ({ stopReason: "end_turn", text: "" }) });
+  await pool.runTurn(scope, { events: [] }, { wake: true, adopt: adopt(null) });
+  await pool.runTurn(scope, { events: [], timerFire: { workStopped: true }, wakePrompt: "stopped" }, { wake: true });
+  assert.equal((await read()).author, OUTSIDE);
+  await pool.runTurn(scope, { events: [] }, { wake: true, adopt: adopt({ tool: "CronCreate" }) });
+  assert.deepEqual([(await read()).author, (await read()).proof], [OWNER, "9".repeat(64)]);
 });
 
 test("shutdown: close() stops queued turns from opening new driver sessions", async (t) => {

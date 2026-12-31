@@ -10,6 +10,7 @@ import os from "node:os";
 import path from "node:path";
 import { ADMIN_ONLY_METHODS, assertMethodAllowed } from "./auth.mjs";
 import { bytesToHex, hexToBytes, schnorr, sha256 } from "./noble.mjs";
+import { FIXED_TEXT, OUTSIDE, recordTurnAuthor } from "./runner/session/chat-settings.mjs";
 import { createSidebarWorkspaces } from "./sidebar-workspaces.mjs";
 
 const CHAT = "123e4567-e89b-42d3-a456-426614174000";
@@ -63,6 +64,19 @@ test("only a turn the owner started may ask; a sandboxed agent never", async (t)
   await assert.rejects(h.call(sandboxed, "workspace_list"), /sandboxed/);
   await assert.rejects(h.workspaces.check(sandboxed.pubkey), /sandboxed/);
   assert.deepEqual(await h.next(), { request: null });
+});
+
+test("a plugin's wake may not ask; the timer after one without outside text may", async (t) => {
+  const h = await host(t);
+  const agent = await h.addAgent(h.owner);
+  const wake = (observed) => recordTurnAuthor(path.join(h.tmp, "agents", agent.pubkey), THREAD, [], agent.pubkey, Date.now(), h.owner.pubkey, { observed });
+  await wake([{ id: "7".repeat(64), pubkey: OUTSIDE, kind: FIXED_TEXT }]);
+  await assert.rejects(h.call(agent, "workspace_create", { name: "Work" }), /turn they started/);
+  await wake([]);
+  await assert.doesNotReject(h.call(agent, "workspace_create", { name: "Work" }));
+  await wake([{ id: "8".repeat(64), pubkey: OUTSIDE, kind: 9 }]);
+  await wake([]);
+  await assert.rejects(h.call(agent, "workspace_create", { name: "More" }), /turn they started/);
 });
 
 test("a machine's guests and linked machines can't take or answer requests", () => {

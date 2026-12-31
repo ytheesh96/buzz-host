@@ -152,7 +152,7 @@ import("node:fs").then(({ appendFileSync, readFileSync }) => {
     if (pull.gone) { data[alias] = { pullRequest: null }; errors.push({ type: "NOT_FOUND", path: [alias], message: "Could not resolve to a PullRequest with the number of " + number + "." }); continue; }
     const checks = Object.entries(pull.checks ?? { tests: "SUCCESS" }).map(([name, conclusion]) => ({ __typename: "CheckRun", name, status: conclusion ? "COMPLETED" : "IN_PROGRESS", conclusion }));
     data[alias] = { pullRequest: {
-      state: pull.state ?? "OPEN", title: "Add a kettle", isDraft: false, mergeStateStatus: "BLOCKED", headRefOid: (pull.head ?? "a").repeat(40), reviewDecision: "REVIEW_REQUIRED",
+      state: pull.state ?? "OPEN", title: "Add a kettle", isDraft: false, mergeStateStatus: pull.merge ?? "BLOCKED", headRefOid: (pull.head ?? "a").repeat(40), reviewDecision: pull.decision ?? "REVIEW_REQUIRED",
       latestOpinionatedReviews: { nodes: [], pageInfo: { hasNextPage: false } }, reviews: { nodes: [] }, comments: { nodes: (pull.said ?? []).map(({ id }) => ({ id })) },
       isInMergeQueue: false, autoMergeRequest: null, reviewThreads: { totalCount: 0, nodes: [] },
       commits: { nodes: [{ commit: { statusCheckRollup: { state: checks.some((one) => !one.conclusion) ? "PENDING" : checks.every((one) => one.conclusion === "SUCCESS") ? "SUCCESS" : "FAILURE", contexts: { totalCount: checks.length, nodes: checks } } } }] },

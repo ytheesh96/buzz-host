@@ -15,7 +15,7 @@ import path from "node:path";
 import { createOrchestrator, MAX_DEPTH, MAX_LIVE, ORCHESTRATOR_TOOLS, runtimeRefusal } from "./orchestrator.mjs";
 import { serveControl } from "./runner/session/control.mjs";
 import { SessionPool } from "./runner/session/pool.mjs";
-import { recordTurnAuthor } from "./runner/session/chat-settings.mjs";
+import { FIXED_TEXT, OUTSIDE, recordTurnAuthor } from "./runner/session/chat-settings.mjs";
 import { createMockDriver } from "./runner/drivers/mock/driver.mjs";
 
 const OWNER = "1".repeat(64);
@@ -563,6 +563,17 @@ test("task origin: a reaction turn starts at the message it is on, a wake turn a
     // ...and a wake after that keeps it refused.
     await recordTurnAuthor(file, CHAT, [], CONDUCTOR, Date.now(), OWNER, { observed: [] });
     await assert.rejects(() => delegate("mixed-then-timer"), /only allowed in owner-initiated chats/);
+    // A plugin's wake without outside text: refused in its turn, allowed in the timer's after it.
+    const plugin = (kind) => ({ observed: [{ id: PICK, pubkey: OUTSIDE, kind }] });
+    await recordTurnAuthor(file, CHAT, [{ id: ORIGIN, pubkey: OWNER, kind: 9 }], CONDUCTOR, Date.now(), OWNER);
+    await recordTurnAuthor(file, CHAT, [], CONDUCTOR, Date.now(), OWNER, plugin(FIXED_TEXT));
+    await assert.rejects(() => delegate("plugin"), /only allowed in owner-initiated chats/);
+    await recordTurnAuthor(file, CHAT, [], CONDUCTOR, Date.now(), OWNER, { observed: [] });
+    assert.equal((await delegate("plugin-then-timer")).originEventId, "");
+    // One with outside text: refused in the timer's too.
+    await recordTurnAuthor(file, CHAT, [], CONDUCTOR, Date.now(), OWNER, plugin(9));
+    await recordTurnAuthor(file, CHAT, [], CONDUCTOR, Date.now(), OWNER, { observed: [] });
+    await assert.rejects(() => delegate("quoting-then-timer"), /only allowed in owner-initiated chats/);
   } finally {
     await h.cleanup();
   }
@@ -1197,6 +1208,18 @@ test("sandboxed orchestrator: only its owner's sandboxed agents, sandbox runtime
     await assert.rejects(pastOwnerCheck, /prompt is required/);
     await setAuthors({});
     await assert.rejects(pastOwnerCheck, /no matching owner message on the relay/);
+    // After a plugin's wake the timer's turn has the same proof to show, and no more: of that age, by the owner.
+    const OLD_MSG = "e2".repeat(32);
+    relay.storeOnly(PICK_CHANNEL, GUEST, "long ago", { id: OLD_MSG, createdAt: Math.floor(Date.now() / 1000) - 12 * 3600 - 60 });
+    const plugin = [{ id: "7".repeat(64), pubkey: OUTSIDE, kind: FIXED_TEXT }];
+    const record = (events, observed) => recordTurnAuthor(sandboxState(COWBOY), PICK_CHANNEL, events, COWBOY, Date.now(), GUEST, observed && { observed });
+    for (const [id, passes] of [[OWNER_MSG, true], [OLD_MSG, false], ["e3".repeat(32), false]]) {
+      await record([{ id, pubkey: GUEST, kind: 9 }]);
+      await record([], plugin);
+      await assert.rejects(pastOwnerCheck, /only allowed in owner-initiated chats\.$/);
+      await record([], []);
+      await assert.rejects(pastOwnerCheck, passes ? /prompt is required/ : /no matching owner message on the relay/);
+    }
     // Only an option pick counts as a reaction proof: an ordinary owner reaction (a 👍 on any
     // message) is refused, with or without eventId.
     const THUMBS = "f1".repeat(32);

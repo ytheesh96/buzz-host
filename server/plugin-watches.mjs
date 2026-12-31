@@ -25,6 +25,7 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { replaceFile } from "./atomic-write.mjs";
 import * as core from "./attention-core.mjs";
+import { FIXED_TEXT, OUTSIDE } from "./runner/session/chat-settings.mjs";
 import { sourcePrompt } from "./source-prompt.mjs";
 
 /** Watches of plugins one agent can have. */
@@ -44,9 +45,29 @@ const STOP_AT = 30; // about a day
 const MAX_STORAGE = 1 << 20;
 /** The runner takes requests up to 64 KB, with the Interest's instructions of up to 16. */
 const MAX_TEXT = 24 * 1024;
-/** Whom a wake is from: people outside Buzz may have written what it quotes, so its turn
- * is not one the owner started (chat-settings.mjs recordTurnAuthor). */
-const OUTSIDE = "0".repeat(64);
+
+/** What GitHub's plugin says in words of its own, line by line: only the watched address, a commit
+ * and counts vary. Its other news quotes GitHub: names of failed checks (a pull request from a fork
+ * brings its own), comments and the files they are on. */
+const PULL = String.raw`https://github\.com/[a-z0-9_.-]+/[a-z0-9_.-]+/pull/\d+`;
+const ON = String.raw`(?: on [0-9a-f]{1,9})?`;
+const FIXED_LINES = [
+  "",
+  `${PULL} was (?:merged|closed), so this watch has ended\\. Do what its Interest says to do now\\. If nothing remains for that Interest, remove this watch with watch_remove, then the Interest with interest_remove\\.`,
+  `CI passed${ON} for ${PULL}\\.`,
+  `CI has been pending${ON} for over 3 hours on ${PULL}; a check may be stuck\\.`,
+  `Merge conflicts on ${PULL}: it can't merge cleanly into its base\\.`,
+  `${PULL} is no longer approved: GitHub wants a review again, as when an approval is dismissed or more are required\\.`,
+  `${PULL} is approved and green, but must catch up with its base before it can merge\\.`,
+  `${PULL} is no longer set to merge while it is open: it left the merge queue, or auto-merge was turned off or cancelled\\.`,
+  `${PULL} looks ready to merge: approved, checks that block merging passed, no conflicts or unresolved threads\\. GitHub decides how many approvals it needs; check that before you turn on auto-merge\\.`,
+  `Now: (?:draft|open), (?:approved|changes requested|review required|no review decision), CI (?:passed|failed|pending)${ON}(?:, other checks pending)?(?:, \\d+ checks? waiting on a person)?, (?:conflicts|behind its base|mergeability not known yet|no conflicts), (?:unresolved threads not all read|\\d+ unresolved threads?), (?:in the merge queue|auto-merge on|auto-merge off)\\.`,
+  "That is \\d+ wakes in a day, so what happens next waits until the oldest of them is a day old\\.",
+].map((line) => new RegExp(`^${line}$`));
+/** Whether nobody outside wrote any of `text`. A sentence not listed, such as a new one of the
+ * plugin, counts as theirs. The wake's turn is never the owner's, but only outside text keeps the
+ * chat from being the owner's after it (chat-settings.mjs recordTurnAuthor). */
+export const isFixedText = (text) => text.split("\n").every((line) => FIXED_LINES.some((fixed) => fixed.test(line)));
 
 const seconds = () => Math.floor(Date.now() / 1000);
 const sha256 = (text) => createHash("sha256").update(text).digest("hex");
@@ -156,7 +177,7 @@ export function createPluginWatches({ tools, attention, runtimeNow, log = consol
         ...wake,
         request: {
           id, prompt: attention.finishPrompt(prompt, channel, pubkey),
-          ...(channel ? { channel, ...(root ? { root } : {}), observed: [{ id: sha256(id), pubkey: OUTSIDE, kind: 9 }] } : {}),
+          ...(channel ? { channel, ...(root ? { root } : {}), observed: [{ id: sha256(id), pubkey: OUTSIDE, kind: isFixedText(text) ? FIXED_TEXT : 9 }] } : {}),
         },
       };
       attention.history(state, { id, ...wake });
