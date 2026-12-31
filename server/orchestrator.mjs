@@ -3017,6 +3017,81 @@ export function createOrchestrator({
     );
   }
 
+  /** A paired host that can take a task on `runtime` now, and the agent there. */
+  async function remoteTarget(hostSpec, runtime, agentSpec) {
+    if (!links) throw new Error("Cross-machine delegation is not configured on this host.");
+    const link = await links.resolveHost(hostSpec);
+    if (!link) {
+      const { links: allLinks } = await links.list();
+      const names = allLinks.map((l) => l.name).join(", ") || "none";
+      throw new Error(`Unknown host "${hostSpec}". Paired hosts: ${names}.`);
+    }
+    if (link.status === "revoked" || link.status === "expired") {
+      throw new Error(`Host ${link.name} delegate token is ${link.status}; pair again.`);
+    }
+    if (link.status === "identity_mismatch") {
+      throw new Error(`${link.name}'s identity changed; pair again.`);
+    }
+
+    const fail = await activeAuthFailure(runtimeFailKey(runtime, link.machineId));
+    if (fail) {
+      throw new Error(
+        `Runtime ${runtime} on ${link.name} is unavailable (${fail.reason}). Run orch_capabilities with retry:true to retry.`,
+      );
+    }
+
+    // Fail fast when B is unreachable (do not queue remotely).
+    const hello = await links.hello(link.id);
+    const worker = resolveRemoteAgent(link.name, hello.agents, agentSpec);
+    const rtEntry = Array.isArray(hello.runtimes) ? hello.runtimes.find((r) => r.id === runtime) : null;
+    if (!rtEntry) {
+      throw new Error(`Runtime "${runtime}" is not permitted on host ${link.name}.`);
+    }
+    if (rtEntry.available === false) {
+      throw new Error(`Runtime "${runtime}" is unavailable on host ${link.name}: ${rtEntry.reason || "unavailable"}`);
+    }
+    const atCap = Boolean(hello.limits && Number.isInteger(hello.limits.maxConcurrency) && hello.limits.live >= hello.limits.maxConcurrency);
+    return { link, worker, atCap };
+  }
+
+  async function checkRuntimeSignedIn(runtime) {
+    const fail = await activeAuthFailure(runtime);
+    if (fail) {
+      throw new Error(
+        `Runtime ${runtime} is unavailable (${fail.reason}). Run orch_capabilities with retry:true to retry.`,
+      );
+    }
+  }
+
+  function checkQueueRoom(state) {
+    if (liveCount(state) >= maxLive && state.queue.length >= maxQueue) {
+      throw new Error(`Worker queue is full (${maxLive} active, ${maxQueue} queued).`);
+    }
+  }
+
+  /** Start `task` (status "queued") now, or once there is a place for it. No await before it has its place. */
+  async function launch(pubkey, orchMeta, worker, state, task, { link = null, atCap = false } = {}) {
+    if (liveCount(state) >= maxLive || atCap) {
+      state.queue.push(task.taskId);
+      appendTranscript(task, "status", atCap ? `Queued waiting for a free slot on ${link.name}.` : "Queued waiting for an available worker slot.");
+      await persistNow(pubkey, state);
+      return;
+    }
+    // Reserve the live slot synchronously before any await so concurrent
+    // orch_delegate calls cannot overshoot maxLive or race with cancel.
+    task.status = "starting";
+    try {
+      const outcome = link
+        ? await startRemoteWorker(pubkey, orchMeta, link, worker, state, task)
+        : await startSoloWorker(pubkey, orchMeta, worker, state, task);
+      if (outcome?.requeued) state.queue.push(task.taskId);
+    } catch (err) {
+      startingCancelled.delete(task.taskId);
+      await finishTask(pubkey, state, task, { status: "failed", error: String(err?.message ?? err) });
+      throw err;
+    }
+  }
+
   /** A task's time limit. A job from the owner's DM gets the most there is, unless less was asked for. */
   function taskTimeout(asked, ownerDm) {
     const ms = Number(asked);
@@ -3063,43 +3138,10 @@ export function createOrchestrator({
       if (isRemote) throw new Error(`Runtime ${runtime} is a custom runtime on this machine; custom runtimes can't be delegated to another machine yet.`);
     }
     if (isRemote) {
-      if (!links) throw new Error("Cross-machine delegation is not configured on this host.");
-      const link = await links.resolveHost(hostSpec);
-      if (!link) {
-        const { links: allLinks } = await links.list();
-        const names = allLinks.map((l) => l.name).join(", ") || "none";
-        throw new Error(`Unknown host "${hostSpec}". Paired hosts: ${names}.`);
-      }
-      if (link.status === "revoked" || link.status === "expired") {
-        throw new Error(`Host ${link.name} delegate token is ${link.status}; pair again.`);
-      }
-      if (link.status === "identity_mismatch") {
-        throw new Error(`${link.name}'s identity changed; pair again.`);
-      }
-
-      const fail = await activeAuthFailure(runtimeFailKey(runtime, link.machineId));
-      if (fail) {
-        throw new Error(
-          `Runtime ${runtime} on ${link.name} is unavailable (${fail.reason}). Run orch_capabilities with retry:true to retry.`,
-        );
-      }
-
-      // Fail fast when B is unreachable (do not queue remotely).
-      const hello = await links.hello(link.id);
-      const worker = resolveRemoteAgent(link.name, hello.agents, args.agent);
-      const rtEntry = Array.isArray(hello.runtimes) ? hello.runtimes.find((r) => r.id === runtime) : null;
-      if (!rtEntry) {
-        throw new Error(`Runtime "${runtime}" is not permitted on host ${link.name}.`);
-      }
-      if (rtEntry.available === false) {
-        throw new Error(`Runtime "${runtime}" is unavailable on host ${link.name}: ${rtEntry.reason || "unavailable"}`);
-      }
+      const { link, worker, atCap } = await remoteTarget(hostSpec, runtime, args.agent);
 
       const state = await loadAgent(pubkey);
-      const live = liveCount(state);
-      if (live >= maxLive && state.queue.length >= maxQueue) {
-        throw new Error(`Worker queue is full (${maxLive} active, ${maxQueue} queued).`);
-      }
+      checkQueueRoom(state);
 
       const now = Date.now();
       const taskId = `task-${now.toString(36)}-${randomBytes(3).toString("hex")}`;
@@ -3128,6 +3170,8 @@ export function createOrchestrator({
         runtime,
         model: typeof args.model === "string" ? args.model.trim() : "",
         effort: typeof args.effort === "string" ? args.effort.trim() : "",
+        requestedModel: typeof args.model === "string" ? args.model.trim() : "",
+        requestedEffort: typeof args.effort === "string" ? args.effort.trim() : "",
         label: labelRaw || defaultLabel(prompt),
         prompt,
         context,
@@ -3153,34 +3197,7 @@ export function createOrchestrator({
       taskTimeouts.set(taskId, timeoutMs);
       state.tasks.set(taskId, task);
       state.order.push(taskId);
-      const remoteAtCap =
-        hello.limits && Number.isInteger(hello.limits.maxConcurrency) && hello.limits.live >= hello.limits.maxConcurrency;
-      if (live < maxLive && !remoteAtCap) {
-        task.status = "starting";
-        try {
-          const outcome = await startRemoteWorker(pubkey, orchMeta, link, worker, state, task);
-          if (outcome?.requeued) {
-            state.queue.push(taskId);
-          }
-        } catch (err) {
-          startingCancelled.delete(taskId);
-          await finishTask(pubkey, state, task, {
-            status: "failed",
-            error: String(err?.message ?? err),
-          });
-          throw err;
-        }
-      } else {
-        state.queue.push(taskId);
-        appendTranscript(
-          task,
-          "status",
-          remoteAtCap
-            ? `Queued waiting for a free slot on ${link.name}.`
-            : "Queued waiting for an available worker slot.",
-        );
-        await persistNow(pubkey, state);
-      }
+      await launch(pubkey, orchMeta, worker, state, task, { link, atCap });
       await filings.get(taskId);
       return started(task);
     }
@@ -3189,12 +3206,7 @@ export function createOrchestrator({
     if (!worker) throw new Error(workerError);
     await checkWorkerRuntime(worker, runtime);
 
-    const fail = await activeAuthFailure(runtime);
-    if (fail) {
-      throw new Error(
-        `Runtime ${runtime} is unavailable (${fail.reason}). Run orch_capabilities with retry:true to retry.`,
-      );
-    }
+    await checkRuntimeSignedIn(runtime);
     let ws = SANDBOX_WORKSPACE;
     if (!worker.sandboxed) {
       // A sandboxed orchestrator only reaches sandboxed workers (listEligibleAgents),
@@ -3207,10 +3219,7 @@ export function createOrchestrator({
     }
 
     const state = await loadAgent(pubkey);
-    const live = liveCount(state);
-    if (live >= maxLive && state.queue.length >= maxQueue) {
-      throw new Error(`Worker queue is full (${maxLive} active, ${maxQueue} queued).`);
-    }
+    checkQueueRoom(state);
 
     const now = Date.now();
     const taskId = `task-${now.toString(36)}-${randomBytes(3).toString("hex")}`;
@@ -3265,25 +3274,7 @@ export function createOrchestrator({
     taskTimeouts.set(taskId, timeoutMs);
     state.tasks.set(taskId, task);
     state.order.push(taskId);
-    if (live < maxLive) {
-      // Reserve the live slot synchronously before any await so concurrent
-      // orch_delegate calls cannot overshoot maxLive or race with cancel.
-      task.status = "starting";
-      try {
-        await startSoloWorker(pubkey, orchMeta, worker, state, task);
-      } catch (err) {
-        startingCancelled.delete(taskId);
-        await finishTask(pubkey, state, task, {
-          status: "failed",
-          error: String(err?.message ?? err),
-        });
-        throw err;
-      }
-    } else {
-      state.queue.push(taskId);
-      appendTranscript(task, "status", "Queued waiting for an available worker slot.");
-      await persistNow(pubkey, state);
-    }
+    await launch(pubkey, orchMeta, worker, state, task);
     await filings.get(taskId);
     return started(task);
   }
