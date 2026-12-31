@@ -123,6 +123,7 @@ export class SessionPool {
     this.log = log;
     this.scopes = new Map();
     this.running = 0;
+    this.spare = null; // the turn in the owner's DM's own slot
     this.slotWaiters = [];
     this.closed = false;
     this.stopping = false; // set by the runner's stop(), before anything is closed
@@ -208,7 +209,7 @@ export class SessionPool {
    */
   async admit(state, scope, batch, options) {
     // A turn Claude already runs needs no new session: only a slot.
-    if (options.adopt) { await this.acquireSlot(); return true; }
+    if (options.adopt) { await this.acquireSlot(options); return true; }
     let wait = null;
     let admitted = false;
     try {
@@ -231,11 +232,11 @@ export class SessionPool {
           }
         }
         const asked = this.clock();
-        await this.acquireSlot();
+        await this.acquireSlot(options);
         // After a long wait for the slot, the memory may be gone again.
         admitted = !wait?.cancelled && (!state.opening || this.closed || this.clock() - asked < this.memoryWait.pollMs);
         if (admitted) return true;
-        this.releaseSlot();
+        this.releaseSlot(options);
       }
       return false;
     } finally {
@@ -293,13 +294,16 @@ export class SessionPool {
     wait.wake?.();
   }
 
-  async acquireSlot() {
+  /** With every slot taken, the owner's message in their DM (`ownerDm`) gets the spare one (EventQueue.spare). */
+  async acquireSlot(turn = {}) {
     if (this.running < this.maxConcurrent) { this.running++; return; }
+    if (turn.ownerDm === true && !this.spare) { this.spare = turn; return; }
     await new Promise((resolve) => this.slotWaiters.push(resolve));
     this.running++;
   }
 
-  releaseSlot() {
+  releaseSlot(turn = {}) {
+    if (this.spare === turn) { this.spare = null; return; }
     this.running = Math.max(0, this.running - 1);
     this.slotWaiters.shift()?.();
   }
@@ -444,7 +448,7 @@ export class SessionPool {
     }
     if (this.closed) {
       state.opening = false;
-      this.releaseSlot();
+      this.releaseSlot(options);
       return { stopReason: "error", error: SHUTTING_DOWN, turnId: options.turnId };
     }
     const key = state.key;
@@ -673,7 +677,7 @@ export class SessionPool {
       state.lastUsed = this.clock();
       const finishError = error ? error.message : (result.stopReason === "error" ? (result.error ?? "turn error") : undefined);
       await this.bestEffort("activity finish", () => this.activity?.finish?.({ turnId, channelId: scope?.channelId, sessionId: state.sessionId, startedAt, ...(finishError ? { error: finishError } : {}) }));
-      this.releaseSlot();
+      this.releaseSlot(options);
     }
   }
 

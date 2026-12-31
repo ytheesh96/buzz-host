@@ -9,7 +9,7 @@ import { createSchedulerDenials } from "./scheduler-denials.mjs";
 import { gitEnv, loadIdentity } from "./identity.mjs";
 import { CHAT_KINDS, RelayClient } from "./relay/client.mjs";
 import { ChannelDirectory } from "./relay/channels.mjs";
-import { choiceReaction, choiceTurnEvent, classify, hostsSoloChat, isOrchNudge, KIND_EDIT, KIND_REACTION, MENTION_KINDS, turnRoute } from "./intake/admission.mjs";
+import { choiceReaction, choiceTurnEvent, classify, hostsSoloChat, isDmChannel, isOrchNudge, KIND_EDIT, KIND_REACTION, MENTION_KINDS, turnRoute } from "./intake/admission.mjs";
 import { createSiblingResolver } from "./intake/siblings.mjs";
 import { createAgentGuard } from "./intake/agent-guard.mjs";
 import { conversationOf, inChannelScope, scopeFor, threadRoot } from "./intake/scope.mjs";
@@ -975,13 +975,14 @@ export async function createRunner(options = {}) {
       return steered;
     };
     const route = turnRoute(event, channelInfo);
-    if (missed || prepare) return { type: "missed", event: promptEvent, scope, channelId, settingsKey, route, handler: batchHandler };
+    const ownerDm = isOwner && isDmChannel(channelInfo);
+    if (missed || prepare) return { type: "missed", event: promptEvent, scope, channelId, settingsKey, route, handler: batchHandler, ownerDm };
     if (catchUp.takenBack.has(event.id)) {
       void inbox.finish([event.id]);
       return { type: "ignore", reason: "taken-back" };
     }
     catchUp.note(scope.key, event.created_at, event);
-    const queued = await handlers.enqueue(scope.key, promptEvent, { handler: batchHandler, route, steer: decision.type === "steer", scope });
+    const queued = await handlers.enqueue(scope.key, promptEvent, { handler: batchHandler, route, steer: decision.type === "steer", scope, ownerDm });
     return { ...decision, queue: queued, scope };
   }
 

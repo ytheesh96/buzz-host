@@ -438,11 +438,11 @@ export class CatchUp {
     void this.inbox.finish([...left, ...plan.drop].map((item) => item.event.id));
     for (const turn of plan.turns) {
       const later = laterHere(turn, this.events, { owner: this.owner });
-      turn.forEach(({ event, scope, route, handler, began, live, taken }, i) => {
+      turn.forEach(({ event, scope, route, handler, began, live, taken, ownerDm }, i) => {
         if (!live && !taken && !this.inbox.accept(event)) return;
         const marked = live ? event : { ...event, missed: began ? "restart" : "off" };
         // All at once, without waiting: they become one batch.
-        void this.queue.enqueue(scope.key, { ...marked, ...(later.length && i === turn.length - 1 ? { laterHere: later } : {}) }, { handler, route, scope, late: true })
+        void this.queue.enqueue(scope.key, { ...marked, ...(later.length && i === turn.length - 1 ? { laterHere: later } : {}) }, { handler, route, scope, late: true, ownerDm })
           .catch((error) => this.log.warn?.(`missed message: ${error.message}`));
         this.note(scope.key, event.created_at, event);
       });

@@ -1,0 +1,103 @@
+// TMPDIR=/tmp node --test server/runner/owner-dm.test.mjs
+// The owner's DM in a whole runner: it answers while every other place is taken.
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+
+import { bytesToHex, hexToBytes, schnorr } from "../noble.mjs";
+import { signEvent } from "../attention-relay.mjs";
+import { createRunner } from "./main.mjs";
+
+const key = (byte) => { const sk = byte.repeat(32); return [sk, bytesToHex(schnorr.getPublicKey(hexToBytes(sk)))]; };
+const [AGENT_SK, AGENT_PK] = key("44");
+const [OWNER_SK, OWNER_PK] = key("55");
+const DM = "66666666-6666-4666-8666-666666666666";
+const channel = (n) => `77777777-7777-4777-8777-77777777777${n}`;
+
+async function until(predicate, what, timeoutMs = 5_000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (await predicate()) return;
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  assert.fail(`timed out waiting for: ${what}`);
+}
+
+/** A runner whose turns run until `end(chat)`. `prompts`: what the model was given, per turn. */
+async function setup(t, { env = {}, settings = {} } = {}) {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "owner-dm-"));
+  await fs.mkdir(path.join(dir, "wake"));
+  await fs.writeFile(path.join(dir, "chat-settings.json"), JSON.stringify(settings));
+  const running = new Map();
+  const prompts = [];
+  const nothing = async () => {};
+  const runner = await createRunner({
+    env: {
+      HOME: dir, BUZZ_HOST_HARNESS: "native", BUZZ_HOST_AGENT: AGENT_PK, BUZZ_ACP_AGENT_OWNER: OWNER_PK, BUZZ_PRIVATE_KEY: AGENT_SK,
+      BUZZ_RELAY_URL: "wss://relay.local", BUZZ_HOST_AGENT_DIR: dir, BUZZ_ACP_NO_PRESENCE: "true", BUZZ_ACP_RELAY_OBSERVER: "false",
+      BUZZ_ACP_AGENTS: "2", BUZZ_HOST_MEMORY_FLOOR_MB: "0", ...env,
+    },
+    relayClient: {
+      connect: nothing, query: async () => [], subscribeChannel: (id) => `ch-${id}`, subscribeDirectMessages: () => "dm", subscribeChannelMetadata: () => "meta",
+      subscribeMemberships: () => "mem", subscribeObserverControl: () => "obs", closeSubscription() {}, publish: async () => ({ accepted: true }), publishTyping: nothing, startPresence() {}, close: nothing,
+    },
+    driverFactory: async (scope) => ({
+      id: "fake",
+      capabilities: { steer: false },
+      open: async () => ({ id: `s-${scope.key}` }),
+      prompt: (_session, blocks) => new Promise((resolve) => {
+        const text = typeof blocks === "string" ? blocks : JSON.stringify(blocks);
+        prompts.push({ chat: scope.channelId, text });
+        running.set(scope.channelId, () => { running.delete(scope.channelId); resolve({ stopReason: "end_turn", text: "ok" }); });
+      }),
+      close: nothing,
+    }),
+    notifyHost: nothing,
+    sendReply: nothing,
+    replyFallback: async () => false,
+    control: false,
+    batchWindowMs: 5,
+    log: { warn() {}, error() {}, log() {}, debug() {} },
+  });
+  t.after(async () => {
+    for (const end of running.values()) end();
+    await runner.stop().catch(() => {});
+    await fs.rm(dir, { recursive: true, force: true, maxRetries: 5 });
+  });
+  let count = 0;
+  const say = (chat, content, type = chat === DM ? "dm" : "stream") => runner.handleEvent(
+    signEvent(OWNER_SK, { kind: 9, tags: [["h", chat], ["p", AGENT_PK], ["n", String(++count)]], content }),
+    { channelId: chat, channelInfo: { type } },
+  );
+  const wake = async (chat, prompt) => {
+    const id = `w-${++count}`;
+    await fs.writeFile(path.join(dir, "wake", `${count}-${id}.json`), JSON.stringify({ id, prompt, channel: chat }));
+    await runner.wakes.scanOnce();
+  };
+  const started = (chat, text) => until(() => prompts.some((p) => p.chat === chat && p.text.includes(text)), `"${text}"`);
+  return { dir, runner, running, prompts, say, wake, started, end: (chat) => running.get(chat)() };
+}
+
+test("with every place taken, the owner's DM still answers and a wake there waits for its turn", async (t) => {
+  const h = await setup(t);
+  await h.say(channel(1), "long work");
+  await h.say(channel(2), "more work");
+  await until(() => h.running.size === 2, "both places taken");
+  await h.say(channel(3), "one too many");
+  await h.wake(DM, "a job ended");
+  await h.say(DM, "how is it going?");
+  await h.started(DM, "how is it going?");
+  assert.deepEqual([...h.running.keys()].sort(), [channel(1), channel(2), DM].sort());
+  const authors = JSON.parse(await fs.readFile(path.join(h.dir, "turn-authors.json"), "utf8"));
+  assert.deepEqual([authors[DM].author, authors[DM].dm], [OWNER_PK, true]);
+  h.end(DM);
+  await until(() => !h.running.has(DM), "the DM's turn to end");
+  await new Promise((r) => setTimeout(r, 50));
+  assert.equal(h.running.size, 2, "neither the wake nor the other chat took the DM's place");
+  h.end(channel(1));
+  h.end(channel(2));
+  await h.started(DM, "a job ended");
+  await h.started(channel(3), "one too many");
+});
