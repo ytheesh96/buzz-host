@@ -529,13 +529,15 @@ async function writeRuntimeEnv(pubkey, m) {
     BUZZ_HOST_CUSTOM_RUNTIMES: (await customRuntimesFor(m)) ? "1" : undefined,
     // A guest's agent on the host runner (one the admin made for a guest): Claude timers capped, as in a sandbox.
     BUZZ_HOST_GUEST_TIMER_CAPS: (await isGuestAgent(m)) ? "1" : undefined,
+    // The "Hand out tasks" switch: the runner then tells it to keep its owner's DM free (prompt/format.mjs).
+    BUZZ_HOST_ORCHESTRATE: m.orchestrate === true ? "1" : undefined,
     // Quota recovery: auto-resume always explicit (1/0), backup lines only when set.
     ...quotaRecoveryEnv(sandboxed ? { ...storedQuotaRecovery(m.quotaRecovery), backupProfile: "" } : m.quotaRecovery),
     BUZZ_ACP_SYSTEM_PROMPT_FILE: m.hasInstructions
       ? path.join(dir(pubkey), "instructions.md")
       : undefined,
     // Buzz's tools: memory always, Attention while the owner has it on.
-    BUZZ_ACP_MCP_COMMAND: sandboxed ? undefined : await writeBuzzMcp(pubkey),
+    BUZZ_ACP_MCP_COMMAND: sandboxed ? undefined : await writeBuzzMcp(pubkey, m),
   };
   const text = Object.entries(lines)
     .filter(([, value]) => value)
@@ -566,11 +568,10 @@ async function hasBridge() {
   }
 }
 
-async function writeBuzzMcp(pubkey) {
+async function writeBuzzMcp(pubkey, m) {
   const mcp = path.join(dir(pubkey), "mcp");
   const file = path.join(mcp, "buzz");
   const withAttention = (await attention.load(pubkey)).record.attentionEnabled;
-  const m = await meta(pubkey).catch(() => ({}));
   const withComputer = m.desktop === true;
   const withOrchestrate = m.orchestrate === true;
   const flags = `${withAttention ? " --attention" : ""}${withComputer ? " --computer" : ""}${withOrchestrate ? " --orchestrate" : ""}`;
@@ -1440,6 +1441,16 @@ const methods = {
       owner: auth[1],
       ...mergedSettings,
     };
+    // A new agent of the machine's owner may hand out tasks ("orchestrator.set" turns it off). One set up
+    // before keeps what it has, and so do a guest's, also when the admin makes it for them. Whose machine it
+    // is: its configured owner's, else the admin token's; with neither known, any agent the admin makes counts.
+    if (!m.activated && m.orchestrate === undefined && session?.role !== "guest" && !(await isGuestAgent(next))) {
+      const machineOwner = configuredOwner(config, MACHINE_KEY.pubkey)?.ownerPubkey || session?.ownerPubkey;
+      if (!machineOwner || machineOwner.toLowerCase() === next.owner.toLowerCase()) {
+        next.orchestrate = true;
+        next.orchestrateByDefault = true; // nobody chose it: it goes when the owner becomes a guest (reconcileCustomRuntimes)
+      }
+    }
     assertSandboxRestrictions(next);
     await claudeRpc.assertOn(next.runtime);
     await checkProfile(next.profile);
@@ -1978,7 +1989,8 @@ const methods = {
     if (nextEnabled && session?.role === "guest" && !isSandboxed(m)) {
       throw new Error("Guest accounts can turn on Orchestrator only for sandboxed agents");
     }
-    const next = { ...m, orchestrate: nextEnabled };
+    const { orchestrateByDefault: _, ...kept } = m; // chosen by hand from here on
+    const next = { ...kept, orchestrate: nextEnabled };
     if (nextEnabled) {
       assertSandboxRestrictions(next);
       // Best-effort: prepare Hermes plugin so Hermes Solo-chat workers work.
@@ -2792,7 +2804,9 @@ for (const m of allAgentMetas) {
 // Custom runtimes are opt-in per agent (BUZZ_HOST_CUSTOM_RUNTIMES=1, the owner's own host agents only): an
 // agent whose runtime.env says otherwise (set up before custom runtimes, or since given to a guest) gets it
 // rewritten, and so does one whose guest timer caps (BUZZ_HOST_GUEST_TIMER_CAPS) don't match. A running one
-// restarts only to lose custom runtimes or gain the caps; the rest waits for its next restart. Run at
+// restarts only to lose custom runtimes or gain the caps; the rest waits for its next restart. A guest's agent
+// also loses "Hand out tasks" when that only came on by default (orchestrateByDefault); its tools refuse at once,
+// so one that loses nothing else restarts when idle. Run at
 // start-up and whenever a guest token is created or revoked (binding an owner pubkey to a guest token
 // makes that owner's agents a guest's).
 async function reconcileCustomRuntimes(metas) {
@@ -2809,13 +2823,24 @@ async function reconcileCustomRuntimes(metas) {
     // The guest timer caps follow the same binding.
     const caps = await isGuestAgent(m);
     const capsChange = env.includes("BUZZ_HOST_GUEST_TIMER_CAPS='1'") !== caps;
-    if (env.includes("BUZZ_HOST_CUSTOM_RUNTIMES='1'") === want && !env.includes("BUZZ_HOST_NO_CUSTOM_RUNTIMES") && !capsChange) continue;
+    // Tokens that can't be read make it a guest's too, but the switch wouldn't come back: not for that.
+    const switchedOff = caps && m.orchestrate === true && m.orchestrateByDefault === true && (await tokenStore.list().catch(() => null)) !== null;
+    // Written before that line was: the runner reads it from its next start (an update restarts it).
+    const orchestrateChange = env.includes("BUZZ_HOST_ORCHESTRATE='1'") !== (m.orchestrate === true);
+    if (env.includes("BUZZ_HOST_CUSTOM_RUNTIMES='1'") === want && !env.includes("BUZZ_HOST_NO_CUSTOM_RUNTIMES") && !capsChange && !orchestrateChange && !switchedOff) continue;
     try {
+      if (switchedOff) {
+        const { orchestrateByDefault: _, ...kept } = await meta(m.pubkey); // read again: restarts before this one take time
+        Object.assign(m, kept, { orchestrate: false });
+        await saveMeta(m.pubkey, { ...kept, orchestrate: false });
+      }
       await writeRuntimeEnv(m.pubkey, m);
-      if ((!want || (capsChange && caps)) && (await active(m.pubkey)) === "active") await services.restart(m.pubkey);
+      if (switchedOff && !capsChange) await restartWhenIdle(m.pubkey, m.name);
+      else if ((!want || (capsChange && caps)) && (await active(m.pubkey)) === "active") await services.restart(m.pubkey);
       console.log(
         `agent ${m.pubkey.slice(0, 8)}: custom runtimes ${want ? "allowed from its next restart" : "off"}` +
-          (capsChange ? `; guest timer caps ${caps ? "on" : "off from its next restart"}` : ""),
+          (capsChange ? `; guest timer caps ${caps ? "on" : "off from its next restart"}` : "") +
+          (switchedOff ? "; handing out tasks off" : ""),
       );
     } catch (error) {
       console.error(`agent ${m.pubkey.slice(0, 8)}: custom runtime setting not written: ${error.message}`);
@@ -2861,7 +2886,7 @@ if (await hasBridge()) {
     const wrapper = await fs.readFile(path.join(dir(m.pubkey), "mcp", "buzz"), "utf8").catch(() => "");
     if (!wrapper.includes("buzz-mcp.mjs")) continue;
     try {
-      await writeBuzzMcp(m.pubkey);
+      await writeBuzzMcp(m.pubkey, m);
       console.log(`agent ${m.pubkey.slice(0, 8)}: buzz MCP wrapper now uses the C bridge`);
     } catch (error) {
       console.error(`agent ${m.pubkey.slice(0, 8)}: buzz MCP wrapper not refreshed: ${error.message}`);

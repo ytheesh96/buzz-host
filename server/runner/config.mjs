@@ -60,6 +60,8 @@ export function loadConfig(env = process.env) {
     profile: env.BUZZ_HOST_HERMES_PROFILE || "",
     runtime: env.BUZZ_HOST_RUNTIME || "",
     noOrchestrate: env.BUZZHOST_NO_ORCHESTRATE === "1",
+    // The agent's "Hand out tasks" switch is on: it has the orch_* tools outside worker chats.
+    orchestrate: env.BUZZ_HOST_ORCHESTRATE === "1",
     // A guest's (shared-access) agent: its Claude timers are capped (runtime-timers.mjs GUEST_TIMER_CAPS).
     guestTimerCaps: env.BUZZ_HOST_GUEST_TIMER_CAPS === "1",
     // Quota recovery (meta.json quotaRecovery): auto-resume on unless BUZZ_HOST_QUOTA_AUTO_RESUME=0

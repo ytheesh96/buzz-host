@@ -13,6 +13,9 @@ export class EventQueue {
     this.onWaiting = onWaiting;
     this.scopes = new Map();
     this.running = 0;
+    // One place more than `maxConcurrent`, only for messages from the owner in their DM: work that
+    // fills all the others never keeps them waiting. The turn that has it, or null.
+    this.spare = null;
     this.handlers = new Map();
   }
 
@@ -25,11 +28,12 @@ export class EventQueue {
     return state;
   }
 
-  /** `late`: from the catch-up of a start (catch-up.mjs). Never folded into a running turn, and nothing overtakes it. */
-  async enqueue(key, event, { handler, route = "", steer = true, wake = false, scope = null, fresh = false, late = false } = {}) {
+  /** `ownerDm`: the owner's own message in their DM, which may take the spare place.
+   *  `late`: from the catch-up of a start (catch-up.mjs). Never folded into a running turn, and nothing overtakes it. */
+  async enqueue(key, event, { handler, route = "", steer = true, wake = false, scope = null, fresh = false, late = false, ownerDm = false } = {}) {
     const state = this.state(key);
     if (handler) this.handlers.set(key, handler);
-    const item = { event, route, wake, fresh: fresh === true || scope?.fresh === true, ...(late ? { late } : {}) };
+    const item = { event, route, wake, fresh: fresh === true || scope?.fresh === true, ...(late ? { late } : {}), ...(ownerDm ? { ownerDm } : {}) };
     if (state.active) {
       if (!late && !state.pending.some((waiting) => waiting.late) && !state.active.wake && !wake && steer && state.active.steerable && state.active.route === route) {
         const steerFn = typeof state.active.steer === "function"
@@ -86,12 +90,20 @@ export class EventQueue {
     return Boolean(state.wakePending.length) && !(state.wakePending[0].behind && state.pending.length);
   }
 
+  isFull() {
+    return this.running >= this.maxConcurrent;
+  }
+
+  /** May what waits in `state` start now? With every place taken, only the owner's DM may: in the spare one. */
+  hasPlace(state) {
+    return !this.isFull() || (!this.spare && state.pending.length > 0 && state.pending.every((item) => item.ownerDm));
+  }
+
   pumpWaitingScopes(excludeKey = "") {
-    if (this.running >= this.maxConcurrent) return;
     for (const [scopeKey, state] of this.scopes) {
-      if (this.running >= this.maxConcurrent) break;
-      if (scopeKey === excludeKey || state.active) continue;
-      if (this.isWakeNext(state)) {
+      if (this.isFull() && this.spare) break;
+      if (scopeKey === excludeKey || state.active || !this.hasPlace(state)) continue;
+      if (!this.isFull() && this.isWakeNext(state)) {
         const next = state.wakePending.shift();
         void this.dispatchWake(scopeKey, next).catch(this.onError);
       } else if (state.pending.length && !state.timer) {
@@ -108,6 +120,7 @@ export class EventQueue {
     return (held) => {
       if (Boolean(active.held) === held) return;
       active.held = held;
+      if (this.spare === active) return; // it has no place others could use
       this.running += held ? -1 : 1;
       if (held) this.pumpWaitingScopes();
     };
@@ -116,7 +129,7 @@ export class EventQueue {
   async flush(key, handler = this.handlers.get(key)) {
     const state = this.state(key);
     if (state.active || !state.pending.length || typeof handler !== "function") return null;
-    if (this.running >= this.maxConcurrent) return null;
+    if (!this.hasPlace(state)) return null;
     clearTimeout(state.timer);
     state.timer = null;
     const first = state.pending[0];
@@ -147,10 +160,12 @@ export class EventQueue {
       turnId: `turn-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
       startedAt: Date.now(),
       late: all.filter((item) => item.late).map((item) => item.event.id),
+      ownerDm: all.every((item) => item.ownerDm),
     };
     active.onHold = this.holdFor(active);
     state.active = active;
-    this.running++;
+    if (this.isFull()) this.spare = active;
+    else this.running++;
     try {
       return await handler(batch, active);
     } catch (error) {
@@ -159,10 +174,12 @@ export class EventQueue {
       state.cancelReason = "interrupt";
       throw error;
     } finally {
-      this.running--;
+      if (this.spare === active) this.spare = null;
+      else this.running--;
       state.active = null;
       state.lastUsed = Date.now();
-      if (this.isWakeNext(state)) {
+      // After a turn in the spare place, a wake still waits for one of the others.
+      if (!this.isFull() && this.isWakeNext(state)) {
         const nextWake = state.wakePending.shift();
         void this.dispatchWake(key, nextWake).catch(this.onError);
       } else if (state.pending.length) {

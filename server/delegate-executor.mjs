@@ -743,12 +743,12 @@ export function createDelegateExecutor({
   function buildWorkerWakePrompt({ channelId, runtime, label, workspace, prompt, isFollowUp = false }) {
     const header = isFollowUp
       ? `<delegated-worker-followup channel="${channelId}" runtime="${runtime}">\n` +
-        `Follow-up instruction for your active delegated worker task in Solo chat #${channelId}.\n` +
-        `Complete the follow-up and post your reply directly in channel ${channelId} (use \`buzz messages send --channel ${channelId} --content -\` or a plain final answer). Do not delegate further tasks. Do not @mention anyone (not even the agent that delegated this) — the orchestrator returns your reply to it, and a mention only wakes it for nothing.\n` +
+        `Follow-up instruction for your active delegated worker task in Solo chat #${channelId}. If you no longer have the task or your work on it in mind, read this chat first (\`buzz messages get --channel ${channelId}\`).\n` +
+        `Complete the follow-up and post your reply directly in channel ${channelId} (use \`buzz messages send --channel ${channelId} --content -\` or a plain final answer). Do not delegate further tasks. Do not @mention anyone (not even the agent that delegated this) — the orchestrator returns your reply to it, and a mention only wakes it for nothing. If you need a decision you can't make yourself, end with one clear question as your answer: it is passed on, and the reply comes to you here.\n` +
         `</delegated-worker-followup>`
       : `<delegated-worker-task channel="${channelId}" runtime="${runtime}">\n` +
         `You are running as a Solo-chat worker for "${label}" in channel #${channelId} (workspace: ${workspace}).\n` +
-        `Complete the task below and post your final answer directly in channel ${channelId} (use \`buzz messages send --channel ${channelId} --content -\` or a plain final answer). Do not delegate further tasks. Do not @mention anyone (not even the agent that delegated this) — the orchestrator returns your reply to it, and a mention only wakes it for nothing.\n` +
+        `Complete the task below and post your final answer directly in channel ${channelId} (use \`buzz messages send --channel ${channelId} --content -\` or a plain final answer). Do not delegate further tasks. Do not @mention anyone (not even the agent that delegated this) — the orchestrator returns your reply to it, and a mention only wakes it for nothing. If you need a decision you can't make yourself, end with one clear question as your answer: it is passed on, and the reply comes to you here.\n` +
         `The brief below is self-contained. The "Delegated from" link is for the owner; do not read the parent chat unless the brief is missing something essential.\n` +
         `</delegated-worker-task>`;
     return `${header}\n\n${prompt}`;
@@ -834,6 +834,9 @@ export function createDelegateExecutor({
     const label = typeof params.label === "string" && params.label.trim() ? params.label.trim().slice(0, 120) : "Worker task";
     const model = typeof params.model === "string" ? params.model.trim() : "";
     const effort = typeof params.effort === "string" ? params.effort.trim() : "";
+
+    // A finished task that goes on in its chat: the prompt is a follow-up, not a brief.
+    const isFollowUp = params.followUp === true;
 
     // 2. Auth event is valid, fresh, non-replayed, and owner matches token.ownerPubkey.
     const { orchestratorPubkey } = verifyDelegateAuthEvent({
@@ -938,7 +941,7 @@ export function createDelegateExecutor({
         workerPubkey,
         wakeId,
         channelId,
-        prompt: buildWorkerWakePrompt({ channelId, runtime, label, workspace: resolvedWs, prompt, isFollowUp: false }),
+        prompt: buildWorkerWakePrompt({ channelId, runtime, label, workspace: resolvedWs, prompt, isFollowUp }),
         model,
         effort,
       });
@@ -1026,8 +1029,11 @@ export function createDelegateExecutor({
     if (isLivePhase(rec.phase)) {
       await cancelWorker(rec.workerPubkey, rec.channelId).catch(() => {});
     }
-    byChannel.delete(rec.channelId);
-    await clearChatSetting(rec.workerPubkey, rec.channelId, token.id);
+    // Unless its chat goes on with another task (a continued one): that one's settings stay.
+    if ((byChannel.get(rec.channelId) ?? rec) === rec) {
+      byChannel.delete(rec.channelId);
+      await clearChatSetting(rec.workerPubkey, rec.channelId, token.id);
+    }
     rec.phase = "released";
     rec.updatedAt = now();
     await persistToken(token.id);

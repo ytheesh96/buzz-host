@@ -56,6 +56,8 @@ export const MAX_LIVE = 6;
 export const MAX_QUEUE = 16;
 export const MAX_STEERS = 16;
 export const MAX_DEPTH = 1;
+/** Tasks a chat may start in turns that a task's end began, until its owner writes there again. */
+export const MAX_CHAINED_JOBS = 20;
 
 const MAX_TASKS_SAVED = 200;
 const MAX_PROMPT_BYTES = 60 * 1024;
@@ -78,6 +80,9 @@ const DEFAULT_CANCEL_GRACE_MS = 5_000;
 // it. If another agent's wake file is still unclaimed after this long, orch
 // takes it back and mentions the worker instead, so it runs exactly once.
 const DEFAULT_WAKE_NUDGE_MS = 15_000;
+
+const DM_WAKE_NOTE =
+  "Not finished yet. This is your owner's DM, so don't wait for it here: end your turn. You will be woken in this chat when the task ends.";
 
 /** The one mention that wakes a worker whose pool slept through its wake file. */
 function wakeNudgeContent(workerName, isFollowUp = false) {
@@ -115,6 +120,8 @@ const PEER_LOST_TASK = /has no record of task/;
 const LIVE_STATUSES = new Set(["starting", "running"]);
 const ACTIVE_STATUSES = new Set(["queued", "starting", "running"]);
 const TERMINAL_STATUSES = new Set(["completed", "failed", "cancelled", "timed_out", "interrupted"]);
+/** Ended by itself, not because someone stopped it: orch_steer may go on with it. */
+const CONTINUABLE_STATUSES = new Set(["completed", "failed", "interrupted"]);
 const HEX64 = /^[0-9a-f]{64}$/i;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -141,7 +148,7 @@ export const ORCHESTRATOR_TOOLS = [
   ),
   tool(
     "orch_delegate",
-    "Delegate work to a real Solo-chat worker on another runtime (claude, hermes, antigravity, or a custom runtime listed in orch_capabilities). Runs on yourself by default, on any other local Omarchy agent named by `agent`, or on a paired remote machine named by `host` (name, machineId, or linkId from orch_capabilities.hosts). The worker sees no parent chat history: `prompt` must be a self-contained brief, and `context` (optional) carries background such as decisions, constraints, or findings so far. The worker chat links back to the owner's message here. Returns workerChannelId and a buzz://message link to the worker chat (the owner's app already links it from a delegation line in this chat, so don't paste the link into your messages); then call orch_wait for the answer (or pass wakeOnDone: true to be woken in this chat when the task ends, instead of waiting). The worker is already started: don't post in or @mention it in its Solo chat yourself (that runs a duplicate turn); use orch_steer for follow-ups.",
+    "Delegate work to a real Solo-chat worker on another runtime (claude, hermes, antigravity, or a custom runtime listed in orch_capabilities). Runs on yourself by default, on any other local Omarchy agent named by `agent`, or on a paired remote machine named by `host` (name, machineId, or linkId from orch_capabilities.hosts). The worker sees no parent chat history: `prompt` must be a self-contained brief, and `context` (optional) carries background such as decisions, constraints, or findings so far. The worker chat links back to the owner's message here. Returns workerChannelId and a buzz://message link to the worker chat (the owner's app already links it from a delegation line in this chat, so don't paste the link into your messages); then call orch_wait for the answer (or pass wakeOnDone: true to be woken in this chat when the task ends, instead of waiting). In your owner's DM you are always woken: end your turn there instead of waiting. The worker is already started: don't post in or @mention it in its Solo chat yourself (that runs a duplicate turn); use orch_steer for follow-ups.",
     {
       runtime: str,
       prompt: str,
@@ -157,14 +164,14 @@ export const ORCHESTRATOR_TOOLS = [
           "The owner's sidebar Workspace to put the worker's chat in: an ID from workspace_list or workspace_create, or the exact name. Unrelated to `workspace`, the folder. The result's sidebarWorkspace.status says whether it is there yet: `filed`, `waiting` (until the owner's app opens) or `failed`.",
       },
       label: str,
-      timeoutMs: { type: "number" },
+      timeoutMs: { type: "number", description: "The most each of the worker's turns may take: 20 minutes, or 2 hours (the maximum) for a task started in your owner's DM, unless you give less." },
       wakeOnDone: { type: "boolean" },
     },
     ["runtime", "prompt"],
   ),
   tool(
     "orch_wait",
-    "Wait for a worker task to finish (up to 10 minutes).",
+    "Wait for a worker task to finish (up to 10 minutes). For a task started in your owner's DM it returns at once: you are woken there when the task ends.",
     {
       taskId: str,
       timeoutMs: { type: "number" },
@@ -179,10 +186,11 @@ export const ORCHESTRATOR_TOOLS = [
   }),
   tool(
     "orch_steer",
-    "Queue a follow-up prompt in the worker's Solo chat. It is posted after the current turn completes.",
+    "Send the worker a follow-up in its Solo chat. While it works, it is posted after its current turn. A task that is completed, failed or interrupted goes on in the same chat with the same worker and a new time limit (e.g. with your owner's answer to its question); that works only in a turn your owner's message started, and not for a cancelled task.",
     {
       taskId: str,
       prompt: str,
+      timeoutMs: { type: "number", description: "Only for a finished task: its new time limit, as in orch_delegate." },
     },
     ["taskId", "prompt"],
   ),
@@ -341,7 +349,7 @@ function fullView(task, { includeTranscript = false } = {}) {
 
 function summaryView(task) {
   // The list is read again at every change: no field that grows with the work.
-  const { prompt: _prompt, context: _context, transcript: _transcript, turnOutputs: _turnOutputs, ...rest } = task;
+  const { prompt: _prompt, context: _context, transcript: _transcript, turnOutputs: _turnOutputs, followUp: _followUp, ...rest } = task;
   let result = null;
   let resultTruncated;
   if (task.result) {
@@ -1065,11 +1073,12 @@ export function createOrchestrator({
           resumeRemote.push(rec);
           dirty = true;
         } else if (ACTIVE_STATUSES.has(rec.status)) {
+          const mayRun = rec.workerChannelId && rec.status !== "queued";
           rec.status = "interrupted";
           rec.endedAt = rec.updatedAt || now;
           rec.updatedAt = now;
           rec.steerQueued = 0;
-          rec.error ||= rec.workerChannelId ? "host restarted; the worker may still be running, so look in its chat before delegating this again" : "host restarted";
+          rec.error ||= mayRun ? "host restarted; the worker may still be running, so look in its chat before delegating this again" : "host restarted";
           appendTranscript(rec, "status", "Interrupted: buzz-host restarted while task was active.");
           interruptedTasks.push(rec);
           if (rec.host?.linkId && rec.remoteRef) {
@@ -1116,7 +1125,7 @@ export function createOrchestrator({
     const next = prev.then(async () => {
       if (forgetting.has(pubkey)) return;
       const all = [...state.tasks.values()].sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
-      const kept = all.slice(0, MAX_TASKS_SAVED);
+      const kept = all.filter((t, i) => i < MAX_TASKS_SAVED || ACTIVE_STATUSES.has(t.status));
       if (all.length > MAX_TASKS_SAVED) {
         const keepIds = new Set(kept.map((t) => t.taskId));
         for (const t of all.slice(MAX_TASKS_SAVED)) {
@@ -1305,7 +1314,15 @@ export function createOrchestrator({
     const originEventId = HEX64.test(String(entry.eventId ?? "")) ? String(entry.eventId).toLowerCase() : "";
     const proofId = HEX64.test(String(entry.proof ?? "")) ? String(entry.proof).toLowerCase() : originEventId;
     if (isSandboxed(meta)) await requireOwnerOrigin(pubkey, owner, channelId, proofId, originEventId);
-    return { meta, owner, originEventId };
+    return {
+      meta,
+      owner,
+      originEventId,
+      observed: entry.observed === true,
+      ownerDm: entry.dm === true,
+      jobEnded: entry.jobEnded === true,
+      jobsSince: Number(entry.jobsSince) || 0,
+    };
   }
 
   // ---------- Solo-chat worker driver ----------
@@ -1423,11 +1440,13 @@ export function createOrchestrator({
 
   /**
    * Run `task` in its own Solo chat with `worker`. `resume` re-attaches to a worker that was already
-   * woken when this host restarted: its chat, prompt and turn are there.
+   * woken when this host restarted: its chat, prompt and turn are there. A finished task that goes on
+   * (continueTask) has `task.followUp`: posted in the chat it has, instead of the brief in a new one.
    */
   async function startSoloWorker(pubkey, orchMeta, worker, state, task, { resume = false } = {}) {
     const owner = String(orchMeta.owner ?? "").toLowerCase();
-    const channelId = resume ? task.workerChannelId : randomUUID();
+    const followUp = resume ? "" : task.followUp || "";
+    const channelId = resume || followUp ? task.workerChannelId : randomUUID();
     const chatTitle = soloChatName(task.label, task.runtime, allRuntimes());
     const isAbortedBeforeStart = () =>
       closed || forgetting.has(pubkey) || startingCancelled.has(task.taskId) || TERMINAL_STATUSES.has(task.status);
@@ -1453,15 +1472,19 @@ export function createOrchestrator({
       const expiresAt = soloTtlSecs > 0 ? nowMs + soloTtlSecs * 1000 : 0;
       await updateChatSettings(await chatSettingsFile(worker.pubkey, worker.meta), (data) => {
         pruneExpiredChatSettingsInPlace(data, nowMs);
-        const entry = {
+        // Not what an earlier turn reported running on (task.model).
+        const model = task.requestedModel ?? task.model;
+        const effort = task.requestedEffort ?? task.effort;
+        data[channelId] = {
           runtime: task.runtime,
           workspace: [task.workspace],
+          ...(model ? { model } : {}),
+          ...(effort ? { effort } : {}),
+          ...(followUp ? data[channelId] : {}),
+          runtime: task.runtime, // the one that was checked, whatever the file said
           noOrchestrate: true,
           ...(expiresAt ? { expiresAt } : {}),
         };
-        if (task.model) entry.model = task.model;
-        if (task.effort) entry.effort = task.effort;
-        data[channelId] = entry;
         return data;
       });
 
@@ -1471,6 +1494,9 @@ export function createOrchestrator({
         return;
       }
 
+    }
+
+    if (!resume && !followUp) {
       // 2. Create the private ephemeral Buzz Solo chat with owner + worker agent.
       const chat = {
         pubkey,
@@ -1506,7 +1532,8 @@ export function createOrchestrator({
       task.steerPrompts = [...posting, ...promptQueue];
       task.steerQueued = task.steerPrompts.length;
     };
-    const seenMessageIds = new Set(task.promptEventId ? [task.promptEventId] : []);
+    const seenMessageIds = new Set([task.promptEventId, task.priorReplyId].filter(Boolean));
+    let begun = !followUp; // until then, a turn that ends in this chat is one from before
     let turnTimer = null;
     let cancelTimer = null;
     let cancelling = false;
@@ -1518,7 +1545,7 @@ export function createOrchestrator({
     let allOutputs = resume && Array.isArray(task.turnOutputs) ? [...task.turnOutputs] : [];
     let unwatch = () => {};
     let pendingWakePath = "";
-    let wakeSeq = resume ? Number(task.wakeSeq) || 0 : 0;
+    let wakeSeq = Number(task.wakeSeq) || 0;
     let nudgeTimer = null;
 
     const clearPendingWake = () => {
@@ -1535,12 +1562,12 @@ export function createOrchestrator({
     const buildWakePrompt = (promptText, isFollowUp = false) => {
       const header = isFollowUp
         ? `<delegated-worker-followup channel="${channelId}" runtime="${task.runtime}">\n` +
-          `Follow-up instruction for your active delegated worker task in Solo chat #${channelId}.\n` +
-          `Complete the follow-up and post your reply directly in channel ${channelId} (use \`buzz messages send --channel ${channelId} --content -\` or a plain final answer). Do not delegate further tasks. Do not @mention anyone (not even the agent that delegated this) — the orchestrator returns your reply to it, and a mention only wakes it for nothing.\n` +
+          `Follow-up instruction for your active delegated worker task in Solo chat #${channelId}. If you no longer have the task or your work on it in mind, read this chat first (\`buzz messages get --channel ${channelId}\`).\n` +
+          `Complete the follow-up and post your reply directly in channel ${channelId} (use \`buzz messages send --channel ${channelId} --content -\` or a plain final answer). Do not delegate further tasks. Do not @mention anyone (not even the agent that delegated this) — the orchestrator returns your reply to it, and a mention only wakes it for nothing. If you need a decision you can't make yourself, end with one clear question as your answer: it is passed on, and the reply comes to you here.\n` +
           `</delegated-worker-followup>`
         : `<delegated-worker-task channel="${channelId}" runtime="${task.runtime}">\n` +
           `You are running as a Solo-chat worker for "${task.label}" in channel #${channelId} (workspace: ${task.workspace}).\n` +
-          `Complete the task below and post your final answer directly in channel ${channelId} (use \`buzz messages send --channel ${channelId} --content -\` or a plain final answer). Do not delegate further tasks. Do not @mention anyone (not even the agent that delegated this) — the orchestrator returns your reply to it, and a mention only wakes it for nothing.\n` +
+          `Complete the task below and post your final answer directly in channel ${channelId} (use \`buzz messages send --channel ${channelId} --content -\` or a plain final answer). Do not delegate further tasks. Do not @mention anyone (not even the agent that delegated this) — the orchestrator returns your reply to it, and a mention only wakes it for nothing. If you need a decision you can't make yourself, end with one clear question as your answer: it is passed on, and the reply comes to you here.\n` +
           `The brief below is self-contained. The "Delegated from" link is for the owner; do not read the parent chat unless the brief is missing something essential.\n` +
           `</delegated-worker-task>`;
       return `${header}\n\n${promptText}`;
@@ -1758,6 +1785,7 @@ export function createOrchestrator({
       onTurnStart({ model, effort, turnId } = {}) {
         if (finished) return;
         noteTurnStart(task, turnId);
+        begun = true;
         pendingWakePath = "";
         workerWatch.seen(task.taskId, { started: true });
         const now = Date.now();
@@ -1773,6 +1801,7 @@ export function createOrchestrator({
 
       async onTurnDone({ stopReason = "", error = "", model = "", effort = "", finalText = "", fallbackPosted = false, restarted = false, turnId } = {}) {
         if (finished || closed) return;
+        if (!begun && turnId && turnId !== task.wakeId) return;
         noteTurnEnd(task, turnId);
         if (posting.length > 0) return; // another turn in the chat; the follow-up is still on its way
         pendingWakePath = "";
@@ -1992,7 +2021,7 @@ export function createOrchestrator({
       // 3. Post the visible task prompt in the Solo chat (no p-tag, so the runner
       //    does not double-trigger) and record its eventId in seenMessageIds
       //    before watching — critical when worker === self.
-      const brief = composeWorkerBrief({
+      const brief = followUp || composeWorkerBrief({
         prompt: task.prompt,
         context: task.context,
         parentLink: buzzMessageLink(task.channelId, task.originEventId),
@@ -2021,7 +2050,8 @@ export function createOrchestrator({
       }
 
       // 5. Trigger the worker turn via its operator wake directory ($BUZZ_ACP_WAKE_DIR).
-      await dropWake(brief, false);
+      delete task.followUp;
+      await dropWake(brief, Boolean(followUp));
       if (!finished && !cancelling && !timedOut) resetTurnTimer();
     } catch (error) {
       soloByChannel.delete(channelId);
@@ -2038,6 +2068,7 @@ export function createOrchestrator({
 
   async function startRemoteWorker(pubkey, orchMeta, link, worker, state, task, { resume = false } = {}) {
     const owner = String(orchMeta.owner ?? "").toLowerCase();
+    const followUp = resume ? "" : task.followUp || ""; // as in startSoloWorker
     const channelId = task.workerChannelId || randomUUID();
     const chatTitle = soloChatName(task.label, task.runtime, allRuntimes());
     const ref = task.remoteRef;
@@ -2080,8 +2111,9 @@ export function createOrchestrator({
     // Follow-ups, finished turns' text and the current turn's start are kept on the task
     // record too, so a resumed task (resume: true, after this host restarted) carries on.
     const promptQueue = resume && Array.isArray(task.steerPrompts) ? [...task.steerPrompts] : [];
-    const seenMessageIds = new Set();
-    if (task.promptEventId) seenMessageIds.add(task.promptEventId);
+    const seenMessageIds = new Set([task.promptEventId, task.priorReplyId].filter(Boolean));
+    const firstTurnId = `orch-del-${String(ref).replace(/[^A-Za-z0-9_-]/g, "-")}-1`; // the peer's wake id (delegate-executor.mjs)
+    let begun = !followUp;
     let turnTimer = null;
     let cancelTimer = null;
     let cancelling = false;
@@ -2251,6 +2283,7 @@ export function createOrchestrator({
       onTurnStart({ model, effort, turnId } = {}) {
         if (finished) return;
         noteTurnStart(task, turnId);
+        begun = true;
         const now = Date.now();
         if (task.status === "starting") {
           task.status = "running";
@@ -2264,6 +2297,7 @@ export function createOrchestrator({
 
       async onTurnDone({ stopReason = "", error = "", model = "", effort = "", finalText = "", fallbackPosted = false, turnId } = {}) {
         if (finished || closed) return;
+        if (!begun && turnId && turnId !== firstTurnId) return;
         noteTurnEnd(task, turnId);
         if (posting.length > 0) return; // another turn in the chat; the follow-up is still on its way
         if (turnTimer) {
@@ -2520,12 +2554,12 @@ export function createOrchestrator({
 
     let startSent = false;
     try {
-      const brief = composeWorkerBrief({
+      const brief = followUp || composeWorkerBrief({
         prompt: task.prompt,
         context: task.context,
         parentLink: buzzMessageLink(task.channelId, task.originEventId),
       });
-      if (!alreadyCreatedChat) {
+      if (!alreadyCreatedChat || (followUp && !task.followUpPosted)) {
         const sent = await postVisiblePrompt(brief, { giveUpAt });
         if (closed) return { requeued: false };
         if (!sent || isAbortedBeforeStart()) {
@@ -2533,6 +2567,7 @@ export function createOrchestrator({
           await settle({ status: "cancelled", stopReason: "cancelled", skipRelease: true });
           return { requeued: false };
         }
+        if (followUp) task.followUpPosted = true;
       }
 
       unwatch = await relay.watchChannel({
@@ -2564,6 +2599,8 @@ export function createOrchestrator({
         workerPubkey: worker.pubkey,
       });
 
+      const model = task.requestedModel ?? task.model;
+      const effort = task.requestedEffort ?? task.effort;
       links.trackRef(link.id, ref, 0, { starting: true });
       startSent = true;
       const started = await links.call(link.id, "delegate.start", {
@@ -2572,12 +2609,15 @@ export function createOrchestrator({
         workerPubkey: worker.pubkey,
         channelId,
         runtime: task.runtime,
-        ...(task.model ? { model: task.model } : {}),
-        ...(task.effort ? { effort: task.effort } : {}),
+        ...(model ? { model } : {}),
+        ...(effort ? { effort } : {}),
         ...(task.workspace ? { workspace: task.workspace } : {}),
         label: task.label,
         prompt: brief,
+        ...(followUp ? { followUp: true } : {}),
       });
+      delete task.followUp;
+      delete task.followUpPosted;
       if (!finished) links.trackRef(link.id, ref);
       if (started?.workspace) {
         task.workspace = started.workspace;
@@ -2709,16 +2749,21 @@ export function createOrchestrator({
     return resumed;
   }
 
+  /** The chat that hears of a task: where it was continued last, else where it was started. */
+  const toldChat = (task) => task.continuedIn || task.chat;
+
   /** wakeOnDone: tell the parent chat its task ended, unless the parent is already in orch_wait for it. */
   async function wakeParentOnDone(task) {
     if (!task.wakeOnDone || task.cancelRequested || !task.channelId || !HEX64.test(String(task.agentPubkey ?? ""))) return;
-    if (waiters.get(task.taskId)?.size) return;
+    // The owner's DM is always woken: an orch_wait for one of its tasks is in another chat.
+    if (waiters.get(task.taskId)?.size && !task.ownerDm) return;
+    const { channelId, threadRootId } = parseChat(toldChat(task));
     const where = task.host?.name ? ` on ${task.host.name}` : "";
     const result = task.result?.text ? `\n\nResult:\n${clipBytes(task.result.text, 4_000)}` : "";
     const error = task.error ? `\nError: ${task.error}` : "";
-    const prompt = `Delegated task "${task.label}" (${task.taskId}${where}) ended: ${task.status}.${error}${result}\n\nUse orch_status ${task.taskId} for the full transcript, then carry on with the work it was for.`;
+    const prompt = `Delegated task "${task.label}" (${task.taskId}${where}) ended: ${task.status}.${error}${result}\n\nUse orch_status ${task.taskId} for the full transcript, then carry on with the work it was for. If the result is a question your owner has to answer, ask them here in your own words and end your turn; when they reply, pass it on with orch_steer ${task.taskId}, and the worker goes on in the same chat.`;
     try {
-      await wakeWorker({ workerPubkey: task.agentPubkey, wakeId: `orch-done-${task.taskId}${task.revived ? `-${task.revived}` : ""}`, channelId: task.channelId, root: task.threadRootId || "", prompt });
+      await wakeWorker({ workerPubkey: task.agentPubkey, wakeId: `orch-done-${task.taskId}${task.revived ? `-${task.revived}` : ""}`, channelId, root: threadRootId, prompt });
     } catch (error) {
       log.warn?.(`orchestrator: completion wake for ${task.taskId} failed: ${error?.message || error}`);
     }
@@ -2757,7 +2802,7 @@ export function createOrchestrator({
     // Checked before notifyWaiters clears them: an orch_wait in progress already gets the result.
     const waited = Boolean(waiters.get(task.taskId)?.size);
     notifyWaiters(task.taskId, { closed: false });
-    if (!waited || parentGone) void wakeParentOnDone(task);
+    if (!waited || parentGone || task.ownerDm) void wakeParentOnDone(task);
     void pumpQueue(pubkey);
   }
 
@@ -3013,9 +3058,109 @@ export function createOrchestrator({
     );
   }
 
-  async function delegate(rawPubkey, args = {}) {
+  /** A paired host that can take a task on `runtime` now, and the agent there. */
+  async function remoteTarget(hostSpec, runtime, agentSpec) {
+    if (!links) throw new Error("Cross-machine delegation is not configured on this host.");
+    const link = await links.resolveHost(hostSpec);
+    if (!link) {
+      const { links: allLinks } = await links.list();
+      const names = allLinks.map((l) => l.name).join(", ") || "none";
+      throw new Error(`Unknown host "${hostSpec}". Paired hosts: ${names}.`);
+    }
+    if (link.status === "revoked" || link.status === "expired") {
+      throw new Error(`Host ${link.name} delegate token is ${link.status}; pair again.`);
+    }
+    if (link.status === "identity_mismatch") {
+      throw new Error(`${link.name}'s identity changed; pair again.`);
+    }
+
+    const fail = await activeAuthFailure(runtimeFailKey(runtime, link.machineId));
+    if (fail) {
+      throw new Error(
+        `Runtime ${runtime} on ${link.name} is unavailable (${fail.reason}). Run orch_capabilities with retry:true to retry.`,
+      );
+    }
+
+    // Fail fast when B is unreachable (do not queue remotely).
+    const hello = await links.hello(link.id);
+    const worker = resolveRemoteAgent(link.name, hello.agents, agentSpec);
+    const rtEntry = Array.isArray(hello.runtimes) ? hello.runtimes.find((r) => r.id === runtime) : null;
+    if (!rtEntry) {
+      throw new Error(`Runtime "${runtime}" is not permitted on host ${link.name}.`);
+    }
+    if (rtEntry.available === false) {
+      throw new Error(`Runtime "${runtime}" is unavailable on host ${link.name}: ${rtEntry.reason || "unavailable"}`);
+    }
+    const atCap = Boolean(hello.limits && Number.isInteger(hello.limits.maxConcurrency) && hello.limits.live >= hello.limits.maxConcurrency);
+    return { link, worker, atCap };
+  }
+
+  async function checkRuntimeSignedIn(runtime) {
+    const fail = await activeAuthFailure(runtime);
+    if (fail) {
+      throw new Error(
+        `Runtime ${runtime} is unavailable (${fail.reason}). Run orch_capabilities with retry:true to retry.`,
+      );
+    }
+  }
+
+  function checkQueueRoom(state) {
+    if (liveCount(state) >= maxLive && state.queue.length >= maxQueue) {
+      throw new Error(`Worker queue is full (${maxLive} active, ${maxQueue} queued).`);
+    }
+  }
+
+  /** Start `task` (status "queued") now, or once there is a place for it. No await before it has its place. */
+  async function launch(pubkey, orchMeta, worker, state, task, { link = null, atCap = false } = {}) {
+    if (liveCount(state) >= maxLive || atCap) {
+      state.queue.push(task.taskId);
+      appendTranscript(task, "status", atCap ? `Queued waiting for a free slot on ${link.name}.` : "Queued waiting for an available worker slot.");
+      await persistNow(pubkey, state);
+      return;
+    }
+    // Reserve the live slot synchronously before any await so concurrent
+    // orch_delegate calls cannot overshoot maxLive or race with cancel.
+    task.status = "starting";
+    try {
+      const outcome = link
+        ? await startRemoteWorker(pubkey, orchMeta, link, worker, state, task)
+        : await startSoloWorker(pubkey, orchMeta, worker, state, task);
+      if (outcome?.requeued) state.queue.push(task.taskId);
+    } catch (err) {
+      startingCancelled.delete(task.taskId);
+      await finishTask(pubkey, state, task, { status: "failed", error: String(err?.message ?? err) });
+      throw err;
+    }
+  }
+
+  /** A task's time limit. A job from the owner's DM gets the most there is, unless less was asked for. */
+  function taskTimeout(asked, ownerDm) {
+    const ms = Number(asked);
+    if (!Number.isFinite(ms)) return ownerDm ? maxTimeoutMs : defaultTimeoutMs;
+    return Math.min(Math.max(Math.round(ms), minTimeoutMs), maxTimeoutMs);
+  }
+
+  /** What orch_delegate answers: the owner's DM is woken when the task ends, so its turn needn't stay open. */
+  const started = (task) => ({ ...toFullView(task, { includeTranscript: false }), ...(task.ownerDm ? { note: DM_WAKE_NOTE } : {}) });
+
+  /**
+   * A task's end wakes the chat, which may start the next task, and so on with nobody looking: only so
+   * many until the owner writes there. Checked right before the task is added, with no await in between.
+   */
+  function checkChain(state, chat, { jobEnded, jobsSince }) {
+    if (!jobEnded) return;
+    const started = [...state.tasks.values()].filter((t) => t.afterJob && t.chat === chat && t.createdAt >= jobsSince).length;
+    if (started >= MAX_CHAINED_JOBS) {
+      throw new Error(`This chat has started ${started} tasks one after another since your owner last wrote here, which is the limit. Tell your owner where things stand and what would come next, and end your turn; you can go on once they reply.`);
+    }
+  }
+
+  /** `byOwner`: the owner's own Retry in the app, which no chain of tasks counts or stops. */
+  async function delegate(rawPubkey, args = {}, { byOwner = false } = {}) {
     const pubkey = checkPubkey(rawPubkey);
-    const { meta: orchMeta, originEventId } = await requireOwnerChat(pubkey, args.chat);
+    const from = await requireOwnerChat(pubkey, args.chat);
+    const { meta: orchMeta, originEventId, ownerDm } = from;
+    const chain = { jobEnded: from.jobEnded && !byOwner, jobsSince: from.jobsSince };
 
     const runtime = String(args.runtime ?? "").trim();
     const known = allRuntimes();
@@ -3049,52 +3194,17 @@ export function createOrchestrator({
       if (isRemote) throw new Error(`Runtime ${runtime} is a custom runtime on this machine; custom runtimes can't be delegated to another machine yet.`);
     }
     if (isRemote) {
-      if (!links) throw new Error("Cross-machine delegation is not configured on this host.");
-      const link = await links.resolveHost(hostSpec);
-      if (!link) {
-        const { links: allLinks } = await links.list();
-        const names = allLinks.map((l) => l.name).join(", ") || "none";
-        throw new Error(`Unknown host "${hostSpec}". Paired hosts: ${names}.`);
-      }
-      if (link.status === "revoked" || link.status === "expired") {
-        throw new Error(`Host ${link.name} delegate token is ${link.status}; pair again.`);
-      }
-      if (link.status === "identity_mismatch") {
-        throw new Error(`${link.name}'s identity changed; pair again.`);
-      }
-
-      const fail = await activeAuthFailure(runtimeFailKey(runtime, link.machineId));
-      if (fail) {
-        throw new Error(
-          `Runtime ${runtime} on ${link.name} is unavailable (${fail.reason}). Run orch_capabilities with retry:true to retry.`,
-        );
-      }
-
-      // Fail fast when B is unreachable (do not queue remotely).
-      const hello = await links.hello(link.id);
-      const worker = resolveRemoteAgent(link.name, hello.agents, args.agent);
-      const rtEntry = Array.isArray(hello.runtimes) ? hello.runtimes.find((r) => r.id === runtime) : null;
-      if (!rtEntry) {
-        throw new Error(`Runtime "${runtime}" is not permitted on host ${link.name}.`);
-      }
-      if (rtEntry.available === false) {
-        throw new Error(`Runtime "${runtime}" is unavailable on host ${link.name}: ${rtEntry.reason || "unavailable"}`);
-      }
+      const { link, worker, atCap } = await remoteTarget(hostSpec, runtime, args.agent);
 
       const state = await loadAgent(pubkey);
-      const live = liveCount(state);
-      if (live >= maxLive && state.queue.length >= maxQueue) {
-        throw new Error(`Worker queue is full (${maxLive} active, ${maxQueue} queued).`);
-      }
+      checkQueueRoom(state);
+      checkChain(state, parseChat(args.chat).chat, chain);
 
       const now = Date.now();
       const taskId = `task-${now.toString(36)}-${randomBytes(3).toString("hex")}`;
       const remoteRef = `${machineId || "local"}:${taskId}`;
       const chatInfo = parseChat(args.chat);
-      const reqTimeout = Number(args.timeoutMs);
-      const timeoutMs = Number.isFinite(reqTimeout)
-        ? Math.min(Math.max(Math.round(reqTimeout), minTimeoutMs), maxTimeoutMs)
-        : defaultTimeoutMs;
+      const timeoutMs = taskTimeout(args.timeoutMs, ownerDm);
       const labelRaw = typeof args.label === "string" ? args.label.trim().slice(0, 120) : "";
       const remoteWs = typeof args.workspace === "string" ? args.workspace.trim() : "";
 
@@ -3117,6 +3227,8 @@ export function createOrchestrator({
         runtime,
         model: typeof args.model === "string" ? args.model.trim() : "",
         effort: typeof args.effort === "string" ? args.effort.trim() : "",
+        requestedModel: typeof args.model === "string" ? args.model.trim() : "",
+        requestedEffort: typeof args.effort === "string" ? args.effort.trim() : "",
         label: labelRaw || defaultLabel(prompt),
         prompt,
         context,
@@ -3133,7 +3245,9 @@ export function createOrchestrator({
         result: null,
         transcript: [],
         timeoutMs,
-        wakeOnDone: args.wakeOnDone === true,
+        wakeOnDone: ownerDm || args.wakeOnDone === true,
+        ownerDm,
+        ...(chain.jobEnded ? { afterJob: true } : {}),
         ...(sidebarWorkspace ? { sidebarWorkspace: { workspace: sidebarWorkspace, status: "pending" } } : {}),
         remoteSeq: 0,
       };
@@ -3141,48 +3255,16 @@ export function createOrchestrator({
       taskTimeouts.set(taskId, timeoutMs);
       state.tasks.set(taskId, task);
       state.order.push(taskId);
-      const remoteAtCap =
-        hello.limits && Number.isInteger(hello.limits.maxConcurrency) && hello.limits.live >= hello.limits.maxConcurrency;
-      if (live < maxLive && !remoteAtCap) {
-        task.status = "starting";
-        try {
-          const outcome = await startRemoteWorker(pubkey, orchMeta, link, worker, state, task);
-          if (outcome?.requeued) {
-            state.queue.push(taskId);
-          }
-        } catch (err) {
-          startingCancelled.delete(taskId);
-          await finishTask(pubkey, state, task, {
-            status: "failed",
-            error: String(err?.message ?? err),
-          });
-          throw err;
-        }
-      } else {
-        state.queue.push(taskId);
-        appendTranscript(
-          task,
-          "status",
-          remoteAtCap
-            ? `Queued waiting for a free slot on ${link.name}.`
-            : "Queued waiting for an available worker slot.",
-        );
-        await persistNow(pubkey, state);
-      }
+      await launch(pubkey, orchMeta, worker, state, task, { link, atCap });
       await filings.get(taskId);
-      return toFullView(task, { includeTranscript: false });
+      return started(task);
     }
 
     const { worker, error: workerError } = await resolveTargetAgent(pubkey, orchMeta, args.agent);
     if (!worker) throw new Error(workerError);
     await checkWorkerRuntime(worker, runtime);
 
-    const fail = await activeAuthFailure(runtime);
-    if (fail) {
-      throw new Error(
-        `Runtime ${runtime} is unavailable (${fail.reason}). Run orch_capabilities with retry:true to retry.`,
-      );
-    }
+    await checkRuntimeSignedIn(runtime);
     let ws = SANDBOX_WORKSPACE;
     if (!worker.sandboxed) {
       // A sandboxed orchestrator only reaches sandboxed workers (listEligibleAgents),
@@ -3195,18 +3277,13 @@ export function createOrchestrator({
     }
 
     const state = await loadAgent(pubkey);
-    const live = liveCount(state);
-    if (live >= maxLive && state.queue.length >= maxQueue) {
-      throw new Error(`Worker queue is full (${maxLive} active, ${maxQueue} queued).`);
-    }
+    checkQueueRoom(state);
+    checkChain(state, parseChat(args.chat).chat, chain);
 
     const now = Date.now();
     const taskId = `task-${now.toString(36)}-${randomBytes(3).toString("hex")}`;
     const chatInfo = parseChat(args.chat);
-    const reqTimeout = Number(args.timeoutMs);
-    const timeoutMs = Number.isFinite(reqTimeout)
-      ? Math.min(Math.max(Math.round(reqTimeout), minTimeoutMs), maxTimeoutMs)
-      : defaultTimeoutMs;
+    const timeoutMs = taskTimeout(args.timeoutMs, ownerDm);
     const labelRaw = typeof args.label === "string" ? args.label.trim().slice(0, 120) : "";
 
     const task = {
@@ -3248,37 +3325,21 @@ export function createOrchestrator({
       result: null,
       transcript: [],
       timeoutMs,
-      wakeOnDone: args.wakeOnDone === true,
+      wakeOnDone: ownerDm || args.wakeOnDone === true,
+      ownerDm,
+      ...(chain.jobEnded ? { afterJob: true } : {}),
       ...(sidebarWorkspace ? { sidebarWorkspace: { workspace: sidebarWorkspace, status: "pending" } } : {}),
     };
 
     taskTimeouts.set(taskId, timeoutMs);
     state.tasks.set(taskId, task);
     state.order.push(taskId);
-    if (live < maxLive) {
-      // Reserve the live slot synchronously before any await so concurrent
-      // orch_delegate calls cannot overshoot maxLive or race with cancel.
-      task.status = "starting";
-      try {
-        await startSoloWorker(pubkey, orchMeta, worker, state, task);
-      } catch (err) {
-        startingCancelled.delete(taskId);
-        await finishTask(pubkey, state, task, {
-          status: "failed",
-          error: String(err?.message ?? err),
-        });
-        throw err;
-      }
-    } else {
-      state.queue.push(taskId);
-      appendTranscript(task, "status", "Queued waiting for an available worker slot.");
-      await persistNow(pubkey, state);
-    }
+    await launch(pubkey, orchMeta, worker, state, task);
     await filings.get(taskId);
-    return toFullView(task, { includeTranscript: false });
+    return started(task);
   }
 
-  async function wait(rawPubkey, { taskId, timeoutMs } = {}) {
+  async function wait(rawPubkey, { taskId, timeoutMs, chat } = {}) {
     const pubkey = checkPubkey(rawPubkey);
     await requireOptIn(pubkey);
     if (typeof taskId !== "string" || !taskId) throw new Error("taskId is required");
@@ -3290,6 +3351,11 @@ export function createOrchestrator({
     }
     if (closed) {
       return { task: toFullView(task, { includeTranscript: false }), timedOut: false, closed: true };
+    }
+    // A turn that waits keeps the owner out of their DM: it is woken instead.
+    const from = typeof chat === "string" ? chat.trim() : "";
+    if (task.ownerDm && (!from || from === toldChat(task))) {
+      return { task: toFullView(task, { includeTranscript: false }), timedOut: false, note: DM_WAKE_NOTE };
     }
 
     const budget = Number.isFinite(Number(timeoutMs))
@@ -3346,9 +3412,79 @@ export function createOrchestrator({
     return { tasks: items.slice(0, max).map(toSummaryView) };
   }
 
-  async function steer(rawPubkey, { taskId, prompt, chat } = {}) {
+  /**
+   * Go on with a task that has ended, in the Solo chat it has: `prompt` is the worker's next turn.
+   * `from` is what requireOwnerChat said of the chat asking. A wake there keeps the owner as its
+   * author, so the owner's own message is asked for too: an agent woken by a job's end can't keep it going by itself.
+   */
+  async function continueTask(pubkey, state, task, { prompt, timeoutMs, chat }, from) {
+    const checkEnded = () => {
+      if (!CONTINUABLE_STATUSES.has(task.status) || task.cancelRequested) {
+        throw new Error(`This task is ${task.status}, so it can't be continued. If your owner wants it done after all, start a new one with orch_delegate.`);
+      }
+    };
+    checkEnded();
+    if (!from.originEventId || from.observed) { // a message a watch saw wasn't written to this agent
+      throw new Error("A finished task goes on only in a turn that your owner's message started. Tell or ask them what is needed, and end your turn.");
+    }
+    if (!task.workerChannelId) throw new Error("This task never got a Solo chat, so there is nothing to continue. Start it again with orch_delegate.");
+    if (!Object.hasOwn(allRuntimes(), task.runtime)) throw new Error(runtimeProblem(task.runtime) || `Unknown runtime "${task.runtime}".`);
+    // As orch_delegate: the agent may have been boxed, or become a guest's, since it started the task.
+    const boxed = isSandboxed(from.meta);
+    if (task.host?.linkId && boxed) throw new Error("A sandboxed agent can only delegate to its owner's sandboxed agents on this machine.");
+    if (isCustomId(task.runtime) && (boxed || !(await ownerOnlyOk(from.meta)))) throw new Error(`Runtime ${task.runtime} is a custom runtime: only the owner's own host agents can use it.`);
+    let link = null;
+    let atCap = false;
+    let worker;
+    if (task.host?.linkId) {
+      ({ link, worker, atCap } = await remoteTarget(task.host.linkId, task.runtime, task.workerPubkey));
+    } else {
+      const found = await resolveTargetAgent(pubkey, from.meta, task.workerPubkey);
+      if (!found.worker) throw new Error(found.error);
+      worker = found.worker;
+      await checkWorkerRuntime(worker, task.runtime);
+      await checkRuntimeSignedIn(task.runtime);
+    }
+    // No await from here until launch has its place: another call may have continued it meanwhile.
+    checkEnded();
+    checkQueueRoom(state);
+    const revived = (Number(task.revived) || 0) + 1; // its end is told again: a wake id runs only once
+    Object.assign(task, {
+      status: "queued",
+      followUp: prompt,
+      revived,
+      priorReplyId: task.replyEventId || "", // not part of the new answer
+      continuedIn: chat.trim() === task.chat ? "" : chat.trim(),
+      ownerDm: from.ownerDm,
+      wakeOnDone: from.ownerDm || task.wakeOnDone === true,
+      timeoutMs: timeoutMs === undefined ? Math.max(Number(task.timeoutMs) || 0, taskTimeout(undefined, from.ownerDm)) : taskTimeout(timeoutMs, from.ownerDm),
+      wakeId: "", // none yet for this turn: a restart before that must not look for the last one's end
+      stopReason: "",
+      error: "",
+      result: null,
+      turnOutputs: [],
+      steerPrompts: [],
+      steerQueued: 0,
+      latestStep: null,
+      startedAt: 0,
+      endedAt: 0,
+      updatedAt: Date.now(),
+      ...(link ? { remoteRef: `${machineId || "local"}:${task.taskId}-${revived}`, remoteSeq: 0, followSeq: 0 } : {}),
+    });
+    delete task.followUpPosted;
+    taskTimeouts.set(task.taskId, task.timeoutMs);
+    appendTranscript(task, "status", "Continued with a follow-up.");
+    try {
+      await launch(pubkey, from.meta, worker, state, task, { link, atCap });
+    } catch (error) {
+      throw new Error(`Couldn't continue this task in its Solo chat (${error?.message || error}). If the chat is gone, start a new one with orch_delegate.`);
+    }
+    return started(task);
+  }
+
+  async function steer(rawPubkey, { taskId, prompt, timeoutMs, chat } = {}) {
     const pubkey = checkPubkey(rawPubkey);
-    await requireOwnerChat(pubkey, chat);
+    const from = await requireOwnerChat(pubkey, chat);
     if (typeof taskId !== "string" || !taskId) throw new Error("taskId is required");
     if (typeof prompt !== "string" || !prompt.trim()) throw new Error("prompt is required");
     if (Buffer.byteLength(prompt, "utf8") > MAX_PROMPT_BYTES) throw new Error("prompt exceeds 60 KiB limit");
@@ -3356,7 +3492,7 @@ export function createOrchestrator({
     const task = state.tasks.get(taskId);
     if (!task) throw new Error(`Unknown taskId: ${taskId}`);
     if (task.status === "queued") throw new Error("Cannot steer a queued task (worker Solo chat has not started yet).");
-    if (TERMINAL_STATUSES.has(task.status)) throw new Error(`Cannot steer a ${task.status} task.`);
+    if (TERMINAL_STATUSES.has(task.status)) return continueTask(pubkey, state, task, { prompt, timeoutMs, chat }, from);
     const driver = drivers.get(taskId);
     if (!driver) throw new Error("Worker driver is not active.");
     driver.steer(prompt);
@@ -3461,7 +3597,7 @@ export function createOrchestrator({
       ...(old.sidebarWorkspace ? { sidebarWorkspace: old.sidebarWorkspace.workspace } : {}),
       ...(Number.isFinite(Number(old.timeoutMs)) ? { timeoutMs: Number(old.timeoutMs) } : {}),
       wakeOnDone: old.wakeOnDone === true,
-    });
+    }, { byOwner: true });
     return { task };
   }
 

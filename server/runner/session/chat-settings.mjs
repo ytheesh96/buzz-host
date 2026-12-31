@@ -223,8 +223,13 @@ function originOf(event) {
  *   turn's. Whose it is isn't known: an earlier owner turn's is refused too, and once a timer has
  *   put the author back, that turn's own is allowed. Any other outside wake drops `before`: its text
  *   stays in the conversation, and only a new owner turn unlocks.
+ * - `dm`: the chat is a DM. Kept over wakes, which may not know it.
+ * - `observed`: a watch saw the event; nobody wrote it to the agent. orch_steer doesn't continue a finished task then.
+ * - `jobEnded`: a delegated task's end started the turn (`wake.jobEnded`), or the turn goes on with such a turn's
+ *   work. `jobsSince`: when the first such turn since the owner's last message here began. Only a message (or
+ *   pick) of theirs clears it, not one a watch saw (orchestrator.mjs MAX_CHAINED_JOBS).
  */
-export async function recordTurnAuthor(agentDirOrFile, key, events, agentPubkey, now = Date.now(), ownerPubkey = "", wake = null) {
+export async function recordTurnAuthor(agentDirOrFile, key, events, agentPubkey, now = Date.now(), ownerPubkey = "", wake = null, dm = false) {
   const file = agentDirOrFile.endsWith(".json") ? agentDirOrFile : path.join(agentDirOrFile, "turn-authors.json");
   const agent = String(agentPubkey).toLowerCase();
   const observed = !events?.length && Array.isArray(wake?.observed) && wake.observed.length ? wake.observed : events;
@@ -234,10 +239,20 @@ export async function recordTurnAuthor(agentDirOrFile, key, events, agentPubkey,
   // an owner message) is not owner-initiated: record that author, so orch_delegate refuses it.
   const owner = String(ownerPubkey ?? "").toLowerCase();
   const last = (owner && authored.find((event) => event.pubkey.toLowerCase() !== owner)) || authored[0];
+  const ownerWrote = observed === events && authored.some((event) => event.pubkey.toLowerCase() === owner);
   const save = (record) => updateJsonLocked(file, (records) => {
-    const next = record(records[key]);
+    const previous = records[key];
+    const next = record(previous);
     if (!next) return records;
-    records[key] = next;
+    const jobEnded = wake?.jobEnded === true || (wake?.continues === true && previous?.jobEnded === true);
+    const jobsSince = ownerWrote ? 0 : previous?.jobsSince || (jobEnded ? now : 0);
+    records[key] = {
+      ...next,
+      ...(dm || previous?.dm === true ? { dm: true } : {}),
+      ...(last && observed !== events ? { observed: true } : {}),
+      ...(jobEnded ? { jobEnded } : {}),
+      ...(jobsSince ? { jobsSince } : {}),
+    };
     const keys = Object.keys(records).sort((a, b) => Number(records[b]?.at ?? 0) - Number(records[a]?.at ?? 0));
     for (const stale of keys.slice(MAX_TURN_AUTHORS)) delete records[stale];
     return records;

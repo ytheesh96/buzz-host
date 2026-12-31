@@ -602,6 +602,71 @@ test("two-host delegate, steer, and release end-to-end", async (t) => {
   assert.equal(csAfter[task.workerChannelId], undefined);
 });
 
+test("a finished remote task goes on in its Solo chat, as a new start on the peer that still can't delegate", async (t) => {
+  const h = await setupTwoHosts(t, { access: "host", maxConcurrency: 1 });
+  const exB = h.getExecutorB();
+  const worker = h.workerHost.pubkey;
+  const status = async (task) => (await h.callA("orch_status", { taskId: task.taskId })).task;
+  const ended = async (task) => {
+    for (let i = 0; i < 80 && (await status(task)).status !== "completed"; i++) await new Promise((r) => setTimeout(r, 25));
+    return status(task);
+  };
+  const work = async (task, wake, text) => {
+    exB.onProxyTurnEvent(worker, "_acp_turn_start", { channel: task.workerChannelId, turnId: wake.wakeId, model: "a-reported-name" });
+    await h.relay.postMessage({ pubkey: worker, channelId: task.workerChannelId, content: text });
+    exB.onProxyTurnEvent(worker, "_acp_turn_done", { channel: task.workerChannelId, turnId: wake.wakeId, stopReason: "end_turn" });
+  };
+  const task = await h.callA("orch_delegate", { host: "m1", agent: "M1Host", runtime: "claude", prompt: "Paint it", wakeOnDone: true });
+  await work(task, h.wakesB[0], "Blue or green?");
+  assert.equal((await ended(task)).result.text, "Blue or green?");
+
+  const going = await h.callA("orch_steer", { taskId: task.taskId, prompt: "Green." });
+  assert.equal(going.workerChannelId, task.workerChannelId);
+  assert.notEqual(going.remoteRef, task.remoteRef);
+  assert.equal(h.relay.chats.size, 1);
+  const wake = h.wakesB.at(-1);
+  assert.deepEqual([h.wakesB.length, wake.channelId, wake.model], [2, task.workerChannelId, ""]);
+  assert.match(wake.prompt, /<delegated-worker-followup[\s\S]*Green\./);
+  const settings = async () => JSON.parse(await fs.readFile(path.join(h.dataB, worker, "chat-settings.json"), "utf8"))[task.workerChannelId];
+  assert.equal((await settings()).noOrchestrate, true);
+  // A late release of its first run leaves this one alone.
+  await h.linkManagerA.call(h.link.id, "delegate.release", { ref: task.remoteRef });
+  assert.equal((await settings())?.noOrchestrate, true);
+  // A turn from before that ends now isn't this one's end.
+  exB.onProxyTurnEvent(worker, "_acp_turn_done", { channel: task.workerChannelId, turnId: "an-older-turn", stopReason: "end_turn" });
+  await new Promise((r) => setTimeout(r, 60));
+  assert.equal((await status(task)).status, "starting");
+  await work(task, wake, "Painted it green.");
+  assert.equal((await ended(task)).result.text, "Painted it green.");
+  for (let i = 0; i < 40 && h.wakesA.length < 2; i++) await new Promise((r) => setTimeout(r, 25));
+  assert.deepEqual(h.wakesA.map((w) => w.wakeId), [`orch-done-${task.taskId}`, `orch-done-${task.taskId}-1`]);
+});
+
+test("a continued remote task that waits for the peer's slot is posted once, also over a restart of A", async (t) => {
+  const h = await setupTwoHosts(t, { access: "host", maxConcurrency: 1 });
+  const exB = h.getExecutorB();
+  const worker = h.workerHost.pubkey;
+  const until = async (check) => { for (let i = 0; i < 120 && !(await check()); i++) await new Promise((r) => setTimeout(r, 25)); assert.ok(await check()); };
+  const status = async (task) => (await h.callA("orch_status", { taskId: task.taskId })).task.status;
+  const finish = async (task, text) => {
+    await h.relay.postMessage({ pubkey: worker, channelId: task.workerChannelId, content: text });
+    exB.onProxyTurnEvent(worker, "_acp_turn_start", { channel: task.workerChannelId });
+    exB.onProxyTurnEvent(worker, "_acp_turn_done", { channel: task.workerChannelId, stopReason: "end_turn" });
+    await until(async () => (await status(task)) === "completed");
+  };
+  const delegate = (prompt) => h.callA("orch_delegate", { host: "m1", agent: "M1Host", runtime: "claude", prompt });
+  const first = await delegate("One");
+  await finish(first, "Which?");
+  const busy = await delegate("Two");
+  assert.equal((await h.callA("orch_steer", { taskId: first.taskId, prompt: "That one." })).status, "queued");
+  await h.restartA();
+  await until(async () => (await status(first)) === "queued"); // tried at once, and refused
+  await finish(busy, "ok");
+  await until(async () => (await status(first)) === "starting" && h.wakesB.length === 3);
+  await finish(first, "Did it.");
+  assert.equal(h.relay.chats.get(first.workerChannelId).messages.filter((m) => m.content === "That one.").length, 1);
+});
+
 test("link drop mid-task keeps worker running and delegate.sync replays missed turn_done on reconnect", async (t) => {
   const h = await setupTwoHosts(t, { access: "host" });
   const task = await h.callA("orch_delegate", {
