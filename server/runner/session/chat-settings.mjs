@@ -178,7 +178,8 @@ const KIND_REACTION = 7;
 
 /** Who a plugin's watch wake is from (plugin-watches.mjs): nobody on Buzz, so never the owner. */
 export const OUTSIDE = "0".repeat(64);
-/** `kind` of such a wake when its text is all fixed sentences, with nothing anybody outside wrote.
+/** `kind` of such a wake when its text is all fixed sentences, with nothing anybody outside wrote,
+ * and is about a pull request of the owner's own.
  * Not a field of its own: a runner from before this would refuse the wake. To it, any kind locks. */
 export const FIXED_TEXT = 0;
 
@@ -216,10 +217,12 @@ function originOf(event) {
  *   and anyone else's event makes the turn not owner-initiated. With no origin the chat's author
  *   is kept as it was (wakes never changed it) but its `eventId` is dropped: that message didn't
  *   start this turn. The dropped id stays as `proof`, so a sandboxed agent's relay check is unchanged.
- * - A plugin's wake without outside text (FIXED_TEXT) takes only its own turn: `before` keeps the
- *   author and proof from before it, and the next wake with no origin puts them back. Not one that
- *   `continues` the turn before (its background work came back). Outside text stays in the
- *   conversation, so any other outside wake drops `before`, and only a new owner turn unlocks.
+ * - A plugin's wake about the owner's own pull request, without outside text (FIXED_TEXT), takes
+ *   only its own turn: `before` keeps the author and proof from before it, and the next wake with no
+ *   origin puts them back. Background work that comes back (`continues`) doesn't, as it may be that
+ *   turn's. Whose it is isn't known: an earlier owner turn's is refused too, and once a timer has
+ *   put the author back, that turn's own is allowed. Any other outside wake drops `before`: its text
+ *   stays in the conversation, and only a new owner turn unlocks.
  */
 export async function recordTurnAuthor(agentDirOrFile, key, events, agentPubkey, now = Date.now(), ownerPubkey = "", wake = null) {
   const file = agentDirOrFile.endsWith(".json") ? agentDirOrFile : path.join(agentDirOrFile, "turn-authors.json");

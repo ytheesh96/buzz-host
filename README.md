@@ -804,10 +804,15 @@ to agents it runs itself, so buzz-host runs them too, from the plugins' own code
     start with 🤖: on a public repository anybody can write one, and the agent may have a shell. In the app
     everyone's do until the owner sets rules.
   - *Whose turn it is.* A turn such a watch starts never counts as started by the owner, so the agent can't
-    delegate in it. When the wake is only the plugin's own fixed sentences (merged, closed, CI passed,
-    conflicts, ready to merge), the next timer or task result counts as before it. When it quotes GitHub
-    (names of failed checks, comments) or says why a watch fails, that text stays in the conversation, so
-    the chat doesn't count as the owner's until they write again.
+    delegate in it. After it the chat doesn't count as the owner's until they write again, with one
+    exception: the wake is only the plugin's own fixed sentences (merged, closed, CI passed, conflicts,
+    ready to merge), and both the pull request's repository and the one its branch comes from belong to
+    the account `gh` is signed in to. buzz-host asks GitHub that right before the wake. Organizations'
+    repositories, forks by others, and anything it can't find out don't count. Then the next timer or
+    task result counts as before the wake. Background work that comes back before that is refused as the
+    wake's turn is, also when the owner's own turn started it. All this is only about what buzz-host tells
+    the agent. It doesn't know what an agent reads by itself, in this or any other turn: anybody may
+    comment on a public repository, and others with write access can push to its branches.
 - **Storage of docs.** Kind 45010 revisions in a private system channel per doc. The app makes that
   channel with the owner's key; buzz-host has only the agent's, so the agent makes it, makes the owner
   its owner and steps down to member before anything is written. The doc is then among the owner's own

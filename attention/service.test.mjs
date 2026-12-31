@@ -9,6 +9,7 @@ import path from "node:path";
 import readline from "node:readline";
 import { fileURLToPath } from "node:url";
 import { createAttention } from "../server/attention.mjs";
+import { FIXED_TEXT, OUTSIDE } from "../server/runner/session/chat-settings.mjs";
 
 // Temp dirs made by this file, removed when it finishes.
 const tmpDirs = [];
@@ -215,6 +216,20 @@ test("a conversation watch's wake names the events it observed (who started the 
   const timer = await s.takeWake();
   assert.equal(timer.channel, CHANNEL);
   assert.equal(timer.observed, undefined, "a timer observed nothing");
+});
+
+test("an event heard on the relay never looks like a plugin's wake without outside text", async (t) => {
+  const s = await setup();
+  t.after(() => s.attention.stop());
+  await s.attention.setEnabled(AGENT, true);
+  await s.tool("interest_set", { id: "all", instructions: "Read along.", expected_state: ABSENT });
+  await s.tool("watch_add", { interest: "all", id: "all", type: "event", since: "now", kinds: [], channels: [CHANNEL], channel: CHANNEL, expected_state: ABSENT });
+  const hear = (id, kind) =>
+    s.attention.watchEvent(AGENT, { id: id.repeat(64), pubkey: OUTSIDE, kind, created_at: Math.floor(Date.now() / 1000) + 1, content: "Hello.", tags: [["h", CHANNEL]], sig: "f".repeat(128) });
+  await hear("1", FIXED_TEXT); // no watch hears that kind; attention.mjs observedOf wouldn't pass it on either
+  assert.deepEqual(await s.wakes(), []);
+  await hear("2", 9);
+  assert.deepEqual((await s.takeWake()).observed, [{ id: "2".repeat(64), pubkey: OUTSIDE, kind: 9 }]);
 });
 
 test("the buzz MCP server lists Buzz's tools and calls the service", async (t) => {

@@ -125,7 +125,7 @@ export async function fakeGh(dir) {
 /** A made-up `gh` in `dir` for watches: any pull request there is, as `set` says it is now. */
 export async function fakePulls(dir) {
   const file = path.join(dir, "pulls.json");
-  const now = { login: "example", signedOut: false, down: false, pulls: {} };
+  const now = { login: "example", id: "U_example", signedOut: false, down: false, ownerDown: false, pulls: {} };
   const save = async () => {
     await fs.writeFile(`${file}.new`, JSON.stringify(now));
     await fs.rename(`${file}.new`, file);
@@ -144,17 +144,21 @@ import("node:fs").then(({ appendFileSync, readFileSync }) => {
       const { by, text } = comments.find((one) => one.id === id);
       return { __typename: "IssueComment", id, author: { __typename: "User", login: by }, body: text, url: "https://github.com/example-org/demo/pull/7#" + id };
     }) } }));
-  const data = { viewer: { login: now.login } };
+  // The question whose a pull request is (plugin-tools.mjs ownPulls) can go wrong by itself.
+  const asksOwner = query.includes("headRepository{owner{id}}");
+  if (asksOwner && now.ownerDown) { console.error("error connecting to api.github.com"); process.exit(1); }
+  const owner = (id) => (id === null ? null : { owner: { id } });
+  const data = { viewer: { login: now.login, id: now.id } };
   const errors = [];
   for (const [key, number] of Object.entries(variables).filter(([key]) => key[0] === "p")) {
     const pull = now.pulls[number] ?? {}; // proto-safe: a number
     const alias = "r" + key.slice(1);
     if (pull.gone) { data[alias] = { pullRequest: null }; errors.push({ type: "NOT_FOUND", path: [alias], message: "Could not resolve to a PullRequest with the number of " + number + "." }); continue; }
     const checks = Object.entries(pull.checks ?? { tests: "SUCCESS" }).map(([name, conclusion]) => ({ __typename: "CheckRun", name, status: conclusion ? "COMPLETED" : "IN_PROGRESS", conclusion }));
-    data[alias] = { pullRequest: {
+    data[alias] = { ...owner(pull.base ?? "U_example"), pullRequest: { headRepository: owner(pull.from === undefined ? "U_example" : pull.from),
       state: pull.state ?? "OPEN", title: "Add a kettle", isDraft: false, mergeStateStatus: pull.merge ?? "BLOCKED", headRefOid: (pull.head ?? "a").repeat(40), reviewDecision: pull.decision ?? "REVIEW_REQUIRED",
       latestOpinionatedReviews: { nodes: [], pageInfo: { hasNextPage: false } }, reviews: { nodes: [] }, comments: { nodes: (pull.said ?? []).map(({ id }) => ({ id })) },
-      isInMergeQueue: false, autoMergeRequest: null, reviewThreads: { totalCount: 0, nodes: [] },
+      isInMergeQueue: false, autoMergeRequest: null, reviewThreads: { totalCount: 0, nodes: [] }, ...pull.more,
       commits: { nodes: [{ commit: { statusCheckRollup: { state: checks.some((one) => !one.conclusion) ? "PENDING" : checks.every((one) => one.conclusion === "SUCCESS") ? "SUCCESS" : "FAILURE", contexts: { totalCount: checks.length, nodes: checks } } } }] },
     } };
   }
@@ -163,8 +167,9 @@ import("node:fs").then(({ appendFileSync, readFileSync }) => {
 });
 `, { mode: 0o755 });
   return {
-    /** `change`: signedOut, down. */
+    /** `change`: signedOut, down, ownerDown, id. */
     all: (change) => (Object.assign(now, change), save()),
+    /** `base`, `from`: ids of the accounts its repository and its branch's belong to. */
     set: (number, change) => ((now.pulls[number] = { ...now.pulls[number], ...change }), save()), // proto-safe: a number
     /** What it was asked, a line for each start. */
     log: async () => (await fs.readFile(path.join(dir, "gh.log"), "utf8").catch(() => "")).split("\n").filter(Boolean),

@@ -10,10 +10,11 @@
 // reads them together. Between checks there is no process.
 //
 // What a plugin stored and what it said are saved in one write of attention.json. Stopped
-// before that, the next check finds the same news; after it, the wake is saved with the
-// text the runner gets (`request`) and its file is written, again if need be: the runner
-// takes a wake id only once. A watch isn't looked after while its Interest has a turn, or
-// while something it said waits: the plugin tells more news in the next wake.
+// before that, the next check finds the same news; after it, the news waits there until its
+// wake is saved, with the text the runner gets (`request`). Then its file is written, again
+// if need be: the runner takes a wake id only once. A watch isn't looked after while its
+// Interest has a turn, or while something it said waits: the plugin tells more news in the
+// next wake.
 //
 // When it looks: after a minute, slower when nothing changed for long, and slower still
 // while it fails. After about an hour of failing the agent is told, once for all its
@@ -49,7 +50,8 @@ const MAX_TEXT = 24 * 1024;
 /** What GitHub's plugin says in words of its own, line by line: only the watched address, a commit
  * and counts vary. Its other news quotes GitHub: names of failed checks (a pull request from a fork
  * brings its own), comments and the files they are on. */
-const PULL = String.raw`https://github\.com/[a-z0-9_.-]+/[a-z0-9_.-]+/pull/\d+`;
+/** As long as GitHub lets an account, a repository and a number be: no room for long texts in them. */
+const PULL = String.raw`https://github\.com/[a-z0-9_-]{1,39}/[a-z0-9_.-]{1,100}/pull/\d{1,10}`;
 const ON = String.raw`(?: on [0-9a-f]{1,9})?`;
 const FIXED_LINES = [
   "",
@@ -61,13 +63,24 @@ const FIXED_LINES = [
   `${PULL} is approved and green, but must catch up with its base before it can merge\\.`,
   `${PULL} is no longer set to merge while it is open: it left the merge queue, or auto-merge was turned off or cancelled\\.`,
   `${PULL} looks ready to merge: approved, checks that block merging passed, no conflicts or unresolved threads\\. GitHub decides how many approvals it needs; check that before you turn on auto-merge\\.`,
-  `Now: (?:draft|open), (?:approved|changes requested|review required|no review decision), CI (?:passed|failed|pending)${ON}(?:, other checks pending)?(?:, \\d+ checks? waiting on a person)?, (?:conflicts|behind its base|mergeability not known yet|no conflicts), (?:unresolved threads not all read|\\d+ unresolved threads?), (?:in the merge queue|auto-merge on|auto-merge off)\\.`,
+  `Now: (?:draft|open), (?:approved|changes requested|review required|no review decision), CI (?:passed|failed|pending)${ON}(?:, other checks pending)?, (?:conflicts|behind its base|mergeability not known yet|no conflicts), (?:unresolved threads not all read|\\d+ unresolved threads?), (?:in the merge queue|auto-merge on|auto-merge off)\\.`,
   "That is \\d+ wakes in a day, so what happens next waits until the oldest of them is a day old\\.",
 ].map((line) => new RegExp(`^${line}$`));
 /** Whether nobody outside wrote any of `text`. A sentence not listed, such as a new one of the
- * plugin, counts as theirs. The wake's turn is never the owner's, but only outside text keeps the
- * chat from being the owner's after it (chat-settings.mjs recordTurnAuthor). */
+ * plugin, counts as theirs. */
 export const isFixedText = (text) => text.split("\n").every((line) => FIXED_LINES.some((fixed) => fixed.test(line)));
+const GITHUB = "attention/github-pr";
+const ONE_PULL = new RegExp(`^${PULL}$`);
+const PULLS = new RegExp(PULL, "g");
+/** The pull request a watch follows, if it is GitHub's and `text` is only fixed sentences, about no
+ * other. The wake's turn is never the owner's. After it the chat is what it was before
+ * (chat-settings.mjs recordTurnAuthor), but only when that pull request is the owner's own
+ * (plugin-tools.mjs ownPulls): in its turn the agent may well read it, and others write theirs. */
+function fixedNewsOf({ provider, config }, text) {
+  if (provider !== GITHUB || typeof config.pr !== "string") return undefined;
+  const url = config.pr.toLowerCase();
+  return ONE_PULL.test(url) && isFixedText(text) && (text.match(PULLS) ?? []).every((one) => one === url) ? url : undefined;
+}
 
 const seconds = () => Math.floor(Date.now() / 1000);
 const sha256 = (text) => createHash("sha256").update(text).digest("hex");
@@ -156,12 +169,38 @@ export function createPluginWatches({ tools, attention, runtimeNow, log = consol
 
   // ---------- wakes ----------
 
-  /** Starts a turn for each watch that said something, as far as there is room. -> the record */
-  function deliver(pubkey, state, record) {
-    if (!record.attentionEnabled) return record; // switched off during a check: it waits
+  /** Whether what a watch said can wake its agent now. `take`: it does. */
+  function canWake(pubkey, state, record, slug, take) {
+    const entry = kept(state, slug);
+    const object = record.attention[slug];
+    return Boolean(record.attentionEnabled && entry.said && object && isOn(record, object) && !(entry.reason && !entry.tries) && room(pubkey, state, object.value.interest_id, { take }));
+  }
+
+  /** Wakes the agent with what its watches said and was saved. Whose the pull requests are is asked
+   * right before, and not kept: a repository can change hands. */
+  async function wakeAgent(pubkey, signal) {
+    const state = await load(pubkey);
+    const { record } = state;
+    const ready = Object.keys(state.sources.watches).filter((slug) => canWake(pubkey, state, record, slug, false));
+    if (!ready.length) return;
+    const urls = [];
+    for (const slug of ready) {
+      const { value } = record.attention[slug];
+      const url = value.channel && fixedNewsOf(value, kept(state, slug).said);
+      if (url && !(await whyNot(pubkey, value, kept(state, slug).session))) urls.push(url);
+    }
+    const own = urls.length ? await tools.ownPulls(urls, signal) : new Set();
+    if (signal.aborted) return; // it waits
+    await mutate(pubkey, (current) => deliver(pubkey, current, current.record, own));
+    await send(pubkey);
+  }
+
+  /** Starts a turn for each watch that said something, as far as there is room. `own`: the
+   * addresses of the owner's own pull requests. -> the record */
+  function deliver(pubkey, state, record, own) {
     for (const [slug, entry] of Object.entries(state.sources.watches)) {
+      if (!canWake(pubkey, state, record, slug, true)) continue; // such as switched off during a check: it waits
       const object = record.attention[slug];
-      if (!entry.said || !object || !isOn(record, object) || (entry.reason && !entry.tries) || !room(pubkey, state, object.value.interest_id)) continue;
       const { interest_id: interest, provider, channel, root } = object.value;
       const at = seconds();
       const id = `att-${Date.now().toString(36)}-${randomBytes(3).toString("hex")}`;
@@ -177,7 +216,7 @@ export function createPluginWatches({ tools, attention, runtimeNow, log = consol
         ...wake,
         request: {
           id, prompt: attention.finishPrompt(prompt, channel, pubkey),
-          ...(channel ? { channel, ...(root ? { root } : {}), observed: [{ id: sha256(id), pubkey: OUTSIDE, kind: isFixedText(text) ? FIXED_TEXT : 9 }] } : {}),
+          ...(channel ? { channel, ...(root ? { root } : {}), observed: [{ id: sha256(id), pubkey: OUTSIDE, kind: own.has(fixedNewsOf(object.value, text)) ? FIXED_TEXT : 9 }] } : {}),
         },
       };
       attention.history(state, { id, ...wake });
@@ -237,10 +276,7 @@ export function createPluginWatches({ tools, attention, runtimeNow, log = consol
       await mutate(pubkey, (current) => (tidy(current, current.record), current.record));
     if (!record.attentionEnabled) return;
     const mine = watchesIn(record).filter((object) => isOn(record, object));
-    if (mine.some(({ slug }) => kept(state, slug).said)) {
-      await mutate(pubkey, (current) => deliver(pubkey, current, current.record));
-      await send(pubkey);
-    }
+    if (mine.some(({ slug }) => kept(state, slug).said)) await wakeAgent(pubkey, signal);
     const idle = mine.filter(({ value }) => !attention.busy(state, value.interest_id));
     if (!idle.some((object) => dueAt(pubkey, object) <= seconds())) return;
     const due = idle.filter((object) => dueAt(pubkey, object) <= seconds() + NEAR_S);
@@ -300,7 +336,7 @@ export function createPluginWatches({ tools, attention, runtimeNow, log = consol
     // Stopped, or switched off meanwhile: as if it had not looked.
     if (signal.aborted || (await whyNot(pubkey, group[0].value, kept(state, group[0].slug).session))) return;
     await mutate(pubkey, (current) => settle(pubkey, current, group, plugin, result));
-    await send(pubkey);
+    await wakeAgent(pubkey, signal);
   }
 
   function settle(pubkey, state, group, plugin, { said, over, failed, storage, trouble }) {
@@ -354,7 +390,6 @@ export function createPluginWatches({ tools, attention, runtimeNow, log = consol
       record = entryOf(state, object).said
         ? { ...record, sourceRuns: { ...record.sourceRuns, [object.slug]: JSON.stringify(record.attention[object.slug]) } } // as Buzz's sourceSignature
         : core.setAttention(record, object.slug, null);
-    record = deliver(pubkey, state, record);
     tidy(state, record);
     return record;
   }

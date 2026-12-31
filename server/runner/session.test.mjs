@@ -625,6 +625,8 @@ test("turn origin: an outside wake without outside text takes only its own turn"
   // Its background work comes back: still its turn. The timer after that isn't.
   assert.equal((await after(owners, watch(fixed), "goes on")).author, OUTSIDE);
   assert.deepEqual(await after(owners, watch(fixed), "goes on", "timer"), mine);
+  // Once a timer's turn put the owner back, work of either turn that comes back keeps that.
+  assert.deepEqual(await after(owners, watch(fixed), "timer", "goes on"), mine);
 
   // It never makes a chat the owner's that wasn't.
   assert.equal((await after(watch(fixed), "timer")).author, OUTSIDE);
@@ -678,6 +680,9 @@ test("turn origin: the pool records a wake turn, with the events its watch obser
   const fixed = [{ id: "7".repeat(64), pubkey: OUTSIDE, kind: FIXED_TEXT }];
   await pool.runTurn(scope, { events: [], wake: { id: "w3", prompt: "merged", observed: fixed }, wakePrompt: "merged" }, { wake: true });
   assert.equal((await read()).author, OUTSIDE);
+  // The same wake again, as after a restart.
+  await pool.runTurn(scope, { events: [], wake: { id: "w3", prompt: "merged", observed: fixed }, wakePrompt: "merged" }, { wake: true });
+  assert.deepEqual((await read()).before, { author: OWNER, proof: "9".repeat(64) });
   const adopt = (timer) => ({ id: "auto", sessionId: "s", timer, attach: async () => ({ stopReason: "end_turn", text: "" }) });
   await pool.runTurn(scope, { events: [] }, { wake: true, adopt: adopt(null) });
   await pool.runTurn(scope, { events: [], timerFire: { workStopped: true }, wakePrompt: "stopped" }, { wake: true });
