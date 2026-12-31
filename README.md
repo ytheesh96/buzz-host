@@ -713,6 +713,19 @@ an old saved `allowRuntimeSchedulers` is ignored.
 
   A Claude agent never sees `RemoteTrigger`, so its attempts are rare.
 
+## Handing out tasks (Solo chats)
+
+An agent with **Hand out tasks** on (Settings → Orchestrator; on for new agents of the machine's owner) can
+start work in a Solo chat of its own (`orch_*` tools, `docs/orchestrator-contract.md`) and keep talking to you:
+
+- In your DM with it, it is told to answer there what it can answer now, and to start anything longer in a
+  Solo chat. It never waits there: it is woken in the DM when the job ends, and such a job may take 2 hours.
+- Your messages in the DM always have a free place, also when the agent's other chats use all of theirs.
+  Only low memory can make them wait.
+- A worker that needs a decision ends with a question. Your answer in the DM goes on with the same job in the
+  same Solo chat, as does asking for more once it is done. Only a message of yours can do that, and a job that
+  was cancelled isn't picked up again.
+
 ## Memory
 
 Buzz's agent memory for remote agents (2026-11-17), so the owner sees it in the agent's

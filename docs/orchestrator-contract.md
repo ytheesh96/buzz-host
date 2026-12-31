@@ -13,7 +13,10 @@ contract consumed by `server/orchestrator.mjs`, `server/buzz-mcp.mjs`,
 1. **Parallel conversations** — a new agent starts at `concurrency: 2`
    (`BUZZ_ACP_AGENTS=2`, configurable `1..16` in agent Settings; agents made
    before that default keep their 4). The runner gives each a slot, so
-   independent chats/threads run concurrently instead of queuing.
+   independent chats/threads run concurrently instead of queuing. One more turn
+   may run only for a message the owner sends in their DM with the agent, so
+   that chat answers while all the others are busy (wakes there, and everyone
+   else, wait for a normal slot; low memory holds it back like any other).
    - A runner binds its Unix control socket under
      `$XDG_RUNTIME_DIR/buzz-host/<pubkey[:16]>.d/<pid>.sock` (16-hex prefix
      keeps paths well under Linux's 108-byte `sun_path` cap). `server/control.mjs`
@@ -113,6 +116,11 @@ included for `orch_status` and `full: true`).
   latestStep: { kind: "tool" | "message" | "status", title: "...", at: 0 } | null, // running: never null; "tool" and "status" are not saved
   stopReason: "end_turn" | "max_tokens" | "refusal" | "cancelled" | "max_turn_requests" | "",
   steerQueued: 0,
+  timeoutMs: 1200000,
+  wakeOnDone: false,
+  ownerDm: false,              // started (or continued) from the owner's DM
+  revived?: 1,                 // times it went on after it had ended
+  continuedIn?: "" | "<chat>", // the chat that did so, when not `chat`: that one is woken
   error: "",
   result: { text: "...", bytes: 0 } | null,
   transcript: [{ at: 0, kind: "user" | "message" | "thought" | "tool" | "status", text: "..." }]
@@ -145,7 +153,16 @@ Over `attention.sock` (internal only; never listed in `ORCHESTRATOR_TOOLS`):
   orchestrator (`MAX_QUEUE = 16`). Note: when an orchestrator delegates to
   itself while waiting in `orch_wait`, its parent turn occupies 1 slot of its
   `BUZZ_ACP_AGENTS` pool.
-- **Timeout**: per-prompt wall-clock budget (default 20 min, clamped 10 s … 2 h),
+- **The owner's DM is never waited in**: the runner marks a DM in
+  `turn-authors.json` (`dm: true`). A task from there always wakes it at the end
+  (as `wakeOnDone`; an `orch_cancel` doesn't); if the agent posts nothing in that
+  turn, its final text is posted for it. `orch_wait` there returns at
+  once with a `note` to end the turn. With `BUZZ_HOST_ORCHESTRATE=1` (written by
+  buzz-host while `meta.orchestrate` is on) the runner adds the `<owner-dm>`
+  lines to each turn the owner's message starts there: answer what can be
+  answered now, start the rest in a Solo chat, say so and end the turn.
+- **Timeout**: per-prompt wall-clock budget (default 20 min, or 2 h for a task
+  from the owner's DM; clamped 10 s … 2 h; a paired host's `maxTaskMs` still caps it),
   reset on each steered follow-up. Timeout unlinks any pending wake file, sends
   `cancel` (`all: true`) to the target agent's control socket, and settles as
   `timed_out`. `all` covers every conversation in the task's worker channel
@@ -161,10 +178,20 @@ Over `attention.sock` (internal only; never listed in `ORCHESTRATOR_TOOLS`):
 - **Owner-initiated chats**: `orch_delegate`, `orch_steer`, and `orch_cancel`
   require the latest person-turn in `chat` (`turn-authors.json`) to be
   `meta.owner`.
+- **Continuing a finished task**: `orch_steer` on a `completed`, `failed` or
+  `interrupted` task runs the same worker again in the same Solo chat, with a new
+  time limit (`timeoutMs`, optional) and the checks and limits of a new task; the
+  task record goes back to `queued`/`starting` with an empty `result`. Beyond the
+  check above, the turn must have been started by the owner's own message: not by
+  a wake, so a job's end can't keep a job going. A `cancelled` or `timed_out` task
+  is refused. `noOrchestrate` is written again first. The worker is told it may
+  end with one clear question, and the woken chat that a result can be one.
 - **No recursion (`MAX_DEPTH = 1`)**: worker Solo chats set `noOrchestrate: true`
   in `chat-settings.json`, hiding `orch_*` in `buzz-mcp.mjs` and refusing any
   `orch_*` call originating from a worker chat in `orchestrator.mjs`.
 - **Opt-in**: `orch_*` tools are only served while `meta.orchestrate === true`.
+  It starts on for a new agent of the machine's owner (set at its first
+  `activate`), and off for a guest's; an agent made before keeps what it has.
 
 ## Host RPCs (WebSocket methods)
 

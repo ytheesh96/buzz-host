@@ -186,7 +186,7 @@ with the prefix checked against the role, exactly like today.
 | Method | Params | Result |
 |---|---|---|
 | `delegate.hello` | `{}` | `{ machineId, name, platform, routes, limits: { maxConcurrency, live, access, expiresAt, maxTaskMs }, agents: [{ pubkey, name, runner, concurrency, relayUrl }], runtimes: [{ id, title, available, reason?, models, current }] }` |
-| `delegate.start` | `{ ref, auth: <signed event>, workerPubkey, channelId, runtime, model?, effort?, workspace?, label, prompt }` | `{ ref, workerPubkey, workspace, acceptedAt }` |
+| `delegate.start` | `{ ref, auth: <signed event>, workerPubkey, channelId, runtime, model?, effort?, workspace?, label, prompt, followUp? }` | `{ ref, workerPubkey, workspace, acceptedAt }`; `followUp: true`: `prompt` continues a finished task in its chat |
 | `delegate.followup` | `{ ref, prompt, seq }` | `{ ok }`; B drops the next wake file |
 | `delegate.cancel` | `{ ref }` | `{ ok, phase }` |
 | `delegate.release` | `{ ref }` | `{ ok }`; A is done, B frees the slot and prunes the chat entry |
@@ -302,7 +302,9 @@ path in `orchestrator.mjs`.
   signals arrive as `delegate.event`, and messages arrive over the relay
   watch, as today.
 - **`orch_steer`**: A posts the visible follow-up, then calls
-  `delegate.followup`.
+  `delegate.followup`. For a finished task it is a new `delegate.start` in the
+  same chat, under a new `ref` (`<ref>-<n>`) and with `followUp: true`; an older
+  peer ignores that field and words the prompt as a new task.
 - **`orch_cancel`**: A calls `delegate.cancel` and settles `cancelled` on
   `turn_done`/`ended` or after the grace period, as today.
 - **Backlink**: unchanged. The parent `buzz://message?…` link is in the
