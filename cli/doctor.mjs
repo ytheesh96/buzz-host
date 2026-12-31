@@ -267,7 +267,7 @@ export async function runChecks(host) {
   const docker = await onPath(fs, "docker", env);
   add("docker", "info", docker ? "docker is on PATH (sandboxed agents available)" : "docker is not on PATH (only host agents; sandboxed agents need it)");
 
-  // --- the sandbox relay forwarder (optional system unit): say so when it's installed but off
+  // --- the sandbox relay forwarder (optional system unit): say so when it's installed but off, or leads nowhere
   if (host.platform === "linux") await relayForwarderCheck(host, add);
 
   // --- agent desktops (Linux): warn only when an agent has one turned on
@@ -341,12 +341,21 @@ export async function updateChecks(host, config, add, { now = Date.now } = {}) {
 }
 
 /** Never "fail": sandboxed agents then use the relay's public name. Nothing when it isn't installed. */
-async function relayForwarderCheck({ run }, add) {
+async function relayForwarderCheck({ run, answersTls }, add) {
   const ask = (verb) => run("systemctl", [verb, SANDBOX_RELAY_UNIT], { timeout: 15_000 }).then((r) => String(r.stdout).trim(), (e) => String(e.stdout ?? "").trim());
   if ((await ask("is-enabled")) !== "enabled") return;
   const state = await ask("is-active");
-  if (state === "active") add("relay-forwarder", "ok", "the sandbox relay forwarder is on (sandboxed agents reach the relay on this computer)");
-  else
+  if (state === "active") {
+    // Its own socket listens whatever is behind it. The installer keeps the address in the service's environment.
+    const env = await run("systemctl", ["show", "-p", "Environment", "--value", SANDBOX_RELAY_UNIT.replace(".socket", ".service")], { timeout: 15_000 }).then((r) => String(r.stdout), () => "");
+    const [, address, port] = env.match(/\bBUZZ_SANDBOX_RELAY_UPSTREAM=\[?([0-9a-f.:]+?)\]?:(\d+)(?:\s|$)/) ?? [];
+    if (address && (await answersTls(address, Number(port)))) add("relay-forwarder", "ok", "the sandbox relay forwarder is on (sandboxed agents reach the relay on this computer)");
+    else
+      add("relay-forwarder", "warn", `the sandbox relay forwarder is on, but ${address ? `the relay's front door behind it doesn't answer (port ${port})` : "the address of the relay's front door behind it isn't known"}: sandboxed agents started since it is on can't reach the relay`,
+        address
+          ? "see `systemctl status buzz-relay-front-door`, run `sudo systemctl restart buzz-relay-front-door`; the agents reconnect by themselves (see docs/relay-front-door.md)"
+          : "re-run `sudo server/sandbox/install-relay-forwarder.sh 127.0.0.1:<port>` with the front door's port (see docs/relay-front-door.md)");
+  } else
     add("relay-forwarder", "warn", `the sandbox relay forwarder is installed but ${state || "its state is unknown"}: sandboxed agents started now use the relay's public name, and ones started while it was on can't reach the relay`,
       `see \`systemctl status ${SANDBOX_RELAY_UNIT}\`, run \`sudo systemctl start ${SANDBOX_RELAY_UNIT}\`, then restart the sandboxed agents (if it is off after every reboot, re-run \`sudo server/sandbox/install-relay-forwarder.sh 127.0.0.1:<port>\` with the same port as before; see docs/relay-front-door.md)`);
 }

@@ -8,6 +8,7 @@ import { execFile } from "node:child_process";
 import nodeFs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import tls from "node:tls";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { createServiceManager, runDir } from "../server/service-manager.mjs";
@@ -167,6 +168,18 @@ export function createHost(deps = {}) {
         return false;
       }
     },
+
+    /** Does something speak TLS at this address? Any reply of its own counts, also a refusal:
+     * no name is given and the certificate isn't looked at, as nothing is sent. */
+    answersTls: (address, port, timeoutMs = 5_000) =>
+      new Promise((resolve) => {
+        const socket = tls.connect({ host: address, port, rejectUnauthorized: false });
+        const done = (answered) => { clearTimeout(timer); socket.destroy(); resolve(answered); };
+        const timer = setTimeout(done, timeoutMs, false);
+        socket.once("secureConnect", () => done(true));
+        socket.on("error", (error) => done(/^ERR_SSL_.*ALERT/.test(error.code ?? "")));
+        socket.once("close", () => done(false));
+      }),
   };
   return host;
 }

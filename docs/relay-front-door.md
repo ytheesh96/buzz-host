@@ -152,7 +152,8 @@ switch by itself:
 
 Restart one agent with `buzz-host restart <agent>`.
 
-If the forwarder is installed but off, `buzz-host doctor` warns, and each
+If the forwarder is installed but off, or on while the front door behind it doesn't
+answer, `buzz-host doctor` warns. If it is off, each
 sandboxed agent logs one line when it starts without it (`buzz-host logs <agent>`).
 
 **Off after every reboot?** The first version of the socket unit didn't start after
