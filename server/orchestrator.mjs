@@ -1552,11 +1552,11 @@ export function createOrchestrator({
       const header = isFollowUp
         ? `<delegated-worker-followup channel="${channelId}" runtime="${task.runtime}">\n` +
           `Follow-up instruction for your active delegated worker task in Solo chat #${channelId}.\n` +
-          `Complete the follow-up and post your reply directly in channel ${channelId} (use \`buzz messages send --channel ${channelId} --content -\` or a plain final answer). Do not delegate further tasks. Do not @mention anyone (not even the agent that delegated this) — the orchestrator returns your reply to it, and a mention only wakes it for nothing.\n` +
+          `Complete the follow-up and post your reply directly in channel ${channelId} (use \`buzz messages send --channel ${channelId} --content -\` or a plain final answer). Do not delegate further tasks. Do not @mention anyone (not even the agent that delegated this) — the orchestrator returns your reply to it, and a mention only wakes it for nothing. If you need a decision you can't make yourself, end with one clear question as your answer: it is passed on, and the reply comes to you here.\n` +
           `</delegated-worker-followup>`
         : `<delegated-worker-task channel="${channelId}" runtime="${task.runtime}">\n` +
           `You are running as a Solo-chat worker for "${task.label}" in channel #${channelId} (workspace: ${task.workspace}).\n` +
-          `Complete the task below and post your final answer directly in channel ${channelId} (use \`buzz messages send --channel ${channelId} --content -\` or a plain final answer). Do not delegate further tasks. Do not @mention anyone (not even the agent that delegated this) — the orchestrator returns your reply to it, and a mention only wakes it for nothing.\n` +
+          `Complete the task below and post your final answer directly in channel ${channelId} (use \`buzz messages send --channel ${channelId} --content -\` or a plain final answer). Do not delegate further tasks. Do not @mention anyone (not even the agent that delegated this) — the orchestrator returns your reply to it, and a mention only wakes it for nothing. If you need a decision you can't make yourself, end with one clear question as your answer: it is passed on, and the reply comes to you here.\n` +
           `The brief below is self-contained. The "Delegated from" link is for the owner; do not read the parent chat unless the brief is missing something essential.\n` +
           `</delegated-worker-task>`;
       return `${header}\n\n${promptText}`;
@@ -2750,7 +2750,7 @@ export function createOrchestrator({
     const where = task.host?.name ? ` on ${task.host.name}` : "";
     const result = task.result?.text ? `\n\nResult:\n${clipBytes(task.result.text, 4_000)}` : "";
     const error = task.error ? `\nError: ${task.error}` : "";
-    const prompt = `Delegated task "${task.label}" (${task.taskId}${where}) ended: ${task.status}.${error}${result}\n\nUse orch_status ${task.taskId} for the full transcript, then carry on with the work it was for.`;
+    const prompt = `Delegated task "${task.label}" (${task.taskId}${where}) ended: ${task.status}.${error}${result}\n\nUse orch_status ${task.taskId} for the full transcript, then carry on with the work it was for. If the result is a question your owner has to answer, ask them here in your own words and end your turn; when they reply, pass it on with orch_steer ${task.taskId}, and the worker goes on in the same chat.`;
     try {
       await wakeWorker({ workerPubkey: task.agentPubkey, wakeId: `orch-done-${task.taskId}${task.revived ? `-${task.revived}` : ""}`, channelId, root: threadRootId, prompt });
     } catch (error) {

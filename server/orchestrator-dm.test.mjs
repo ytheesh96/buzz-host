@@ -166,8 +166,8 @@ const posted = (h, task) => h.relay.messages.filter((m) => m.channelId === task.
 test("a question comes back, and the owner's answer continues the same job in the same Solo chat", async (t) => {
   const h = await harness(t);
   const task = await h.delegate({ timeoutMs: 60_000, model: "sonnet" });
-  await h.work(task, 1, "Blue or green?", { stopReason: "end_turn", model: "claude-sonnet-long-name" });
-  await h.wake(BOSS, `orch-done-${task.taskId}`);
+  const first = await h.work(task, 1, "Blue or green?", { stopReason: "end_turn", model: "claude-sonnet-long-name" });
+  const asked = await h.wake(BOSS, `orch-done-${task.taskId}`);
 
   // Its settings are long expired by now (Solo chats live a day).
   const file = path.join(h.dataDir, WORKER, "chat-settings.json");
@@ -182,7 +182,10 @@ test("a question comes back, and the owner's answer continues the same job in th
   const settings = (await h.settings())[task.workerChannelId];
   assert.deepEqual([settings.noOrchestrate, settings.model, settings.expiresAt > Date.now()], [true, "sonnet", true], "still can't delegate");
 
+  assert.match(first.prompt, /end with one clear question/);
+  assert.match(asked.prompt, new RegExp(`Blue or green\\?[\\s\\S]*a question your owner has to answer[\\s\\S]*orch_steer ${task.taskId}`));
   const wake = await h.work(task, 2, "Painted it green.");
+  assert.match(wake.prompt, /end with one clear question/);
   assert.match(wake.prompt, /<delegated-worker-followup[\s\S]*Green\./);
   const told = await h.wake(BOSS, `orch-done-${task.taskId}-1`);
   assert.match(told.prompt, /Result:\nPainted it green\./);
