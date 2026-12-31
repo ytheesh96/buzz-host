@@ -129,6 +129,8 @@ test("only news about a pull request of the owner's own leaves the chat theirs a
     ["a branch from somebody else's fork", { from: "U_other" }, false],
     ["the account's fork, to somebody else's repository", { base: "U_other" }, false],
     ["a repository that is somebody else's by now", { base: "U_other", from: "U_other" }, false],
+    ["opened by somebody else, from a branch of the repository itself", { by: "U_other" }, false],
+    ["opened by an app, which has no id", { by: null }, false],
     ["an organization's", { base: "O_example", from: "O_example" }, false],
     ["the branch's repository is deleted", { from: null }, false],
     ["the answer lacks the branch's repository's account", { from: {} }, false],
