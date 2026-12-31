@@ -139,6 +139,14 @@ const OWNER_AGENT_NOTE = [
   "Don't mention other agents to pass the request on; another agent's turn can't start further agent turns.",
 ].join("\n");
 
+/** For a turn the owner's message starts in their DM, with an agent that may hand out tasks. */
+export const KEEP_DM_FREE = [
+  "This is your owner's DM: keep it free, so they can always talk to you.",
+  "If you can answer now, answer here. A quick lookup or one tiny step is fine here too.",
+  "If something has to be made, changed, tested or researched at length, start it in a Solo chat with orch_delegate, say so in one sentence, and end your turn. You are woken here when it ends.",
+  "If this message answers a question from a finished job, or asks for more of it, go on with that job with orch_steer.",
+].join("\n");
+
 function eventAttributes(event, promptTag) {
   return event?.trust === "owner-agent" ? { type: promptTag, trust: "owner-agent" } : { type: promptTag };
 }
@@ -166,6 +174,7 @@ export function formatPrompt(batch = {}, ctx = {}) {
     sections.push(semanticSection(interrupt ? "previous-request-interrupted-before-completion" : "what-you-were-working-on", blocks.join("\n\n")));
   }
   sections.push(contextBlock(batch, ctx));
+  if (ctx.keepDmFree) sections.push(semanticSection("owner-dm", KEEP_DM_FREE));
   // A turn the usage limit cut short, and messages that came after it.
   if (batch.recoveryPrompt && events.length) sections.push(semanticSection("quota-recovery", `${batch.recoveryPrompt} Then answer the new message below.`));
   // Messages from while the agent was off (intake/missed.mjs).

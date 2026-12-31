@@ -599,9 +599,14 @@ export async function createRunner(options = {}) {
         : undefined;
       const rolledBack = switches.get(scope?.key)?.rolledBack === true;
       const late = missedNote(batch.events);
+      const info = batch.channelInfo ?? batch.channel ?? {};
+      const keepDmFree = config.orchestrate && !config.noOrchestrate && turnOptions.wake !== true && isDmChannel(info) && batch.events?.length > 0
+        && batch.events.every((ev) => String(ev?.pubkey ?? "").toLowerCase() === String(identity.ownerPubkey ?? "").toLowerCase())
+        && wantedFor(await settingsProvider(scope).catch(() => ({})), scope.key, scope.channelId).noOrchestrate !== true;
       return formatPrompt({ ...batch, ...(late ? { missedNote: late } : {}), ...(conversationContext ? { conversationContext } : {}), scope, channel: batch.channelInfo ?? batch.channel, wake: batch.wake }, {
         channel: batch.channelInfo ?? batch.channel,
         notes: injected,
+        keepDmFree,
         firstTurn,
         ...(standingContext?.length ? { standingContext } : {}),
         startedByAttention: turnOptions.wake === true,

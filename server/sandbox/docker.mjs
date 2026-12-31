@@ -305,6 +305,7 @@ export async function writeSandboxEnv({
     BUZZ_HOST_CLAUDE_STATE_URL: `${proxyBase}/claude/state`,
     // A guest's agent: Claude timers capped (5, none more often than every 5 min). Claude's own timers stay on.
     BUZZ_HOST_GUEST_TIMER_CAPS: guestTimerCaps ? "1" : "",
+    BUZZ_HOST_ORCHESTRATE: meta.orchestrate === true ? "1" : "",
     BUZZ_SANDBOX_AGY_ENDPOINT: `${proxyBase}/agy/cloudcode`,
     ...(useGeminiApiKey
       ? {

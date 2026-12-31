@@ -529,6 +529,8 @@ async function writeRuntimeEnv(pubkey, m) {
     BUZZ_HOST_CUSTOM_RUNTIMES: (await customRuntimesFor(m)) ? "1" : undefined,
     // A guest's agent on the host runner (one the admin made for a guest): Claude timers capped, as in a sandbox.
     BUZZ_HOST_GUEST_TIMER_CAPS: (await isGuestAgent(m)) ? "1" : undefined,
+    // The "Hand out tasks" switch: the runner then tells it to keep its owner's DM free (prompt/format.mjs).
+    BUZZ_HOST_ORCHESTRATE: m.orchestrate === true ? "1" : undefined,
     // Quota recovery: auto-resume always explicit (1/0), backup lines only when set.
     ...quotaRecoveryEnv(sandboxed ? { ...storedQuotaRecovery(m.quotaRecovery), backupProfile: "" } : m.quotaRecovery),
     BUZZ_ACP_SYSTEM_PROMPT_FILE: m.hasInstructions
@@ -2809,7 +2811,9 @@ async function reconcileCustomRuntimes(metas) {
     // The guest timer caps follow the same binding.
     const caps = await isGuestAgent(m);
     const capsChange = env.includes("BUZZ_HOST_GUEST_TIMER_CAPS='1'") !== caps;
-    if (env.includes("BUZZ_HOST_CUSTOM_RUNTIMES='1'") === want && !env.includes("BUZZ_HOST_NO_CUSTOM_RUNTIMES") && !capsChange) continue;
+    // Written before that line was: the runner reads it from its next start (an update restarts it).
+    const orchestrateChange = env.includes("BUZZ_HOST_ORCHESTRATE='1'") !== (m.orchestrate === true);
+    if (env.includes("BUZZ_HOST_CUSTOM_RUNTIMES='1'") === want && !env.includes("BUZZ_HOST_NO_CUSTOM_RUNTIMES") && !capsChange && !orchestrateChange) continue;
     try {
       await writeRuntimeEnv(m.pubkey, m);
       if ((!want || (capsChange && caps)) && (await active(m.pubkey)) === "active") await services.restart(m.pubkey);

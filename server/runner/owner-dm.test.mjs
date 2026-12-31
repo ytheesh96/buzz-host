@@ -101,3 +101,36 @@ test("with every place taken, the owner's DM still answers and a wake there wait
   await h.started(DM, "a job ended");
   await h.started(channel(3), "one too many");
 });
+
+test("the rule to keep the DM free: only in the owner's own turns there, with the switch on", async (t) => {
+  const RULE = "<owner-dm>";
+  const promptOf = (h, text) => h.prompts.find((p) => p.text.includes(text)).text;
+  const on = await setup(t, { env: { BUZZ_HOST_ORCHESTRATE: "1" }, settings: { [channel(2)]: { noOrchestrate: true } } });
+  await on.say(DM, "build me a page");
+  await on.started(DM, "build me a page");
+  assert.match(promptOf(on, "build me a page"), /<owner-dm>[\s\S]*orch_delegate[\s\S]*end your turn[\s\S]*<\/owner-dm>[\s\S]*build me a page/);
+  on.end(DM);
+  // In every such turn, not only the first of a session.
+  await on.say(DM, "and another");
+  await on.started(DM, "and another");
+  assert.ok(promptOf(on, "and another").includes(RULE));
+  on.end(DM);
+  await until(() => !on.running.size, "the turn to end");
+  await on.wake(DM, "a job ended");
+  await on.started(DM, "a job ended");
+  assert.ok(!promptOf(on, "a job ended").includes(RULE), "a wake");
+  on.end(DM);
+  await on.say(channel(1), "in a channel");
+  await on.started(channel(1), "in a channel");
+  assert.ok(!promptOf(on, "in a channel").includes(RULE));
+  await on.wake(channel(2), "the worker's brief");
+  await on.started(channel(2), "the worker's brief");
+  assert.ok(!promptOf(on, "the worker's brief").includes(RULE));
+
+  for (const options of [{}, { env: { BUZZ_HOST_ORCHESTRATE: "1", BUZZHOST_NO_ORCHESTRATE: "1" } }, { env: { BUZZ_HOST_ORCHESTRATE: "1" }, settings: { [DM]: { noOrchestrate: true } } }]) {
+    const off = await setup(t, options);
+    await off.say(DM, "build me a page");
+    await off.started(DM, "build me a page");
+    assert.ok(!promptOf(off, "build me a page").includes(RULE));
+  }
+});
