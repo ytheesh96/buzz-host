@@ -921,14 +921,14 @@ test("egress filter: the only opening is the relay forwarder on the bridge gatew
 });
 
 // A unit folder as `systemctl enable` leaves it, with the shipped units, a stand-in
-// Docker, and the relay socket (`socket` is its text) wanted by `wantedBy`.
-async function bootUnits(t, { socket, wantedBy }) {
+// Docker (`docker`: more of its [Unit]), and the relay socket (`socket` is its text) wanted by `wantedBy`.
+async function bootUnits(t, { socket, wantedBy, docker }) {
   const here = path.dirname(new URL(import.meta.url).pathname);
   const dir = await makeTempDir("buzz-boot-units-");
   t.after(() => fs.rm(dir, { recursive: true, force: true }));
   for (const name of [SANDBOX_FIREWALL_UNIT, "buzz-sandbox-relay.service"]) await fs.copyFile(path.join(here, "firewall", name), path.join(dir, name));
   await fs.writeFile(path.join(dir, SANDBOX_RELAY_UNIT), socket);
-  await fs.writeFile(path.join(dir, "docker.service"), "[Unit]\nRequires=docker.socket\nAfter=docker.socket\n[Service]\nExecStart=/bin/true\n");
+  await fs.writeFile(path.join(dir, "docker.service"), `[Unit]\n${docker}Requires=docker.socket\nAfter=docker.socket\n[Service]\nExecStart=/bin/true\n`);
   await fs.writeFile(path.join(dir, "docker.socket"), "[Socket]\nListenStream=/run/docker.sock\n");
   for (const [target, unit] of [
     ["multi-user.target", SANDBOX_FIREWALL_UNIT],
@@ -974,13 +974,15 @@ test("relay forwarder: the socket starts at boot (no ordering cycle), after the 
     assert.ok(lines.includes(line), line);
   assert.deepEqual(lines.filter((l) => l.startsWith("WantedBy=")), ["WantedBy=multi-user.target"]);
 
-  const cycles = async (text, wantedBy) => bootCycles(await bootUnits(t, { socket: text, wantedBy }));
+  const cycles = async (text, wantedBy, docker = "") => bootCycles(await bootUnits(t, { socket: text, wantedBy, docker }));
   const now = await cycles(socket, "multi-user.target");
   if (now === null) {
     t.diagnostic("skipped the boot check (no systemd-analyze here)");
     return;
   }
   assert.deepEqual(now, []);
+  // Some systems' Docker has no default dependencies, so it isn't ordered after basic.target.
+  assert.deepEqual(await cycles(socket, "multi-user.target", "DefaultDependencies=no\n"), []);
   // An install that stopped half-way (new unit, old link) boots too.
   assert.deepEqual(await cycles(socket, "sockets.target"), []);
   // The check does find the cycle: the unit as it was before, and with only its WantedBy= changed.

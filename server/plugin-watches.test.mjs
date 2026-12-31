@@ -403,7 +403,8 @@ test("all that GitHub's tools and watches ask gh is let through", posix, async (
   const asked = async (work) => {
     const before = (await it.gh.queries()).length;
     await work();
-    return (await it.gh.queries()).slice(before).map((query) => [/^query \( \$ids :/, /viewer \{ login \}/, /viewerDefaultMergeMethod/].findIndex((part) => part.test(query))).map((n) => ["text", "watch", "details", "state"].at(n)).join();
+    const known = [["text", /^query \( \$ids :/], ["watch", /viewer \{ login \}/], ["details", /viewerDefaultMergeMethod/], ["state", /\{ pullRequest \( number : \$p0 \) \{ state title isDraft /]];
+    return (await it.gh.queries()).slice(before).map((query) => known.find(([, part]) => part.test(query))?.[0] ?? `unknown: ${query}`).join();
   };
   const state = (more) => () => it.tools.call(it.agent.pubkey, "github_pr_state", { url: pull(7), ...more }, it.session);
   await it.gh.set(7, { said: [{ id: "C_1", by: "example", text: "An old remark." }] });
