@@ -923,7 +923,7 @@ test("a program gets one query that only reads, or nothing, and one this host's 
     { id: "post", program: "gh", args: ["api", "--hostname", "github.com", "--method", "POST", "--input", "-"] },
     { id: "host", program: "gh", args: graphql.args.with(3, "example.org") },
     { id: "longer", program: "gh", args: [...diff.args, "user"] },
-    { id: "none", program: "gh", args: [] },
+    { id: "none", program: "gh" }, // as a manifest may leave them out
     { id: "sh", program: "sh", args: graphql.args },
   ];
   const core = await stranger(t, `

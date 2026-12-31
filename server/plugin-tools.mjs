@@ -63,7 +63,7 @@ const PROGRAMS = new Map([
   [GRAPHQL, QUERY],
   [{ program: "gh", args: ["api", "--hostname", "github.com", "--method", "GET", "--header", "Accept: application/vnd.github.diff"] }, NOTHING],
 ].map(([one, input]) => [startOf(one), input]));
-function startOf({ program, args }) {
+function startOf({ program, args = [] }) {
   return JSON.stringify([program, ...args]);
 }
 const PROGRAM_MS = 25_000;
