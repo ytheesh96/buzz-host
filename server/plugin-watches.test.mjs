@@ -144,7 +144,9 @@ test("only news about a pull request of the owner's own leaves the chat theirs a
   await it.wait(MINUTE);
   for (const [i] of cases.entries()) await it.gh.set(i + 1, { state: "MERGED" });
   await it.wait(MINUTE);
-  const wakes = await it.wakes();
+  const wakes = await it.wakes(); // of 8 Interests at once
+  await it.wait(MINUTE);
+  wakes.push(...(await it.wakes()));
   assert.equal(wakes.length, cases.length);
   for (const [i, [name, , own]] of cases.entries()) {
     const wake = wakes.find(({ prompt }) => prompt.includes(`${pull(i + 1)} was merged`));
