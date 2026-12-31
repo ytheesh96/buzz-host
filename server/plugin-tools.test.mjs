@@ -3,6 +3,7 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
+import { getEventListeners } from "node:events";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import fs from "node:fs/promises";
 import os from "node:os";
@@ -521,6 +522,54 @@ test("a session lists its tools again after buzz-host restarted", async (t) => {
   assert.deepEqual(heard, ["notifications/tools/list_changed"]);
 });
 
+test("a connection has one question about its plugins waiting at most: a new one answers the old", { skip: process.platform === "win32" }, async (t) => {
+  const on = new Set(["buzz.docs"]);
+  let changed;
+  const { tools, agent, owner } = await setup(t, { switches: { isOn: (_, id) => on.has(id), onChange: (listener) => (changed = listener) } });
+  const runDir = await fs.mkdtemp(path.join(os.tmpdir(), "bh-run-"));
+  t.after(() => fs.rm(runDir, { recursive: true, force: true }));
+  const sockets = []; // closed first: their servers wait for them
+  t.after(() => { for (const socket of sockets) socket.destroy(); });
+  const sandbox = createSandboxMcpBridge({ runDir, callTool: tools.call, log: quiet });
+  t.after(() => sandbox.close());
+  const attention = createAttention({ dataDir: path.join(runDir, "none"), runDir: path.join(runDir, "buzz-host"), extra: [tools] });
+  t.after(() => attention.stop?.());
+  await attention.start();
+  const connect = (file) => {
+    const socket = createConnection(file);
+    sockets.push(socket);
+    const keys = [];
+    readline.createInterface({ input: socket }).on("line", (line) => keys.push(JSON.parse(line).result.key));
+    return { keys, ask: () => socket.write(`${JSON.stringify({ pubkey: agent.pubkey, name: PLUGINS_ON, args: { known: "buzz.docs" } })}\n`) };
+  };
+  const pause = () => new Promise((resolve) => setTimeout(resolve, 100));
+  const boxed = (await sandbox.ensureAgent(agent.pubkey)).sockPath;
+  const all = [boxed, boxed, path.join(runDir, "buzz-host", "attention.sock")].map(connect);
+  for (const one of all) one.ask();
+  await pause();
+  assert.deepEqual(all.map((one) => one.keys), [[], [], []], "each connection has its own");
+  for (let n = 1; n <= 3; n += 1) {
+    for (const one of [all[0], all[2]]) one.ask();
+    await until(() => all[0].keys.length === n && all[2].keys.length === n);
+  }
+  await pause();
+  assert.deepEqual(all.map((one) => one.keys.length), [3, 0, 3], "the last one waits, and other connections' too");
+  on.clear();
+  changed(owner.pubkey);
+  await until(() => all.every((one) => one.keys.at(-1) === ""));
+  assert.deepEqual(all.map((one) => one.keys.length), [4, 1, 4]);
+
+  // Nothing of an answered question stays with its connection.
+  const { signal } = new AbortController();
+  const asked = [1, 2, 3].map(() => tools.call(agent.pubkey, PLUGINS_ON, { known: "" }, { signal }));
+  await until(() => getEventListeners(signal, "abort").length === 1);
+  await Promise.any(asked);
+  on.add("buzz.docs");
+  changed(owner.pubkey);
+  assert.equal((await Promise.all(asked)).filter(({ key }) => key === "buzz.docs").length, 1);
+  assert.equal(getEventListeners(signal, "abort").length, 0);
+});
+
 /** Runs `body` in place of the plugins' code, in the same kind of process. `ask` is its way to buzz-host. */
 async function stranger(t, body) {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), "buzz-host-core-"));
@@ -800,15 +849,17 @@ test("a plugin posts as its agent, never who the agent is, and starts only gh as
     send({ id: m.id, result: JSON.stringify({
       own: await post(45010), never: await Promise.all([0, 5, 22242, 24242, 27235, 30174, "1", null].map(post)),
       channel: await attempt(() => ask("channel.create", { input: { name: "x", visibility: "private", system: true, labels: [] } })),
-      gh: await run("buzz.github", "graphql", { input: "{}" }), more: await run("buzz.github", "diff", { args: ["--hostname", "example.org", "--input", "/etc/passwd"] }), unnamed: await run("buzz.github", "sh"), other: await run("buzz.agents", "attention-command"),
+      gh: await run("buzz.github", "graphql", { input: JSON.stringify({ query: "{viewer{login}}" }) }),
+      changes: await run("buzz.github", "graphql", { input: JSON.stringify({ query: "query A{a} mutation B{b}" }) }), noInput: await run("buzz.github", "graphql"), more: await run("buzz.github", "diff", { args: ["--hostname", "example.org", "--input", "/etc/passwd"] }), unnamed: await run("buzz.github", "sh"), other: await run("buzz.agents", "attention-command"),
     }) });`);
   const { relay, tools, agent, owner } = await setup(t, { core });
   const chat = soloChat(relay, owner, agent);
   const post = "This plugin may not post that.";
   const program = "This plugin may not start that program here.";
+  const reads = "This plugin may only read from GitHub here, with one query at a time.";
   assert.deepEqual(JSON.parse(await tools.call(agent.pubkey, "github_pr_state", { url: PULL, chat }, CLAUDE)), {
     own: `GOT "${agent.pubkey}"`, never: Array(8).fill(post), channel: "This plugin may not make that channel.",
-    gh: "GOT 0", more: "This plugin may not add to that program's arguments here.", unnamed: program, other: program,
+    gh: "GOT 0", changes: reads, noInput: reads, more: "This plugin may not add to that program's arguments here.", unnamed: program, other: program,
   });
   assert.equal(JSON.parse(await tools.call(agent.pubkey, "doc_get")), program);
   assert.equal(relay.sent.length, 1);

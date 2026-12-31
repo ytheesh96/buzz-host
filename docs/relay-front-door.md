@@ -131,6 +131,36 @@ your password; nothing else is needed.
      rule's counter going up.
    - `journalctl -u buzz-relay-front-door` shows no certificate errors.
 
+## When the forwarder starts or stops
+
+The forwarder's socket starts at boot, after the sandbox filter and before
+Docker, so agents started at boot use it.
+
+An agent's path to the relay is fixed when its container is created: `docker-run`
+adds the relay's local address (`--add-host`) only if the socket is active at that
+moment. Every start of an agent makes a new container (the old one is deleted,
+never reused), so restarting the agent is all it takes. A running one doesn't
+switch by itself:
+
+- **The forwarder comes up later:** running agents keep working over the public
+  name. Restart them to move them to the local path.
+- **The forwarder goes away** (stopped, failed, `--remove`): agents started while
+  it was on lose the relay and keep retrying the local address. Start the
+  forwarder again (`sudo systemctl start buzz-sandbox-relay.socket`; they
+  reconnect by themselves), or restart them to go back to the public name. If
+  the public name is off too (no Funnel), only the first helps.
+
+Restart one agent with `buzz-host restart <agent>`.
+
+If the forwarder is installed but off, `buzz-host doctor` warns, and each
+sandboxed agent logs one line when it starts without it (`buzz-host logs <agent>`).
+
+**Off after every reboot?** The first version of the socket unit didn't start after
+a reboot: it waited for the filter, which starts later than sockets do, so systemd
+dropped it (`journalctl -b | grep 'ordering cycle'` shows it). Run step 4 again
+from an updated checkout, with the same port, then restart the sandboxed agents.
+The installer replaces the unit and removes its old start link.
+
 ## Host firewall (ufw and others)
 
 The sandbox filter (`inet buzz_sandbox`) opens 172.30.0.1:443 by accepting it

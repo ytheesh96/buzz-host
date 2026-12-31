@@ -8,6 +8,21 @@ Documentation=https://github.com/ytheesh96/buzz-host
 # and only while this socket is active (see ExecStartPre/ExecStopPost).
 Requires=buzz-sandbox-firewall.service
 After=buzz-sandbox-firewall.service
+# Not a boot-time socket like the ones in sockets.target. The filter is an
+# ordinary service, so it starts after basic.target, which waits for
+# sockets.target; and every socket is ordered before sockets.target by default,
+# whatever its WantedBy= says. Together with the After= above that is a loop,
+# and systemd breaks it by not starting this socket (or any socket) at boot. So:
+# no default dependencies (the other ones are spelled out below), and
+# multi-user.target pulls it in. The filter keeps its own ordering.
+DefaultDependencies=no
+Requires=sysinit.target
+After=sysinit.target
+Conflicts=shutdown.target
+Before=shutdown.target
+# docker-run looks at this socket once, when it creates a container, so it must
+# be up (or have failed) before Docker can run one at boot.
+Before=docker.service
 
 [Socket]
 # The firewall's port 443 opening exists only while this socket is active:
@@ -16,6 +31,9 @@ After=buzz-sandbox-firewall.service
 # puts the accept back only if this socket is active then.
 ExecStartPre=/usr/bin/nft 'flush chain inet buzz_sandbox relay_forwarder; add rule inet buzz_sandbox relay_forwarder counter accept'
 ExecStopPost=-/usr/bin/nft flush chain inet buzz_sandbox relay_forwarder
+# Docker waits for this socket at boot (Before=docker.service): a hung nft
+# fails the socket after 15 s (port 443 stays closed) instead of the default 90 s.
+TimeoutSec=15s
 ListenStream=172.30.0.1:443
 # The bridge (and so the address) only exists once Docker has created the
 # buzz-sandbox network; bind anyway so the socket survives reboots and
@@ -26,4 +44,4 @@ IPAddressDeny=any
 IPAddressAllow=172.30.0.0/24
 
 [Install]
-WantedBy=sockets.target
+WantedBy=multi-user.target

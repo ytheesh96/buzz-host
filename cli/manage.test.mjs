@@ -62,6 +62,12 @@ async function setup(t, { platform = "linux", config = { port: 8457, guestPort: 
   const run = async (cmd, args, options = {}) => {
     state.calls.push([cmd, ...args]);
     if (cmd === "systemctl") {
+      // System units (no --user): the sandbox relay forwarder, not installed unless a test says so.
+      if (args[0] !== "--user") {
+        const s = state.system?.[args[0]] ?? (args[0] === "is-enabled" ? "not-found" : "inactive");
+        if (s === "enabled" || s === "active") return { stdout: `${s}\n` };
+        throw Object.assign(new Error(s), { stdout: `${s}\n`, code: 3 });
+      }
       const [, sub, unit] = args;
       if (sub === "show-environment") return { stdout: "PATH=/usr/bin\n" };
       if (sub === "show" && unit === "buzz-host-iroh-gateway.service") return { stdout: state.gatewayShow ?? "MainPID=0\nActiveState=inactive\n" };
@@ -714,6 +720,26 @@ test("doctor: version, daily updates, last check and last update; never a failur
   assert.equal(c["auto-update"].status, "info");
   assert.match(c["auto-update"].message, /off/);
   assert.equal(c["update-check"].status, "info");
+});
+
+test("doctor: the sandbox relay forwarder: silent when not installed, a warning when installed but off", async (t) => {
+  const check = async (system, platform = "linux") => {
+    const { host, io, state } = await setup(t, { platform, extra: { system } });
+    await runDoctor(["--json"], host, io);
+    return { c: byId(io.json())["relay-forwarder"], state };
+  };
+  const none = await check(undefined);
+  assert.equal(none.c, undefined);
+  assert.deepEqual(none.state.calls.filter((c) => c.includes("buzz-sandbox-relay.socket")), [["systemctl", "is-enabled", "buzz-sandbox-relay.socket"]]);
+  assert.equal((await check({ "is-enabled": "disabled" })).c, undefined);
+  assert.equal((await check({ "is-enabled": "enabled", "is-active": "active" })).c.status, "ok");
+  for (const s of ["inactive", "failed"]) {
+    const { c } = await check({ "is-enabled": "enabled", "is-active": s });
+    assert.equal(c.status, "warn");
+    assert.match(c.message, new RegExp(`installed but ${s}: .*public name`));
+    assert.match(c.hint, /sudo systemctl start buzz-sandbox-relay\.socket/);
+  }
+  assert.equal((await check({ "is-enabled": "enabled" }, "darwin")).c, undefined);
 });
 
 test("doctor: warns about an agent still on Codex", async (t) => {

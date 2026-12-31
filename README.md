@@ -236,6 +236,11 @@ What it can and can't do:
     should print the relay's NIP-11 JSON), then restart sandboxed agents. `--remove` undoes it and closes port 443 again;
     containers started after that use the public name again. Without the
     forwarder nothing changes.
+  - It starts at boot, after the filter and before Docker. If it is installed but
+    off, sandboxed agents still start, on the public name; `buzz-host doctor` and
+    the agent's log say so. A running container never switches by itself: when the
+    forwarder comes up or goes away, restart the sandboxed agents
+    ([details](docs/relay-front-door.md#when-the-forwarder-starts-or-stops)).
 - A sandboxed agent can have a desktop too. It runs in a second container per
   agent (`buzz-desktop-<pubkey16>`, `server/sandbox/desktop-sidecar.mjs`) with the
   same hardening and network, about 2 GB RAM, Xvnc + Xfce + Chromium +
@@ -1343,7 +1348,7 @@ exits 2).
 | `claude-token set \| clear \| status` | Store or remove the long-lived `claude setup-token` sign-in for Claude agents (read from stdin; see [Claude sign-in that doesn't expire](#claude-sign-in-that-doesnt-expire-claude-setup-token)) |
 | `runtimes add \| list \| show \| rm \| enable \| disable \| secret \| test` | Custom runtimes: any CLI that speaks ACP over stdio (see [Custom runtimes](#custom-runtimes-bring-your-own-harness)) |
 | `desktop install-driver [--force]` | Install cua-driver for this CPU (linux x64 or arm64) for agent desktops; the download must match the pinned sha256 (see [Agent desktops](#agent-desktops)) |
-| `doctor` | Read-only checks: user service manager and linger, installed files, config, buzz-host and its ports, iroh and its gateway, runtimes installed and signed in (Claude, Hermes, Antigravity; custom runtimes installed and usable), agents still on Codex, Docker, agent desktop packages and cua-driver (Linux), tokens, and the installed version with daily updates on/off, the last release check and the last update (these never fail). Prints a fix for each problem; exit 1 if a check fails |
+| `doctor` | Read-only checks: user service manager and linger, installed files, config, buzz-host and its ports, iroh and its gateway, runtimes installed and signed in (Claude, Hermes, Antigravity; custom runtimes installed and usable), agents still on Codex, Docker, the sandbox relay forwarder when it is installed but off, agent desktop packages and cua-driver (Linux), tokens, and the installed version with daily updates on/off, the last release check and the last update (these never fail). Prints a fix for each problem; exit 1 if a check fails |
 
 An `agent` is a name (case-insensitive) or a pubkey prefix of 4+ hex digits. `status --json` looks like
 the block below. `gateway` is `null` unless the optional iroh gateway unit runs; then it is
