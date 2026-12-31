@@ -118,6 +118,8 @@ const PEER_LOST_TASK = /has no record of task/;
 const LIVE_STATUSES = new Set(["starting", "running"]);
 const ACTIVE_STATUSES = new Set(["queued", "starting", "running"]);
 const TERMINAL_STATUSES = new Set(["completed", "failed", "cancelled", "timed_out", "interrupted"]);
+/** Ended by itself, not because someone stopped it: orch_steer may go on with it. */
+const CONTINUABLE_STATUSES = new Set(["completed", "failed", "interrupted"]);
 const HEX64 = /^[0-9a-f]{64}$/i;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -182,10 +184,11 @@ export const ORCHESTRATOR_TOOLS = [
   }),
   tool(
     "orch_steer",
-    "Queue a follow-up prompt in the worker's Solo chat. It is posted after the current turn completes.",
+    "Send the worker a follow-up in its Solo chat. While it works, it is posted after its current turn. A task that is completed, failed or interrupted goes on in the same chat with the same worker and a new time limit (e.g. with your owner's answer to its question); that works only in a turn your owner's message started, and not for a cancelled task.",
     {
       taskId: str,
       prompt: str,
+      timeoutMs: { type: "number", description: "Only for a finished task: its new time limit, as in orch_delegate." },
     },
     ["taskId", "prompt"],
   ),
@@ -344,7 +347,7 @@ function fullView(task, { includeTranscript = false } = {}) {
 
 function summaryView(task) {
   // The list is read again at every change: no field that grows with the work.
-  const { prompt: _prompt, context: _context, transcript: _transcript, turnOutputs: _turnOutputs, ...rest } = task;
+  const { prompt: _prompt, context: _context, transcript: _transcript, turnOutputs: _turnOutputs, followUp: _followUp, ...rest } = task;
   let result = null;
   let resultTruncated;
   if (task.result) {
@@ -1068,11 +1071,12 @@ export function createOrchestrator({
           resumeRemote.push(rec);
           dirty = true;
         } else if (ACTIVE_STATUSES.has(rec.status)) {
+          const mayRun = rec.workerChannelId && rec.status !== "queued";
           rec.status = "interrupted";
           rec.endedAt = rec.updatedAt || now;
           rec.updatedAt = now;
           rec.steerQueued = 0;
-          rec.error ||= rec.workerChannelId ? "host restarted; the worker may still be running, so look in its chat before delegating this again" : "host restarted";
+          rec.error ||= mayRun ? "host restarted; the worker may still be running, so look in its chat before delegating this again" : "host restarted";
           appendTranscript(rec, "status", "Interrupted: buzz-host restarted while task was active.");
           interruptedTasks.push(rec);
           if (rec.host?.linkId && rec.remoteRef) {
@@ -1119,7 +1123,7 @@ export function createOrchestrator({
     const next = prev.then(async () => {
       if (forgetting.has(pubkey)) return;
       const all = [...state.tasks.values()].sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
-      const kept = all.slice(0, MAX_TASKS_SAVED);
+      const kept = all.filter((t, i) => i < MAX_TASKS_SAVED || ACTIVE_STATUSES.has(t.status));
       if (all.length > MAX_TASKS_SAVED) {
         const keepIds = new Set(kept.map((t) => t.taskId));
         for (const t of all.slice(MAX_TASKS_SAVED)) {
@@ -1426,11 +1430,13 @@ export function createOrchestrator({
 
   /**
    * Run `task` in its own Solo chat with `worker`. `resume` re-attaches to a worker that was already
-   * woken when this host restarted: its chat, prompt and turn are there.
+   * woken when this host restarted: its chat, prompt and turn are there. A finished task that goes on
+   * (continueTask) has `task.followUp`: posted in the chat it has, instead of the brief in a new one.
    */
   async function startSoloWorker(pubkey, orchMeta, worker, state, task, { resume = false } = {}) {
     const owner = String(orchMeta.owner ?? "").toLowerCase();
-    const channelId = resume ? task.workerChannelId : randomUUID();
+    const followUp = resume ? "" : task.followUp || "";
+    const channelId = resume || followUp ? task.workerChannelId : randomUUID();
     const chatTitle = soloChatName(task.label, task.runtime, allRuntimes());
     const isAbortedBeforeStart = () =>
       closed || forgetting.has(pubkey) || startingCancelled.has(task.taskId) || TERMINAL_STATUSES.has(task.status);
@@ -1456,15 +1462,18 @@ export function createOrchestrator({
       const expiresAt = soloTtlSecs > 0 ? nowMs + soloTtlSecs * 1000 : 0;
       await updateChatSettings(await chatSettingsFile(worker.pubkey, worker.meta), (data) => {
         pruneExpiredChatSettingsInPlace(data, nowMs);
-        const entry = {
+        // Not what an earlier turn reported running on (task.model).
+        const model = task.requestedModel ?? task.model;
+        const effort = task.requestedEffort ?? task.effort;
+        data[channelId] = {
           runtime: task.runtime,
           workspace: [task.workspace],
+          ...(model ? { model } : {}),
+          ...(effort ? { effort } : {}),
+          ...(followUp ? data[channelId] : {}),
           noOrchestrate: true,
           ...(expiresAt ? { expiresAt } : {}),
         };
-        if (task.model) entry.model = task.model;
-        if (task.effort) entry.effort = task.effort;
-        data[channelId] = entry;
         return data;
       });
 
@@ -1474,6 +1483,9 @@ export function createOrchestrator({
         return;
       }
 
+    }
+
+    if (!resume && !followUp) {
       // 2. Create the private ephemeral Buzz Solo chat with owner + worker agent.
       const chat = {
         pubkey,
@@ -1509,7 +1521,8 @@ export function createOrchestrator({
       task.steerPrompts = [...posting, ...promptQueue];
       task.steerQueued = task.steerPrompts.length;
     };
-    const seenMessageIds = new Set(task.promptEventId ? [task.promptEventId] : []);
+    const seenMessageIds = new Set([task.promptEventId, task.priorReplyId].filter(Boolean));
+    let begun = !followUp; // until then, a turn that ends in this chat is one from before
     let turnTimer = null;
     let cancelTimer = null;
     let cancelling = false;
@@ -1521,7 +1534,7 @@ export function createOrchestrator({
     let allOutputs = resume && Array.isArray(task.turnOutputs) ? [...task.turnOutputs] : [];
     let unwatch = () => {};
     let pendingWakePath = "";
-    let wakeSeq = resume ? Number(task.wakeSeq) || 0 : 0;
+    let wakeSeq = Number(task.wakeSeq) || 0;
     let nudgeTimer = null;
 
     const clearPendingWake = () => {
@@ -1761,6 +1774,7 @@ export function createOrchestrator({
       onTurnStart({ model, effort, turnId } = {}) {
         if (finished) return;
         noteTurnStart(task, turnId);
+        begun = true;
         pendingWakePath = "";
         workerWatch.seen(task.taskId, { started: true });
         const now = Date.now();
@@ -1776,6 +1790,7 @@ export function createOrchestrator({
 
       async onTurnDone({ stopReason = "", error = "", model = "", effort = "", finalText = "", fallbackPosted = false, restarted = false, turnId } = {}) {
         if (finished || closed) return;
+        if (!begun && turnId && turnId !== task.wakeId) return;
         noteTurnEnd(task, turnId);
         if (posting.length > 0) return; // another turn in the chat; the follow-up is still on its way
         pendingWakePath = "";
@@ -1995,7 +2010,7 @@ export function createOrchestrator({
       // 3. Post the visible task prompt in the Solo chat (no p-tag, so the runner
       //    does not double-trigger) and record its eventId in seenMessageIds
       //    before watching — critical when worker === self.
-      const brief = composeWorkerBrief({
+      const brief = followUp || composeWorkerBrief({
         prompt: task.prompt,
         context: task.context,
         parentLink: buzzMessageLink(task.channelId, task.originEventId),
@@ -2024,7 +2039,8 @@ export function createOrchestrator({
       }
 
       // 5. Trigger the worker turn via its operator wake directory ($BUZZ_ACP_WAKE_DIR).
-      await dropWake(brief, false);
+      delete task.followUp;
+      await dropWake(brief, Boolean(followUp));
       if (!finished && !cancelling && !timedOut) resetTurnTimer();
     } catch (error) {
       soloByChannel.delete(channelId);
@@ -2041,6 +2057,7 @@ export function createOrchestrator({
 
   async function startRemoteWorker(pubkey, orchMeta, link, worker, state, task, { resume = false } = {}) {
     const owner = String(orchMeta.owner ?? "").toLowerCase();
+    const followUp = resume ? "" : task.followUp || ""; // as in startSoloWorker
     const channelId = task.workerChannelId || randomUUID();
     const chatTitle = soloChatName(task.label, task.runtime, allRuntimes());
     const ref = task.remoteRef;
@@ -2083,8 +2100,9 @@ export function createOrchestrator({
     // Follow-ups, finished turns' text and the current turn's start are kept on the task
     // record too, so a resumed task (resume: true, after this host restarted) carries on.
     const promptQueue = resume && Array.isArray(task.steerPrompts) ? [...task.steerPrompts] : [];
-    const seenMessageIds = new Set();
-    if (task.promptEventId) seenMessageIds.add(task.promptEventId);
+    const seenMessageIds = new Set([task.promptEventId, task.priorReplyId].filter(Boolean));
+    const firstTurnId = `orch-del-${String(ref).replace(/[^A-Za-z0-9_-]/g, "-")}-1`; // the peer's wake id (delegate-executor.mjs)
+    let begun = !followUp;
     let turnTimer = null;
     let cancelTimer = null;
     let cancelling = false;
@@ -2254,6 +2272,7 @@ export function createOrchestrator({
       onTurnStart({ model, effort, turnId } = {}) {
         if (finished) return;
         noteTurnStart(task, turnId);
+        begun = true;
         const now = Date.now();
         if (task.status === "starting") {
           task.status = "running";
@@ -2267,6 +2286,7 @@ export function createOrchestrator({
 
       async onTurnDone({ stopReason = "", error = "", model = "", effort = "", finalText = "", fallbackPosted = false, turnId } = {}) {
         if (finished || closed) return;
+        if (!begun && turnId && turnId !== firstTurnId) return;
         noteTurnEnd(task, turnId);
         if (posting.length > 0) return; // another turn in the chat; the follow-up is still on its way
         if (turnTimer) {
@@ -2523,12 +2543,12 @@ export function createOrchestrator({
 
     let startSent = false;
     try {
-      const brief = composeWorkerBrief({
+      const brief = followUp || composeWorkerBrief({
         prompt: task.prompt,
         context: task.context,
         parentLink: buzzMessageLink(task.channelId, task.originEventId),
       });
-      if (!alreadyCreatedChat) {
+      if (!alreadyCreatedChat || (followUp && !task.followUpPosted)) {
         const sent = await postVisiblePrompt(brief, { giveUpAt });
         if (closed) return { requeued: false };
         if (!sent || isAbortedBeforeStart()) {
@@ -2536,6 +2556,7 @@ export function createOrchestrator({
           await settle({ status: "cancelled", stopReason: "cancelled", skipRelease: true });
           return { requeued: false };
         }
+        if (followUp) task.followUpPosted = true;
       }
 
       unwatch = await relay.watchChannel({
@@ -2567,6 +2588,8 @@ export function createOrchestrator({
         workerPubkey: worker.pubkey,
       });
 
+      const model = task.requestedModel ?? task.model;
+      const effort = task.requestedEffort ?? task.effort;
       links.trackRef(link.id, ref, 0, { starting: true });
       startSent = true;
       const started = await links.call(link.id, "delegate.start", {
@@ -2575,12 +2598,15 @@ export function createOrchestrator({
         workerPubkey: worker.pubkey,
         channelId,
         runtime: task.runtime,
-        ...(task.model ? { model: task.model } : {}),
-        ...(task.effort ? { effort: task.effort } : {}),
+        ...(model ? { model } : {}),
+        ...(effort ? { effort } : {}),
         ...(task.workspace ? { workspace: task.workspace } : {}),
         label: task.label,
         prompt: brief,
+        ...(followUp ? { followUp: true } : {}),
       });
+      delete task.followUp;
+      delete task.followUpPosted;
       if (!finished) links.trackRef(link.id, ref);
       if (started?.workspace) {
         task.workspace = started.workspace;
@@ -2712,17 +2738,21 @@ export function createOrchestrator({
     return resumed;
   }
 
+  /** The chat that hears of a task: where it was continued last, else where it was started. */
+  const toldChat = (task) => task.continuedIn || task.chat;
+
   /** wakeOnDone: tell the parent chat its task ended, unless the parent is already in orch_wait for it. */
   async function wakeParentOnDone(task) {
     if (!task.wakeOnDone || task.cancelRequested || !task.channelId || !HEX64.test(String(task.agentPubkey ?? ""))) return;
     // The owner's DM is always woken: an orch_wait for one of its tasks is in another chat.
     if (waiters.get(task.taskId)?.size && !task.ownerDm) return;
+    const { channelId, threadRootId } = parseChat(toldChat(task));
     const where = task.host?.name ? ` on ${task.host.name}` : "";
     const result = task.result?.text ? `\n\nResult:\n${clipBytes(task.result.text, 4_000)}` : "";
     const error = task.error ? `\nError: ${task.error}` : "";
     const prompt = `Delegated task "${task.label}" (${task.taskId}${where}) ended: ${task.status}.${error}${result}\n\nUse orch_status ${task.taskId} for the full transcript, then carry on with the work it was for.`;
     try {
-      await wakeWorker({ workerPubkey: task.agentPubkey, wakeId: `orch-done-${task.taskId}${task.revived ? `-${task.revived}` : ""}`, channelId: task.channelId, root: task.threadRootId || "", prompt });
+      await wakeWorker({ workerPubkey: task.agentPubkey, wakeId: `orch-done-${task.taskId}${task.revived ? `-${task.revived}` : ""}`, channelId, root: threadRootId, prompt });
     } catch (error) {
       log.warn?.(`orchestrator: completion wake for ${task.taskId} failed: ${error?.message || error}`);
     }
@@ -3294,7 +3324,7 @@ export function createOrchestrator({
     }
     // A turn that waits keeps the owner out of their DM: it is woken instead.
     const from = typeof chat === "string" ? chat.trim() : "";
-    if (task.ownerDm && (!from || from === task.chat)) {
+    if (task.ownerDm && (!from || from === toldChat(task))) {
       return { task: toFullView(task, { includeTranscript: false }), timedOut: false, note: DM_WAKE_NOTE };
     }
 
@@ -3352,9 +3382,75 @@ export function createOrchestrator({
     return { tasks: items.slice(0, max).map(toSummaryView) };
   }
 
-  async function steer(rawPubkey, { taskId, prompt, chat } = {}) {
+  /**
+   * Go on with a task that has ended, in the Solo chat it has: `prompt` is the worker's next turn.
+   * `from` is what requireOwnerChat said of the chat asking. A wake there keeps the owner as its
+   * author, so the owner's own message is asked for too: an agent woken by a job's end can't keep it going by itself.
+   */
+  async function continueTask(pubkey, state, task, { prompt, timeoutMs, chat }, from) {
+    const checkEnded = () => {
+      if (!CONTINUABLE_STATUSES.has(task.status) || task.cancelRequested) {
+        throw new Error(`This task is ${task.status}, so it can't be continued. If your owner wants it done after all, start a new one with orch_delegate.`);
+      }
+    };
+    checkEnded();
+    if (!from.originEventId) {
+      throw new Error("A finished task goes on only in a turn that your owner's message started. Tell or ask them what is needed, and end your turn.");
+    }
+    if (!task.workerChannelId) throw new Error("This task never got a Solo chat, so there is nothing to continue. Start it again with orch_delegate.");
+    if (!Object.hasOwn(allRuntimes(), task.runtime)) throw new Error(runtimeProblem(task.runtime) || `Unknown runtime "${task.runtime}".`);
+    let link = null;
+    let atCap = false;
+    let worker;
+    if (task.host?.linkId) {
+      ({ link, worker, atCap } = await remoteTarget(task.host.linkId, task.runtime, task.workerPubkey));
+    } else {
+      const found = await resolveTargetAgent(pubkey, from.meta, task.workerPubkey);
+      if (!found.worker) throw new Error(found.error);
+      worker = found.worker;
+      await checkWorkerRuntime(worker, task.runtime);
+      await checkRuntimeSignedIn(task.runtime);
+    }
+    // No await from here until launch has its place: another call may have continued it meanwhile.
+    checkEnded();
+    checkQueueRoom(state);
+    const revived = (Number(task.revived) || 0) + 1; // its end is told again: a wake id runs only once
+    Object.assign(task, {
+      status: "queued",
+      followUp: prompt,
+      revived,
+      priorReplyId: task.replyEventId || "", // not part of the new answer
+      continuedIn: chat.trim() === task.chat ? "" : chat.trim(),
+      ownerDm: from.ownerDm,
+      wakeOnDone: from.ownerDm || task.wakeOnDone === true,
+      timeoutMs: timeoutMs === undefined ? Math.max(Number(task.timeoutMs) || 0, taskTimeout(undefined, from.ownerDm)) : taskTimeout(timeoutMs, from.ownerDm),
+      wakeId: "", // none yet for this turn: a restart before that must not look for the last one's end
+      stopReason: "",
+      error: "",
+      result: null,
+      turnOutputs: [],
+      steerPrompts: [],
+      steerQueued: 0,
+      latestStep: null,
+      startedAt: 0,
+      endedAt: 0,
+      updatedAt: Date.now(),
+      ...(link ? { remoteRef: `${machineId || "local"}:${task.taskId}-${revived}`, remoteSeq: 0, followSeq: 0 } : {}),
+    });
+    delete task.followUpPosted;
+    taskTimeouts.set(task.taskId, task.timeoutMs);
+    appendTranscript(task, "status", "Continued with a follow-up.");
+    try {
+      await launch(pubkey, from.meta, worker, state, task, { link, atCap });
+    } catch (error) {
+      throw new Error(`Couldn't continue this task in its Solo chat (${error?.message || error}). If the chat is gone, start a new one with orch_delegate.`);
+    }
+    return started(task);
+  }
+
+  async function steer(rawPubkey, { taskId, prompt, timeoutMs, chat } = {}) {
     const pubkey = checkPubkey(rawPubkey);
-    await requireOwnerChat(pubkey, chat);
+    const from = await requireOwnerChat(pubkey, chat);
     if (typeof taskId !== "string" || !taskId) throw new Error("taskId is required");
     if (typeof prompt !== "string" || !prompt.trim()) throw new Error("prompt is required");
     if (Buffer.byteLength(prompt, "utf8") > MAX_PROMPT_BYTES) throw new Error("prompt exceeds 60 KiB limit");
@@ -3362,7 +3458,7 @@ export function createOrchestrator({
     const task = state.tasks.get(taskId);
     if (!task) throw new Error(`Unknown taskId: ${taskId}`);
     if (task.status === "queued") throw new Error("Cannot steer a queued task (worker Solo chat has not started yet).");
-    if (TERMINAL_STATUSES.has(task.status)) throw new Error(`Cannot steer a ${task.status} task.`);
+    if (TERMINAL_STATUSES.has(task.status)) return continueTask(pubkey, state, task, { prompt, timeoutMs, chat }, from);
     const driver = drivers.get(taskId);
     if (!driver) throw new Error("Worker driver is not active.");
     driver.steer(prompt);

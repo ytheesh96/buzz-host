@@ -835,6 +835,9 @@ export function createDelegateExecutor({
     const model = typeof params.model === "string" ? params.model.trim() : "";
     const effort = typeof params.effort === "string" ? params.effort.trim() : "";
 
+    // A finished task that goes on in its chat: the prompt is a follow-up, not a brief.
+    const isFollowUp = params.followUp === true;
+
     // 2. Auth event is valid, fresh, non-replayed, and owner matches token.ownerPubkey.
     const { orchestratorPubkey } = verifyDelegateAuthEvent({
       event: params.auth,
@@ -938,7 +941,7 @@ export function createDelegateExecutor({
         workerPubkey,
         wakeId,
         channelId,
-        prompt: buildWorkerWakePrompt({ channelId, runtime, label, workspace: resolvedWs, prompt, isFollowUp: false }),
+        prompt: buildWorkerWakePrompt({ channelId, runtime, label, workspace: resolvedWs, prompt, isFollowUp }),
         model,
         effort,
       });
@@ -1026,8 +1029,11 @@ export function createDelegateExecutor({
     if (isLivePhase(rec.phase)) {
       await cancelWorker(rec.workerPubkey, rec.channelId).catch(() => {});
     }
-    byChannel.delete(rec.channelId);
-    await clearChatSetting(rec.workerPubkey, rec.channelId, token.id);
+    // Unless its chat goes on with another task (a continued one): that one's settings stay.
+    if ((byChannel.get(rec.channelId) ?? rec) === rec) {
+      byChannel.delete(rec.channelId);
+      await clearChatSetting(rec.workerPubkey, rec.channelId, token.id);
+    }
     rec.phase = "released";
     rec.updatedAt = now();
     await persistToken(token.id);

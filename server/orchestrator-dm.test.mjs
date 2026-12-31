@@ -157,3 +157,187 @@ test("a job from the owner's DM may take 2 hours, unless less is asked; a channe
   assert.equal(await limit({ timeoutMs: 9 * 3600_000 }), 2 * 3600_000);
   assert.equal(await limit({ chat: CHAT }), 20 * 60_000);
 });
+
+// ---------- a finished job that goes on (orch_steer) ----------
+
+const steer = (h, task, prompt, args = {}) => h.call("orch_steer", { taskId: task.taskId, prompt, ...args });
+const posted = (h, task) => h.relay.messages.filter((m) => m.channelId === task.workerChannelId && m.pubkey === BOSS).map((m) => m.content);
+
+test("a question comes back, and the owner's answer continues the same job in the same Solo chat", async (t) => {
+  const h = await harness(t);
+  const task = await h.delegate({ timeoutMs: 60_000, model: "sonnet" });
+  await h.work(task, 1, "Blue or green?", { stopReason: "end_turn", model: "claude-sonnet-long-name" });
+  await h.wake(BOSS, `orch-done-${task.taskId}`);
+
+  // Its settings are long expired by now (Solo chats live a day).
+  const file = path.join(h.dataDir, WORKER, "chat-settings.json");
+  await fs.writeFile(file, JSON.stringify({ [task.workerChannelId]: { runtime: "claude", noOrchestrate: true, expiresAt: 1 } }));
+  await h.turn(DM);
+  const going = await steer(h, task, "Green.");
+  assert.deepEqual([going.taskId, going.workerChannelId, going.workerPubkey], [task.taskId, task.workerChannelId, WORKER]);
+  assert.deepEqual([going.status, going.result, going.timeoutMs], ["starting", null, 2 * 3600_000]);
+  assert.match(going.note, /woken/);
+  assert.equal(h.relay.chats.length, 1, "no new chat");
+  assert.equal(posted(h, task).at(-1), "Green.");
+  const settings = (await h.settings())[task.workerChannelId];
+  assert.deepEqual([settings.noOrchestrate, settings.model, settings.expiresAt > Date.now()], [true, "sonnet", true], "still can't delegate");
+
+  const wake = await h.work(task, 2, "Painted it green.");
+  assert.match(wake.prompt, /<delegated-worker-followup[\s\S]*Green\./);
+  const told = await h.wake(BOSS, `orch-done-${task.taskId}-1`);
+  assert.match(told.prompt, /Result:\nPainted it green\./);
+  assert.doesNotMatch(told.prompt, /Blue or green/, "only the new answer");
+  // And once more.
+  await h.turn(DM);
+  await steer(h, task, "Now the door.", { timeoutMs: 30_000 });
+  assert.equal((await h.status(task)).timeoutMs, 30_000);
+  await h.work(task, 3, "Done too.");
+  await h.wake(BOSS, `orch-done-${task.taskId}-2`);
+});
+
+test("only a turn the owner's message started continues a job", async (t) => {
+  const h = await harness(t);
+  const task = await h.delegate();
+  await h.work(task, 1, "Blue or green?");
+  await until(async () => (await h.status(task)).status === "completed");
+  const refused = async (reason, args) => {
+    await assert.rejects(() => steer(h, task, "Green.", args), reason);
+    assert.equal((await h.status(task)).status, "completed");
+    assert.equal(posted(h, task).length, 1);
+  };
+  await h.turn(DM, ""); // woken by the job's end, a timer or Attention
+  await refused(/only in a turn that your owner's message started/);
+  await h.turn(DM, OTHER);
+  await refused(/owner-initiated/);
+  await h.turn(DM);
+  await refused(/owner-initiated/, { chat: "unknown-chat" });
+  await refused(/missing chat context/, { chat: "" });
+  // From inside the worker's own chat, even right after the owner wrote there.
+  await h.turn(task.workerChannelId);
+  await fs.writeFile(path.join(h.dataDir, BOSS, "chat-settings.json"), JSON.stringify({ [task.workerChannelId]: { noOrchestrate: true } }));
+  await refused(/cannot delegate further/, { chat: task.workerChannelId });
+  // Another agent, also with the switch on: not its job.
+  await h.meta(WORKER, { orchestrate: true });
+  await recordTurnAuthor(path.join(h.dataDir, WORKER), DM, [{ id: "7".repeat(64), pubkey: OWNER, kind: 9, tags: [] }], WORKER, Date.now(), OWNER, null, true);
+  await assert.rejects(() => h.call("orch_steer", { taskId: task.taskId, prompt: "Green." }, WORKER), /Unknown taskId/);
+  // The switch is off.
+  await h.meta(BOSS, { orchestrate: false });
+  await assert.rejects(() => steer(h, task, "Green."), /Orchestration is off/);
+  await h.meta(BOSS);
+  assert.equal((await steer(h, task, "Green.")).status, "starting");
+});
+
+test("a job someone stopped isn't continued, nor one that ran out of time", async (t) => {
+  const h = await harness(t, { limits: { minTimeoutMs: 1 } });
+  const task = await h.delegate();
+  await h.call("orch_cancel", { taskId: task.taskId });
+  await assert.rejects(() => steer(h, task, "Go on."), /is cancelled, so it can't be continued/);
+  // Stopped in the worker's chat.
+  const stopped = await h.delegate();
+  await h.work(stopped, 1, "Half", { stopReason: "cancelled" });
+  await until(async () => (await h.status(stopped)).status === "cancelled");
+  await assert.rejects(() => steer(h, stopped, "Go on."), /can't be continued/);
+  const slow = await h.delegate({ timeoutMs: 40 });
+  await until(async () => (await h.status(slow)).status === "timed_out");
+  await assert.rejects(() => steer(h, slow, "Go on."), /is timed_out, so it can't be continued/);
+});
+
+test("a failed job goes on; the limits on tasks at once count", async (t) => {
+  const h = await harness(t, { limits: { maxLive: 1, maxQueue: 1 } });
+  const failed = await h.delegate();
+  await h.work(failed, 1, "", { stopReason: "error", error: "crashed" });
+  await until(async () => (await h.status(failed)).status === "failed");
+  const busy = await h.delegate();
+  const waiting = await steer(h, failed, "Try again.");
+  assert.deepEqual([waiting.status, waiting.error], ["queued", ""]);
+  assert.equal(posted(h, failed).length, 1, "not posted while it waits");
+  await assert.rejects(() => h.delegate(), /queue is full/);
+  await h.work(busy, 1, "ok");
+  await h.work(failed, 2, "Worked this time.");
+  await until(async () => (await h.status(failed)).status === "completed");
+  assert.deepEqual(posted(h, failed).slice(1), ["Try again."]);
+  await assert.rejects(async () => { await h.delegate(); await h.delegate(); await steer(h, failed, "More."); }, /queue is full/);
+  assert.equal((await h.status(failed)).status, "completed", "refused: as it was");
+});
+
+test("two answers at once continue a job once", async (t) => {
+  const h = await harness(t);
+  const task = await h.delegate();
+  await h.work(task, 1, "Which?");
+  await until(async () => (await h.status(task)).status === "completed");
+  const both = await Promise.allSettled([steer(h, task, "One."), steer(h, task, "Two.")]);
+  assert.deepEqual(both.map((r) => r.status).sort(), ["fulfilled", "rejected"]);
+  assert.equal(posted(h, task).length, 2);
+});
+
+test("a turn from before that ends meanwhile doesn't end the continued job", async (t) => {
+  const h = await harness(t);
+  const task = await h.delegate();
+  await h.work(task, 1, "Which?");
+  await until(async () => (await h.status(task)).status === "completed");
+  // The owner had written in the worker's chat: that turn still ran.
+  await steer(h, task, "One.");
+  await h.call("_acp_turn_done", { channel: task.workerChannelId, turnId: "turn-of-the-owner", stopReason: "end_turn" }, WORKER);
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal((await h.status(task)).status, "starting");
+  await h.work(task, 2, "Did one.");
+  assert.match((await h.wake(BOSS, `orch-done-${task.taskId}-1`)).prompt, /Did one/);
+});
+
+test("a chat that is gone: said at once, and the job has failed", async (t) => {
+  const h = await harness(t);
+  const task = await h.delegate();
+  await h.work(task, 1, "Which?");
+  await until(async () => (await h.status(task)).status === "completed");
+  h.relay.postMessage = async () => { throw new Error("channel not found"); };
+  await assert.rejects(() => steer(h, task, "One."), /Couldn't continue[\s\S]*channel not found[\s\S]*orch_delegate/);
+  assert.equal((await h.status(task)).status, "failed");
+});
+
+test("restart: a continued job's worker carries on; one still waiting is interrupted, says so, and can be continued", async (t) => {
+  const h = await harness(t, { limits: { maxLive: 1 } });
+  const first = await h.delegate();
+  await h.work(first, 1, "Which?");
+  await until(async () => (await h.status(first)).status === "completed");
+  const second = await h.delegate();
+  await h.work(second, 1, "What?");
+  await until(async () => (await h.status(second)).status === "completed");
+  await steer(h, first, "One.");
+  assert.equal((await steer(h, second, "That.")).status, "queued");
+  await h.restart();
+  await until(async () => (await h.status(first)).transcript.some((e) => /carries on/.test(e.text)));
+  const told = await h.wake(BOSS, `orch-done-${second.taskId}-1`);
+  assert.match(told.prompt, /interrupted[\s\S]*host restarted/);
+  assert.doesNotMatch(told.prompt, /may still be running/);
+  await h.work(first, 2, "Did one.");
+  assert.match((await h.wake(BOSS, `orch-done-${first.taskId}-1`)).prompt, /Result:\nDid one\./);
+  await steer(h, second, "That, please.");
+  await h.work(second, 2, "Did that.");
+  await h.wake(BOSS, `orch-done-${second.taskId}-2`);
+});
+
+test("restart before the continued job's worker was woken: interrupted, not taken for the turn before", async (t) => {
+  const h = await harness(t);
+  const task = await h.delegate();
+  await h.work(task, 1, "Which?");
+  await until(async () => (await h.status(task)).status === "completed");
+  h.relay.postMessage = () => new Promise(() => {}); // the relay doesn't answer
+  void steer(h, task, "One.").catch(() => {});
+  await until(async () => (await h.status(task)).status === "starting");
+  await h.call("orch_steer", { taskId: task.taskId, prompt: "and" }).catch(() => {}); // saves it
+  await until(async () => /"status": ?"starting"/.test(await fs.readFile(path.join(h.dir, "orchestrator", `${BOSS}.json`), "utf8")));
+  await h.restart();
+  await until(async () => (await h.status(task)).status === "interrupted");
+  await h.wake(BOSS, `orch-done-${task.taskId}-1`);
+});
+
+test("continued in another chat than it was started in: that one hears of it", async (t) => {
+  const h = await harness(t);
+  const task = await h.delegate({ chat: CHAT });
+  await h.work(task, 1, "Which?");
+  await until(async () => (await h.status(task)).status === "completed");
+  await steer(h, task, "One.");
+  assert.match((await h.call("orch_wait", { taskId: task.taskId, timeoutMs: 60_000 })).note, /woken/);
+  await h.work(task, 2, "Did one.");
+  assert.equal((await h.wake(BOSS, `orch-done-${task.taskId}-1`)).channel, DM);
+});
