@@ -932,7 +932,8 @@ async function bootUnits(t, { socket, wantedBy }) {
   return dir;
 }
 
-/** What systemd says about starting multi-user.target with those units: its "ordering cycle" lines, or null without systemd-analyze. */
+/** What systemd says about starting multi-user.target with those units: the lines about an ordering cycle through ours, or null without
+ * systemd-analyze. It starts its account at any unit of the cycle, so ours may only be in a "Found dependency on" line (systemd 255). */
 async function bootCycles(dir) {
   const vendor = "/usr/lib/systemd/system";
   const have = await promisify(execFile)("systemd-analyze", ["--version"]).then(() => fs.access(path.join(vendor, "multi-user.target"))).then(() => true, () => false);
@@ -943,7 +944,7 @@ async function bootCycles(dir) {
     (r) => r.stdout + r.stderr,
     (e) => `${e.stdout}${e.stderr}`,
   );
-  return out.split("\n").filter((l) => /ordering cycle/.test(l) && l.includes("buzz-sandbox"));
+  return out.split("\n").filter((l) => /ordering cycle|found dependency/i.test(l) && l.includes("buzz-sandbox"));
 }
 
 test("relay forwarder: the socket starts at boot (no ordering cycle), after the filter and before Docker", async (t) => {
