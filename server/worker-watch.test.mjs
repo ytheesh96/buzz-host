@@ -262,6 +262,8 @@ test("a buzz-host restart alone ends nothing: the worker's result still arrives"
   h.relay.say(task.workerChannelId, WORKER, "And that");
   await h.begin(task);
   await h.call("_acp_turn_done", { channel: task.workerChannelId, stopReason: "end_turn" }, WORKER);
+  // "Turn done" is answered before the task has ended: that reads runtimes.json first.
+  await until(async () => (await h.status(task)).status !== "running", "the task to end");
   const ended = await h.status(task);
   assert.deepEqual([ended.status, ended.result.text], ["completed", "Before\n\nWhile down\n\nAnd that"]);
   await until(() => h.parentWake(task), "the orchestrator's wake");
