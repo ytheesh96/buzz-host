@@ -102,6 +102,12 @@ async function setup(t, { platform = "linux", config = { port: 8457, guestPort: 
       if (sub === "kickstart") state.units[label] = "active";
       return { stdout: "" };
     }
+    if (cmd === "docker" && args[0] === "ps") return { stdout: Object.keys(state.boxes ?? {}).map((name) => `${name}\n`).join("") };
+    if (cmd === "docker" && args[0] === "exec") {
+      const code = state.boxes[args[1]];
+      if (code) throw Object.assign(new Error("exec"), { code });
+      return { stdout: "" };
+    }
     if (cmd === "journalctl") return { stdout: `line one for ${args[args.indexOf("-u") + 1]}\nline two\n` };
     if (cmd === "loginctl") return { stdout: `Linger=${state.linger}\n` };
     if (cmd === "qrencode") {
@@ -129,6 +135,8 @@ async function setup(t, { platform = "linux", config = { port: 8457, guestPort: 
     run,
     fetchImpl,
   });
+  // Never this machine's own forwarder.
+  host.connectsToOwn = async (...to) => { state.calls.push(["connectsToOwn", ...to]); return state.unfiltered === true; };
   const io = { lines: [], errs: [], out: (s = "") => io.lines.push(s), err: (s = "") => io.errs.push(s) };
   io.text = () => io.lines.join("\n");
   io.json = () => JSON.parse(io.text());
@@ -778,6 +786,50 @@ test("doctor: the sandbox relay forwarder: silent when not installed, a warning 
     assert.match(c.hint, /sudo systemctl start buzz-sandbox-relay\.socket/);
   }
   assert.equal((await check({ "is-enabled": "enabled" }, "darwin")).c, undefined);
+});
+
+test("doctor: the sandbox relay forwarder is on, but a flushed firewall lost its opening or the whole filter", async (t) => {
+  const { key, cert } = await selfSigned(t);
+  const door = tls.createServer({ key, cert }).on("tlsClientError", () => {});
+  await new Promise((resolve) => door.listen(0, "127.0.0.1", resolve));
+  t.after(() => door.close());
+  const upstream = `127.0.0.1:${door.address().port}`;
+  const system = { "is-enabled": "enabled", "is-active": "active", show: `BUZZ_SANDBOX_RELAY_UPSTREAM=${upstream}\n` };
+  const check = async (extra) => {
+    const { host, io, state } = await setup(t, { extra: { system, ...extra } });
+    await runDoctor(["--json"], host, io);
+    return { c: byId(io.json()), state };
+  };
+  // Gets through, no agent runs, or nothing can be told (stopped meanwhile, no bash): no warning.
+  for (const boxes of [{ "buzz-agent-a": 0 }, {}, { "buzz-agent-a": 1, "buzz-agent-b": 127 }, { "buzz-agent-a": 126, "buzz-agent-b": 0 }]) {
+    const { c } = await check({ boxes });
+    assert.deepEqual([c["relay-forwarder"].status, c["sandbox-filter"]], ["ok", undefined], JSON.stringify(boxes));
+  }
+  const closed = await check({ boxes: { "buzz-agent-a": 1, "buzz-agent-b": 124 } });
+  assert.equal(closed.c["relay-forwarder"].status, "warn");
+  assert.match(closed.c["relay-forwarder"].message, /drops sandboxed agents' connections/);
+  assert.ok(closed.c["relay-forwarder"].hint.includes(`\`sudo server/sandbox/install-relay-forwarder.sh ${upstream}\``));
+  assert.equal(closed.c["sandbox-filter"], undefined);
+  const lost = await check({ unfiltered: true, boxes: { "buzz-agent-a": 0 } });
+  assert.equal(lost.c["sandbox-filter"].status, "warn");
+  assert.match(lost.c["sandbox-filter"].hint, /`sudo server\/sandbox\/install-firewall\.sh`/);
+  // Nothing is asked where the forwarder isn't on.
+  for (const off of [undefined, { "is-enabled": "enabled", "is-active": "inactive" }]) {
+    const { c, state } = await check({ system: off, unfiltered: true, boxes: { "buzz-agent-a": 124 } });
+    assert.equal(c["sandbox-filter"], undefined);
+    assert.deepEqual(state.calls.filter(([cmd]) => cmd === "docker" || cmd === "connectsToOwn"), []);
+  }
+});
+
+test("connectsToOwn: only a port open on this computer's own address", async (t) => {
+  const { connectsToOwn } = createHost({ home: await tmp(t) });
+  const server = net.createServer((socket) => socket.destroy());
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address();
+  assert.equal(await connectsToOwn("127.0.0.1", port), true);
+  await new Promise((resolve) => server.close(resolve));
+  assert.equal(await connectsToOwn("127.0.0.1", port), false);
+  assert.equal(await connectsToOwn("192.0.2.1", port), false, "not this computer's address");
 });
 
 test("doctor: warns about an agent still on Codex", async (t) => {

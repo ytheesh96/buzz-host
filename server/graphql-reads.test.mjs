@@ -22,6 +22,11 @@ test("one query passes, however it is written, and is sent written again from wh
     assert.equal(readOnly(out), out, query);
   }
   assert.equal(readOnly(sent("\uFEFF# mutation{a}\r\n, query Q {\n  a(b:$c) @d # }\n}")), sent("query Q { a ( b : $c ) @d }"));
+  // Strings are sent as they were written, whatever is in them.
+  assert.equal(
+    readOnly(sent('query($q:String="$ 1 @ 2"){search(query:"fix $ 5 and mail @ home, \\"$ @ \\" ",first:$q)@x(a:"@ ",b:"$ "){id}}')),
+    sent('query ( $q : String = "$ 1 @ 2" ) { search ( query : "fix $ 5 and mail @ home, \\"$ @ \\" " first : $q ) @x ( a : "@ " b : "$ " ) { id } }'),
+  );
   assert.equal(readOnly('{"query":"mutation{a}", "query":"{a}","variables":{"n":1}}'), '{"query":"{ a }","variables":{"n":1}}');
 });
 
@@ -34,6 +39,7 @@ test("anything but one query is refused", () => {
     // More than one operation, or none.
     "query A{a} mutation B{b}", "mutation B{b} query A{a}", "{a} mutation{b}", "{a}{b}", "query A{a} query B{b}", "query A{a} subscription B{b}",
     'query A{a(b:"\\\\")} mutation B{b(c:"")}', 'query A{a(b:"""\\\\"""\n""")} mutation B{b}', "", " # nothing", "fragment F on User{login}",
+    'query A{a(b:"$ @ ")} mutation B{b(c:"@ $ ")}', 'mutation{a(b:"$ 5 @ home")}',
     // Not a document of operations.
     "query", "query{", "query{a}}", "query{}", "query(){a}", "query{a(}", "query{a()}", "query{a(b:)}", "query{a(b:[)]}", "query A B{a}",
     "query{a:}", "query{...on}", "query{@x}", "{a(b:1x)}", '{a(b:"x)}', '{a(b:"\n")}', '{a(b:"""x)}', "{a}\u00a0", "{a};", "type A{a:B}", "extend type A{a:B}",

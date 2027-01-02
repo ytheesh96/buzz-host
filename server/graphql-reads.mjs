@@ -73,8 +73,8 @@ function documentOf(text) {
     }
     selections();
   }
-  // `$` and `@` stay on their names, as everybody writes them.
-  return { operations, text: tokens.join(" ").replace(/([$@]) /g, "$1") };
+  // `$` and `@` stay on their names, as everybody writes them. Strings stay as they are.
+  return { operations, text: tokens.map((token) => (token === "$" || token === "@" ? token : `${token} `)).join("").trimEnd() };
 }
 
 /** `input`, a request as JSON, as it may be sent: written again from what was checked, so

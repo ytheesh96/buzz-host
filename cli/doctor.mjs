@@ -21,7 +21,7 @@ import {
   missingDesktopPrograms,
   packageManager,
 } from "../server/desktop/requirements.mjs";
-import { SANDBOX_RELAY_UNIT } from "../server/sandbox/docker.mjs";
+import { SANDBOX_GATEWAY, SANDBOX_NETWORK, SANDBOX_RELAY_PORT, SANDBOX_RELAY_UNIT } from "../server/sandbox/docker.mjs";
 import { resolvePublicUrl } from "../server/tokens-cli.mjs";
 import { GATEWAY_RESTART_COMMAND, GATEWAY_UNIT, gatewayBinaryState, gatewayBlocked } from "../server/gateway-binary.mjs";
 import { readStatus, UPDATE_TIMER, updatePaths, updateSummary } from "../server/host-update.mjs";
@@ -340,8 +340,19 @@ export async function updateChecks(host, config, add, { now = Date.now } = {}) {
   else if (status?.state === "done" && status.finishedAt) add("last-update", "info", `last update ${status.from ?? "?"} -> ${status.to ?? "?"} ${ago(now() - Date.parse(status.finishedAt))}`);
 }
 
+/** Do connections from a running sandboxed agent's container to the forwarder time out? Only that counts:
+ * false when none runs, or when it can't be told. */
+async function forwarderDropped(run) {
+  const names = await run("docker", ["ps", "--filter", `network=${SANDBOX_NETWORK}`, "--filter", "name=^buzz-agent-", "--format", "{{.Names}}"], { timeout: 15_000 }).then((r) => String(r.stdout).split("\n").filter(Boolean), () => []);
+  for (const name of names) {
+    const code = await run("docker", ["exec", name, "timeout", "5", "bash", "-c", `: </dev/tcp/${SANDBOX_GATEWAY}/${SANDBOX_RELAY_PORT}`], { timeout: 15_000 }).then(() => 0, (e) => e.code);
+    if (code === 0 || code === 124) return code === 124; // 124: `timeout` ended it
+  }
+  return false;
+}
+
 /** Never "fail": sandboxed agents then use the relay's public name. Nothing when it isn't installed. */
-async function relayForwarderCheck({ run, answersTls }, add) {
+async function relayForwarderCheck({ run, answersTls, connectsToOwn }, add) {
   const ask = (verb) => run("systemctl", [verb, SANDBOX_RELAY_UNIT], { timeout: 15_000 }).then((r) => String(r.stdout).trim(), (e) => String(e.stdout ?? "").trim());
   if ((await ask("is-enabled")) !== "enabled") return;
   const state = await ask("is-active");
@@ -349,7 +360,15 @@ async function relayForwarderCheck({ run, answersTls }, add) {
     // Its own socket listens whatever is behind it. The installer keeps the address in the service's environment.
     const env = await run("systemctl", ["show", "-p", "Environment", "--value", SANDBOX_RELAY_UNIT.replace(".socket", ".service")], { timeout: 15_000 }).then((r) => String(r.stdout), () => "");
     const [, address, port] = env.match(/\bBUZZ_SANDBOX_RELAY_UPSTREAM=\[?([0-9a-f.:]+?)\]?:(\d+)(?:\s|$)/) ?? [];
-    if (address && (await answersTls(address, Number(port)))) add("relay-forwarder", "ok", "the sandbox relay forwarder is on (sandboxed agents reach the relay on this computer)");
+    // The filter drops this computer's own connections to the forwarder, so one that gets through means its rules are gone.
+    const [answers, unfiltered, dropped] = await Promise.all([address && answersTls(address, Number(port)), connectsToOwn(SANDBOX_GATEWAY, SANDBOX_RELAY_PORT), forwarderDropped(run)]);
+    if (unfiltered)
+      add("sandbox-filter", "warn", "the sandbox filter's rules are gone, though its unit is active (was the whole firewall flushed?): sandboxed agents run without it",
+        "run `sudo server/sandbox/install-firewall.sh` again; it also opens the relay forwarder's port again");
+    if (answers && dropped)
+      add("relay-forwarder", "warn", "the sandbox relay forwarder is on, but the firewall drops sandboxed agents' connections to it (was the whole firewall flushed?): they can't reach the relay",
+        `run \`sudo server/sandbox/install-relay-forwarder.sh ${address.includes(":") ? `[${address}]` : address}:${port}\` again; the agents reconnect by themselves (see docs/relay-front-door.md)`);
+    else if (answers) add("relay-forwarder", "ok", "the sandbox relay forwarder is on (sandboxed agents reach the relay on this computer)");
     else
       add("relay-forwarder", "warn", `the sandbox relay forwarder is on, but ${address ? `the relay's front door behind it doesn't answer (port ${port})` : "the address of the relay's front door behind it isn't known"}: sandboxed agents started since it is on can't reach the relay`,
         address
