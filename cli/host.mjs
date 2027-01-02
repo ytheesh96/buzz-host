@@ -6,6 +6,7 @@
 
 import { execFile } from "node:child_process";
 import nodeFs from "node:fs/promises";
+import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import tls from "node:tls";
@@ -179,6 +180,16 @@ export function createHost(deps = {}) {
         socket.once("secureConnect", () => done(true));
         socket.on("error", (error) => done(/^ERR_SSL_.*ALERT/.test(error.code ?? "")));
         socket.once("close", () => done(false));
+      }),
+
+    /** Does this computer get through to its own `address`? From that address too, so never to another computer's. */
+    connectsToOwn: (address, port, timeoutMs = 2_000) =>
+      new Promise((resolve) => {
+        const socket = net.connect({ host: address, port, localAddress: address });
+        const done = (connected) => { clearTimeout(timer); socket.destroy(); resolve(connected); };
+        const timer = setTimeout(done, timeoutMs, false);
+        socket.once("connect", () => done(true));
+        socket.on("error", () => done(false));
       }),
   };
   return host;
